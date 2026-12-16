@@ -35,6 +35,20 @@ Documents are numbered in the order of the collection's default ranking (for exa
 
 One pipeline of rules (words matched, typos, proximity, field weight, exactness, custom sort) that both Typesense's `text_match` plus `sort_by` and Meilisearch's ranking rules map onto.
 
+What is built so far, in order of importance:
+
+1. **Words.** A document must match every word of the query. When none does, words are dropped from the end of the query until some do, and the number dropped is reported.
+2. **Typos.** Words of four characters or more may have one typo, words of seven or more two. A typo is a character added, removed or replaced, or two neighbours swapped. A wrong first character costs one typo more, which also keeps the search of the dictionary small. Typos are only looked for when too few documents match as typed (by default: none).
+3. **Proximity.** For each word and the next: how close together and in order they are, in a field that has both.
+4. **Exactness.** A word that matches a whole term beats one that only starts it.
+5. **Place in the value.** A word that is a whole value beats one at the start or end of a value, which beats one in the middle. A field may hold several values, one to a line.
+6. **Field.** Earlier in the list of searched fields is better.
+7. **Document order.** Equal matches come back in the order they were indexed.
+
+A query of one word is answered by merging its posting lists best class first, and stops when it has enough. A query of several words follows every matching document until it has enough, and from then on only narrower streams of documents that can still score better than the worst one kept. Both give exactly the result of scoring every document, which the fuzzer checks against a brute-force ranker.
+
+Still to come: the order of the rules as a setting, custom sort, a pair index so that a very common word followed by a short prefix does not have to read every document with both, and counting a repeated query word against two different occurrences.
+
 ## Columns and documents
 
 Per-field columns for filtering, sorting, faceting, grouping and geo (radius, bounding box, distance sort). Stored documents are kept in compressed blocks.

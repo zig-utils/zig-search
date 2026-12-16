@@ -9,7 +9,10 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Text analysis (tokenizer, case and accent folding) | Working, tested and fuzzed |
 | Term dictionary (FST) and posting lists | Working, tested and fuzzed |
 | Segments: write once, read in place, search by words and by a prefix on the last word | Working, tested and fuzzed |
-| Typo tolerance, ranking, filters, facets, geo | Planned |
+| Typo tolerance (one or two typos, by word length) | Working, tested and fuzzed |
+| Ranking by typos, proximity, exactness, place in the value, and field | Working, tested and fuzzed against a brute-force ranker |
+| Ready lists for one- and two-letter prefixes | Working, tested and fuzzed |
+| Filters, sort, facets, geo | Planned |
 | Live writes, crash recovery | Planned |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
@@ -24,7 +27,28 @@ zig build -Doptimize=fast
 ./zig-out/bin/zig-search search streets.zseg "main st" 5
 ```
 
-Results come back in the order the documents were indexed: there is no ranking yet.
+Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#ranking)); equal matches come back in the order the documents were indexed, so index the most important documents first. There is no custom sort yet.
+
+`zig-search bench streets.zseg queries.txt` runs a file of queries, one per line, and prints the time of each.
+
+## First numbers
+
+665,385 street documents from the Nordic and Baltic countries (five text fields), 1,190 instant-search queries (full addresses, typing prefixes, typos, common words followed by one letter), one thread on an Apple M-series laptop, no result cache on either side. Typesense is 30.2 with `num_typos=2`, timed by its own `search_time_ms`. zig-search is timed in process: it has no server yet, so these numbers leave out HTTP and JSON.
+
+| | Typesense 30.2 | zig-search |
+|---|---|---|
+| Median | 1 ms | 0.007 ms |
+| 95th percentile | 260 ms | 0.7 ms |
+| 99th percentile | 620 ms | 1.5 ms |
+| Slowest query | 1,152 ms | 10 ms |
+| One-letter queries, slowest | 127 ms | 0.001 ms |
+| Memory while serving | 516 MB | 58 MB |
+| On disk | 609 MB | 319 MB, of which about 50 MB is the index and the rest the stored documents |
+| Indexing | 44 s, 528 MB peak | 3.8 s, 1.3 GB peak |
+
+The two engines return the same first result for 246 of the 250 full-address queries. They differ more often on short prefixes, where the ranking rules differ by design.
+
+Two things in these numbers are not good enough yet: indexing holds the whole index in memory (bounded-memory indexing comes with live writes), and a very common word followed by one letter ("vej s") reads every document that has both, which is the 10 ms above and grows with the index.
 
 ## What it will be
 

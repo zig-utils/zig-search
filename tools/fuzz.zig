@@ -202,7 +202,14 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
     const misspelt = [_][]const u8{ "mian", "stret", "berlni", "haupstrase", "мор", "strassee", "pa", "zzzz", "treet", "ztreet", "auptstrasse", "amin", "мира", "ерлин" };
     const field_names = [_][]const u8{ "name", "city" };
     const max_words = 4;
-    const Doc = struct { words: [field_names.len][max_words]u8, counts: [field_names.len]u8 };
+    const Doc = struct {
+        words: [field_names.len][max_words]u8,
+        counts: [field_names.len]u8,
+        /// Where each word is, counting 9 from the last word of one value to the first of the next.
+        positions: [field_names.len][max_words]u32,
+        /// 0 when the word is a whole value, 1 at one end of a value, 2 in the middle.
+        edges: [field_names.len][max_words]u8,
+    };
     const Ranked = struct {
         key: u64,
         doc: u32,
@@ -228,10 +235,18 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             for (&values, 0..) |*value, f| {
                 doc.counts[f] = random.uintLessThan(u8, max_words + 1);
                 text.clearRetainingCapacity();
-                for (doc.words[f][0..doc.counts[f]]) |*word| {
+                var position: u32 = 0;
+                var starts = true;
+                for (doc.words[f][0..doc.counts[f]], 0..) |*word, i| {
                     word.* = random.uintLessThan(u8, vocabulary.len);
                     try text.appendSlice(arena, vocabulary[word.*]);
-                    try text.append(arena, ' ');
+                    // A field holds several values, one to a line.
+                    const ends = i + 1 == doc.counts[f] or random.uintLessThan(u8, 4) == 0;
+                    try text.appendSlice(arena, if (ends) " \n" else " ");
+                    doc.positions[f][i] = position;
+                    doc.edges[f][i] = 2 - @as(u8, @intFromBool(starts)) - @intFromBool(ends);
+                    position += if (ends) 9 else 1;
+                    starts = ends;
                 }
                 value.* = try arena.dupe(u8, text.items);
             }
@@ -277,7 +292,9 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                     var fewest: [3]u8 = undefined;
                     var positions: [3][field_names.len][max_words]u32 = undefined;
                     var found: [3][field_names.len]usize = undefined;
-                    var exact: [3][field_names.len]bool = undefined;
+                    // For each word, its best match: whether it is exact, then how it sits in
+                    // its value, then the field.
+                    var place: [3]u32 = undefined;
                     var matches = true;
                     for (query_words[0..kept], 0..) |word, w| {
                         const as_prefix = options.prefix and w == n - 1;
@@ -293,14 +310,15 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                             matches = false;
                             break;
                         }
+                        place[w] = std.math.maxInt(u32);
                         for (order, 0..) |f, rank| {
                             found[w][rank] = 0;
-                            exact[w][rank] = false;
-                            for (doc.words[f][0..doc.counts[f]], 0..) |have, position| {
+                            for (doc.words[f][0..doc.counts[f]], 0..) |have, i| {
                                 if (slowDistance(word, vocabulary[have], as_prefix) != fewest[w]) continue;
-                                positions[w][rank][found[w][rank]] = @intCast(position);
+                                positions[w][rank][found[w][rank]] = doc.positions[f][i];
                                 found[w][rank] += 1;
-                                if (std.mem.eql(u8, word, vocabulary[have])) exact[w][rank] = true;
+                                const inexact = !std.mem.eql(u8, word, vocabulary[have]);
+                                place[w] = @min(place[w], @as(u32, @intFromBool(inexact)) << 16 | @as(u32, doc.edges[f][i]) << 8 | @as(u32, @intCast(rank)));
                             }
                         }
                     }
@@ -309,10 +327,9 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                     var score = segment_mod.Score{ .missing = @intCast(n - kept), .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
                     for (0..kept) |w| {
                         score.typos += fewest[w];
-                        var rank: usize = 0;
-                        while (found[w][rank] == 0) rank += 1;
-                        score.attribute += @intCast(rank);
-                        if (!exact[w][rank]) score.inexact += 1;
+                        score.inexact += @intCast(place[w] >> 16);
+                        score.edges += @intCast(place[w] >> 8 & 0xFF);
+                        score.attribute += @intCast(place[w] & 0xFF);
                     }
                     for (1..kept) |w| {
                         var closest: u32 = 8;
