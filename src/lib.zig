@@ -19,6 +19,7 @@ test "the version comes from build.zig.zon" {
 
 pub const analysis = @import("analysis.zig");
 pub const fst = @import("fst.zig");
+pub const levenshtein = @import("levenshtein.zig");
 pub const postings = @import("postings.zig");
 pub const segment = @import("segment.zig");
 

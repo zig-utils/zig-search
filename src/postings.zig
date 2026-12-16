@@ -6,12 +6,25 @@
 //! in a table at the front, which lets a reader jump straight to the block that can contain a
 //! target without decoding the blocks before it.
 //!
+//! A list can also carry, for every document, the positions the term appears at. Positions sit
+//! apart from the ids, so a reader that only wants ids never touches them, and they are grouped
+//! by block so the positions of one document can be reached without reading the whole list.
+//!
 //! Layout:
 //!
-//!     varint  count
+//!     varint  count * 2 + (1 when the list has positions)
+//!     u32     where the positions of the full blocks start, counted from the first block
+//!             (only with positions and at least one full block)
 //!     table   one entry per full block: last id (u32), end of its payload (u32)
 //!     blocks  one per full block: bit width (u8), 128 packed distances
 //!     tail    the remaining ids (fewer than 128) as varints
+//!
+//! and, with positions:
+//!
+//!     tail positions   for each document of the tail: how many, then each as its distance
+//!                      from the one before, minus one, all varints
+//!     table            one u32 per full block: where its positions end
+//!     block positions  for each full block, its documents written like the tail's
 const std = @import("std");
 
 pub const block_len = 128;
@@ -24,10 +37,57 @@ const table_entry_len = 8;
 /// Appends the encoding of `docs` to `out`. The ids must be strictly increasing and below
 /// `no_more`.
 pub fn encode(allocator: std.mem.Allocator, docs: []const u32, out: *std.ArrayList(u8)) !void {
+    return encodeAny(allocator, docs, null, &.{}, out);
+}
+
+/// As `encode`, and keeps where the term appears in each document: `counts[i]` positions for
+/// `docs[i]`, taken in order from `positions`. The positions of one document must be strictly
+/// increasing, and every document needs at least one.
+pub fn encodeWithPositions(
+    allocator: std.mem.Allocator,
+    docs: []const u32,
+    counts: []const u32,
+    positions: []const u32,
+    out: *std.ArrayList(u8),
+) !void {
+    std.debug.assert(counts.len == docs.len);
+    return encodeAny(allocator, docs, counts, positions, out);
+}
+
+fn writePositions(
+    allocator: std.mem.Allocator,
+    counts: []const u32,
+    positions: []const u32,
+    out: *std.ArrayList(u8),
+) !usize {
+    var used: usize = 0;
+    for (counts) |count| {
+        std.debug.assert(count > 0);
+        try writeVarint(allocator, out, count);
+        var prev: i64 = -1;
+        for (positions[used..][0..count]) |position| {
+            std.debug.assert(position > prev);
+            try writeVarint(allocator, out, @intCast(position - prev - 1));
+            prev = position;
+        }
+        used += count;
+    }
+    return used;
+}
+
+fn encodeAny(
+    allocator: std.mem.Allocator,
+    docs: []const u32,
+    counts: ?[]const u32,
+    positions: []const u32,
+    out: *std.ArrayList(u8),
+) !void {
     if (docs.len > std.math.maxInt(u32)) return error.TooManyDocuments;
-    try writeVarint(allocator, out, docs.len);
+    try writeVarint(allocator, out, @as(u64, docs.len) * 2 + @intFromBool(counts != null));
 
     const full_blocks = docs.len / block_len;
+    const positions_field: ?usize = if (counts != null and full_blocks > 0) out.items.len else null;
+    if (positions_field != null) try out.appendNTimes(allocator, 0, 4);
     const table_start = out.items.len;
     try out.appendNTimes(allocator, 0, full_blocks * table_entry_len);
     const payload_start = out.items.len;
@@ -58,6 +118,23 @@ pub fn encode(allocator: std.mem.Allocator, docs: []const u32, out: *std.ArrayLi
         std.debug.assert(doc > prev and doc != no_more);
         try writeVarint(allocator, out, @intCast(doc - prev - 1));
         prev = doc;
+    }
+
+    const doc_counts = counts orelse return;
+    const in_blocks = full_blocks * block_len;
+    var block_positions: usize = 0;
+    for (doc_counts[0..in_blocks]) |count| block_positions += count;
+    _ = try writePositions(allocator, doc_counts[in_blocks..], positions[block_positions..], out);
+
+    const field = positions_field orelse return;
+    std.mem.writeInt(u32, out.items[field..][0..4], @intCast(out.items.len - payload_start), .little);
+    const ends_start = out.items.len;
+    try out.appendNTimes(allocator, 0, full_blocks * 4);
+    const positions_start = out.items.len;
+    var used: usize = 0;
+    for (0..full_blocks) |b| {
+        used += try writePositions(allocator, doc_counts[b * block_len ..][0..block_len], positions[used..], out);
+        std.mem.writeInt(u32, out.items[ends_start + b * 4 ..][0..4], @intCast(out.items.len - positions_start), .little);
     }
 }
 
@@ -144,18 +221,77 @@ pub const Iterator = struct {
     doc: u32 = 0,
     started: bool = false,
 
+    has_positions: bool,
+    /// Where each full block's positions end, and the positions themselves.
+    positions_ends: []const u8 = &.{},
+    positions_data: []const u8 = &.{},
+    /// Where the tail's ids end in `payload`, which is where its positions start. Known once
+    /// the tail has been loaded.
+    tail_end: usize = 0,
+    /// The reader of positions: the block it is in, the document of that block it is about to
+    /// read, and where that document's positions start.
+    cursor_block: u32 = std.math.maxInt(u32),
+    cursor_index: u32 = 0,
+    cursor_pos: usize = 0,
+
     pub fn init(data: []const u8) Iterator {
         var pos: usize = 0;
-        const count: u32 = @intCast(readVarint(data, &pos));
+        const header = readVarint(data, &pos);
+        const count: u32 = @intCast(header >> 1);
+        const has_positions = header & 1 == 1;
         const full_blocks = count / block_len;
+        var positions_start: usize = 0;
+        if (has_positions and full_blocks > 0) {
+            positions_start = std.mem.readInt(u32, data[pos..][0..4], .little);
+            pos += 4;
+        }
         const table_len = full_blocks * table_entry_len;
-        return .{
+        const payload = data[pos + table_len ..];
+        var self = Iterator{
             .count = count,
             .full_blocks = full_blocks,
             .table = data[pos..][0..table_len],
-            .payload = data[pos + table_len ..],
+            .payload = payload,
             .block = std.math.maxInt(u32),
+            .has_positions = has_positions,
         };
+        if (has_positions and full_blocks > 0) {
+            self.positions_ends = payload[positions_start..][0 .. full_blocks * 4];
+            self.positions_data = payload[positions_start + full_blocks * 4 ..];
+        }
+        return self;
+    }
+
+    /// Appends the positions of the current document to `out`, in increasing order. Only for a
+    /// list written with positions, and only while the iterator is on a document.
+    pub fn positions(self: *Iterator, allocator: std.mem.Allocator, out: *std.ArrayList(u32)) !void {
+        std.debug.assert(self.has_positions and self.started and self.doc != no_more);
+        const in_tail = self.block == self.full_blocks;
+        if (self.cursor_block != self.block or self.cursor_index > self.index) {
+            self.cursor_block = self.block;
+            self.cursor_index = 0;
+            self.cursor_pos = if (in_tail)
+                self.tail_end
+            else if (self.block == 0)
+                0
+            else
+                std.mem.readInt(u32, self.positions_ends[(self.block - 1) * 4 ..][0..4], .little);
+        }
+        const data = if (in_tail) self.payload else self.positions_data;
+        var pos = self.cursor_pos;
+        while (self.cursor_index < self.index) : (self.cursor_index += 1) {
+            var skip = readVarint(data, &pos);
+            while (skip > 0) : (skip -= 1) _ = readVarint(data, &pos);
+        }
+        const count: usize = @intCast(readVarint(data, &pos));
+        const dest = try out.addManyAsSlice(allocator, count);
+        var prev: i64 = -1;
+        for (dest) |*position| {
+            prev += @as(i64, @intCast(readVarint(data, &pos))) + 1;
+            position.* = @intCast(prev);
+        }
+        self.cursor_index = self.index + 1;
+        self.cursor_pos = pos;
     }
 
     /// How many documents the list holds.
@@ -192,6 +328,7 @@ pub const Iterator = struct {
                 prev += @as(i64, @intCast(readVarint(self.payload, &pos))) + 1;
                 value.* = @intCast(prev);
             }
+            self.tail_end = pos;
             self.buf_len = tail_len;
         }
     }
@@ -330,4 +467,64 @@ test "advance finds the first document at or after a target" {
 
     var fresh = Iterator.init(out.items);
     try std.testing.expectEqual(no_more, fresh.advance(1_000_000));
+}
+
+test "positions come back for any document, in any order of asking" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    for ([_]usize{ 0, 1, 5, 127, 128, 129, 400, 1000 }) |n| {
+        var docs: std.ArrayList(u32) = .empty;
+        defer docs.deinit(allocator);
+        var counts: std.ArrayList(u32) = .empty;
+        defer counts.deinit(allocator);
+        var all: std.ArrayList(u32) = .empty;
+        defer all.deinit(allocator);
+        var doc: u32 = 0;
+        for (0..n) |_| {
+            doc += 1 + random.uintLessThan(u32, 9);
+            try docs.append(allocator, doc);
+            const count = 1 + random.uintLessThan(u32, 4);
+            try counts.append(allocator, count);
+            var position: u32 = random.uintLessThan(u32, 3);
+            for (0..count) |_| {
+                try all.append(allocator, position);
+                position += 1 + random.uintLessThan(u32, 300);
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try encodeWithPositions(allocator, docs.items, counts.items, all.items, &out);
+
+        // Every document in order, asking each one twice.
+        var it = Iterator.init(out.items);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(allocator);
+        var used: usize = 0;
+        for (docs.items, counts.items) |want, count| {
+            try std.testing.expectEqual(want, it.next());
+            for (0..2) |_| {
+                got.clearRetainingCapacity();
+                try it.positions(allocator, &got);
+                try std.testing.expectEqualSlices(u32, all.items[used..][0..count], got.items);
+            }
+            used += count;
+        }
+        try std.testing.expectEqual(no_more, it.next());
+
+        // Jumping, and asking only now and then.
+        var jumper = Iterator.init(out.items);
+        var i: usize = 0;
+        while (i < n) {
+            try std.testing.expectEqual(docs.items[i], jumper.advance(docs.items[i]));
+            if (random.boolean()) {
+                var start: usize = 0;
+                for (counts.items[0..i]) |count| start += count;
+                got.clearRetainingCapacity();
+                try jumper.positions(allocator, &got);
+                try std.testing.expectEqualSlices(u32, all.items[start..][0..counts.items[i]], got.items);
+            }
+            i += 1 + random.uintLessThan(usize, 40);
+        }
+    }
 }

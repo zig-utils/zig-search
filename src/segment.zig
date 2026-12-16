@@ -9,22 +9,51 @@
 //!     magic
 //!     stored documents, back to back
 //!     one u64 offset per document, plus one for the end
-//!     for each field: its posting lists, then its term dictionary
+//!     for each field: its posting lists, its term dictionary, its short-prefix dictionary
 //!     footer: how text was split, the document count, and where each part above lives
 //!     footer length (u32), magic
 //!
-//! Document ids are positions: the first document added is 0. Search returns ids in ascending
-//! order, so documents should be added best first.
+//! Document ids are positions: the first document added is 0. When two documents match a query
+//! equally well the lower id comes first, so documents should be added best first.
+//!
+//! The short-prefix dictionary maps every one- and two-character start of a term to one ready
+//! posting list of all the documents that have a term starting that way. Someone who has typed
+//! a single letter is answered from that one list instead of from every term under the letter.
+//!
+//! ## How results are ranked
+//!
+//! A document matches when every word of the query matches one of its terms in a searched
+//! field. A term matches a word exactly, as a longer term the word starts (last word only, when
+//! prefix search is on), or within the typos allowed for the word's length. For each word only
+//! the document's matches with the fewest typos count. Matching documents are then ordered by:
+//!
+//! 1. typos: the total over the words, fewer first;
+//! 2. proximity: how close together and in order the words are within one field, summed over
+//!    each word and the next (1 when adjacent and in order, at most 8 a pair; 8 a pair when
+//!    no single field has every word);
+//! 3. attribute: how early in the list of searched fields the match is;
+//! 4. exactness: how many words matched a term exactly, more first;
+//! 5. document id, lower first.
+//!
+//! Typos are only looked for when the query has fewer matches without them than were asked for.
 const std = @import("std");
 const analysis = @import("analysis.zig");
 const fst = @import("fst.zig");
+const levenshtein = @import("levenshtein.zig");
 const postings = @import("postings.zig");
 
 const Allocator = std.mem.Allocator;
 
-const magic = "ZSEG0001";
+const magic = "ZSEG0002";
 
 pub const Error = error{InvalidSegment};
+
+/// Most words of a query that are searched; the rest are ignored.
+pub const max_query_words = 32;
+/// Most fields one search can cover.
+pub const max_search_fields = 64;
+/// The most one pair of neighbouring words adds to the proximity of a document.
+pub const max_pair_distance = 8;
 
 /// Collects documents in memory and writes them out as one segment.
 pub const Builder = struct {
@@ -38,7 +67,20 @@ pub const Builder = struct {
 
     const Field = struct {
         name: []const u8,
-        terms: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+        terms: std.StringHashMapUnmanaged(Term) = .empty,
+    };
+
+    /// Where a term appears: its documents, how often in each, and the positions in order.
+    const Term = struct {
+        docs: std.ArrayList(u32) = .empty,
+        counts: std.ArrayList(u32) = .empty,
+        positions: std.ArrayList(u32) = .empty,
+
+        fn deinit(self: *Term, allocator: Allocator) void {
+            self.docs.deinit(allocator);
+            self.counts.deinit(allocator);
+            self.positions.deinit(allocator);
+        }
     };
 
     /// `field_names` are the indexed text fields, in the order `add` takes their values.
@@ -59,8 +101,8 @@ pub const Builder = struct {
 
     pub fn deinit(self: *Builder) void {
         for (self.fields) |*field| {
-            var lists = field.terms.valueIterator();
-            while (lists.next()) |list| list.deinit(self.allocator);
+            var terms = field.terms.valueIterator();
+            while (terms.next()) |term| term.deinit(self.allocator);
             field.terms.deinit(self.allocator);
         }
         self.stored.deinit(self.allocator);
@@ -89,12 +131,15 @@ pub const Builder = struct {
                 const entry = try field.terms.getOrPut(self.allocator, token.text);
                 if (!entry.found_existing) {
                     entry.key_ptr.* = try self.arena.allocator().dupe(u8, token.text);
-                    entry.value_ptr.* = .empty;
+                    entry.value_ptr.* = .{};
                 }
-                const docs = entry.value_ptr;
-                if (docs.items.len == 0 or docs.items[docs.items.len - 1] != doc) {
-                    try docs.append(self.allocator, doc);
+                const term = entry.value_ptr;
+                if (term.docs.items.len == 0 or term.docs.items[term.docs.items.len - 1] != doc) {
+                    try term.docs.append(self.allocator, doc);
+                    try term.counts.append(self.allocator, 0);
                 }
+                term.counts.items[term.counts.items.len - 1] += 1;
+                try term.positions.append(self.allocator, token.position);
             }
         }
         return doc;
@@ -126,8 +171,11 @@ pub const Builder = struct {
         try putInt(self.allocator, &footer, u32, @intCast(self.fields.len));
         var terms: std.ArrayList([]const u8) = .empty;
         defer terms.deinit(self.allocator);
+        var term_offsets: std.ArrayList(u64) = .empty;
+        defer term_offsets.deinit(self.allocator);
         for (self.fields) |*field| {
             terms.clearRetainingCapacity();
+            term_offsets.clearRetainingCapacity();
             var keys = field.terms.keyIterator();
             while (keys.next()) |key| try terms.append(self.allocator, key.*);
             std.mem.sort([]const u8, terms.items, {}, lessThan);
@@ -135,22 +183,32 @@ pub const Builder = struct {
             const postings_start = out.items.len;
             var dictionary = try fst.Builder.init(self.allocator, .{});
             defer dictionary.deinit();
-            for (terms.items) |term| {
-                try dictionary.insert(term, out.items.len - postings_start);
-                try postings.encode(self.allocator, field.terms.get(term).?.items, &out);
+            for (terms.items) |text| {
+                const offset = out.items.len - postings_start;
+                try term_offsets.append(self.allocator, offset);
+                try dictionary.insert(text, offset);
+                const term = field.terms.getPtr(text).?;
+                try postings.encodeWithPositions(self.allocator, term.docs.items, term.counts.items, term.positions.items, &out);
             }
+
+            const prefixes_bytes = try self.writePrefixes(field, terms.items, term_offsets.items, postings_start, &out);
+            defer self.allocator.free(prefixes_bytes);
             const postings_len = out.items.len - postings_start;
 
             const dictionary_bytes = try dictionary.finish();
             defer self.allocator.free(dictionary_bytes);
             const dictionary_start = out.items.len;
             try out.appendSlice(self.allocator, dictionary_bytes);
+            const prefixes_start = out.items.len;
+            try out.appendSlice(self.allocator, prefixes_bytes);
 
             try putBytes(self.allocator, &footer, field.name);
             try putInt(self.allocator, &footer, u64, postings_start);
             try putInt(self.allocator, &footer, u64, postings_len);
             try putInt(self.allocator, &footer, u64, dictionary_start);
             try putInt(self.allocator, &footer, u64, dictionary_bytes.len);
+            try putInt(self.allocator, &footer, u64, prefixes_start);
+            try putInt(self.allocator, &footer, u64, prefixes_bytes.len);
         }
 
         try out.appendSlice(self.allocator, footer.items);
@@ -159,10 +217,106 @@ pub const Builder = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
+    const PrefixGroup = struct {
+        key: []const u8,
+        /// The sorted terms `[first, end)` are the ones that start with `key`.
+        first: usize,
+        end: usize,
+
+        fn lessThan(_: void, a: PrefixGroup, b: PrefixGroup) bool {
+            return std.mem.lessThan(u8, a.key, b.key);
+        }
+    };
+
+    /// Writes one merged posting list for every one- and two-character start of the field's
+    /// terms, and returns the dictionary from those starts to their lists.
+    fn writePrefixes(
+        self: *Builder,
+        field: *Field,
+        terms: []const []const u8,
+        term_offsets: []const u64,
+        postings_start: usize,
+        out: *std.ArrayList(u8),
+    ) ![]u8 {
+        var groups: std.ArrayList(PrefixGroup) = .empty;
+        defer groups.deinit(self.allocator);
+        for ([_]usize{ 1, 2 }) |chars| {
+            var i: usize = 0;
+            while (i < terms.len) {
+                const key = firstChars(terms[i], chars) orelse {
+                    i += 1;
+                    continue;
+                };
+                var end = i + 1;
+                while (end < terms.len and std.mem.startsWith(u8, terms[end], key)) end += 1;
+                try groups.append(self.allocator, .{ .key = key, .first = i, .end = end });
+                i = end;
+            }
+        }
+        std.mem.sort(PrefixGroup, groups.items, {}, PrefixGroup.lessThan);
+
+        var dictionary = try fst.Builder.init(self.allocator, .{});
+        defer dictionary.deinit();
+        // A (document, position) pair packed so that sorting the numbers sorts the pairs.
+        var pairs: std.ArrayList(u64) = .empty;
+        defer pairs.deinit(self.allocator);
+        var merged = Term{};
+        defer merged.deinit(self.allocator);
+        for (groups.items) |group| {
+            if (group.end - group.first == 1) {
+                // One term under this start: its own list is the merged list.
+                try dictionary.insert(group.key, term_offsets[group.first]);
+                continue;
+            }
+            pairs.clearRetainingCapacity();
+            for (terms[group.first..group.end]) |text| {
+                const term = field.terms.getPtr(text).?;
+                var used: usize = 0;
+                for (term.docs.items, term.counts.items) |doc, n| {
+                    for (term.positions.items[used..][0..n]) |position| {
+                        try pairs.append(self.allocator, @as(u64, doc) << 32 | position);
+                    }
+                    used += n;
+                }
+            }
+            std.sort.pdq(u64, pairs.items, {}, std.sort.asc(u64));
+
+            merged.docs.clearRetainingCapacity();
+            merged.counts.clearRetainingCapacity();
+            merged.positions.clearRetainingCapacity();
+            for (pairs.items) |pair| {
+                const doc: u32 = @intCast(pair >> 32);
+                if (merged.docs.items.len == 0 or merged.docs.items[merged.docs.items.len - 1] != doc) {
+                    try merged.docs.append(self.allocator, doc);
+                    try merged.counts.append(self.allocator, 0);
+                }
+                merged.counts.items[merged.counts.items.len - 1] += 1;
+                try merged.positions.append(self.allocator, @truncate(pair));
+            }
+            try dictionary.insert(group.key, out.items.len - postings_start);
+            try postings.encodeWithPositions(self.allocator, merged.docs.items, merged.counts.items, merged.positions.items, out);
+        }
+        return dictionary.finish();
+    }
+
     fn lessThan(_: void, a: []const u8, b: []const u8) bool {
         return std.mem.lessThan(u8, a, b);
     }
 };
+
+/// The first `chars` characters of `text`, or null when it has fewer.
+fn firstChars(text: []const u8, chars: usize) ?[]const u8 {
+    var len: usize = 0;
+    for (0..chars) |_| {
+        if (len >= text.len) return null;
+        len += std.unicode.utf8ByteSequenceLength(text[len]) catch return null;
+    }
+    return if (len <= text.len) text[0..len] else null;
+}
+
+fn charCount(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
 
 fn putInt(allocator: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
     const bytes = try out.addManyAsSlice(allocator, @sizeOf(T));
@@ -201,18 +355,40 @@ fn part(data: []const u8, start: u64, len: u64) Error![]const u8 {
 }
 
 pub const SearchOptions = struct {
-    /// Fields to search. Empty means every indexed field.
+    /// Fields to search, most important first. Empty means every indexed field, in the order
+    /// the segment was built with.
     fields: []const []const u8 = &.{},
     /// Treat the last word of the query as the start of a word, as someone still typing it.
     prefix: bool = true,
     limit: usize = 10,
+    /// Most typos allowed in one word: 0, 1 or 2.
+    typos: u8 = 2,
+    /// A word needs at least this many characters to be allowed one typo, or two.
+    min_len_one_typo: u8 = 4,
+    min_len_two_typos: u8 = 7,
+};
+
+/// Why a document is where it is in the results. Lower is better in every part.
+pub const Score = struct {
+    typos: u8,
+    proximity: u16,
+    attribute: u16,
+    /// Words that did not match a term exactly.
+    inexact: u8,
+
+    /// One number that orders scores: a smaller key is a better match.
+    pub fn key(self: Score) u64 {
+        return @as(u64, self.typos) << 40 | @as(u64, self.proximity) << 24 | @as(u64, self.attribute) << 8 | self.inexact;
+    }
 };
 
 pub const SearchResult = struct {
-    /// Matching document ids in ascending order, at most `limit` of them.
+    /// The best matching documents, best first, at most `limit` of them.
     docs: []u32,
-    /// True when every match is in `docs`; false when the limit cut the list short.
-    complete: bool,
+    /// `scores[i]` is the score of `docs[i]`.
+    scores: []Score,
+    /// True when `docs` holds every document that matches, typos included.
+    exhaustive: bool,
 };
 
 /// A segment opened for reading.
@@ -228,6 +404,7 @@ pub const Segment = struct {
         name: []const u8,
         postings: []const u8,
         dictionary: fst.Fst,
+        prefixes: fst.Fst,
     };
 
     /// `data` must stay valid for as long as the segment is used.
@@ -253,10 +430,12 @@ pub const Segment = struct {
             const name = try footer.bytes();
             const field_postings = try part(data, try footer.int(u64), try footer.int(u64));
             const dictionary = try part(data, try footer.int(u64), try footer.int(u64));
+            const prefixes = try part(data, try footer.int(u64), try footer.int(u64));
             slot.* = .{
                 .name = name,
                 .postings = field_postings,
                 .dictionary = fst.Fst.init(dictionary) catch return error.InvalidSegment,
+                .prefixes = fst.Fst.init(prefixes) catch return error.InvalidSegment,
             };
         }
         return .{
@@ -288,10 +467,12 @@ pub const Segment = struct {
         return null;
     }
 
-    /// Documents that contain every word of the query, in any of the searched fields. Memory
-    /// for the search and for the result comes from `arena`: free it all at once afterwards.
+    /// The best documents for a query: see the top of this file for what matches and how it is
+    /// ranked. Memory for the search and for the result comes from `arena`: free it all at once
+    /// afterwards.
     pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
-        const none = SearchResult{ .docs = &.{}, .complete = true };
+        const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
+        if (options.limit == 0) return .{ .docs = &.{}, .scores = &.{}, .exhaustive = false };
 
         var searched: std.ArrayList(*const Field) = .empty;
         if (options.fields.len == 0) {
@@ -302,58 +483,482 @@ pub const Segment = struct {
             }
         }
         if (searched.items.len == 0) return none;
+        if (searched.items.len > max_search_fields) return error.TooManyFields;
 
-        var words: std.ArrayList([]const u8) = .empty;
+        var words: std.ArrayList(Word) = .empty;
         var tokenizer = analysis.Tokenizer.init(query, self.config);
         var buf: [analysis.max_token_len]u8 = undefined;
-        while (tokenizer.next(&buf)) |token| try words.append(arena, try arena.dupe(u8, token.text));
+        while (tokenizer.next(&buf)) |token| {
+            if (words.items.len == max_query_words) break;
+            const chars = charCount(token.text);
+            const typos: u8 = if (chars > levenshtein.max_word_len)
+                0
+            else if (chars >= options.min_len_two_typos)
+                @min(options.typos, 2)
+            else if (chars >= options.min_len_one_typo)
+                @min(options.typos, 1)
+            else
+                0;
+            try words.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars, .typos = typos });
+        }
         if (words.items.len == 0) return none;
+        if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
 
-        // One union per word: every posting list, in every searched field, of a term the word
-        // matches. A document has to be in all of the unions.
-        const unions = try arena.alloc(Union, words.items.len);
-        for (unions, words.items, 0..) |*word_union, word, i| {
-            var lists: std.ArrayList(postings.Iterator) = .empty;
-            const as_prefix = options.prefix and i == words.items.len - 1;
-            for (searched.items) |candidate| {
-                if (as_prefix) {
-                    const automaton = fst.Prefix{ .prefix = word };
+        var searcher = Searcher{ .arena = arena, .fields = searched.items, .words = words.items, .limit = options.limit };
+        return if (words.items.len == 1) searcher.oneWord() else searcher.manyWords();
+    }
+};
+
+const Word = struct {
+    text: []const u8,
+    chars: usize,
+    /// Typos this word may have.
+    typos: u8,
+    as_prefix: bool = false,
+};
+
+/// One posting list a word can match through, and what kind of match it is.
+const Source = struct {
+    list: []const u8,
+    /// The field's place among the searched fields: 0 is the most important.
+    rank: u8,
+    typos: u8,
+    exact: bool,
+
+    /// Orders sources of one word best first.
+    fn class(self: Source) u32 {
+        return @as(u32, self.typos) << 16 | @as(u32, self.rank) << 8 | @intFromBool(!self.exact);
+    }
+
+    fn better(_: void, a: Source, b: Source) bool {
+        return a.class() < b.class();
+    }
+};
+
+const Searcher = struct {
+    arena: Allocator,
+    fields: []const *const Segment.Field,
+    words: []const Word,
+    limit: usize,
+
+    const Which = enum { without_typos, only_typos, all };
+
+    /// Every posting list `word` can match through.
+    fn sources(self: *Searcher, word: Word, which: Which) !std.ArrayList(Source) {
+        var found: std.ArrayList(Source) = .empty;
+        for (self.fields, 0..) |candidate, i| {
+            const rank: u8 = @intCast(i);
+            if (which != .only_typos) {
+                if (candidate.dictionary.get(word.text)) |offset| {
+                    try found.append(self.arena, .{ .list = candidate.postings[@intCast(offset)..], .rank = rank, .typos = 0, .exact = true });
+                }
+                if (word.as_prefix and word.chars <= 2) {
+                    // One ready list covers every term that starts with these characters.
+                    if (candidate.prefixes.get(word.text)) |offset| {
+                        try found.append(self.arena, .{ .list = candidate.postings[@intCast(offset)..], .rank = rank, .typos = 0, .exact = false });
+                    }
+                } else if (word.as_prefix) {
+                    const automaton = fst.Prefix{ .prefix = word.text };
                     var stream = candidate.dictionary.search(&automaton);
                     while (stream.next()) |entry| {
-                        try lists.append(arena, postings.Iterator.init(candidate.postings[@intCast(entry.value)..]));
+                        if (entry.key.len == word.text.len) continue;
+                        try found.append(self.arena, .{ .list = candidate.postings[@intCast(entry.value)..], .rank = rank, .typos = 0, .exact = false });
                     }
-                } else if (candidate.dictionary.get(word)) |offset| {
-                    try lists.append(arena, postings.Iterator.init(candidate.postings[@intCast(offset)..]));
                 }
             }
-            if (lists.items.len == 0) return none;
-            word_union.* = try Union.init(arena, lists.items);
+            if (which != .without_typos and word.typos > 0) {
+                const automaton = levenshtein.Automaton.init(word.text, word.typos, word.as_prefix) orelse continue;
+                var stream = candidate.dictionary.search(&automaton);
+                while (stream.next()) |entry| {
+                    const typos = automaton.distanceOf(entry.key);
+                    if (typos == 0) continue;
+                    try found.append(self.arena, .{ .list = candidate.postings[@intCast(entry.value)..], .rank = rank, .typos = typos, .exact = false });
+                }
+            }
         }
-        // Lead with the rarest word: it rules documents out fastest.
-        std.mem.sort(Union, unions, {}, Union.cheaper);
+        return found;
+    }
 
+    /// A query of one word has no proximity, so every document of a posting list scores the
+    /// same. The lists are taken best kind first and each gives its documents in order, which
+    /// yields the best `limit` without reading further into any list than that.
+    fn oneWord(self: *Searcher) !SearchResult {
+        const word = self.words[0];
         var docs: std.ArrayList(u32) = .empty;
-        const lead = &unions[0];
-        var candidate = lead.current();
+        var scores: std.ArrayList(Score) = .empty;
+        var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
+
+        const plain = try self.sources(word, .without_typos);
+        if (!try self.takeByClass(plain.items, &docs, &scores, &taken)) {
+            return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
+        }
+        if (word.typos == 0) return .{ .docs = docs.items, .scores = scores.items, .exhaustive = true };
+        if (docs.items.len == self.limit) return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
+
+        const typos = try self.sources(word, .only_typos);
+        const finished = try self.takeByClass(typos.items, &docs, &scores, &taken);
+        return .{ .docs = docs.items, .scores = scores.items, .exhaustive = finished };
+    }
+
+    /// Appends documents from `found`, best class first, until the limit. Returns false when
+    /// it stopped at the limit with more documents left.
+    fn takeByClass(
+        self: *Searcher,
+        found: []Source,
+        docs: *std.ArrayList(u32),
+        scores: *std.ArrayList(Score),
+        taken: *std.AutoHashMapUnmanaged(u32, void),
+    ) !bool {
+        std.mem.sort(Source, found, {}, Source.better);
+        var first: usize = 0;
+        while (first < found.len) {
+            var end = first + 1;
+            while (end < found.len and found[end].class() == found[first].class()) end += 1;
+            const score = Score{
+                .typos = found[first].typos,
+                .proximity = 0,
+                .attribute = found[first].rank,
+                .inexact = @intFromBool(!found[first].exact),
+            };
+            var lists = try Union.init(self.arena, found[first..end]);
+            var doc = lists.current();
+            while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                if (taken.contains(doc)) continue;
+                if (docs.items.len == self.limit) return false;
+                try taken.put(self.arena, doc, {});
+                try docs.append(self.arena, doc);
+                try scores.append(self.arena, score);
+            }
+            first = end;
+        }
+        return true;
+    }
+
+    fn manyWords(self: *Searcher) !SearchResult {
+        var any_typos = false;
+        for (self.words) |word| any_typos = any_typos or word.typos > 0;
+
+        var pass = try self.scan(.without_typos);
+        if (any_typos and pass.matched < self.limit) {
+            pass = try self.scan(.all);
+            any_typos = false;
+        }
+        return .{
+            .docs = pass.docs,
+            .scores = pass.scores,
+            .exhaustive = pass.finished and !any_typos and pass.matched <= self.limit,
+        };
+    }
+
+    const Pass = struct {
+        docs: []u32 = &.{},
+        scores: []Score = &.{},
+        /// Matching documents seen before the scan ended.
+        matched: usize = 0,
+        /// False when the scan stopped early because nothing later could do better.
+        finished: bool = true,
+    };
+
+    const Hit = struct {
+        key: u64,
+        doc: u32,
+        score: Score,
+    };
+
+    /// Walks the documents that match every word, scores each, and keeps the best `limit`.
+    ///
+    /// Documents come in id order, and of two equal scores the lower id wins, so once the kept
+    /// hits are full a later document only matters if it can score strictly better than the
+    /// worst of them. What a document can score depends on the shape of its match: all the
+    /// words side by side in one field beats the words spread over fields, and exact words beat
+    /// longer or misspelt ones. Each shape has a best possible score and its own, narrower,
+    /// stream of documents. The walk follows every matching document until the hits are full,
+    /// then only the streams of shapes that can still beat the worst hit, and ends when none
+    /// can. The answer is the same as scoring every document.
+    fn scan(self: *Searcher, which: Which) !Pass {
+        const n = self.words.len;
+        const found = try self.arena.alloc([]const Source, n);
+        var typos_floor: u8 = 0;
+        // For each word: the fields it can be in, and the fields it can be exact in, as bits.
+        const can_be_in = try self.arena.alloc(u64, n);
+        const can_be_exact_in = try self.arena.alloc(u64, n);
+        for (found, self.words, can_be_in, can_be_exact_in) |*word_sources, word, *in_fields, *exact_in| {
+            word_sources.* = (try self.sources(word, which)).items;
+            if (word_sources.len == 0) return .{};
+            var typos: u8 = 255;
+            in_fields.* = 0;
+            exact_in.* = 0;
+            for (word_sources.*) |source| {
+                typos = @min(typos, source.typos);
+                in_fields.* |= @as(u64, 1) << @intCast(source.rank);
+                if (source.exact) exact_in.* |= @as(u64, 1) << @intCast(source.rank);
+            }
+            typos_floor += typos;
+        }
+
+        // The shapes, each with the best score a document of that shape and no better one can
+        // have. A shape that asks for exact words only exists when some word can be matched
+        // both ways: otherwise it is the same stream as the shape without.
+        var shapes: std.ArrayList(Shape) = .empty;
+        var apart = Score{ .typos = typos_floor, .proximity = @intCast(max_pair_distance * (n - 1)), .attribute = 0, .inexact = 0 };
+        var shared: u64 = std.math.maxInt(u64);
+        var mixed = false;
+        for (found, can_be_in, can_be_exact_in) |word_sources, in_fields, exact_in| {
+            apart.attribute += @ctz(in_fields);
+            apart.inexact += @intFromBool(exact_in == 0);
+            shared &= in_fields;
+            if (exact_in != 0) {
+                for (word_sources) |source| mixed = mixed or !source.exact;
+            }
+        }
+        var everything = Shape{ .field = null, .exact = false, .floor = apart.key() };
+        if (mixed) {
+            everything.floor += 1;
+            try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.key() });
+        }
+        while (shared != 0) : (shared &= shared - 1) {
+            const rank: u6 = @intCast(@ctz(shared));
+            var together = Score{ .typos = typos_floor, .proximity = @intCast(n - 1), .attribute = @intCast(n * rank), .inexact = 0 };
+            var mixed_here = false;
+            for (found, can_be_exact_in) |word_sources, exact_in| {
+                if ((exact_in >> rank) & 1 == 0) {
+                    together.inexact += 1;
+                    continue;
+                }
+                for (word_sources) |source| mixed_here = mixed_here or (source.rank == rank and !source.exact);
+            }
+            const loose = try shapes.addOne(self.arena);
+            loose.* = .{ .field = rank, .exact = false, .floor = together.key() };
+            if (mixed_here) {
+                loose.floor += 1;
+                // Directly after the shape it narrows: the walk relies on that order.
+                try shapes.append(self.arena, .{ .field = rank, .exact = true, .floor = together.key() });
+            }
+        }
+
+        var main = try Intersection.init(self.arena, found, null, false);
+        var scorer = try Scorer.init(self.arena, main.unions);
+        var hits: std.ArrayList(Hit) = .empty;
+        var pass = Pass{};
+        var candidate = main.advance(0);
+        while (candidate != postings.no_more) {
+            pass.matched += 1;
+            const score = try scorer.score(candidate);
+            const key = score.key();
+            if (hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key) {
+                if (hits.items.len == self.limit) hits.items.len -= 1;
+                // After every hit that is at least as good: those have lower ids.
+                var at = hits.items.len;
+                while (at > 0 and hits.items[at - 1].key > key) at -= 1;
+                try hits.insert(self.arena, at, .{ .key = key, .doc = candidate, .score = score });
+            }
+
+            const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key else std.math.maxInt(u64);
+            if (worst > everything.floor) {
+                candidate = main.advance(candidate + 1);
+                continue;
+            }
+            // From here on documents are skipped, so the count of matches is a lower bound:
+            // one more says there may be others.
+            if (pass.finished) pass.matched += 1;
+            pass.finished = false;
+            var next: u32 = postings.no_more;
+            var covered: ?u6 = null;
+            for (shapes.items) |*shape| {
+                if (worst <= shape.floor) continue;
+                // A field's exact shape adds nothing while the field's own shape is followed.
+                if (shape.exact and shape.field != null and shape.field == covered) continue;
+                if (shape.field != null and !shape.exact) covered = shape.field;
+                if (shape.stream == null) shape.stream = try Intersection.init(self.arena, found, shape.field, shape.exact);
+                next = @min(next, shape.stream.?.advance(candidate + 1));
+            }
+            if (next == postings.no_more) break;
+            candidate = main.advance(next);
+            std.debug.assert(candidate == next);
+        }
+
+        pass.docs = try self.arena.alloc(u32, hits.items.len);
+        pass.scores = try self.arena.alloc(Score, hits.items.len);
+        for (hits.items, pass.docs, pass.scores) |hit, *doc, *score| {
+            doc.* = hit.doc;
+            score.* = hit.score;
+        }
+        return pass;
+    }
+};
+
+/// One way a document can match, as the scan sees it: optionally every word in one field, and
+/// optionally every word that can be exact being exact.
+const Shape = struct {
+    field: ?u6,
+    exact: bool,
+    /// The key of the best score a document of this shape, and of no narrower one, can have.
+    floor: u64,
+    /// The documents of this shape, opened when the scan first needs them.
+    stream: ?Intersection = null,
+};
+
+/// The documents that every word matches, in order, through some of each word's lists.
+const Intersection = struct {
+    /// One union per word, in the order of the query.
+    unions: []Union,
+    /// The words rarest first: the rarest leads, because it rules documents out fastest.
+    order: []usize,
+    empty: bool = false,
+
+    /// With `field`, only lists in that field. With `exact`, a word that has exact lists (in
+    /// that field, if one is given) uses only those.
+    fn init(arena: Allocator, found: []const []const Source, field: ?u6, exact: bool) !Intersection {
+        const unions = try arena.alloc(Union, found.len);
+        const order = try arena.alloc(usize, found.len);
+        var self = Intersection{ .unions = unions, .order = order };
+        for (unions, found) |*word_union, word_sources| {
+            if (field == null and !exact) {
+                word_union.* = try Union.init(arena, word_sources);
+                continue;
+            }
+            var has_exact = false;
+            for (word_sources) |source| {
+                if (field != null and source.rank != field.?) continue;
+                has_exact = has_exact or source.exact;
+            }
+            var kept: std.ArrayList(Source) = .empty;
+            for (word_sources) |source| {
+                if (field != null and source.rank != field.?) continue;
+                if (exact and has_exact and !source.exact) continue;
+                try kept.append(arena, source);
+            }
+            if (kept.items.len == 0) self.empty = true;
+            word_union.* = try Union.init(arena, kept.items);
+        }
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, unions, Union.cheaper);
+        return self;
+    }
+
+    /// Moves to the first document at or after `target` that every word matches.
+    fn advance(self: *Intersection, target: u32) u32 {
+        if (self.empty) return postings.no_more;
+        const lead = &self.unions[self.order[0]];
+        var candidate = lead.advance(target);
         next_candidate: while (candidate != postings.no_more) {
-            for (unions[1..]) |*other| {
-                const reached = other.advance(candidate);
+            for (self.order[1..]) |other| {
+                const reached = self.unions[other].advance(candidate);
                 if (reached != candidate) {
                     candidate = lead.advance(reached);
                     continue :next_candidate;
                 }
             }
-            if (docs.items.len == options.limit) return .{ .docs = docs.items, .complete = false };
-            try docs.append(arena, candidate);
-            candidate = lead.advance(candidate + 1);
+            return candidate;
         }
-        return .{ .docs = docs.items, .complete = true };
+        return postings.no_more;
     }
 };
+
+/// Scores one document that every word matches, from the lists that are on it.
+const Scorer = struct {
+    arena: Allocator,
+    unions: []Union,
+    /// For each word, the lists on the document with the fewest typos.
+    matches: []std.ArrayList(u32),
+    /// For each word, the fields those lists are in, and the fields with an exact one, as bits.
+    in_fields: []u64,
+    exact_in: []u64,
+    here: std.ArrayList(u32) = .empty,
+    there: std.ArrayList(u32) = .empty,
+
+    fn init(arena: Allocator, unions: []Union) !Scorer {
+        const matches = try arena.alloc(std.ArrayList(u32), unions.len);
+        for (matches) |*list| list.* = .empty;
+        return .{
+            .arena = arena,
+            .unions = unions,
+            .matches = matches,
+            .in_fields = try arena.alloc(u64, unions.len),
+            .exact_in = try arena.alloc(u64, unions.len),
+        };
+    }
+
+    fn score(self: *Scorer, doc: u32) !Score {
+        const n = self.unions.len;
+        var typos: u8 = 0;
+        var shared: u64 = std.math.maxInt(u64);
+        for (self.unions, self.matches, self.in_fields, self.exact_in) |*word_union, *matches, *in_fields, *exact_in| {
+            matches.clearRetainingCapacity();
+            try word_union.collect(doc, 0, matches, self.arena);
+            var fewest: u8 = 255;
+            for (matches.items) |index| fewest = @min(fewest, word_union.sources[index].typos);
+            var kept: usize = 0;
+            in_fields.* = 0;
+            exact_in.* = 0;
+            for (matches.items) |index| {
+                const source = word_union.sources[index];
+                if (source.typos != fewest) continue;
+                matches.items[kept] = index;
+                kept += 1;
+                in_fields.* |= @as(u64, 1) << @intCast(source.rank);
+                if (source.exact) exact_in.* |= @as(u64, 1) << @intCast(source.rank);
+            }
+            matches.items.len = kept;
+            typos += fewest;
+            shared &= in_fields.*;
+        }
+
+        // The words in whichever fields they are in: as far apart as words can be.
+        var best = Score{ .typos = typos, .proximity = @intCast(max_pair_distance * (n - 1)), .attribute = 0, .inexact = 0 };
+        for (self.in_fields, self.exact_in) |in_fields, exact_in| {
+            const rank: u6 = @intCast(@ctz(in_fields));
+            best.attribute += rank;
+            best.inexact += @intFromBool((exact_in >> rank) & 1 == 0);
+        }
+
+        // Every field that holds all the words: how close they are there.
+        var left = shared;
+        while (left != 0) : (left &= left - 1) {
+            const rank: u6 = @intCast(@ctz(left));
+            var in_field = Score{ .typos = typos, .proximity = 0, .attribute = @intCast(n * rank), .inexact = 0 };
+            for (self.exact_in) |exact_in| in_field.inexact += @intFromBool((exact_in >> rank) & 1 == 0);
+            try self.positionsOf(0, rank, &self.here);
+            for (1..n) |word| {
+                try self.positionsOf(word, rank, &self.there);
+                in_field.proximity += pairDistance(self.here.items, self.there.items);
+                std.mem.swap(std.ArrayList(u32), &self.here, &self.there);
+            }
+            if (in_field.key() < best.key()) best = in_field;
+        }
+        return best;
+    }
+
+    /// The sorted positions of a word's matches in one field of the current document.
+    fn positionsOf(self: *Scorer, word: usize, rank: u6, out: *std.ArrayList(u32)) !void {
+        out.clearRetainingCapacity();
+        var lists: usize = 0;
+        for (self.matches[word].items) |index| {
+            if (self.unions[word].sources[index].rank != rank) continue;
+            try self.unions[word].lists[index].positions(self.arena, out);
+            lists += 1;
+        }
+        if (lists > 1) std.sort.pdq(u32, out.items, {}, std.sort.asc(u32));
+    }
+};
+
+/// How far apart two words are at their closest: 1 when the second directly follows the first,
+/// one more for each word between, and one more again when they are the wrong way round.
+fn pairDistance(first: []const u32, second: []const u32) u16 {
+    var best: u32 = max_pair_distance;
+    var j: usize = 0;
+    for (first) |a| {
+        while (j < second.len and second[j] <= a) j += 1;
+        if (j < second.len) best = @min(best, second[j] - a);
+        if (j > 0) best = @min(best, a - second[j - 1] + 1);
+    }
+    return @intCast(best);
+}
 
 /// The documents in any of several posting lists, in order, without duplicates. A min-heap keeps
 /// the list with the smallest current document on top.
 const Union = struct {
+    sources: []const Source,
     lists: []postings.Iterator,
     /// Indexes into `lists`, ordered as a heap on each list's current document.
     heap: []u32,
@@ -361,10 +966,12 @@ const Union = struct {
     /// Total length of the lists: an upper bound on how many documents the union holds.
     cost: u64,
 
-    fn init(arena: Allocator, lists: []postings.Iterator) !Union {
-        const heap = try arena.alloc(u32, lists.len);
-        var self = Union{ .lists = lists, .heap = heap, .heap_len = 0, .cost = 0 };
-        for (lists, 0..) |*list, i| {
+    fn init(arena: Allocator, sources: []const Source) !Union {
+        const lists = try arena.alloc(postings.Iterator, sources.len);
+        const heap = try arena.alloc(u32, sources.len);
+        var self = Union{ .sources = sources, .lists = lists, .heap = heap, .heap_len = 0, .cost = 0 };
+        for (lists, sources, 0..) |*list, source, i| {
+            list.* = postings.Iterator.init(source.list);
             self.cost += list.len();
             if (list.next() == postings.no_more) continue;
             heap[self.heap_len] = @intCast(i);
@@ -378,8 +985,8 @@ const Union = struct {
         return self;
     }
 
-    fn cheaper(_: void, a: Union, b: Union) bool {
-        return a.cost < b.cost;
+    fn cheaper(unions: []Union, a: usize, b: usize) bool {
+        return unions[a].cost < unions[b].cost;
     }
 
     fn docAt(self: *const Union, slot: usize) u32 {
@@ -416,6 +1023,15 @@ const Union = struct {
         }
         return self.current();
     }
+
+    /// Appends the index of every list that is on `doc`. They sit together at the top of the
+    /// heap, so only that corner of it is visited.
+    fn collect(self: *const Union, doc: u32, slot: usize, out: *std.ArrayList(u32), arena: Allocator) Allocator.Error!void {
+        if (slot >= self.heap_len or self.docAt(slot) != doc) return;
+        try out.append(arena, self.heap[slot]);
+        try self.collect(doc, 2 * slot + 1, out, arena);
+        try self.collect(doc, 2 * slot + 2, out, arena);
+    }
 };
 
 const TestIndex = struct {
@@ -446,18 +1062,22 @@ const TestIndex = struct {
         defer arena.deinit();
         const result = try self.segment.search(arena.allocator(), query, options);
         try std.testing.expectEqualSlices(u32, expected, result.docs);
+        try std.testing.expectEqual(result.docs.len, result.scores.len);
     }
 };
 
 const streets = [_][]const u8{
-    "Main Street|Springfield",
-    "Rue de la Paix|Paris",
-    "Hauptstraße|Berlin",
-    "Main Avenue|Paris",
-    "Unter den Linden|Berlin",
-    "Rue de Rivoli|Paris",
-    "Mainzer Landstraße|Frankfurt am Main",
+    "Main Street|Springfield", // 0
+    "Rue de la Paix|Paris", // 1
+    "Hauptstraße|Berlin", // 2
+    "Main Avenue|Paris", // 3
+    "Unter den Linden|Berlin", // 4
+    "Rue de Rivoli|Paris", // 5
+    "Mainzer Landstraße|Frankfurt am Main", // 6
 };
+
+const strict = SearchOptions{ .prefix = false, .typos = 0 };
+const no_typos = SearchOptions{ .typos = 0 };
 
 test "documents come back as stored" {
     var index = try TestIndex.init(&streets, .{});
@@ -469,47 +1089,120 @@ test "documents come back as stored" {
 test "every word of the query must match" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
-    const exact = SearchOptions{ .prefix = false };
-    try index.expect("main", exact, &.{ 0, 3, 6 });
-    try index.expect("main paris", exact, &.{3});
-    try index.expect("paris main", exact, &.{3});
-    try index.expect("rue paris", exact, &.{ 1, 5 });
-    try index.expect("rue berlin", exact, &.{});
-    try index.expect("nothing", exact, &.{});
-    try index.expect("", exact, &.{});
-    try index.expect(" ,; ", exact, &.{});
+    // "main" in the name comes before "main" in the city.
+    try index.expect("main", strict, &.{ 0, 3, 6 });
+    try index.expect("main paris", strict, &.{3});
+    try index.expect("paris main", strict, &.{3});
+    try index.expect("rue paris", strict, &.{ 1, 5 });
+    try index.expect("rue berlin", strict, &.{});
+    try index.expect("nothing", strict, &.{});
+    try index.expect("", strict, &.{});
+    try index.expect(" ,; ", strict, &.{});
 }
 
-test "the last word is a prefix" {
+test "the last word is a prefix, and an exact word comes first" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
-    try index.expect("mai", .{}, &.{ 0, 3, 6 });
-    try index.expect("main", .{}, &.{ 0, 3, 6 }); // "mainzer" too
-    try index.expect("mainz", .{}, &.{6});
-    try index.expect("rue de r", .{}, &.{ 1, 5 }); // "r" starts "rue" as well as "rivoli"
-    try index.expect("rue de ri", .{}, &.{5});
-    try index.expect("r", .{}, &.{ 1, 5 });
+    try index.expect("mai", no_typos, &.{ 0, 3, 6 });
+    // Exactly "main" in the name, then "mainzer" in the name. Document 6 has "main" in the
+    // city too, but the name outranks the city.
+    try index.expect("main", no_typos, &.{ 0, 3, 6 });
+    try index.expect("mainz", no_typos, &.{6});
+    try index.expect("rue de ri", no_typos, &.{5});
     // Only the last word is a prefix.
-    try index.expect("mai paris", .{}, &.{});
-    try index.expect("mai", .{ .prefix = false }, &.{});
+    try index.expect("mai paris", no_typos, &.{});
+    try index.expect("mai", strict, &.{});
+}
+
+test "one and two letters are answered from the short-prefix lists" {
+    var index = try TestIndex.init(&streets, .{});
+    defer index.deinit();
+    try index.expect("r", no_typos, &.{ 1, 5 });
+    try index.expect("ru", no_typos, &.{ 1, 5 });
+    // In the name first (main, mainzer), then only in the city.
+    try index.expect("m", no_typos, &.{ 0, 3, 6 });
+    try index.expect("p", no_typos, &.{ 1, 3, 5 });
+    try index.expect("pa", no_typos, &.{ 1, 3, 5 });
+    // "de rivoli" has the words adjacent; in "rue de la" the only r-word comes before "de".
+    try index.expect("rue de r", no_typos, &.{ 5, 1 });
+    try index.expect("x", no_typos, &.{});
+    const name = index.segment.field("name").?;
+    try std.testing.expect(name.prefixes.get("m") != null);
+    try std.testing.expect(name.prefixes.get("ma") != null);
+    try std.testing.expect(name.prefixes.get("mai") == null);
 }
 
 test "accents and case do not matter" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
-    try index.expect("HAUPTSTRASSE", .{ .prefix = false }, &.{2});
-    try index.expect("hauptstraße", .{ .prefix = false }, &.{2});
-    try index.expect("landstrasse frankfurt", .{}, &.{6});
+    try index.expect("HAUPTSTRASSE", strict, &.{2});
+    try index.expect("hauptstraße", strict, &.{2});
+    try index.expect("landstrasse frankfurt", no_typos, &.{6});
 }
 
-test "a search can be limited to some fields" {
+test "a search can be limited to some fields, and their order is their weight" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
-    const exact = SearchOptions{ .prefix = false };
-    try index.expect("main", .{ .prefix = false, .fields = &.{"name"} }, &.{ 0, 3 });
-    try index.expect("main", .{ .prefix = false, .fields = &.{"city"} }, &.{6});
-    try index.expect("main", .{ .prefix = false, .fields = &.{"missing"} }, &.{});
-    try index.expect("paris", exact, &.{ 1, 3, 5 });
+    try index.expect("main", .{ .prefix = false, .typos = 0, .fields = &.{"name"} }, &.{ 0, 3 });
+    try index.expect("main", .{ .prefix = false, .typos = 0, .fields = &.{"city"} }, &.{6});
+    try index.expect("main", .{ .prefix = false, .typos = 0, .fields = &.{"missing"} }, &.{});
+    try index.expect("main", .{ .prefix = false, .typos = 0, .fields = &.{ "city", "name" } }, &.{ 6, 0, 3 });
+    try index.expect("paris", strict, &.{ 1, 3, 5 });
+}
+
+test "words that are close together and in order come first" {
+    var index = try TestIndex.init(&.{
+        "Park Lane North|A", // 0: the wrong way round, one word between
+        "North Park Road|B", // 1: adjacent, in order
+        "North Big Park|C", // 2: in order, one word between
+        "Park|North", // 3: in different fields
+    }, .{});
+    defer index.deinit();
+    try index.expect("north park", strict, &.{ 1, 2, 0, 3 });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try index.segment.search(arena.allocator(), "north park", strict);
+    try std.testing.expectEqual(@as(u16, 1), result.scores[0].proximity);
+    try std.testing.expectEqual(@as(u16, 2), result.scores[1].proximity);
+    try std.testing.expectEqual(@as(u16, 3), result.scores[2].proximity);
+    try std.testing.expectEqual(@as(u16, max_pair_distance), result.scores[3].proximity);
+    try std.testing.expect(result.exhaustive);
+}
+
+test "typos are found when the query would otherwise come up short" {
+    var index = try TestIndex.init(&streets, .{});
+    defer index.deinit();
+    try index.expect("mian", .{ .prefix = false }, &.{ 0, 3, 6 }); // two letters swapped
+    try index.expect("pariz", .{ .prefix = false }, &.{ 1, 3, 5 });
+    try index.expect("hauptstrase", .{ .prefix = false }, &.{2});
+    try index.expect("haupstrase", .{ .prefix = false }, &.{2}); // two typos in a long word
+    try index.expect("rue rivolli", .{}, &.{5});
+    try index.expect("rue pariz", .{}, &.{ 1, 5 });
+    // Short words get no typos.
+    try index.expect("ruu", .{ .prefix = false }, &.{});
+    // A typo in a word that is still being typed.
+    try index.expect("sprngf", .{}, &.{0});
+    // Off when asked.
+    try index.expect("mian", strict, &.{});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try index.segment.search(arena.allocator(), "pariz", .{ .prefix = false });
+    for (result.scores) |score| try std.testing.expectEqual(@as(u8, 1), score.typos);
+}
+
+test "a match without typos always comes before one with" {
+    var index = try TestIndex.init(&.{
+        "Maine Road|A", // 0: one typo from "main"
+        "Main Road|B", // 1
+        "Mann Road|C", // 2: one typo
+    }, .{});
+    defer index.deinit();
+    try index.expect("main", .{ .prefix = false }, &.{ 1, 0, 2 });
+    try index.expect("main road", .{ .prefix = false }, &.{ 1, 0, 2 });
+    // Enough matches without typos: none are looked for.
+    try index.expect("main", .{ .prefix = false, .limit = 1 }, &.{1});
 }
 
 test "the limit cuts the list and says so" {
@@ -517,20 +1210,27 @@ test "the limit cuts the list and says so" {
     defer index.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const cut = try index.segment.search(arena.allocator(), "paris", .{ .limit = 2 });
+    var options = strict;
+    options.limit = 2;
+    const cut = try index.segment.search(arena.allocator(), "paris", options);
     try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, cut.docs);
-    try std.testing.expect(!cut.complete);
-    const whole = try index.segment.search(arena.allocator(), "paris", .{ .limit = 3 });
+    try std.testing.expect(!cut.exhaustive);
+    options.limit = 3;
+    const whole = try index.segment.search(arena.allocator(), "paris", options);
     try std.testing.expectEqual(@as(usize, 3), whole.docs.len);
-    try std.testing.expect(whole.complete);
+    try std.testing.expect(whole.exhaustive);
+    options.limit = 1;
+    const pair = try index.segment.search(arena.allocator(), "rue paris", options);
+    try std.testing.expectEqualSlices(u32, &.{1}, pair.docs);
+    try std.testing.expect(!pair.exhaustive);
 }
 
 test "the way text was split is kept with the segment" {
     var index = try TestIndex.init(&.{"O'Brien Road|Cork"}, .{ .split = .whitespace });
     defer index.deinit();
-    try index.expect("obrien", .{ .prefix = false }, &.{0});
-    try index.expect("o'brien", .{ .prefix = false }, &.{0});
-    try index.expect("brien", .{ .prefix = false }, &.{});
+    try index.expect("obrien", strict, &.{0});
+    try index.expect("o'brien", strict, &.{0});
+    try index.expect("brien", strict, &.{});
 }
 
 test "a word across many blocks" {
@@ -547,16 +1247,21 @@ test "a word across many blocks" {
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const result = try segment.search(arena.allocator(), "common rare", .{ .prefix = false, .limit = 1000 });
+    const result = try segment.search(arena.allocator(), "common rare", .{ .prefix = false, .typos = 0, .limit = 1000 });
     try std.testing.expectEqual(@as(usize, 667), result.docs.len);
     for (result.docs, 0..) |doc, i| try std.testing.expectEqual(@as(u32, @intCast(i * 3)), doc);
-    try std.testing.expect(result.complete);
+    try std.testing.expect(result.exhaustive);
+
+    // Every document is as good as a document can be, so the scan stops at the limit.
+    const few = try segment.search(arena.allocator(), "common rare", .{ .prefix = false, .typos = 0, .limit = 5 });
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 6, 9, 12 }, few.docs);
+    try std.testing.expect(!few.exhaustive);
 }
 
 test "bytes that are not a segment are refused" {
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.InvalidSegment, Segment.init(allocator, ""));
-    try std.testing.expectError(error.InvalidSegment, Segment.init(allocator, "ZSEG0001 but nothing else of use ZSEG0001"));
+    try std.testing.expectError(error.InvalidSegment, Segment.init(allocator, "ZSEG0002 but nothing else of use ZSEG0002"));
 
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();

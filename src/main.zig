@@ -2,7 +2,7 @@
 //!
 //!     zig-search version
 //!     zig-search index <documents.jsonl> <segment> <field[,field...]>
-//!     zig-search search <segment> <query> [limit]
+//!     zig-search search <segment> <query> [limit] [typos]
 //!
 //! `index` reads one JSON object per line and writes a segment that indexes the named fields.
 //! Documents are returned in the order they were read, so put the best ones first.
@@ -14,7 +14,7 @@ const usage =
     \\usage:
     \\  zig-search version
     \\  zig-search index <documents.jsonl> <segment> <field[,field...]>
-    \\  zig-search search <segment> <query> [limit]
+    \\  zig-search search <segment> <query> [limit] [typos]
     \\
 ;
 
@@ -31,9 +31,10 @@ pub fn main(init: std.process.Init) !void {
         try out.print("zig-search {f}\ncpu: {s}\n", .{ search.version, @tagName(cpu.detect()) });
     } else if (std.mem.eql(u8, command, "index") and args.len == 5) {
         try index(init, out, args[2], args[3], args[4]);
-    } else if (std.mem.eql(u8, command, "search") and (args.len == 4 or args.len == 5)) {
-        const limit = if (args.len == 5) try std.fmt.parseInt(usize, args[4], 10) else 10;
-        try query(init, out, args[2], args[3], limit);
+    } else if (std.mem.eql(u8, command, "search") and args.len >= 4 and args.len <= 6) {
+        const limit = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 10;
+        const typos = if (args.len > 5) try std.fmt.parseInt(u8, args[5], 10) else 2;
+        try query(init, out, args[2], args[3], limit, typos);
     } else {
         try out.writeAll(usage);
         try out.flush();
@@ -118,7 +119,7 @@ fn textOf(scratch: std.mem.Allocator, maybe_value: ?std.json.Value) ![]const u8 
     };
 }
 
-fn query(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, text: []const u8, limit: usize) !void {
+fn query(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, text: []const u8, limit: usize, typos: u8) !void {
     const io = init.io;
     const file = try std.Io.Dir.cwd().openFile(io, segment_path, .{});
     defer file.close(io);
@@ -141,12 +142,16 @@ fn query(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, 
     for (0..5) |_| {
         _ = scratch.reset(.retain_capacity);
         const start = std.Io.Timestamp.now(io, .awake);
-        result = try segment.search(scratch.allocator(), text, .{ .limit = limit });
+        result = try segment.search(scratch.allocator(), text, .{ .limit = limit, .typos = typos });
         best = @min(best, milliseconds(start, io));
     }
 
-    for (result.docs) |doc| try out.print("{d}\t{s}\n", .{ doc, segment.document(doc) });
+    for (result.docs, result.scores) |doc, score| {
+        try out.print("{d}\ttypos {d} proximity {d} attribute {d} inexact {d}\t{s}\n", .{
+            doc, score.typos, score.proximity, score.attribute, score.inexact, segment.document(doc),
+        });
+    }
     try out.print("{d}{s} of {d} documents in {d:.3} ms\n", .{
-        result.docs.len, if (result.complete) "" else "+", segment.doc_count, best,
+        result.docs.len, if (result.exhaustive) "" else "+", segment.doc_count, best,
     });
 }
