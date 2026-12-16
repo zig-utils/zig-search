@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   # The one pinned toolchain. build.zig.zon, deps.yaml and the README name the same build.
