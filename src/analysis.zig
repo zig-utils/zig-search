@@ -1,0 +1,523 @@
+//! Text analysis: turns a field's text into the tokens that are indexed and searched.
+//!
+//! The same code runs at index time and at query time, so a document and a query always agree on
+//! what a word is. A token is lower-cased and stripped of accents ("Straße" becomes "strasse",
+//! "Élysée" becomes "elysee"), and input that is not valid UTF-8 never fails: the bad bytes split
+//! tokens like any other separator.
+//!
+//! Nothing here allocates. The tokenizer writes each token into a buffer the caller owns.
+const std = @import("std");
+
+/// Longest token kept, in bytes after folding. The rest of a longer word is read and dropped.
+pub const max_token_len = 128;
+
+pub const Split = enum {
+    /// Every character that is not a letter or a digit ends a token: "o'brien" is "o", "brien".
+    punctuation,
+    /// Only whitespace (and `Config.separators`) ends a token; other punctuation is removed from
+    /// inside it: "o'brien" is "obrien". This is how Typesense reads text.
+    whitespace,
+};
+
+pub const Config = struct {
+    split: Split = .punctuation,
+    /// ASCII characters that end a token in `.whitespace` mode, besides whitespace itself.
+    separators: []const u8 = "",
+    /// ASCII characters kept as part of a token in either mode, such as "+#" for "c++" and "c#".
+    index_symbols: []const u8 = "",
+};
+
+pub const Token = struct {
+    /// The folded text: a slice of the buffer passed to `Tokenizer.next`.
+    text: []const u8,
+    /// The token's place in the field, counting from 0.
+    position: u32,
+    /// Where the token starts and ends in the input, in bytes, for highlighting.
+    start: u32,
+    end: u32,
+};
+
+pub const Tokenizer = struct {
+    input: []const u8,
+    config: Config,
+    offset: usize = 0,
+    position: u32 = 0,
+
+    pub fn init(input: []const u8, config: Config) Tokenizer {
+        return .{ .input = input, .config = config };
+    }
+
+    /// The next token, or null at the end of the input.
+    pub fn next(self: *Tokenizer, buf: *[max_token_len]u8) ?Token {
+        var len: usize = 0;
+        var started = false;
+        var full = false;
+        var start: usize = 0;
+        var end: usize = 0;
+
+        while (self.offset < self.input.len) {
+            const at = self.offset;
+            const decoded = decode(self.input[at..]);
+            const cp = canonical(decoded.cp);
+            switch (self.classify(cp)) {
+                .separator => {
+                    self.offset += decoded.len;
+                    if (started) break;
+                },
+                .ignored => {
+                    self.offset += decoded.len;
+                    if (started) end = self.offset;
+                },
+                .ideograph => {
+                    // Each ideograph is a token of its own; it also ends the word before it.
+                    if (started) break;
+                    self.offset += decoded.len;
+                    started = true;
+                    start = at;
+                    end = self.offset;
+                    len = encode(cp, buf[0..]);
+                    break;
+                },
+                .letter => {
+                    self.offset += decoded.len;
+                    if (!started) {
+                        started = true;
+                        start = at;
+                    }
+                    end = self.offset;
+                    const folded = fold(cp);
+                    // A folded character is written whole or not at all, so a cut token is
+                    // still valid UTF-8.
+                    var need: usize = 0;
+                    for (folded.slice()) |c| need += encodedLen(c);
+                    if (!full and len + need <= buf.len) {
+                        for (folded.slice()) |c| len += encode(c, buf[len..]);
+                    } else {
+                        full = true; // the rest of the word is read and dropped
+                    }
+                },
+            }
+        }
+
+        if (!started) return null;
+        const token = Token{
+            .text = buf[0..len],
+            .position = self.position,
+            .start = @intCast(start),
+            .end = @intCast(end),
+        };
+        self.position += 1;
+        return token;
+    }
+
+    const Class = enum { letter, separator, ignored, ideograph };
+
+    fn classify(self: *const Tokenizer, cp: u21) Class {
+        if (cp < 0x80) {
+            const c: u8 = @intCast(cp);
+            if (std.ascii.isAlphanumeric(c)) return .letter;
+            if (std.mem.indexOfScalar(u8, self.config.index_symbols, c) != null) return .letter;
+            return switch (self.config.split) {
+                .punctuation => .separator,
+                .whitespace => if (std.ascii.isWhitespace(c) or c < 0x20 or
+                    std.mem.indexOfScalar(u8, self.config.separators, c) != null) .separator else .ignored,
+            };
+        }
+        if (isCombiningMark(cp)) return .ignored;
+        if (isIdeograph(cp)) return .ideograph;
+        if (isSeparator(cp)) return switch (self.config.split) {
+            .punctuation => .separator,
+            .whitespace => if (isSpace(cp)) .separator else .ignored,
+        };
+        return .letter;
+    }
+};
+
+fn sequenceLen(first: u8) usize {
+    if (first < 0x80) return 1;
+    if (first >= 0xC2 and first <= 0xDF) return 2;
+    if (first >= 0xE0 and first <= 0xEF) return 3;
+    if (first >= 0xF0 and first <= 0xF4) return 4;
+    return 0;
+}
+
+const Decoded = struct { cp: u21, len: u3 };
+
+/// Reads one character. Bytes that are not valid UTF-8 come back one at a time as U+FFFD, which
+/// is a separator.
+fn decode(bytes: []const u8) Decoded {
+    const bad = Decoded{ .cp = 0xFFFD, .len = 1 };
+    const b0 = bytes[0];
+    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
+    const n = sequenceLen(b0);
+    if (n == 0 or bytes.len < n) return bad;
+    var cp: u21 = switch (n) {
+        2 => b0 & 0x1F,
+        3 => b0 & 0x0F,
+        else => b0 & 0x07,
+    };
+    for (bytes[1..n]) |b| {
+        if (b & 0xC0 != 0x80) return bad;
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    // Overlong forms, surrogates and values past the end of Unicode are not characters.
+    const min: u21 = switch (n) {
+        2 => 0x80,
+        3 => 0x800,
+        else => 0x10000,
+    };
+    if (cp < min or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return bad;
+    return .{ .cp = cp, .len = @intCast(n) };
+}
+
+fn encodedLen(cp: u21) usize {
+    if (cp < 0x80) return 1;
+    if (cp < 0x800) return 2;
+    if (cp < 0x10000) return 3;
+    return 4;
+}
+
+fn encode(cp: u21, out: []u8) usize {
+    if (cp < 0x80) {
+        out[0] = @intCast(cp);
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = @intCast(0xC0 | (cp >> 6));
+        out[1] = @intCast(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = @intCast(0xE0 | (cp >> 12));
+        out[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = @intCast(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = @intCast(0xF0 | (cp >> 18));
+    out[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = @intCast(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/// Maps look-alike forms onto the plain character before it is classified: full-width ASCII
+/// ("ＡＢＣ") and the superscript digits of Latin-1.
+fn canonical(cp: u21) u21 {
+    return switch (cp) {
+        0xFF01...0xFF5E => cp - 0xFEE0,
+        0x3000 => ' ',
+        0x00B2 => '2',
+        0x00B3 => '3',
+        0x00B9 => '1',
+        else => cp,
+    };
+}
+
+fn isCombiningMark(cp: u21) bool {
+    return switch (cp) {
+        0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F => true,
+        // Zero-width joiners and the soft hyphen sit inside words without being part of them.
+        0x00AD, 0x200B...0x200D, 0x2060, 0xFEFF => true,
+        else => false,
+    };
+}
+
+fn isIdeograph(cp: u21) bool {
+    return switch (cp) {
+        0x3040...0x30FF, // Hiragana, Katakana
+        0x3400...0x4DBF, // CJK extension A
+        0x4E00...0x9FFF, // CJK unified
+        0xF900...0xFAFF, // CJK compatibility
+        0x20000...0x2FA1F, // CJK extensions B and later
+        => true,
+        else => false,
+    };
+}
+
+fn isSpace(cp: u21) bool {
+    return switch (cp) {
+        0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// Characters past ASCII that are punctuation, symbols or spaces. Everything else past ASCII is
+/// taken to be a letter, so scripts this table does not know about are still searchable.
+fn isSeparator(cp: u21) bool {
+    return switch (cp) {
+        0x0080...0x00A9, 0x00AB...0x00B4, 0x00B6...0x00B9, 0x00BB...0x00BF, 0x00D7, 0x00F7 => true,
+        0x02B9...0x02FF => true, // spacing modifier letters
+        0x037E, 0x0387 => true, // Greek question mark and ano teleia
+        0x055A...0x055F, 0x0589, 0x058A => true, // Armenian punctuation
+        0x05BE, 0x05C0, 0x05C3, 0x05C6, 0x05F3, 0x05F4 => true, // Hebrew punctuation
+        0x060C, 0x060D, 0x061B, 0x061F, 0x066A...0x066D, 0x06D4 => true, // Arabic punctuation
+        0x0964, 0x0965, 0x0970 => true, // Devanagari danda
+        0x0E2F, 0x0E46, 0x0E4F, 0x0E5A, 0x0E5B => true, // Thai punctuation
+        0x1680 => true,
+        0x2000...0x206F => true, // general punctuation
+        0x2070...0x20CF => true, // superscripts, subscripts, currency
+        0x2100...0x2BFF => true, // letterlike symbols through miscellaneous symbols and arrows
+        0x2E00...0x2E7F => true, // supplemental punctuation
+        0x3000...0x303F => true, // CJK symbols and punctuation
+        0xD800...0xDFFF => true,
+        0xE000...0xF8FF => true, // private use
+        0xFE10...0xFE1F, 0xFE30...0xFE6F => true, // vertical and small forms
+        0xFF00, 0xFF5F...0xFF65, 0xFFE0...0xFFFF => true, // half- and full-width punctuation, specials
+        0x1F000...0x1FAFF => true, // emoji and pictographs
+        else => false,
+    };
+}
+
+pub const Folded = struct {
+    cps: [2]u21,
+    len: u2,
+
+    fn one(cp: u21) Folded {
+        return .{ .cps = .{ cp, 0 }, .len = 1 };
+    }
+    fn two(a: u8, b: u8) Folded {
+        return .{ .cps = .{ a, b }, .len = 2 };
+    }
+    fn slice(self: *const Folded) []const u21 {
+        return self.cps[0..self.len];
+    }
+};
+
+// One base letter per code point. '*' marks a code point handled on its own (a ligature or a
+// symbol), ' ' one that is left as it is.
+const latin1 = "aaaaaa*ceeeeiiiidnooooo*ouuuuy**aaaaaa*ceeeeiiiidnooooo*ouuuuy*y"; // U+00C0..U+00FF
+const latin_a = "aaaaaa" ++ "cccccccc" ++ "dddd" ++ "eeeeeeeeee" ++ "gggggggg" ++ "hhhh" ++ "iiiiiiiiii" ++
+    "**" ++ "jj" ++ "kkk" ++ "llllllllll" ++ "nnnnnnnnn" ++ "oooooo" ++ "**" ++ "rrrrrr" ++ "ssssssss" ++
+    "tttttt" ++ "uuuuuuuuuuuu" ++ "ww" ++ "yyy" ++ "zzzzzz" ++ "s"; // U+0100..U+017F
+// U+01CD..U+01DC: caron vowels and the u-diaeresis family.
+const latin_b_carons = "aaiioouuuuuuuuuu";
+// U+01DE..U+01EF, two code points per letter.
+const latin_b_1de = "aa*ggkoo ";
+// U+01F4..U+01FF.
+const latin_b_1f4 = "gg  nnaa**oo";
+// U+0200..U+0233, mostly two code points per letter.
+const latin_b_200 = "aaaaeeeeiiiioooorrrruuuusstt  hh      aaeeooooooooyy";
+// U+1E00..U+1E95, two code points per letter.
+const latin_add = "abbbcdddddeeeeefghhhhhiikkkllllmmmnnnnoooopprrrrsssssttttuuuuuvvwwwwwxxyzzz";
+
+comptime {
+    std.debug.assert(latin1.len == 64);
+    std.debug.assert(latin_a.len == 128);
+    std.debug.assert(latin_b_carons.len == 16);
+    std.debug.assert(latin_b_1de.len * 2 == 0x1EF - 0x1DE + 1);
+    std.debug.assert(latin_b_1f4.len == 12);
+    std.debug.assert(latin_b_200.len == 0x233 - 0x200 + 1);
+    std.debug.assert(latin_add.len == 75);
+}
+
+/// Lower-cases a letter and removes its accent. Most letters become one character; a few become
+/// two ("ß" is "ss", "æ" is "ae").
+pub fn fold(cp: u21) Folded {
+    if (cp < 0x80) {
+        const c: u8 = @intCast(cp);
+        return Folded.one(std.ascii.toLower(c));
+    }
+    switch (cp) {
+        0x00AA => return Folded.one('a'),
+        0x00B5 => return Folded.one(0x03BC), // micro sign to Greek mu
+        0x00BA => return Folded.one('o'),
+        0x00C0...0x00FF => {
+            const base = latin1[cp - 0xC0];
+            if (base != '*') return Folded.one(base);
+            return switch (cp) {
+                0x00C6, 0x00E6 => Folded.two('a', 'e'),
+                0x00DE, 0x00FE => Folded.two('t', 'h'),
+                0x00DF => Folded.two('s', 's'),
+                else => Folded.one(cp), // U+00D7 and U+00F7 are separators and never reach here
+            };
+        },
+        0x0100...0x017F => {
+            const base = latin_a[cp - 0x100];
+            if (base != '*') return Folded.one(base);
+            return switch (cp) {
+                0x0132, 0x0133 => Folded.two('i', 'j'),
+                else => Folded.two('o', 'e'), // U+0152, U+0153
+            };
+        },
+        0x01CD...0x01DC => return Folded.one(latin_b_carons[cp - 0x1CD]),
+        0x01DE...0x01EF => {
+            const base = latin_b_1de[(cp - 0x1DE) / 2];
+            if (base == '*') return Folded.two('a', 'e');
+            if (base == ' ') return Folded.one(cp | 1);
+            return Folded.one(base);
+        },
+        0x01F4...0x01FF => {
+            const base = latin_b_1f4[cp - 0x1F4];
+            if (base == '*') return Folded.two('a', 'e');
+            if (base == ' ') return Folded.one(cp);
+            return Folded.one(base);
+        },
+        0x0200...0x0233 => {
+            const base = latin_b_200[cp - 0x200];
+            if (cp == 0x220 or cp == 0x221) return Folded.one(cp);
+            if (base == ' ') return Folded.one(cp | 1);
+            return Folded.one(base);
+        },
+        0x1E00...0x1E95 => return Folded.one(latin_add[(cp - 0x1E00) / 2]),
+        0x1E96 => return Folded.one('h'),
+        0x1E97 => return Folded.one('t'),
+        0x1E98 => return Folded.one('w'),
+        0x1E99 => return Folded.one('y'),
+        0x1E9A => return Folded.one('a'),
+        0x1E9B => return Folded.one('s'),
+        0x1E9E => return Folded.two('s', 's'),
+        0x1EA0...0x1EB7 => return Folded.one('a'),
+        0x1EB8...0x1EC7 => return Folded.one('e'),
+        0x1EC8...0x1ECB => return Folded.one('i'),
+        0x1ECC...0x1EE3 => return Folded.one('o'),
+        0x1EE4...0x1EF1 => return Folded.one('u'),
+        0x1EF2...0x1EF9 => return Folded.one('y'),
+
+        // Greek: lower-case, drop the tonos and dialytika, and make the final sigma a sigma.
+        0x0386, 0x03AC => return Folded.one(0x03B1),
+        0x0388, 0x03AD => return Folded.one(0x03B5),
+        0x0389, 0x03AE => return Folded.one(0x03B7),
+        0x038A, 0x0390, 0x03AA, 0x03AF, 0x03CA => return Folded.one(0x03B9),
+        0x038C, 0x03CC => return Folded.one(0x03BF),
+        0x038E, 0x03AB, 0x03B0, 0x03CB, 0x03CD => return Folded.one(0x03C5),
+        0x038F, 0x03CE => return Folded.one(0x03C9),
+        0x03C2 => return Folded.one(0x03C3),
+        0x0391...0x03A1, 0x03A3...0x03A9 => return Folded.one(cp + 0x20),
+
+        // Cyrillic: lower-case, and read "ё" as "е" the way Russian text is searched.
+        0x0401, 0x0451 => return Folded.one(0x0435),
+        0x0400, 0x0402...0x040F => return Folded.one(cp + 0x50),
+        0x0410...0x042F => return Folded.one(cp + 0x20),
+        0x0460...0x0481, 0x048A...0x04BF, 0x04D0...0x052F => return Folded.one(cp | 1),
+
+        // Armenian.
+        0x0531...0x0556 => return Folded.one(cp + 0x30),
+
+        else => return Folded.one(cp),
+    }
+}
+
+/// Folds a whole string into `out` and returns the folded slice, without splitting it into
+/// tokens. Used for values that are matched whole, such as a facet value.
+pub fn foldInto(input: []const u8, out: []u8) []const u8 {
+    var len: usize = 0;
+    var offset: usize = 0;
+    while (offset < input.len) {
+        const decoded = decode(input[offset..]);
+        offset += decoded.len;
+        const cp = canonical(decoded.cp);
+        if (isCombiningMark(cp)) continue;
+        const folded = fold(cp);
+        var need: usize = 0;
+        for (folded.slice()) |c| need += encodedLen(c);
+        if (len + need > out.len) break;
+        for (folded.slice()) |c| len += encode(c, out[len..]);
+    }
+    return out[0..len];
+}
+
+fn expectTokens(input: []const u8, config: Config, expected: []const []const u8) !void {
+    var tokenizer = Tokenizer.init(input, config);
+    var buf: [max_token_len]u8 = undefined;
+    var i: usize = 0;
+    while (tokenizer.next(&buf)) |token| : (i += 1) {
+        if (i >= expected.len) {
+            std.debug.print("extra token \"{s}\"\n", .{token.text});
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqualStrings(expected[i], token.text);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), token.position);
+    }
+    try std.testing.expectEqual(expected.len, i);
+}
+
+test "splits on punctuation and lower-cases" {
+    try expectTokens("Hello, World! 42nd-Street", .{}, &.{ "hello", "world", "42nd", "street" });
+    try expectTokens("  ", .{}, &.{});
+    try expectTokens("", .{}, &.{});
+    try expectTokens("o'brien", .{}, &.{ "o", "brien" });
+}
+
+test "whitespace mode removes punctuation inside a word" {
+    const config = Config{ .split = .whitespace };
+    try expectTokens("O'Brien's well-known", config, &.{ "obriens", "wellknown" });
+    try expectTokens("well-known", .{ .split = .whitespace, .separators = "-" }, &.{ "well", "known" });
+    try expectTokens("a\tb\nc", config, &.{ "a", "b", "c" });
+}
+
+test "symbols can be kept" {
+    try expectTokens("C++ and C#", .{ .index_symbols = "+#" }, &.{ "c++", "and", "c#" });
+}
+
+test "accents are removed" {
+    try expectTokens("Élysée Straße Ærø Łódź Çeşme Þór", .{}, &.{ "elysee", "strasse", "aero", "lodz", "cesme", "thor" });
+    try expectTokens("Ştefan ţară Șoseaua Țării", .{}, &.{ "stefan", "tara", "soseaua", "tarii" });
+    try expectTokens("Việt Nam Ḫattuša", .{}, &.{ "viet", "nam", "hattusa" });
+    // The same word written with combining marks folds to the same token.
+    try expectTokens("e\u{0301}lyse\u{0301}e", .{}, &.{"elysee"});
+    try expectTokens("ĲSSEL Œuvre", .{}, &.{ "ijssel", "oeuvre" });
+}
+
+test "Greek, Cyrillic and Armenian are lower-cased" {
+    try expectTokens("ΑΘΉΝΑ Οδός", .{}, &.{ "αθηνα", "οδοσ" });
+    try expectTokens("Москва Ёлка", .{}, &.{ "москва", "елка" });
+    try expectTokens("ԵՐԵՎԱՆ", .{}, &.{"երեվան"});
+}
+
+test "ideographs are one token each" {
+    try expectTokens("東京都 tokyo", .{}, &.{ "東", "京", "都", "tokyo" });
+    try expectTokens("abc東def", .{}, &.{ "abc", "東", "def" });
+}
+
+test "full-width forms read as ASCII" {
+    try expectTokens("ＡＢＣ　１２３", .{}, &.{ "abc", "123" });
+}
+
+test "offsets point back into the input" {
+    const input = "La Élysée, Paris";
+    var tokenizer = Tokenizer.init(input, .{});
+    var buf: [max_token_len]u8 = undefined;
+    _ = tokenizer.next(&buf).?;
+    const second = tokenizer.next(&buf).?;
+    try std.testing.expectEqualStrings("Élysée", input[second.start..second.end]);
+    const third = tokenizer.next(&buf).?;
+    try std.testing.expectEqualStrings("Paris", input[third.start..third.end]);
+    try std.testing.expectEqual(@as(u32, 2), third.position);
+}
+
+test "invalid UTF-8 splits tokens and never fails" {
+    try expectTokens("ab\xFFcd", .{}, &.{ "ab", "cd" });
+    try expectTokens("ab\xC3", .{}, &.{"ab"});
+    try expectTokens("\xED\xA0\x80x", .{}, &.{"x"}); // a surrogate
+    try expectTokens("\xC0\xAFx", .{}, &.{"x"}); // an overlong slash
+}
+
+test "a very long word is cut at a character boundary" {
+    var input: [400]u8 = undefined;
+    // "é" is two bytes in and one byte out; 200 of them fold to 200 bytes, more than fits.
+    for (0..200) |i| {
+        input[i * 2] = 0xC3;
+        input[i * 2 + 1] = 0xA9;
+    }
+    var tokenizer = Tokenizer.init(&input, .{});
+    var buf: [max_token_len]u8 = undefined;
+    const token = tokenizer.next(&buf).?;
+    try std.testing.expectEqual(@as(usize, max_token_len), token.text.len);
+    try std.testing.expectEqual(@as(u32, 400), token.end);
+    try std.testing.expect(tokenizer.next(&buf) == null);
+
+    // Three-byte letters do not divide the buffer evenly: the token ends on a boundary.
+    var georgian: [300]u8 = undefined;
+    for (0..100) |i| @memcpy(georgian[i * 3 ..][0..3], "\u{10D0}");
+    var wide = Tokenizer.init(&georgian, .{});
+    const cut = wide.next(&buf).?;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
+    try std.testing.expectEqual(@as(usize, max_token_len - max_token_len % 3), cut.text.len);
+    try std.testing.expect(wide.next(&buf) == null);
+}
+
+test "foldInto folds without splitting" {
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("new york, ny", foldInto("New York, NY", &out));
+    try std.testing.expectEqualStrings("strasse", foldInto("STRAßE", &out));
+}
