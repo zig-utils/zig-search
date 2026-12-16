@@ -23,18 +23,19 @@
 //! ## How results are ranked
 //!
 //! A document matches when every word of the query matches one of its terms in a searched
-//! field. A term matches a word exactly, as a longer term the word starts (last word only, when
+//! field. When no document has every word, words are dropped from the end of the query until
+//! some do. A term matches a word exactly, as a longer term the word starts (last word only, when
 //! prefix search is on), or within the typos allowed for the word's length (a term that starts
 //! with another character than the word is charged one typo more). For each word only
 //! the document's matches with the fewest typos count. Matching documents are then ordered by:
 //!
-//! 1. typos: the total over the words, fewer first;
-//! 2. proximity: how close together and in order the words are within one field, summed over
-//!    each word and the next (1 when adjacent and in order, at most 8 a pair; 8 a pair when
-//!    no single field has every word);
-//! 3. attribute: how early in the list of searched fields the match is;
-//! 4. exactness: how many words matched a term exactly, more first;
-//! 5. document id, lower first.
+//! 1. words: how many words of the query had to be dropped, fewer first;
+//! 2. typos: the total over the words, fewer first;
+//! 3. proximity: how close together and in order each word and the next are, in a field that
+//!    has both (1 when adjacent and in order, at most 8; 8 when no field has both), summed;
+//! 4. attribute: how early in the list of searched fields each word is found, summed;
+//! 5. exactness: how many words match a term exactly in that field, more first;
+//! 6. document id, lower first.
 //!
 //! Typos are only looked for when the query has too few matches without them: by default, none.
 const std = @import("std");
@@ -370,10 +371,14 @@ pub const SearchOptions = struct {
     /// Typos are looked for only when the query has fewer matches than this without them (or
     /// fewer than `limit`, if that is smaller). 1 means: only when nothing matches as typed.
     typos_below: usize = 1,
+    /// When no document matches every word, try again without the last word, and so on.
+    drop_words: bool = true,
 };
 
 /// Why a document is where it is in the results. Lower is better in every part.
 pub const Score = struct {
+    /// Words of the query that were dropped to find any match.
+    missing: u8 = 0,
     typos: u8,
     proximity: u16,
     attribute: u16,
@@ -382,7 +387,7 @@ pub const Score = struct {
 
     /// One number that orders scores: a smaller key is a better match.
     pub fn key(self: Score) u64 {
-        return @as(u64, self.typos) << 40 | @as(u64, self.proximity) << 24 | @as(u64, self.attribute) << 8 | self.inexact;
+        return @as(u64, self.missing) << 48 | @as(u64, self.typos) << 40 | @as(u64, self.proximity) << 24 | @as(u64, self.attribute) << 8 | self.inexact;
     }
 };
 
@@ -508,14 +513,25 @@ pub const Segment = struct {
         if (words.items.len == 0) return none;
         if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
 
-        var searcher = Searcher{
-            .arena = arena,
-            .fields = searched.items,
-            .words = words.items,
-            .limit = options.limit,
-            .typos_below = options.typos_below,
-        };
-        return if (words.items.len == 1) searcher.oneWord() else searcher.manyWords();
+        var kept = words.items;
+        while (true) {
+            var searcher = Searcher{
+                .arena = arena,
+                .fields = searched.items,
+                .words = kept,
+                .limit = options.limit,
+                .typos_below = options.typos_below,
+            };
+            const result = if (kept.len == 1) try searcher.oneWord() else try searcher.manyWords();
+            if (result.docs.len > 0 or kept.len == 1 or !options.drop_words) {
+                const missing: u8 = @intCast(words.items.len - kept.len);
+                for (result.scores) |*score| score.missing = missing;
+                return result;
+            }
+            // A word that has been dropped was typed in full: only the last word typed can
+            // still be the start of one.
+            kept = kept[0 .. kept.len - 1];
+        }
     }
 };
 
@@ -684,72 +700,63 @@ const Searcher = struct {
     ///
     /// Documents come in id order, and of two equal scores the lower id wins, so once the kept
     /// hits are full a later document only matters if it can score strictly better than the
-    /// worst of them. What a document can score depends on the shape of its match: all the
-    /// words side by side in one field beats the words spread over fields, and exact words beat
-    /// longer or misspelt ones. Each shape has a best possible score and its own, narrower,
-    /// stream of documents. The walk follows every matching document until the hits are full,
-    /// then only the streams of shapes that can still beat the worst hit, and ends when none
-    /// can. The answer is the same as scoring every document.
+    /// worst of them. The walk follows every matching document until the hits are full. From
+    /// then on it follows only narrower streams of documents that can still beat the worst
+    /// hit: those where every word that can be exact is exact and, for a query of two words,
+    /// those with both words in one field. It ends when no stream can. The answer is the same
+    /// as scoring every document.
     fn scan(self: *Searcher, which: Which) !Pass {
         const n = self.words.len;
         const found = try self.arena.alloc([]const Source, n);
-        var typos_floor: u8 = 0;
         // For each word: the fields it can be in, and the fields it can be exact in, as bits.
         const can_be_in = try self.arena.alloc(u64, n);
         const can_be_exact_in = try self.arena.alloc(u64, n);
-        for (found, self.words, can_be_in, can_be_exact_in) |*word_sources, word, *in_fields, *exact_in| {
+        // The best score any document could have, part by part.
+        var floor = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+        // Whether some word can be matched both exactly and not: only then is asking for
+        // exact words a narrower stream.
+        var mixed = false;
+        for (found, self.words, can_be_in, can_be_exact_in, 0..) |*word_sources, word, *in_fields, *exact_in, w| {
             word_sources.* = (try self.sources(word, which)).items;
             if (word_sources.len == 0) return .{};
             var typos: u8 = 255;
+            var inexact = false;
             in_fields.* = 0;
             exact_in.* = 0;
             for (word_sources.*) |source| {
                 typos = @min(typos, source.typos);
                 in_fields.* |= @as(u64, 1) << @intCast(source.rank);
                 if (source.exact) exact_in.* |= @as(u64, 1) << @intCast(source.rank);
+                inexact = inexact or !source.exact;
             }
-            typos_floor += typos;
+            floor.typos += typos;
+            floor.attribute += @ctz(in_fields.*);
+            floor.inexact += @intFromBool(exact_in.* == 0);
+            mixed = mixed or (inexact and exact_in.* != 0);
+            if (w > 0) floor.proximity += if (can_be_in[w - 1] & in_fields.* != 0) 1 else max_pair_distance;
         }
 
-        // The shapes, each with the best score a document of that shape and no better one can
-        // have. A shape that asks for exact words only exists when some word can be matched
-        // both ways: otherwise it is the same stream as the shape without.
+        // The streams, each with the best score a document in it, and in no narrower one, can
+        // have. One more in the last part of a key is one more inexact word.
         var shapes: std.ArrayList(Shape) = .empty;
-        var apart = Score{ .typos = typos_floor, .proximity = @intCast(max_pair_distance * (n - 1)), .attribute = 0, .inexact = 0 };
-        var shared: u64 = std.math.maxInt(u64);
-        var mixed = false;
-        for (found, can_be_in, can_be_exact_in) |word_sources, in_fields, exact_in| {
-            apart.attribute += @ctz(in_fields);
-            apart.inexact += @intFromBool(exact_in == 0);
-            shared &= in_fields;
-            if (exact_in != 0) {
-                for (word_sources) |source| mixed = mixed or !source.exact;
+        var everything_floor = floor.key();
+        const shared = if (n == 2) can_be_in[0] & can_be_in[1] else 0;
+        if (shared != 0) {
+            var apart = floor;
+            apart.proximity = max_pair_distance;
+            everything_floor = apart.key();
+            if (mixed) try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.key() });
+            var left = shared;
+            while (left != 0) : (left &= left - 1) {
+                const rank: u6 = @intCast(@ctz(left));
+                try shapes.append(self.arena, .{ .field = rank, .exact = false, .floor = floor.key() + @intFromBool(mixed) });
+                // Directly after the stream it narrows: the walk relies on that order.
+                if (mixed) try shapes.append(self.arena, .{ .field = rank, .exact = true, .floor = floor.key() });
             }
+        } else if (mixed) {
+            try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = floor.key() });
         }
-        var everything = Shape{ .field = null, .exact = false, .floor = apart.key() };
-        if (mixed) {
-            everything.floor += 1;
-            try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.key() });
-        }
-        while (shared != 0) : (shared &= shared - 1) {
-            const rank: u6 = @intCast(@ctz(shared));
-            var together = Score{ .typos = typos_floor, .proximity = @intCast(n - 1), .attribute = @intCast(n * rank), .inexact = 0 };
-            var mixed_here = false;
-            for (found, can_be_exact_in) |word_sources, exact_in| {
-                if ((exact_in >> rank) & 1 == 0) {
-                    together.inexact += 1;
-                    continue;
-                }
-                for (word_sources) |source| mixed_here = mixed_here or (source.rank == rank and !source.exact);
-            }
-            const loose = try shapes.addOne(self.arena);
-            loose.* = .{ .field = rank, .exact = false, .floor = together.key() };
-            if (mixed_here) {
-                loose.floor += 1;
-                // Directly after the shape it narrows: the walk relies on that order.
-                try shapes.append(self.arena, .{ .field = rank, .exact = true, .floor = together.key() });
-            }
-        }
+        if (mixed) everything_floor += 1;
 
         var main = try Intersection.init(self.arena, found, null, false);
         var scorer = try Scorer.init(self.arena, main.unions);
@@ -769,7 +776,7 @@ const Searcher = struct {
             }
 
             const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key else std.math.maxInt(u64);
-            if (worst > everything.floor) {
+            if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;
             }
@@ -781,7 +788,7 @@ const Searcher = struct {
             var covered: ?u6 = null;
             for (shapes.items) |*shape| {
                 if (worst <= shape.floor) continue;
-                // A field's exact shape adds nothing while the field's own shape is followed.
+                // A field's exact stream adds nothing while the field's own stream is followed.
                 if (shape.exact and shape.field != null and shape.field == covered) continue;
                 if (shape.field != null and !shape.exact) covered = shape.field;
                 if (shape.stream == null) shape.stream = try Intersection.init(self.arena, found, shape.field, shape.exact);
@@ -802,56 +809,54 @@ const Searcher = struct {
     }
 };
 
-/// One way a document can match, as the scan sees it: optionally every word in one field, and
-/// optionally every word that can be exact being exact.
+/// A narrower stream of matching documents: optionally those with every word in one field, and
+/// optionally those where every word that can be exact is exact.
 const Shape = struct {
     field: ?u6,
     exact: bool,
-    /// The key of the best score a document of this shape, and of no narrower one, can have.
+    /// The key of the best score a document in this stream, and in no narrower one, can have.
     floor: u64,
-    /// The documents of this shape, opened when the scan first needs them.
+    /// The documents, opened when the scan first needs them.
     stream: ?Intersection = null,
 };
 
-/// The documents that every word matches, in order, through some of each word's lists.
+/// The documents that are in every one of several unions of posting lists, in order.
 const Intersection = struct {
-    /// One union per word, in the order of the query.
     unions: []Union,
-    /// The words rarest first: the rarest leads, because it rules documents out fastest.
+    /// The unions cheapest first: the cheapest leads, because it rules documents out fastest.
     order: []usize,
     empty: bool = false,
 
-    /// With `field`, only lists in that field. With `exact`, a word that has exact lists (in
-    /// that field, if one is given) uses only those.
+    /// Without `field` and `exact`: one union per word of all its lists, in the order of the
+    /// query. With `field`, every word must be in that field. With `exact`, every word that
+    /// has exact lists must be on one of them.
     fn init(arena: Allocator, found: []const []const Source, field: ?u6, exact: bool) !Intersection {
-        const unions = try arena.alloc(Union, found.len);
-        const order = try arena.alloc(usize, found.len);
-        var self = Intersection{ .unions = unions, .order = order };
-        for (unions, found) |*word_union, word_sources| {
-            if (field == null and !exact) {
-                word_union.* = try Union.init(arena, word_sources);
-                continue;
-            }
-            var has_exact = false;
+        var unions: std.ArrayList(Union) = .empty;
+        var empty = false;
+        for (found) |word_sources| {
+            var in_field: std.ArrayList(Source) = .empty;
+            var exactly: std.ArrayList(Source) = .empty;
             for (word_sources) |source| {
-                if (field != null and source.rank != field.?) continue;
-                has_exact = has_exact or source.exact;
+                if (field != null and source.rank == field.?) try in_field.append(arena, source);
+                if (exact and source.exact) try exactly.append(arena, source);
             }
-            var kept: std.ArrayList(Source) = .empty;
-            for (word_sources) |source| {
-                if (field != null and source.rank != field.?) continue;
-                if (exact and has_exact and !source.exact) continue;
-                try kept.append(arena, source);
+            if (field != null) {
+                if (in_field.items.len == 0) empty = true;
+                try unions.append(arena, try Union.init(arena, in_field.items));
             }
-            if (kept.items.len == 0) self.empty = true;
-            word_union.* = try Union.init(arena, kept.items);
+            if (exactly.items.len > 0) {
+                try unions.append(arena, try Union.init(arena, exactly.items));
+            } else if (field == null) {
+                try unions.append(arena, try Union.init(arena, word_sources));
+            }
         }
+        const order = try arena.alloc(usize, unions.items.len);
         for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, unions, Union.cheaper);
-        return self;
+        std.mem.sort(usize, order, unions.items, Union.cheaper);
+        return .{ .unions = unions.items, .order = order, .empty = empty };
     }
 
-    /// Moves to the first document at or after `target` that every word matches.
+    /// Moves to the first document at or after `target` that is in every union.
     fn advance(self: *Intersection, target: u32) u32 {
         if (self.empty) return postings.no_more;
         const lead = &self.unions[self.order[0]];
@@ -895,9 +900,7 @@ const Scorer = struct {
     }
 
     fn score(self: *Scorer, doc: u32) !Score {
-        const n = self.unions.len;
-        var typos: u8 = 0;
-        var shared: u64 = std.math.maxInt(u64);
+        var result = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
         for (self.unions, self.matches, self.in_fields, self.exact_in) |*word_union, *matches, *in_fields, *exact_in| {
             matches.clearRetainingCapacity();
             try word_union.collect(doc, 0, matches, self.arena);
@@ -915,33 +918,26 @@ const Scorer = struct {
                 if (source.exact) exact_in.* |= @as(u64, 1) << @intCast(source.rank);
             }
             matches.items.len = kept;
-            typos += fewest;
-            shared &= in_fields.*;
+            result.typos += fewest;
+            // The word's best field, and whether it is exact there.
+            const rank: u6 = @intCast(@ctz(in_fields.*));
+            result.attribute += rank;
+            result.inexact += @intFromBool((exact_in.* >> rank) & 1 == 0);
         }
 
-        // The words in whichever fields they are in: as far apart as words can be.
-        var best = Score{ .typos = typos, .proximity = @intCast(max_pair_distance * (n - 1)), .attribute = 0, .inexact = 0 };
-        for (self.in_fields, self.exact_in) |in_fields, exact_in| {
-            const rank: u6 = @intCast(@ctz(in_fields));
-            best.attribute += rank;
-            best.inexact += @intFromBool((exact_in >> rank) & 1 == 0);
-        }
-
-        // Every field that holds all the words: how close they are there.
-        var left = shared;
-        while (left != 0) : (left &= left - 1) {
-            const rank: u6 = @intCast(@ctz(left));
-            var in_field = Score{ .typos = typos, .proximity = 0, .attribute = @intCast(n * rank), .inexact = 0 };
-            for (self.exact_in) |exact_in| in_field.inexact += @intFromBool((exact_in >> rank) & 1 == 0);
-            try self.positionsOf(0, rank, &self.here);
-            for (1..n) |word| {
+        // Each word and the next: how close they are in the field that has them closest.
+        for (1..self.unions.len) |word| {
+            var closest: u16 = max_pair_distance;
+            var both = self.in_fields[word - 1] & self.in_fields[word];
+            while (both != 0 and closest > 1) : (both &= both - 1) {
+                const rank: u6 = @intCast(@ctz(both));
+                try self.positionsOf(word - 1, rank, &self.here);
                 try self.positionsOf(word, rank, &self.there);
-                in_field.proximity += pairDistance(self.here.items, self.there.items);
-                std.mem.swap(std.ArrayList(u32), &self.here, &self.there);
+                closest = @min(closest, pairDistance(self.here.items, self.there.items));
             }
-            if (in_field.key() < best.key()) best = in_field;
+            result.proximity += closest;
         }
-        return best;
+        return result;
     }
 
     /// The sorted positions of a word's matches in one field of the current document.
@@ -1111,7 +1107,6 @@ test "every word of the query must match" {
     try index.expect("main paris", strict, &.{3});
     try index.expect("paris main", strict, &.{3});
     try index.expect("rue paris", strict, &.{ 1, 5 });
-    try index.expect("rue berlin", strict, &.{});
     try index.expect("nothing", strict, &.{});
     try index.expect("", strict, &.{});
     try index.expect(" ,; ", strict, &.{});
@@ -1127,7 +1122,7 @@ test "the last word is a prefix, and an exact word comes first" {
     try index.expect("mainz", no_typos, &.{6});
     try index.expect("rue de ri", no_typos, &.{5});
     // Only the last word is a prefix.
-    try index.expect("mai paris", no_typos, &.{});
+    try index.expect("mai paris", .{ .typos = 0, .drop_words = false }, &.{});
     try index.expect("mai", strict, &.{});
 }
 
@@ -1185,6 +1180,31 @@ test "words that are close together and in order come first" {
     try std.testing.expectEqual(@as(u16, 3), result.scores[2].proximity);
     try std.testing.expectEqual(@as(u16, max_pair_distance), result.scores[3].proximity);
     try std.testing.expect(result.exhaustive);
+}
+
+test "proximity counts between neighbours even when another word is in another field" {
+    var index = try TestIndex.init(&.{
+        "Gamle Konge Vej|Larvik", // 0
+        "Gamle Vej|Larvik", // 1
+        "Gamle Vej|Oslo", // 2
+    }, .{});
+    defer index.deinit();
+    try index.expect("gamle vej larvik", strict, &.{ 1, 0 });
+    try index.expect("gamle vej l", no_typos, &.{ 1, 0 });
+}
+
+test "words are dropped from the end when nothing has them all" {
+    var index = try TestIndex.init(&streets, .{});
+    defer index.deinit();
+    try index.expect("rue de rivoli zzzz", strict, &.{5});
+    try index.expect("rue berlin", strict, &.{ 1, 5 });
+    try index.expect("zzzz rue", strict, &.{});
+    try index.expect("rue berlin", .{ .prefix = false, .typos = 0, .drop_words = false }, &.{});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try index.segment.search(arena.allocator(), "rue de rivoli zzzz yyyy", strict);
+    try std.testing.expectEqual(@as(u8, 2), result.scores[0].missing);
 }
 
 test "typos are found when the query would otherwise come up short" {

@@ -260,80 +260,75 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 .typos = random.uintLessThan(u8, 3),
                 .limit = 1 + random.uintLessThan(usize, 50),
                 .typos_below = ([_]usize{ 1, 3, std.math.maxInt(usize) })[random.uintLessThan(usize, 3)],
+                .drop_words = random.uintLessThan(u8, 4) != 0,
                 .fields = names[0..order.len],
             };
 
             const result = try segment.search(arena, text.items, options);
 
+            // With nothing for every word, the query is asked again without its last word.
+            var kept = n;
             var ranked: std.ArrayList(Ranked) = .empty;
-            for (docs, 0..) |doc, id| {
-                // For each word and searched field: the positions of its best matches there,
-                // and whether one of them is exact.
-                var fewest: [3]u8 = undefined;
-                var positions: [3][field_names.len][max_words]u32 = undefined;
-                var found: [3][field_names.len]usize = undefined;
-                var exact: [3][field_names.len]bool = undefined;
-                var matches = true;
-                for (query_words[0..n], 0..) |word, w| {
-                    const as_prefix = options.prefix and w == n - 1;
-                    const allowed = slowAllowed(word, options);
-                    fewest[w] = 255;
-                    for (order) |f| {
-                        for (doc.words[f][0..doc.counts[f]]) |have| {
-                            const distance = slowDistance(word, vocabulary[have], as_prefix);
-                            if (distance <= allowed) fewest[w] = @min(fewest[w], distance);
-                        }
-                    }
-                    if (fewest[w] == 255) {
-                        matches = false;
-                        break;
-                    }
-                    for (order, 0..) |f, rank| {
-                        found[w][rank] = 0;
-                        exact[w][rank] = false;
-                        for (doc.words[f][0..doc.counts[f]], 0..) |have, position| {
-                            if (slowDistance(word, vocabulary[have], as_prefix) != fewest[w]) continue;
-                            positions[w][rank][found[w][rank]] = @intCast(position);
-                            found[w][rank] += 1;
-                            if (std.mem.eql(u8, word, vocabulary[have])) exact[w][rank] = true;
-                        }
-                    }
-                }
-                if (!matches) continue;
-
-                var typos: u8 = 0;
-                for (fewest[0..n]) |d| typos += d;
-                var best: ?segment_mod.Score = null;
-                if (n > 1) {
-                    var apart = segment_mod.Score{ .typos = typos, .proximity = @intCast(8 * (n - 1)), .attribute = 0, .inexact = 0 };
-                    for (0..n) |w| {
-                        var rank: usize = 0;
-                        while (found[w][rank] == 0) rank += 1;
-                        apart.attribute += @intCast(rank);
-                        if (!exact[w][rank]) apart.inexact += 1;
-                    }
-                    best = apart;
-                }
-                for (0..order.len) |rank| {
-                    var all = true;
-                    for (0..n) |w| all = all and found[w][rank] > 0;
-                    if (!all) continue;
-                    var together = segment_mod.Score{ .typos = typos, .proximity = 0, .attribute = @intCast(n * rank), .inexact = 0 };
-                    for (0..n) |w| {
-                        if (!exact[w][rank]) together.inexact += 1;
-                    }
-                    for (1..n) |w| {
-                        var closest: u32 = 8;
-                        for (positions[w - 1][rank][0..found[w - 1][rank]]) |a| {
-                            for (positions[w][rank][0..found[w][rank]]) |b| {
-                                closest = @min(closest, if (b > a) b - a else a - b + 1);
+            while (true) {
+                ranked.clearRetainingCapacity();
+                for (docs, 0..) |doc, id| {
+                    // For each word and searched field: the positions of its best matches
+                    // there, and whether one of them is exact.
+                    var fewest: [3]u8 = undefined;
+                    var positions: [3][field_names.len][max_words]u32 = undefined;
+                    var found: [3][field_names.len]usize = undefined;
+                    var exact: [3][field_names.len]bool = undefined;
+                    var matches = true;
+                    for (query_words[0..kept], 0..) |word, w| {
+                        const as_prefix = options.prefix and w == n - 1;
+                        const allowed = slowAllowed(word, options);
+                        fewest[w] = 255;
+                        for (order) |f| {
+                            for (doc.words[f][0..doc.counts[f]]) |have| {
+                                const distance = slowDistance(word, vocabulary[have], as_prefix);
+                                if (distance <= allowed) fewest[w] = @min(fewest[w], distance);
                             }
                         }
-                        together.proximity += @intCast(closest);
+                        if (fewest[w] == 255) {
+                            matches = false;
+                            break;
+                        }
+                        for (order, 0..) |f, rank| {
+                            found[w][rank] = 0;
+                            exact[w][rank] = false;
+                            for (doc.words[f][0..doc.counts[f]], 0..) |have, position| {
+                                if (slowDistance(word, vocabulary[have], as_prefix) != fewest[w]) continue;
+                                positions[w][rank][found[w][rank]] = @intCast(position);
+                                found[w][rank] += 1;
+                                if (std.mem.eql(u8, word, vocabulary[have])) exact[w][rank] = true;
+                            }
+                        }
                     }
-                    if (best == null or together.key() < best.?.key()) best = together;
+                    if (!matches) continue;
+
+                    var score = segment_mod.Score{ .missing = @intCast(n - kept), .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+                    for (0..kept) |w| {
+                        score.typos += fewest[w];
+                        var rank: usize = 0;
+                        while (found[w][rank] == 0) rank += 1;
+                        score.attribute += @intCast(rank);
+                        if (!exact[w][rank]) score.inexact += 1;
+                    }
+                    for (1..kept) |w| {
+                        var closest: u32 = 8;
+                        for (0..order.len) |rank| {
+                            for (positions[w - 1][rank][0..found[w - 1][rank]]) |a| {
+                                for (positions[w][rank][0..found[w][rank]]) |b| {
+                                    closest = @min(closest, if (b > a) b - a else a - b + 1);
+                                }
+                            }
+                        }
+                        score.proximity += @intCast(closest);
+                    }
+                    try ranked.append(arena, .{ .key = score.key(), .doc = @intCast(id), .score = score });
                 }
-                try ranked.append(arena, .{ .key = best.?.key(), .doc = @intCast(id), .score = best.? });
+                if (ranked.items.len > 0 or kept == 1 or !options.drop_words) break;
+                kept -= 1;
             }
             std.mem.sort(Ranked, ranked.items, {}, Ranked.before);
             // Matches without typos sort first. With enough of them, the others are not wanted.
