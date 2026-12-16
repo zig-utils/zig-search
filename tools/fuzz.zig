@@ -12,6 +12,8 @@ pub fn main(init: std.process.Init) !void {
     const random = prng.random();
 
     try fuzzTokenizer(random, iterations);
+    try fuzzPostings(init.gpa, random, iterations / 20 + 1);
+    try fuzzFst(init.gpa, random, iterations / 50 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -46,6 +48,136 @@ fn fuzzTokenizer(random: std.Random, iterations: usize) !void {
             if (token.position != position) return error.FuzzTokenPosition;
             if (token.start < last_end or token.end <= token.start or token.end > len) return error.FuzzTokenRange;
             last_end = token.end;
+        }
+    }
+}
+
+/// A posting list must give back exactly the ids it was built from, whatever mix of `next` and
+/// `advance` reads it.
+fn fuzzPostings(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const postings = search.postings;
+    var docs: std.ArrayList(u32) = .empty;
+    defer docs.deinit(allocator);
+    var encoded: std.ArrayList(u8) = .empty;
+    defer encoded.deinit(allocator);
+
+    for (0..iterations) |_| {
+        docs.clearRetainingCapacity();
+        encoded.clearRetainingCapacity();
+        const n = random.uintLessThan(usize, 700);
+        const max_gap = @as(u32, 1) << random.uintLessThan(u5, 21);
+        var doc: u32 = random.uintLessThan(u32, 3);
+        for (0..n) |_| {
+            try docs.append(allocator, doc);
+            doc += 1 + random.uintLessThan(u32, max_gap);
+        }
+        try postings.encode(allocator, docs.items, &encoded);
+
+        var it = postings.Iterator.init(encoded.items);
+        if (it.len() != n) return error.FuzzPostingsLength;
+        // `current` is the index of the document the iterator is on, once it has started.
+        var current: usize = 0;
+        var started = false;
+        while (true) {
+            var got: u32 = undefined;
+            if (random.uintLessThan(u8, 3) == 0 and current < n) {
+                // Aim somewhere ahead: on an id, just before one, or far past the end. A target
+                // at or before the current document must leave the iterator where it is.
+                const index = @min(current + random.uintLessThan(usize, 300), n - 1);
+                const far: u32 = if (random.uintLessThan(u8, 16) == 0) max_gap * 400 else 0;
+                const target = (docs.items[index] -| random.uintLessThan(u32, 2)) + far;
+                got = it.advance(target);
+                while (current < n and docs.items[current] < target) current += 1;
+            } else {
+                got = it.next();
+                if (started) current += 1;
+            }
+            started = true;
+            const want = if (current < n) docs.items[current] else postings.no_more;
+            if (got != want) return error.FuzzPostingsMismatch;
+            if (current >= n) break;
+        }
+    }
+}
+
+/// A transducer must agree with a sorted list of the same keys: on every lookup, on iteration
+/// order, and on what a prefix search returns.
+fn fuzzFst(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const fst_mod = search.fst;
+    const Pair = struct {
+        key: []const u8,
+        value: u64,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return std.mem.lessThan(u8, a.key, b.key);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        // A small alphabet makes shared prefixes and suffixes common.
+        const alphabet_len = 1 + random.uintLessThan(usize, 5);
+        const wanted = random.uintLessThan(usize, 400);
+        var pairs: std.ArrayList(Pair) = .empty;
+        for (0..wanted) |_| {
+            const len = random.uintLessThan(usize, 9);
+            const key = try arena.alloc(u8, len);
+            for (key) |*byte| byte.* = 'a' + @as(u8, @intCast(random.uintLessThan(usize, alphabet_len)));
+            const value: u64 = switch (random.uintLessThan(u8, 4)) {
+                0 => 0,
+                1 => random.uintLessThan(u64, 300),
+                2 => random.int(u32),
+                else => random.int(u64) >> 1,
+            };
+            try pairs.append(arena, .{ .key = key, .value = value });
+        }
+        std.mem.sort(Pair, pairs.items, {}, Pair.lessThan);
+        // Drop duplicate keys.
+        var unique: std.ArrayList(Pair) = .empty;
+        for (pairs.items) |pair| {
+            if (unique.items.len > 0 and std.mem.eql(u8, unique.items[unique.items.len - 1].key, pair.key)) continue;
+            try unique.append(arena, pair);
+        }
+
+        var builder = try fst_mod.Builder.init(arena, .{ .registry_cells = @as(usize, 1) << random.uintLessThan(u6, 10) });
+        for (unique.items) |pair| try builder.insert(pair.key, pair.value);
+        const bytes = try builder.finish();
+        const fst = try fst_mod.Fst.init(bytes);
+
+        if (fst.len != unique.items.len) return error.FuzzFstLength;
+        for (unique.items) |pair| {
+            if (fst.get(pair.key) != pair.value) return error.FuzzFstGet;
+        }
+        var it = fst.iterator();
+        for (unique.items) |pair| {
+            const entry = it.next() orelse return error.FuzzFstIterationShort;
+            if (!std.mem.eql(u8, entry.key, pair.key) or entry.value != pair.value) return error.FuzzFstIteration;
+        }
+        if (it.next() != null) return error.FuzzFstIterationLong;
+
+        var probe: [10]u8 = undefined;
+        for (0..40) |_| {
+            const len = random.uintLessThan(usize, probe.len);
+            for (probe[0..len]) |*byte| byte.* = 'a' + @as(u8, @intCast(random.uintLessThan(usize, alphabet_len + 1)));
+            const key = probe[0..len];
+
+            var expected: ?u64 = null;
+            for (unique.items) |pair| {
+                if (std.mem.eql(u8, pair.key, key)) expected = pair.value;
+            }
+            if (fst.get(key) != expected) return error.FuzzFstMissing;
+
+            const automaton = fst_mod.Prefix{ .prefix = key };
+            var matches = fst.search(&automaton);
+            for (unique.items) |pair| {
+                if (!std.mem.startsWith(u8, pair.key, key)) continue;
+                const entry = matches.next() orelse return error.FuzzFstPrefixShort;
+                if (!std.mem.eql(u8, entry.key, pair.key) or entry.value != pair.value) return error.FuzzFstPrefix;
+            }
+            if (matches.next() != null) return error.FuzzFstPrefixLong;
         }
     }
 }
