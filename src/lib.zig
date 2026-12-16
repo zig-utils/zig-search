@@ -20,6 +20,7 @@ test "the version comes from build.zig.zon" {
 pub const analysis = @import("analysis.zig");
 pub const fst = @import("fst.zig");
 pub const postings = @import("postings.zig");
+pub const segment = @import("segment.zig");
 
 test {
     std.testing.refAllDecls(@This());

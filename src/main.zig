@@ -1,14 +1,152 @@
+//! The zig-search command line.
+//!
+//!     zig-search version
+//!     zig-search index <documents.jsonl> <segment> <field[,field...]>
+//!     zig-search search <segment> <query> [limit]
+//!
+//! `index` reads one JSON object per line and writes a segment that indexes the named fields.
+//! Documents are returned in the order they were read, so put the best ones first.
 const std = @import("std");
 const search = @import("search");
 const cpu = @import("cpu.zig");
 
+const usage =
+    \\usage:
+    \\  zig-search version
+    \\  zig-search index <documents.jsonl> <segment> <field[,field...]>
+    \\  zig-search search <segment> <query> [limit]
+    \\
+;
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
     const out = &stdout.interface;
 
-    try out.print("zig-search {f}\n", .{search.version});
-    try out.print("cpu: {s}\n", .{@tagName(cpu.detect())});
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const command: []const u8 = if (args.len > 1) args[1] else "version";
+
+    if (std.mem.eql(u8, command, "version")) {
+        try out.print("zig-search {f}\ncpu: {s}\n", .{ search.version, @tagName(cpu.detect()) });
+    } else if (std.mem.eql(u8, command, "index") and args.len == 5) {
+        try index(init, out, args[2], args[3], args[4]);
+    } else if (std.mem.eql(u8, command, "search") and (args.len == 4 or args.len == 5)) {
+        const limit = if (args.len == 5) try std.fmt.parseInt(usize, args[4], 10) else 10;
+        try query(init, out, args[2], args[3], limit);
+    } else {
+        try out.writeAll(usage);
+        try out.flush();
+        std.process.exit(2);
+    }
     try out.flush();
+}
+
+fn milliseconds(start: std.Io.Timestamp, io: std.Io) f64 {
+    const nanoseconds = start.untilNow(io, .awake).toNanoseconds();
+    return @as(f64, @floatFromInt(nanoseconds)) / std.time.ns_per_ms;
+}
+
+fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, segment_path: []const u8, field_list: []const u8) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const start = std.Io.Timestamp.now(io, .awake);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var name_parts = std.mem.tokenizeScalar(u8, field_list, ',');
+    while (name_parts.next()) |name| try names.append(arena, name);
+    if (names.items.len == 0) return error.NoFields;
+    const values = try arena.alloc([]const u8, names.items.len);
+
+    const input = try std.Io.Dir.cwd().readFileAlloc(io, input_path, gpa, .unlimited);
+    defer gpa.free(input);
+
+    var builder = try search.segment.Builder.init(gpa, names.items, .{});
+    defer builder.deinit();
+
+    var line_arena = std.heap.ArenaAllocator.init(gpa);
+    defer line_arena.deinit();
+    var skipped: usize = 0;
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        _ = line_arena.reset(.retain_capacity);
+        const scratch = line_arena.allocator();
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, line, .{}) catch {
+            skipped += 1;
+            continue;
+        };
+        if (parsed != .object) {
+            skipped += 1;
+            continue;
+        }
+        for (names.items, values) |name, *value| value.* = try textOf(scratch, parsed.object.get(name));
+        _ = try builder.add(line, values);
+    }
+
+    const documents = builder.count();
+    const bytes = try builder.finish();
+    defer gpa.free(bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = segment_path, .data = bytes });
+
+    try out.print("indexed {d} documents ({d} lines skipped) from {d} bytes into a {d}-byte segment in {d:.0} ms\n", .{
+        documents, skipped, input.len, bytes.len, milliseconds(start, io),
+    });
+}
+
+/// The text to index for a JSON value: a string as it is, a number as written, the strings of
+/// an array one per line. Anything else has no text.
+fn textOf(scratch: std.mem.Allocator, maybe_value: ?std.json.Value) ![]const u8 {
+    const value = maybe_value orelse return "";
+    return switch (value) {
+        .string => |text| text,
+        .number_string => |text| text,
+        .integer => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
+        .float => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
+        .array => |items| joined: {
+            var text: std.ArrayList(u8) = .empty;
+            for (items.items) |item| {
+                if (item != .string) continue;
+                try text.appendSlice(scratch, item.string);
+                try text.append(scratch, '\n');
+            }
+            break :joined text.items;
+        },
+        else => "",
+    };
+}
+
+fn query(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, text: []const u8, limit: usize) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().openFile(io, segment_path, .{});
+    defer file.close(io);
+    var map = try file.createMemoryMap(io, .{
+        .len = @intCast(try file.length(io)),
+        .protection = .{ .read = true },
+        .populate = false,
+    });
+    defer map.destroy(io);
+
+    var segment = try search.segment.Segment.init(init.gpa, map.memory);
+    defer segment.deinit(init.gpa);
+
+    // Run the search a few times and report the fastest, so the number is the search and not
+    // the first touch of the file.
+    var best: f64 = std.math.inf(f64);
+    var result: search.segment.SearchResult = undefined;
+    var scratch = std.heap.ArenaAllocator.init(init.gpa);
+    defer scratch.deinit();
+    for (0..5) |_| {
+        _ = scratch.reset(.retain_capacity);
+        const start = std.Io.Timestamp.now(io, .awake);
+        result = try segment.search(scratch.allocator(), text, .{ .limit = limit });
+        best = @min(best, milliseconds(start, io));
+    }
+
+    for (result.docs) |doc| try out.print("{d}\t{s}\n", .{ doc, segment.document(doc) });
+    try out.print("{d}{s} of {d} documents in {d:.3} ms\n", .{
+        result.docs.len, if (result.complete) "" else "+", segment.doc_count, best,
+    });
 }

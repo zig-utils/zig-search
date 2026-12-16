@@ -7,12 +7,24 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Part | State |
 |---|---|
 | Text analysis (tokenizer, case and accent folding) | Working, tested and fuzzed |
-| Term dictionary (FST), postings, segments | In progress |
+| Term dictionary (FST) and posting lists | Working, tested and fuzzed |
+| Segments: write once, read in place, search by words and by a prefix on the last word | Working, tested and fuzzed |
 | Typo tolerance, ranking, filters, facets, geo | Planned |
 | Live writes, crash recovery | Planned |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
 | Vector and hybrid search | Planned |
+
+## Try it
+
+```sh
+zig build -Doptimize=fast
+# One JSON object per line; index the fields "name" and "city".
+./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city
+./zig-out/bin/zig-search search streets.zseg "main st" 5
+```
+
+Results come back in the order the documents were indexed: there is no ranking yet.
 
 ## What it will be
 

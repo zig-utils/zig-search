@@ -14,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzTokenizer(random, iterations);
     try fuzzPostings(init.gpa, random, iterations / 20 + 1);
     try fuzzFst(init.gpa, random, iterations / 50 + 1);
+    try fuzzSegment(init.gpa, random, iterations / 100 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -178,6 +179,90 @@ fn fuzzFst(allocator: std.mem.Allocator, random: std.Random, iterations: usize) 
                 if (!std.mem.eql(u8, entry.key, pair.key) or entry.value != pair.value) return error.FuzzFstPrefix;
             }
             if (matches.next() != null) return error.FuzzFstPrefixLong;
+        }
+    }
+}
+
+/// A segment search must return exactly what a scan of every document would.
+fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const segment_mod = search.segment;
+    // Words that are prefixes of one another, so prefix search has something to get wrong.
+    const vocabulary = [_][]const u8{ "m", "ma", "main", "maine", "mainz", "st", "street", "strasse", "rue", "ruelle", "de", "la", "park", "paris", "berlin", "b", "oak", "oaks", "1", "12", "123" };
+    const field_names = [_][]const u8{ "name", "city" };
+    const max_words = 4;
+    const Doc = struct { words: [field_names.len][max_words]u8, counts: [field_names.len]u8 };
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        const docs = try arena.alloc(Doc, random.uintLessThan(usize, 600));
+        var builder = try segment_mod.Builder.init(arena, &field_names, .{});
+        var text: std.ArrayList(u8) = .empty;
+        for (docs) |*doc| {
+            var values: [field_names.len][]const u8 = undefined;
+            for (&values, 0..) |*value, f| {
+                doc.counts[f] = random.uintLessThan(u8, max_words + 1);
+                text.clearRetainingCapacity();
+                for (doc.words[f][0..doc.counts[f]]) |*word| {
+                    word.* = random.uintLessThan(u8, vocabulary.len);
+                    try text.appendSlice(arena, vocabulary[word.*]);
+                    try text.append(arena, ' ');
+                }
+                value.* = try arena.dupe(u8, text.items);
+            }
+            _ = try builder.add("", &values);
+        }
+        const bytes = try builder.finish();
+        var segment = try segment_mod.Segment.init(arena, bytes);
+
+        for (0..30) |_| {
+            var query_words: [3]u8 = undefined;
+            const query_len = 1 + random.uintLessThan(usize, query_words.len);
+            text.clearRetainingCapacity();
+            for (query_words[0..query_len]) |*word| {
+                word.* = random.uintLessThan(u8, vocabulary.len);
+                try text.appendSlice(arena, vocabulary[word.*]);
+                try text.append(arena, ' ');
+            }
+            const prefix = random.boolean();
+            const limit = 1 + random.uintLessThan(usize, 50);
+            const only: ?usize = if (random.boolean()) random.uintLessThan(usize, field_names.len) else null;
+            const fields: []const []const u8 = if (only) |f| field_names[f..][0..1] else &.{};
+
+            const result = try segment.search(arena, text.items, .{ .prefix = prefix, .limit = limit, .fields = fields });
+
+            var expected: usize = 0;
+            var matches: usize = 0;
+            for (docs, 0..) |doc, id| {
+                var all = true;
+                for (query_words[0..query_len], 0..) |wanted, i| {
+                    const as_prefix = prefix and i == query_len - 1;
+                    var found = false;
+                    for (0..field_names.len) |f| {
+                        if (only != null and only.? != f) continue;
+                        for (doc.words[f][0..doc.counts[f]]) |have| {
+                            const hit = if (as_prefix)
+                                std.mem.startsWith(u8, vocabulary[have], vocabulary[wanted])
+                            else
+                                have == wanted;
+                            if (hit) found = true;
+                        }
+                    }
+                    if (!found) all = false;
+                }
+                if (!all) continue;
+                matches += 1;
+                if (expected < limit) {
+                    if (expected >= result.docs.len or result.docs[expected] != id) return error.FuzzSegmentMismatch;
+                    expected += 1;
+                }
+            }
+            if (result.docs.len != expected) return error.FuzzSegmentExtra;
+            if (result.complete != (matches <= limit)) return error.FuzzSegmentComplete;
         }
     }
 }
