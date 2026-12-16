@@ -199,7 +199,7 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
         "hauptstrasse", "hauptstrase",
     };
     // Asked for but never indexed.
-    const misspelt = [_][]const u8{ "mian", "stret", "berlni", "haupstrase", "мор", "strassee", "pa", "zzzz" };
+    const misspelt = [_][]const u8{ "mian", "stret", "berlni", "haupstrase", "мор", "strassee", "pa", "zzzz", "treet", "ztreet", "auptstrasse", "amin", "мира", "ерлин" };
     const field_names = [_][]const u8{ "name", "city" };
     const max_words = 4;
     const Doc = struct { words: [field_names.len][max_words]u8, counts: [field_names.len]u8 };
@@ -259,6 +259,7 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 .prefix = random.boolean(),
                 .typos = random.uintLessThan(u8, 3),
                 .limit = 1 + random.uintLessThan(usize, 50),
+                .typos_below = ([_]usize{ 1, 3, std.math.maxInt(usize) })[random.uintLessThan(usize, 3)],
                 .fields = names[0..order.len],
             };
 
@@ -335,6 +336,10 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 try ranked.append(arena, .{ .key = best.?.key(), .doc = @intCast(id), .score = best.? });
             }
             std.mem.sort(Ranked, ranked.items, {}, Ranked.before);
+            // Matches without typos sort first. With enough of them, the others are not wanted.
+            var as_typed: usize = 0;
+            while (as_typed < ranked.items.len and ranked.items[as_typed].score.typos == 0) as_typed += 1;
+            if (as_typed >= options.typos_below) ranked.items.len = as_typed;
 
             const expected = ranked.items[0..@min(ranked.items.len, options.limit)];
             if (result.docs.len != expected.len) return error.FuzzSegmentCount;
@@ -366,8 +371,8 @@ fn slowAllowed(word: []const u8, options: search.segment.SearchOptions) u8 {
 }
 
 /// Typos between a query word and a term, from the full table: one for each character
-/// inserted, removed or replaced, or pair of neighbours swapped. With `prefix`, the fewest
-/// between the word and any start of the term.
+/// inserted, removed or replaced, or pair of neighbours swapped, and one more when the two
+/// start differently. With `prefix`, the fewest between the word and any start of the term.
 fn slowDistance(word_text: []const u8, term_text: []const u8, prefix: bool) u8 {
     var word_buf: [64]u21 = undefined;
     var term_buf: [64]u21 = undefined;
@@ -387,8 +392,10 @@ fn slowDistance(word_text: []const u8, term_text: []const u8, prefix: bool) u8 {
             table[i][j] = cell;
         }
     }
-    if (!prefix) return table[word.len][term.len];
+    // A term that starts with another character than the word costs one typo more.
+    const penalty: u8 = @intFromBool(word.len > 0 and term.len > 0 and word[0] != term[0]);
+    if (!prefix) return table[word.len][term.len] + penalty;
     var fewest: u8 = 255;
     for (0..term.len + 1) |j| fewest = @min(fewest, table[word.len][j]);
-    return fewest;
+    return fewest + penalty;
 }

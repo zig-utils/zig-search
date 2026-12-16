@@ -7,6 +7,10 @@
 //! A typo is one character inserted, removed or replaced, or two neighbours swapped. Distance
 //! is counted in characters, not bytes, so a wrong accented or Cyrillic letter is one typo.
 //!
+//! A term that does not start with the word's first character is charged one typo more. People
+//! rarely get the first letter wrong, and holding on to it keeps the walk to a small corner of
+//! the dictionary: with one typo allowed, only the terms under that letter are visited.
+//!
 //! In prefix mode the word is taken as the start of a term: a term matches when some prefix of
 //! it is within the allowed distance, and its distance is the smallest over its prefixes.
 const std = @import("std");
@@ -29,6 +33,10 @@ pub const Automaton = struct {
         last: u21,
         partial: u21,
         need: u2,
+        /// Characters read so far.
+        read: u8,
+        /// 1 when the first character read was not the word's first.
+        penalty: u8,
         /// Prefix mode: the smallest distance of the whole word to any prefix read so far.
         best: u8,
         dead: bool,
@@ -54,6 +62,8 @@ pub const Automaton = struct {
             .last = 0,
             .partial = 0,
             .need = 0,
+            .read = 0,
+            .penalty = 0,
             .best = @min(self.len, self.max + 1),
             .dead = false,
         };
@@ -95,9 +105,17 @@ pub const Automaton = struct {
         var next = state;
         next.before = state.row;
         next.last = cp;
+        next.read = state.read +| 1;
+        if (state.read == 0 and self.len > 0 and self.word[0] != cp) next.penalty = 1;
         next.row[0] = @min(state.row[0] + 1, limit);
-        var i: usize = 1;
-        while (i <= self.len) : (i += 1) {
+        // After j characters only the cells within `max` of j can hold `max` or less: the rest
+        // of the row is over the limit and stays as it was written, over the limit.
+        const read: usize = next.read;
+        const first = if (read > self.max) read - self.max else 1;
+        const last = @min(@as(usize, self.len), read + self.max);
+        if (first > 1 and first - 1 <= self.len) next.row[first - 1] = limit;
+        var i: usize = first;
+        while (i <= last) : (i += 1) {
             const replace = state.row[i - 1] + @intFromBool(self.word[i - 1] != cp);
             var cell = @min(replace, @min(state.row[i], next.row[i - 1]) + 1);
             if (i > 1 and state.last != 0 and self.word[i - 1] == state.last and self.word[i - 2] == cp) {
@@ -112,7 +130,8 @@ pub const Automaton = struct {
     /// The distance of what was read so far, or more than `max` when it is too far.
     pub fn distance(self: *const Automaton, state: State) u8 {
         if (state.dead or state.need > 0) return self.max + 1;
-        return if (self.prefix) state.best else state.row[self.len];
+        const plain = if (self.prefix) state.best else state.row[self.len];
+        return @min(plain + state.penalty, self.max + 1);
     }
 
     pub fn isMatch(self: *const Automaton, state: State) bool {
@@ -122,10 +141,17 @@ pub const Automaton = struct {
     pub fn canMatch(self: *const Automaton, state: State) bool {
         if (state.dead) return false;
         if (state.need > 0) return true;
-        if (self.prefix and state.best <= self.max) return true;
-        for (state.row[0 .. self.len + 1], state.before[0 .. self.len + 1]) |cell, older| {
+        if (state.penalty > self.max) return false;
+        const budget = self.max - state.penalty;
+        if (self.prefix and state.best <= budget) return true;
+        // Only the cells near the diagonal can be within reach.
+        const read: usize = state.read;
+        const first = if (read > self.max + 1) read - self.max - 1 else 0;
+        const last = @min(@as(usize, self.len), read + self.max);
+        if (first > last) return false;
+        for (state.row[first .. last + 1], state.before[first .. last + 1]) |cell, older| {
             // A swap can reach back to the row before, at the price of one more typo.
-            if (cell <= self.max or older < self.max) return true;
+            if (cell <= budget or older < budget) return true;
         }
         return false;
     }
@@ -154,6 +180,10 @@ test "distance counts inserted, removed, replaced and swapped characters" {
     try expectDistance(3, "street", "str", false); // too far: reported as max + 1
     try expectDistance(3, "street", "avenue", false);
     try expectDistance(2, "", "ab", false);
+    // The wrong first letter costs one more.
+    try expectDistance(2, "street", "ztreet", false);
+    try expectDistance(2, "street", "treet", false);
+    try expectDistance(3, "street", "ztreat", false);
     try expectDistance(0, "", "", false);
 }
 
@@ -168,7 +198,7 @@ test "characters are counted, not bytes" {
 test "prefix mode takes the best prefix of the term" {
     try expectDistance(0, "main", "mainzer", true);
     try expectDistance(1, "main", "maynard", true);
-    try expectDistance(1, "main", "amin", true);
+    try expectDistance(2, "main", "amin", true); // a swap, and the wrong first letter
     try expectDistance(2, "main", "ma", true);
     try expectDistance(0, "", "anything", true);
     try expectDistance(3, "main", "street", true);

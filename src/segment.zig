@@ -24,7 +24,8 @@
 //!
 //! A document matches when every word of the query matches one of its terms in a searched
 //! field. A term matches a word exactly, as a longer term the word starts (last word only, when
-//! prefix search is on), or within the typos allowed for the word's length. For each word only
+//! prefix search is on), or within the typos allowed for the word's length (a term that starts
+//! with another character than the word is charged one typo more). For each word only
 //! the document's matches with the fewest typos count. Matching documents are then ordered by:
 //!
 //! 1. typos: the total over the words, fewer first;
@@ -35,7 +36,7 @@
 //! 4. exactness: how many words matched a term exactly, more first;
 //! 5. document id, lower first.
 //!
-//! Typos are only looked for when the query has fewer matches without them than were asked for.
+//! Typos are only looked for when the query has too few matches without them: by default, none.
 const std = @import("std");
 const analysis = @import("analysis.zig");
 const fst = @import("fst.zig");
@@ -366,6 +367,9 @@ pub const SearchOptions = struct {
     /// A word needs at least this many characters to be allowed one typo, or two.
     min_len_one_typo: u8 = 4,
     min_len_two_typos: u8 = 7,
+    /// Typos are looked for only when the query has fewer matches than this without them (or
+    /// fewer than `limit`, if that is smaller). 1 means: only when nothing matches as typed.
+    typos_below: usize = 1,
 };
 
 /// Why a document is where it is in the results. Lower is better in every part.
@@ -387,7 +391,7 @@ pub const SearchResult = struct {
     docs: []u32,
     /// `scores[i]` is the score of `docs[i]`.
     scores: []Score,
-    /// True when `docs` holds every document that matches, typos included.
+    /// True when `docs` holds every document a higher limit could have returned.
     exhaustive: bool,
 };
 
@@ -504,7 +508,13 @@ pub const Segment = struct {
         if (words.items.len == 0) return none;
         if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
 
-        var searcher = Searcher{ .arena = arena, .fields = searched.items, .words = words.items, .limit = options.limit };
+        var searcher = Searcher{
+            .arena = arena,
+            .fields = searched.items,
+            .words = words.items,
+            .limit = options.limit,
+            .typos_below = options.typos_below,
+        };
         return if (words.items.len == 1) searcher.oneWord() else searcher.manyWords();
     }
 };
@@ -540,6 +550,7 @@ const Searcher = struct {
     fields: []const *const Segment.Field,
     words: []const Word,
     limit: usize,
+    typos_below: usize,
 
     const Which = enum { without_typos, only_typos, all };
 
@@ -592,7 +603,9 @@ const Searcher = struct {
         if (!try self.takeByClass(plain.items, &docs, &scores, &taken)) {
             return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
         }
-        if (word.typos == 0) return .{ .docs = docs.items, .scores = scores.items, .exhaustive = true };
+        if (word.typos == 0 or docs.items.len >= self.typos_below) {
+            return .{ .docs = docs.items, .scores = scores.items, .exhaustive = true };
+        }
         if (docs.items.len == self.limit) return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
 
         const typos = try self.sources(word, .only_typos);
@@ -639,7 +652,9 @@ const Searcher = struct {
         for (self.words) |word| any_typos = any_typos or word.typos > 0;
 
         var pass = try self.scan(.without_typos);
-        if (any_typos and pass.matched < self.limit) {
+        if (pass.matched >= self.typos_below) {
+            any_typos = false;
+        } else if (any_typos and pass.matched < self.limit) {
             pass = try self.scan(.all);
             any_typos = false;
         }
@@ -1077,6 +1092,8 @@ const streets = [_][]const u8{
 };
 
 const strict = SearchOptions{ .prefix = false, .typos = 0 };
+/// Fill the results up with typo matches whenever there is room, not only when nothing matches.
+const fill = std.math.maxInt(usize);
 const no_typos = SearchOptions{ .typos = 0 };
 
 test "documents come back as stored" {
@@ -1199,10 +1216,14 @@ test "a match without typos always comes before one with" {
         "Mann Road|C", // 2: one typo
     }, .{});
     defer index.deinit();
-    try index.expect("main", .{ .prefix = false }, &.{ 1, 0, 2 });
-    try index.expect("main road", .{ .prefix = false }, &.{ 1, 0, 2 });
+    try index.expect("main", .{ .prefix = false, .typos_below = fill }, &.{ 1, 0, 2 });
+    try index.expect("main road", .{ .prefix = false, .typos_below = fill }, &.{ 1, 0, 2 });
     // Enough matches without typos: none are looked for.
-    try index.expect("main", .{ .prefix = false, .limit = 1 }, &.{1});
+    try index.expect("main", .{ .prefix = false, .typos_below = fill, .limit = 1 }, &.{1});
+    try index.expect("main", .{ .prefix = false, .typos_below = 2 }, &.{ 1, 0, 2 });
+    // By default one match as typed is enough.
+    try index.expect("main", .{ .prefix = false }, &.{1});
+    try index.expect("main road", .{ .prefix = false }, &.{1});
 }
 
 test "the limit cuts the list and says so" {

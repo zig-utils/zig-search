@@ -15,6 +15,7 @@ const usage =
     \\  zig-search version
     \\  zig-search index <documents.jsonl> <segment> <field[,field...]>
     \\  zig-search search <segment> <query> [limit] [typos]
+    \\  zig-search bench <segment> <queries.txt> [limit] [typos]
     \\
 ;
 
@@ -35,6 +36,10 @@ pub fn main(init: std.process.Init) !void {
         const limit = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 10;
         const typos = if (args.len > 5) try std.fmt.parseInt(u8, args[5], 10) else 2;
         try query(init, out, args[2], args[3], limit, typos);
+    } else if (std.mem.eql(u8, command, "bench") and args.len >= 4 and args.len <= 6) {
+        const limit = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 10;
+        const typos = if (args.len > 5) try std.fmt.parseInt(u8, args[5], 10) else 2;
+        try bench(init, out, args[2], args[3], limit, typos);
     } else {
         try out.writeAll(usage);
         try out.flush();
@@ -154,4 +159,41 @@ fn query(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, 
     try out.print("{d}{s} of {d} documents in {d:.3} ms\n", .{
         result.docs.len, if (result.exhaustive) "" else "+", segment.doc_count, best,
     });
+}
+
+/// Runs every line of a file as a query and prints, for each: the fastest of three runs in
+/// milliseconds, how many documents came back, the query, and the best document.
+fn bench(init: std.process.Init, out: *std.Io.Writer, segment_path: []const u8, queries_path: []const u8, limit: usize, typos: u8) !void {
+    const io = init.io;
+    const file = try std.Io.Dir.cwd().openFile(io, segment_path, .{});
+    defer file.close(io);
+    var map = try file.createMemoryMap(io, .{
+        .len = @intCast(try file.length(io)),
+        .protection = .{ .read = true },
+        .populate = false,
+    });
+    defer map.destroy(io);
+    var segment = try search.segment.Segment.init(init.gpa, map.memory);
+    defer segment.deinit(init.gpa);
+
+    const queries = try std.Io.Dir.cwd().readFileAlloc(io, queries_path, init.gpa, .unlimited);
+    defer init.gpa.free(queries);
+    var scratch = std.heap.ArenaAllocator.init(init.gpa);
+    defer scratch.deinit();
+
+    var lines = std.mem.splitScalar(u8, queries, '\n');
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \t\r");
+        if (text.len == 0) continue;
+        var best: f64 = std.math.inf(f64);
+        var result: search.segment.SearchResult = undefined;
+        for (0..3) |_| {
+            _ = scratch.reset(.retain_capacity);
+            const start = std.Io.Timestamp.now(io, .awake);
+            result = try segment.search(scratch.allocator(), text, .{ .limit = limit, .typos = typos });
+            best = @min(best, milliseconds(start, io));
+        }
+        const top = if (result.docs.len > 0) segment.document(result.docs[0]) else "";
+        try out.print("{d:.4}\t{d}\t{s}\t{s}\n", .{ best, result.docs.len, text, top });
+    }
 }

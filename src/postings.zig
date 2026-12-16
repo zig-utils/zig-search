@@ -167,10 +167,26 @@ fn unpack(in: []const u8, bits: u6, out: *[block_len]u32) void {
         return;
     }
     const mask: u64 = (@as(u64, 1) << bits) - 1;
+    // While eight bytes can be read at once, a value is one load, one shift and one mask.
+    var done: usize = 0;
+    var bit: usize = 0;
+    while (done < block_len and (bit >> 3) + 8 <= in.len) : (done += 1) {
+        const window = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little);
+        out[done] = @intCast((window >> @intCast(bit & 7)) & mask);
+        bit += bits;
+    }
+    if (done == block_len) return;
+
+    // The last values of a block that ends the buffer: byte by byte.
+    var pos: usize = bit >> 3;
     var acc: u64 = 0;
     var have: u7 = 0;
-    var pos: usize = 0;
-    for (out) |*value| {
+    if (bit & 7 != 0) {
+        acc = @as(u64, in[pos]) >> @intCast(bit & 7);
+        have = @intCast(8 - (bit & 7));
+        pos += 1;
+    }
+    for (out[done..]) |*value| {
         while (have < bits) {
             acc |= @as(u64, in[pos]) << @intCast(have);
             pos += 1;
@@ -373,6 +389,16 @@ pub const Iterator = struct {
         if (!current_reaches and !in_tail) {
             var lo: u32 = if (self.block < self.full_blocks) self.block + 1 else 0;
             var hi: u32 = self.full_blocks;
+            // A target is usually close: look one block on, then two, then four, before
+            // searching what is left.
+            var probe = lo;
+            var step: u32 = 1;
+            while (probe < hi and self.lastDocOf(probe) < target) {
+                lo = probe + 1;
+                probe += step;
+                step *= 2;
+            }
+            if (probe < hi) hi = probe;
             while (lo < hi) {
                 const mid = lo + (hi - lo) / 2;
                 if (self.lastDocOf(mid) < target) lo = mid + 1 else hi = mid;
@@ -380,9 +406,17 @@ pub const Iterator = struct {
             self.load(lo);
         }
 
-        // Then the position inside it.
+        // Then the position inside it, again looking close by first.
         var lo: u32 = self.index;
         var hi: u32 = self.buf_len;
+        var probe = lo;
+        var step: u32 = 1;
+        while (probe < hi and self.buf[probe] < target) {
+            lo = probe + 1;
+            probe += step;
+            step *= 2;
+        }
+        if (probe < hi) hi = probe;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (self.buf[mid] < target) lo = mid + 1 else hi = mid;
