@@ -939,6 +939,7 @@ const FilterGen = struct {
     arena: std.mem.Allocator,
     random: std.Random,
     cols: []const FuzzCols,
+    docs: []const FuzzDoc,
     text: std.ArrayList(u8) = .empty,
 
     fn write(self: *FilterGen, bytes: []const u8) !void {
@@ -974,7 +975,7 @@ const FilterGen = struct {
     fn gen(self: *FilterGen, depth: usize) ![]bool {
         const r = self.random;
         const out = try self.arena.alloc(bool, self.cols.len);
-        const pick = if (depth >= 3) 3 + r.uintLessThan(u8, 8) else r.uintLessThan(u8, 11);
+        const pick = if (depth >= 3) 3 + r.uintLessThan(u8, 9) else r.uintLessThan(u8, 12);
         switch (pick) {
             0 => {
                 try self.write(if (r.boolean()) "NOT (" else "not(");
@@ -1053,6 +1054,25 @@ const FilterGen = struct {
                         3 => col.tags != 0,
                         else => col.at != null,
                     };
+                }
+            },
+            11 => {
+                // Words of a searched field, each a whole word, anywhere in it and in any order.
+                const field = r.uintLessThan(usize, fuzz_fields.len);
+                var asked: [3]u8 = undefined;
+                const n = 1 + r.uintLessThan(usize, asked.len);
+                try self.text.print(self.arena, "{s} {s} \"", .{ fuzz_fields[field], if (r.boolean()) "HAS" else "has" });
+                for (asked[0..n], 0..) |*word, at| {
+                    word.* = r.uintLessThan(u8, fuzz_vocabulary.len);
+                    if (at > 0) try self.write(" ");
+                    try self.write(fuzz_vocabulary[word.*]);
+                }
+                try self.write("\"");
+                for (out, self.docs) |*slot, doc| {
+                    const have = doc.words[field][0..doc.counts[field]];
+                    slot.* = for (asked[0..n]) |word| {
+                        if (std.mem.indexOfScalar(u8, have, word) == null) break false;
+                    } else true;
                 }
             },
             9 => {
@@ -1176,7 +1196,7 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     // The filter, and which documents it passes.
     var allowed = try arena.alloc(bool, docs.len);
     @memset(allowed, true);
-    var filter_gen = FilterGen{ .arena = arena, .random = random, .cols = cols };
+    var filter_gen = FilterGen{ .arena = arena, .random = random, .cols = cols, .docs = docs };
     if (random.uintLessThan(u8, 4) != 0) {
         allowed = try filter_gen.gen(0);
         var failed_at: usize = 0;

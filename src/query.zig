@@ -298,6 +298,21 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         if (read) |in_order| {
             docs = in_order.docs;
             exact = in_order.all;
+        } else if (if (compiled) |*made| made.listed() else null) |passing| {
+            // The filter is the list of its documents: nothing is asked of any other.
+            const limit = if (everything) std.math.maxInt(usize) else page_end;
+            var kept: std.ArrayList(u32) = .empty;
+            for (passing) |doc| {
+                if (options.deleted) |deleted| {
+                    if (deleted.has(doc)) continue;
+                }
+                if (kept.items.len == limit) {
+                    exact = false;
+                    break;
+                }
+                try kept.append(arena, doc);
+            }
+            docs = kept.items;
         } else {
             const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end, search.stop);
             // With no filter every document matches, however few are read.

@@ -1940,6 +1940,13 @@ test "documents are left out of a search, or are all of it, by id" {
     // With no words as well.
     const all = try collection.search(arena, "", .{ .without = &.{ "e", "a" }, .limit = 10, .count = true });
     try std.testing.expectEqual(@as(usize, 3), all.found);
+    // And when the filter is the list of its documents: what is removed is not in it.
+    const filter = @import("filter.zig");
+    const listed = try collection.search(arena, "", .{ .filter = try filter.parse(arena, "name HAS main", null), .limit = 10, .count = true });
+    try std.testing.expectEqual(@as(usize, 4), listed.found);
+    const fewer = try collection.search(arena, "", .{ .filter = try filter.parse(arena, "name HAS main", null), .without = &.{"c"}, .limit = 2 });
+    try std.testing.expectEqual(@as(usize, 2), fewer.hits.len);
+    for (fewer.hits) |hit| try std.testing.expect(std.mem.indexOf(u8, hit.document, "Main Bridge") == null and std.mem.indexOf(u8, hit.document, "Main Road") == null);
 }
 
 test "a collection opened again is as it was at its last commit" {

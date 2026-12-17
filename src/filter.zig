@@ -312,6 +312,14 @@ pub const Filter = struct {
         docs: struct { docs: []const u32, groups: []const []const []const u8 = &.{} },
     };
 
+    /// The documents that pass, smallest first, when the whole filter is one list of them.
+    pub fn listed(self: *const Filter) ?[]const u32 {
+        return switch (self.tests[self.root]) {
+            .docs => |it| it.docs,
+            else => null,
+        };
+    }
+
     pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
         return initWith(arena, expr, index, most_lists);
     }

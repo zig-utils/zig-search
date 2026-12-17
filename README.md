@@ -129,7 +129,7 @@ Where it is not Typesense:
 - A `PATCH` that changes what is indexed makes the collection again from its own documents and exchanges the two in one step. Searches go on meanwhile; writes to it wait.
 - Every string field is kept twice, as words and as whole values, because any field can be filtered by its whole value with `:=`.
 - With a `default_sorting_field` a search orders by text match and then by that number. The search is told that order, so it keeps the best page by both and does not read the other matches for it: "vej s" (75,849 matches) takes 18 ms with an exact count and 11 ms without, against 7.7 ms by text match alone. Over the mix that is 0.3 ms at the median, 3.8 ms at the 95th percentile, 14 ms at the 99th and 35 ms at most.
-- A filter by words with no query (`q=*&filter_by=name:vej`) starts from the words' own lists. A word in few documents is quick ("gamle vej", 646 streets: 0.25 ms); a word in very many is not ("vej", 303,187 streets: 24 ms), because the filter first writes out every document that has it.
+- A filter by words with no query (`q=*&filter_by=name:vej`) starts from the words' own lists, and when the words are the whole filter their documents are the answer with nothing asked of any other. A word in few documents is quick ("gamle vej", 646 streets: 0.25 ms). "vej" (303,187 streets) took 24 ms before the second of those; it has not been timed since.
 - Keys made through this API are kept in `node.json` as they are, as Typesense keeps its own, because its scoped keys are signed with the key itself. Keys made through the node's own API are kept as hashes.
 
 ### The server under load
