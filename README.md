@@ -16,7 +16,7 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Filters, sorting, facets, grouping, geo radius and box, distance sort, paging | Working, tested and fuzzed against a brute-force check |
 | Buckets by value and by place, for range and area filters and for sorted reads | Working, tested and fuzzed |
 | Compressed document store (LZ4 blocks) | Working, tested and fuzzed |
-| Collections: live writes, replacing and removing documents, a write-ahead log, merges, crash recovery | Working, tested, fuzzed against a model, and killed 600 times without losing a reported change |
+| Collections: live writes, replacing and removing documents, a write-ahead log, merges in the background, crash recovery | Working, tested, fuzzed against a model, killed 600 times without losing a reported change, and fuzzed against a model of a power cut |
 | Search over several segments that returns what one segment would | Working, tested and fuzzed |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
@@ -55,7 +55,7 @@ A segment file is written once. A **collection** is a directory that documents c
 ./zig-out/bin/zig-search optimize streets               # one segment, removed documents dropped
 ```
 
-A change is done when its commit returns: `put` commits every 1,000 documents (`--batch`), and waits for the disk each time unless told `--no-sync`. A process that is killed loses nothing it had committed. How this works is in [docs/DESIGN.md](docs/DESIGN.md#collections).
+A change is done when its commit returns: `put` commits every 1,000 documents (`--batch`), and waits for the disk each time unless told `--no-sync`. A process that is killed loses nothing it had committed, and nor does a power cut when commits wait for the disk (on macOS that means the drive itself, which costs about 3 ms a commit). How this works is in [docs/DESIGN.md](docs/DESIGN.md#collections).
 
 ## First numbers
 
@@ -94,23 +94,30 @@ With columns on the same index, both engines given the same four columns (countr
 
 Typesense's times are the search time it reports, in whole milliseconds; zig-search's are measured in process, with no HTTP or JSON. The machine was busy with other work during these runs, so both are on the slow side.
 
-Collections, on the same 665,385 streets:
+Collections, on the same 665,385 streets (macOS, where every sync now waits for the drive itself):
 
 | Measure | Result |
 |---|---|
-| Putting them all, committing every 1,000, segments of 8,192 merged as they gather | 20 s (33,000 a second), 518 MB peak |
-| The same with segments of 65,536 (`--flush 65536`) | 14 s (47,000 a second), 533 MB peak |
-| Writing to the log and memory alone, before any segment is built | 2.8 s (240,000 a second) |
-| The 1,190 queries over the four segments that leaves | median 0.07 ms, 95th percentile 1.3 ms, slowest 3.7 ms; the same first result and count as one segment for every query, filtered or not |
-| Memory while serving those | 96 MB |
-| Merging everything into one segment (`optimize`) | 6.8 s, 544 MB peak |
-| Killed with SIGKILL at a random moment, 600 times over 5.2 million changes | every change reported done was there afterwards, and nothing half done |
+| Putting them all, committing every 1,000, segments of 8,192 merged in the background | 8.1 s (82,000 a second); 6.5 s (101,000 a second) committing every 8,192 |
+| The same when a sync stopped at the drive's memory, as it did before | 4.5 s (147,000 a second); it was 20 s when a merge indexed its documents again |
+| Memory while putting them | 98 MB of its own, 282 MB resident with the mapped files |
+| The slowest commit | about 100 to 170 ms; 985 ms with merges inside the commit |
+| Writing to the log and memory alone, before any segment is built | 1.1 s (600,000 a second) |
+| The first search after a write | 0.2 to 0.3 ms after 1 or 10 documents, 0.9 ms after 100, 6.6 ms after 1,000, 28 ms after 5,000 |
+| One document, a commit and a search, 2,000 times | median 0.5 ms, 95th percentile 1.9 ms, slowest 11 ms |
+| The 1,190 queries over the two segments that leaves | median 0.06 ms, 95th percentile 1.0 ms, slowest 3.9 ms; the same first result and count as one segment for every query, filtered or not |
+| Memory while serving those | 8 MB of its own, 99 MB resident with the mapped files |
+| Merging everything into one segment (`optimize`) | 0.9 s, 78 MB of its own (was 6.8 s and 544 MB) |
+| Four copies, 2.66 million documents: putting them, then `optimize` | 25 s (107,000 a second, before syncs waited for the drive) with 154 MB of its own; 14 s with 353 MB of its own |
+| Killed with SIGKILL at a random moment, 600 times over 318,000 changes, merges running in the background | every change reported done was there afterwards, and nothing half done |
+| The power cut at a random step of a commit, a flush or a merge, in a model of what a disk then holds | everything committed is there, and of the rest only the first few changes; seven planted faults are each caught |
 
 Not good enough yet:
 
-- A merge builds its segment again from the stored documents, so a document is indexed again each time its segment grows eight times, and a merge of a million documents needs about half a gigabyte. Merging the posting lists themselves would cost a fraction of both, and is what a bounded-memory import of 15.5 million streets needs.
-- A collection is used by one thread at a time, and a merge runs inside the commit that sets it off: a commit now and then takes as long as a merge. Readers that carry on during writes and merges come with the server.
-- The first search after a write builds a small segment of the fresh documents: up to a quarter of them at a time, which at 8,192 should be about 14 ms going by the indexing rate. That has not been measured on its own.
+- A collection is still used by one thread at a time. A merge now runs on a thread of its own and a commit takes it up when it is done, but a search cannot run beside a write: that comes with the server.
+- A merge builds the table of ids of its segment in memory, 16 bytes or more for each document, and `optimize` of 2.66 million documents took 353 MB. Segments made by a merge are capped at a million documents unless `optimize` is asked for.
+- Loading 100,000 documents a second is reached on this laptop only when commits are 8,192 documents or the log is not synced. It has not been measured on Linux, or on the 15.5 million streets.
+- The power-cut test is a model of a disk. It checks the order of writes and syncs, not the drive or the operating system.
 - A facet or a count over a text query reads every match, though it no longer scores them: the time grows with the number of matches. So does a sort by a column when the documents that come first in that order do not have the words.
 - A filter that says what a document must not be (`NOT`, `!=`) is asked about each document.
 - Building one segment file with `index` still takes memory that grows with it.
