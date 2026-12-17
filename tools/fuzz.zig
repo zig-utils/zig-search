@@ -206,6 +206,9 @@ const fuzz_vocabulary = [_][]const u8{
 // Asked for but never indexed.
 const fuzz_misspelt = [_][]const u8{ "mian", "stret", "berlni", "haupstrase", "мор", "strassee", "pa", "zzzz", "treet", "ztreet", "auptstrasse", "amin", "мира", "ерлин", "parkstreet", "ruede", "mainst" };
 
+/// When set, the slow search goes as if only these documents were in the index.
+var fuzz_allowed: ?[]const bool = null;
+
 const FuzzDoc = struct {
     words: [fuzz_fields.len][fuzz_field_words]u8,
     counts: [fuzz_fields.len]u8,
@@ -240,6 +243,9 @@ fn slowMatches(
 ) !void {
     const n = words.len;
     for (docs, 0..) |doc, id| {
+        if (fuzz_allowed) |allowed| {
+            if (!allowed[id]) continue;
+        }
         // For each word and searched field: the positions of its best matches there.
         var fewest: [fuzz_query_words]u8 = undefined;
         var positions: [fuzz_query_words][fuzz_fields.len][fuzz_field_words]u32 = undefined;
@@ -429,11 +435,14 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
         const arena = arena_state.allocator();
 
         const docs = try arena.alloc(FuzzDoc, random.uintLessThan(usize, 300));
+        const cols = try arena.alloc(FuzzCols, docs.len);
+        const most_tags = 1 + random.uintLessThan(u8, 3);
         var builder = try segment_mod.Builder.init(arena, &fuzz_fields, .{});
+        try builder.setColumns(&fuzz_specs);
         // Low enough that some terms count as common and get neighbour lists.
         builder.pair_min_docs = 1 + random.uintLessThan(u32, 60);
         var text: std.ArrayList(u8) = .empty;
-        for (docs) |*doc| {
+        for (docs, cols) |*doc, *col| {
             var values: [fuzz_fields.len][]const u8 = undefined;
             for (&values, 0..) |*value, f| {
                 doc.counts[f] = random.uintLessThan(u8, fuzz_field_words + 1);
@@ -453,7 +462,14 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 }
                 value.* = try arena.dupe(u8, text.items);
             }
-            _ = try builder.add("", &values);
+            col.* = FuzzCols.random(random, most_tags);
+            var tags: [fuzz_tags.len][]const u8 = undefined;
+            // Now and then a document with no columns at all, added the short way.
+            if (col.isEmpty() and random.boolean()) {
+                _ = try builder.add("", &values);
+            } else {
+                _ = try builder.addWith("", &values, &col.values(&tags));
+            }
         }
         const bytes = try builder.finish();
         var segment = try segment_mod.Segment.init(arena, bytes);
@@ -516,6 +532,7 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 if (everything.items.len != result.docs.len) return error.FuzzSegmentExhaustive;
             }
         }
+        for (0..40) |_| try fuzzQuery(arena, random, &segment, docs, cols);
     }
 }
 
@@ -565,4 +582,492 @@ fn slowDistance(word_text: []const u8, term_text: []const u8, prefix: bool) u8 {
     var fewest: u8 = 255;
     for (0..term.len + 1) |j| fewest = @min(fewest, table[word.len][j]);
     return fewest + penalty;
+}
+
+const fuzz_specs = [_]search.columns.Spec{
+    .{ .name = "rank", .kind = .int },
+    .{ .name = "score", .kind = .float },
+    .{ .name = "country", .kind = .keyword },
+    .{ .name = "tags", .kind = .keyword },
+    .{ .name = "at", .kind = .geo },
+};
+// Both in the order of their bytes, so that a smaller index is a smaller string.
+const fuzz_countries = [_][]const u8{ "dk", "fi", "no", "se" };
+const fuzz_tags = [_][]const u8{ "a", "b", "c", "old town", "port" };
+const fuzz_scores = [_]f64{ -1.5, 0, 0.5, 2, 1e9 };
+
+/// What a document has in each column, kept apart from the index to check it against.
+const FuzzCols = struct {
+    rank: ?i64,
+    score: ?f64,
+    country: ?u8,
+    /// One bit for each of `fuzz_tags`.
+    tags: u8,
+    at: ?[2]f64,
+
+    fn random(r: std.Random, most_tags: u8) FuzzCols {
+        var tags: u8 = 0;
+        for (0..r.uintLessThan(u8, most_tags + 1)) |_| tags |= @as(u8, 1) << r.uintLessThan(u3, fuzz_tags.len);
+        return .{
+            .rank = if (r.uintLessThan(u8, 5) == 0) null else @as(i64, r.uintLessThan(u8, 7)) - 3,
+            .score = if (r.uintLessThan(u8, 5) == 0) null else fuzz_scores[r.uintLessThan(usize, fuzz_scores.len)],
+            .country = if (r.uintLessThan(u8, 5) == 0) null else r.uintLessThan(u8, fuzz_countries.len),
+            .tags = tags,
+            .at = if (r.uintLessThan(u8, 5) == 0) null else fuzzPoint(r),
+        };
+    }
+
+    fn isEmpty(self: FuzzCols) bool {
+        return self.rank == null and self.score == null and self.country == null and self.tags == 0 and self.at == null;
+    }
+
+    fn values(self: FuzzCols, tags: *[fuzz_tags.len][]const u8) [fuzz_specs.len]search.columns.Value {
+        var count: usize = 0;
+        // Not in order, and one of them twice: the index sorts them and keeps one of each.
+        var i: usize = fuzz_tags.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.tags >> @intCast(i) & 1 != 0) {
+                tags[count] = fuzz_tags[i];
+                count += 1;
+            }
+        }
+        return .{
+            if (self.rank) |rank| .{ .int = rank } else .none,
+            if (self.score) |score| .{ .float = score } else .none,
+            if (self.country) |country| .{ .keyword = fuzz_countries[country] } else .none,
+            if (count == 0) .none else if (count == 1) .{ .keyword = tags[0] } else .{ .keywords = tags[0..count] },
+            if (self.at) |at| .{ .geo = at } else .none,
+        };
+    }
+
+    fn firstTag(self: FuzzCols) ?u8 {
+        return if (self.tags == 0) null else @ctz(self.tags);
+    }
+};
+
+/// A point on a coarse grid, so that it is stored exactly.
+fn fuzzPoint(r: std.Random) [2]f64 {
+    return .{ @as(f64, @floatFromInt(r.uintLessThan(u8, 7))) * 30 - 90, @as(f64, @floatFromInt(r.uintLessThan(u8, 13))) * 30 - 180 };
+}
+
+const FuzzNumber = struct { text: []const u8, value: f64 };
+const fuzz_rank_literals = [_]FuzzNumber{
+    .{ .text = "-4", .value = -4 },  .{ .text = "-1", .value = -1 },   .{ .text = "0", .value = 0 },
+    .{ .text = "1", .value = 1 },    .{ .text = "3", .value = 3 },     .{ .text = "0.5", .value = 0.5 },
+    .{ .text = "true", .value = 1 }, .{ .text = "FALSE", .value = 0 },
+};
+const fuzz_score_literals = [_]FuzzNumber{
+    .{ .text = "-1.5", .value = -1.5 }, .{ .text = "0", .value = 0 },     .{ .text = "0.5", .value = 0.5 },
+    .{ .text = "2", .value = 2 },       .{ .text = "1e9", .value = 1e9 }, .{ .text = "3", .value = 3 },
+};
+const fuzz_keyword_literals = [_][]const u8{ "dk", "fi", "no", "se", "a", "b", "c", "old town", "port", "e", "zz", "" };
+const FuzzOp = enum { eq, ne, lt, le, gt, ge };
+const fuzz_op_text = [_][]const u8{ "=", "!=", "<", "<=", ">", ">=" };
+
+fn fuzzHolds(order: std.math.Order, op: FuzzOp) bool {
+    return switch (op) {
+        .eq => order == .eq,
+        .ne => order != .eq,
+        .lt => order == .lt,
+        .le => order != .gt,
+        .gt => order == .gt,
+        .ge => order != .lt,
+    };
+}
+
+/// Writes a random filter and works out, the slow way, which documents it passes.
+const FilterGen = struct {
+    arena: std.mem.Allocator,
+    random: std.Random,
+    cols: []const FuzzCols,
+    text: std.ArrayList(u8) = .empty,
+
+    fn write(self: *FilterGen, bytes: []const u8) !void {
+        try self.text.appendSlice(self.arena, bytes);
+    }
+
+    fn keyword(self: *FilterGen, value: []const u8) !void {
+        const bare = value.len > 0 and std.mem.indexOfScalar(u8, value, ' ') == null;
+        if (bare and self.random.boolean()) return self.write(value);
+        const quote: []const u8 = if (self.random.boolean()) "'" else "\"";
+        try self.write(quote);
+        try self.write(value);
+        try self.write(quote);
+    }
+
+    /// Whether any of a document's strings in the column compares that way with `value`.
+    fn anyKeyword(col: FuzzCols, tags: bool, op: FuzzOp, value: []const u8) bool {
+        if (!tags) {
+            const country = col.country orelse return false;
+            return fuzzHolds(std.mem.order(u8, fuzz_countries[country], value), op);
+        }
+        for (fuzz_tags, 0..) |tag, i| {
+            if (col.tags >> @intCast(i) & 1 != 0 and fuzzHolds(std.mem.order(u8, tag, value), op)) return true;
+        }
+        return false;
+    }
+
+    fn number(col: FuzzCols, score: bool) ?f64 {
+        if (score) return col.score;
+        return if (col.rank) |rank| @floatFromInt(rank) else null;
+    }
+
+    fn gen(self: *FilterGen, depth: usize) ![]bool {
+        const r = self.random;
+        const out = try self.arena.alloc(bool, self.cols.len);
+        const pick = if (depth >= 3) 3 + r.uintLessThan(u8, 8) else r.uintLessThan(u8, 11);
+        switch (pick) {
+            0 => {
+                try self.write(if (r.boolean()) "NOT (" else "not(");
+                const inner = try self.gen(depth + 1);
+                try self.write(")");
+                for (out, inner) |*slot, passes| slot.* = !passes;
+            },
+            1, 2 => {
+                const both = pick == 1;
+                @memset(out, both);
+                for (0..2 + r.uintLessThan(usize, 2)) |i| {
+                    if (i > 0) try self.write(if (both) " AND " else " or ");
+                    try self.write("(");
+                    const inner = try self.gen(depth + 1);
+                    try self.write(") ");
+                    for (out, inner) |*slot, passes| slot.* = if (both) slot.* and passes else slot.* or passes;
+                }
+            },
+            3, 4 => {
+                const score = pick == 4;
+                const op = r.enumValue(FuzzOp);
+                const literal = if (score) fuzz_score_literals[r.uintLessThan(usize, fuzz_score_literals.len)] else fuzz_rank_literals[r.uintLessThan(usize, fuzz_rank_literals.len)];
+                try self.write(if (score) "score " else "rank");
+                try self.write(fuzz_op_text[@backingInt(op)]);
+                try self.write(literal.text);
+                for (out, self.cols) |*slot, col| {
+                    const have = number(col, score) orelse {
+                        slot.* = op == .ne;
+                        continue;
+                    };
+                    slot.* = fuzzHolds(std.math.order(have, literal.value), op);
+                }
+            },
+            5, 6 => {
+                const tags = pick == 6;
+                const op = r.enumValue(FuzzOp);
+                const value = fuzz_keyword_literals[r.uintLessThan(usize, fuzz_keyword_literals.len)];
+                try self.write(if (tags) "tags" else "country ");
+                try self.write(fuzz_op_text[@backingInt(op)]);
+                try self.write(" ");
+                try self.keyword(value);
+                for (out, self.cols) |*slot, col| {
+                    slot.* = if (op == .ne) !anyKeyword(col, tags, .eq, value) else anyKeyword(col, tags, op, value);
+                }
+            },
+            7 => {
+                const which = r.uintLessThan(u8, 3);
+                try self.write(([_][]const u8{ "rank", "country", "tags" })[which]);
+                try self.write(if (r.boolean()) " IN [" else " in[");
+                @memset(out, false);
+                for (0..r.uintLessThan(usize, 4)) |i| {
+                    if (i > 0) try self.write(", ");
+                    if (which == 0) {
+                        const literal = fuzz_rank_literals[r.uintLessThan(usize, fuzz_rank_literals.len)];
+                        try self.write(literal.text);
+                        for (out, self.cols) |*slot, col| {
+                            if (col.rank) |rank| slot.* = slot.* or @as(f64, @floatFromInt(rank)) == literal.value;
+                        }
+                    } else {
+                        const value = fuzz_keyword_literals[r.uintLessThan(usize, fuzz_keyword_literals.len)];
+                        try self.keyword(value);
+                        for (out, self.cols) |*slot, col| slot.* = slot.* or anyKeyword(col, which == 2, .eq, value);
+                    }
+                }
+                try self.write("]");
+            },
+            8 => {
+                const which = r.uintLessThan(usize, fuzz_specs.len);
+                try self.write(fuzz_specs[which].name);
+                try self.write(if (r.boolean()) " EXISTS" else " exists");
+                for (out, self.cols) |*slot, col| {
+                    slot.* = switch (which) {
+                        0 => col.rank != null,
+                        1 => col.score != null,
+                        2 => col.country != null,
+                        3 => col.tags != 0,
+                        else => col.at != null,
+                    };
+                }
+            },
+            9 => {
+                const centre = fuzzPoint(r);
+                const metres = ([_]f64{ 0, 1000, 3_400_000, 7_000_000, 30_000_000 })[r.uintLessThan(usize, 5)];
+                try self.text.print(self.arena, "geo_radius(at, {d}, {d}, {d})", .{ centre[0], centre[1], metres });
+                for (out, self.cols) |*slot, col| {
+                    slot.* = if (col.at) |at| search.columns.distance(centre, at) <= metres else false;
+                }
+            },
+            else => {
+                const from = fuzzPoint(r);
+                const to = fuzzPoint(r);
+                try self.text.print(self.arena, "geo_box(at,{d},{d},{d},{d})", .{ from[0], from[1], to[0], to[1] });
+                for (out, self.cols) |*slot, col| {
+                    const at = col.at orelse {
+                        slot.* = false;
+                        continue;
+                    };
+                    const in_lat = at[0] >= @min(from[0], to[0]) and at[0] <= @max(from[0], to[0]);
+                    const in_lng = if (from[1] <= to[1]) at[1] >= from[1] and at[1] <= to[1] else at[1] >= from[1] or at[1] <= to[1];
+                    slot.* = in_lat and in_lng;
+                }
+            },
+        }
+        return out;
+    }
+};
+
+const FuzzSort = struct {
+    kind: enum { relevance, rank, score, country, tags, distance },
+    descending: bool,
+    from: [2]f64,
+
+    /// The value a document is sorted by, or nothing when it has none. Not for relevance.
+    fn value(self: FuzzSort, col: FuzzCols) ?f64 {
+        return switch (self.kind) {
+            .relevance => unreachable,
+            .rank => if (col.rank) |rank| @floatFromInt(rank) else null,
+            .score => col.score,
+            .country => if (col.country) |country| @floatFromInt(country) else null,
+            .tags => if (col.firstTag()) |tag| @floatFromInt(tag) else null,
+            .distance => if (col.at) |at| search.columns.distance(self.from, at) else null,
+        };
+    }
+};
+
+const FuzzOrder = struct {
+    sorts: []const FuzzSort,
+    cols: []const FuzzCols,
+
+    fn before(self: FuzzOrder, a: Ranked, b: Ranked) bool {
+        for (self.sorts) |sort| {
+            if (sort.kind == .relevance) {
+                if (a.key != b.key) return a.key < b.key;
+                continue;
+            }
+            const left = sort.value(self.cols[a.doc]);
+            const right = sort.value(self.cols[b.doc]);
+            if (left == null and right == null) continue;
+            // A document with no value comes last, whichever way the sort goes.
+            if (left == null) return false;
+            if (right == null) return true;
+            if (left.? != right.?) return if (sort.descending) left.? > right.? else left.? < right.?;
+        }
+        return a.doc < b.doc;
+    }
+};
+
+fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segment_mod.Segment, docs: []const FuzzDoc, cols: []const FuzzCols) !void {
+    const query = search.query;
+
+    var text: std.ArrayList(u8) = .empty;
+    var query_words: [3][]const u8 = undefined;
+    const n = random.uintLessThan(usize, query_words.len + 1);
+    for (query_words[0..n]) |*word| {
+        const pick = random.uintLessThan(usize, fuzz_vocabulary.len + fuzz_misspelt.len);
+        word.* = if (pick < fuzz_vocabulary.len) fuzz_vocabulary[pick] else fuzz_misspelt[pick - fuzz_vocabulary.len];
+        try text.appendSlice(arena, word.*);
+        try text.append(arena, ' ');
+    }
+    const orders = [_][]const u8{ &.{ 0, 1 }, &.{ 1, 0 }, &.{0}, &.{1} };
+    const order = orders[random.uintLessThan(usize, orders.len)];
+    var names: [fuzz_fields.len][]const u8 = undefined;
+    for (order, 0..) |f, rank| names[rank] = fuzz_fields[f];
+    var rules = segment_mod.default_rules;
+    if (random.boolean()) random.shuffle(segment_mod.Rule, &rules);
+
+    var options = query.Options{
+        .search = .{
+            .rules = rules,
+            .prefix = random.boolean(),
+            .typos = random.uintLessThan(u8, 3),
+            .typos_below = ([_]usize{ 1, 3, std.math.maxInt(usize) })[random.uintLessThan(usize, 3)],
+            .drop_words = random.uintLessThan(u8, 4) != 0,
+            .split_join = random.uintLessThan(u8, 4) != 0,
+            .tuning = .{
+                .streams_from = ([_]u64{ 0, 4, 4096 })[random.uintLessThan(usize, 3)],
+                .streams_work = ([_]u64{ 1, 2, 1000 })[random.uintLessThan(usize, 3)],
+            },
+            .fields = names[0..order.len],
+        },
+        .offset = random.uintLessThan(usize, 6),
+        .limit = random.uintLessThan(usize, 20),
+        .count = random.uintLessThan(u8, 4) == 0,
+        .group_limit = 1 + random.uintLessThan(usize, 3),
+    };
+
+    // The filter, and which documents it passes.
+    var allowed = try arena.alloc(bool, docs.len);
+    @memset(allowed, true);
+    var filter_gen = FilterGen{ .arena = arena, .random = random, .cols = cols };
+    if (random.uintLessThan(u8, 4) != 0) {
+        allowed = try filter_gen.gen(0);
+        var failed_at: usize = 0;
+        options.filter = search.filter.parse(arena, filter_gen.text.items, &failed_at) catch |err| {
+            std.debug.print("filter '{s}' stopped at {d}: {s}\n", .{ filter_gen.text.items, failed_at, @errorName(err) });
+            return error.FuzzFilterParse;
+        };
+    }
+
+    var sorts: [2]FuzzSort = undefined;
+    var sort_by: [2]query.SortBy = undefined;
+    const sort_count = random.uintLessThan(usize, 3);
+    for (sorts[0..sort_count], sort_by[0..sort_count]) |*sort, *by| {
+        sort.* = .{ .kind = random.enumValue(@TypeOf(sort.kind)), .descending = random.boolean(), .from = fuzzPoint(random) };
+        by.* = switch (sort.kind) {
+            .relevance => .relevance,
+            .distance => .{ .distance = .{ .column = "at", .from = sort.from, .descending = sort.descending } },
+            else => .{ .column = .{ .name = @tagName(sort.kind), .descending = sort.descending } },
+        };
+    }
+    options.sort = sort_by[0..sort_count];
+
+    var facet_requests: [4]query.FacetRequest = undefined;
+    var facet_count: usize = 0;
+    for ([_][]const u8{ "rank", "score", "country", "tags" }) |name| {
+        if (random.uintLessThan(u8, 4) != 0) continue;
+        facet_requests[facet_count] = .{ .column = name, .limit = random.uintLessThan(usize, 6) };
+        facet_count += 1;
+    }
+    options.facets = facet_requests[0..facet_count];
+
+    const group_names = [_]?[]const u8{ null, null, "rank", "score", "country", "tags" };
+    options.group_by = group_names[random.uintLessThan(usize, group_names.len)];
+
+    const result = try query.run(arena, segment, text.items, options);
+
+    // Every match, in the order of the text search.
+    const page_end = options.offset + options.limit;
+    var all: std.ArrayList(Ranked) = .empty;
+    if (n > 0) {
+        var unlimited = options.search;
+        unlimited.limit = std.math.maxInt(usize);
+        unlimited.typos_below = @min(unlimited.typos_below, @max(page_end, 1));
+        fuzz_allowed = allowed;
+        defer fuzz_allowed = null;
+        all = try slowQuery(arena, docs, order, query_words[0..n], unlimited);
+    } else {
+        for (allowed, 0..) |passes, id| {
+            if (passes) try all.append(arena, .{ .key = 0, .doc = @intCast(id), .score = .{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 } });
+        }
+    }
+    const by_relevance = sort_count == 0 or (sort_count == 1 and sorts[0].kind == .relevance);
+    const everything = !by_relevance or facet_count > 0 or options.group_by != null or options.count;
+    const fail = struct {
+        fn because(what: anyerror, query_text: []const u8, filter_text: []const u8, with: query.Options) anyerror {
+            std.debug.print("query '{s}' filter '{s}' sort {any} group {?s} offset {d} limit {d}\n", .{ query_text, filter_text, with.sort, with.group_by, with.offset, with.limit });
+            return what;
+        }
+    }.because;
+    if (result.found > all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
+    if (result.found_exact and result.found != all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
+    if (everything and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
+
+    // Facets, over every match.
+    for (result.facets, facet_requests[0..facet_count]) |facet, request| {
+        const Counted = struct { index: usize, count: u64 };
+        var counted: [8]Counted = undefined;
+        var distinct: usize = 0;
+        var stats = query.Stats{};
+        const numbers = std.mem.eql(u8, request.column, "rank") or std.mem.eql(u8, request.column, "score");
+        for (0..8) |index| {
+            var count: u64 = 0;
+            for (all.items) |hit| {
+                const col = cols[hit.doc];
+                const has = if (std.mem.eql(u8, request.column, "rank"))
+                    col.rank != null and col.rank.? == @as(i64, @intCast(index)) - 3
+                else if (std.mem.eql(u8, request.column, "score"))
+                    index < fuzz_scores.len and col.score != null and col.score.? == fuzz_scores[index]
+                else if (std.mem.eql(u8, request.column, "country"))
+                    col.country != null and col.country.? == index
+                else
+                    col.tags >> @intCast(index) & 1 != 0;
+                count += @intFromBool(has);
+            }
+            if (count == 0) continue;
+            counted[distinct] = .{ .index = index, .count = count };
+            distinct += 1;
+        }
+        // Most common first; of two as common, the smaller value, which is the smaller index.
+        std.mem.sort(Counted, counted[0..distinct], {}, struct {
+            fn before(_: void, a: Counted, b: Counted) bool {
+                return if (a.count != b.count) a.count > b.count else a.index < b.index;
+            }
+        }.before);
+        if (facet.distinct != distinct) return fail(error.FuzzFacetDistinct, text.items, filter_gen.text.items, options);
+        if (facet.values.len != @min(distinct, request.limit)) return fail(error.FuzzFacetCount, text.items, filter_gen.text.items, options);
+        for (facet.values, counted[0..facet.values.len]) |got, want| {
+            const same = switch (got.value) {
+                .int => |value| value == @as(i64, @intCast(want.index)) - 3,
+                .float => |value| value == fuzz_scores[want.index],
+                .keyword => |value| std.mem.eql(u8, value, if (std.mem.eql(u8, request.column, "country")) fuzz_countries[want.index] else fuzz_tags[want.index]),
+            };
+            if (!same or got.count != want.count) return fail(error.FuzzFacetValue, text.items, filter_gen.text.items, options);
+        }
+        if (numbers != (facet.stats != null)) return fail(error.FuzzFacetStats, text.items, filter_gen.text.items, options);
+        if (numbers) {
+            for (all.items) |hit| {
+                const value = FilterGen.number(cols[hit.doc], std.mem.eql(u8, request.column, "score")) orelse continue;
+                stats.min = if (stats.count == 0) value else @min(stats.min, value);
+                stats.max = if (stats.count == 0) value else @max(stats.max, value);
+                stats.sum += value;
+                stats.count += 1;
+            }
+            if (!std.meta.eql(stats, facet.stats.?)) return fail(error.FuzzFacetStats, text.items, filter_gen.text.items, options);
+        }
+    }
+
+    // The order.
+    const relevance_only = [_]FuzzSort{.{ .kind = .relevance, .descending = false, .from = .{ 0, 0 } }};
+    std.mem.sort(Ranked, all.items, FuzzOrder{ .sorts = if (sort_count == 0) &relevance_only else sorts[0..sort_count], .cols = cols }, FuzzOrder.before);
+
+    // Groups, and the page.
+    var want_docs: std.ArrayList(u32) = .empty;
+    if (options.group_by) |name| {
+        var groups: std.ArrayList(std.ArrayList(u32)) = .empty;
+        var by_value: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        for (all.items) |hit| {
+            const col = cols[hit.doc];
+            const value: ?u64 = if (std.mem.eql(u8, name, "rank"))
+                (if (col.rank) |rank| @as(u64, @bitCast(rank)) else null)
+            else if (std.mem.eql(u8, name, "score"))
+                (if (col.score) |score| @as(u64, @bitCast(score)) else null)
+            else if (std.mem.eql(u8, name, "country"))
+                (if (col.country) |country| @as(u64, country) else null)
+            else if (col.tags == 0)
+                null
+            else
+                @as(u64, col.tags);
+            var at = groups.items.len;
+            if (value) |known| {
+                const entry = try by_value.getOrPut(arena, known);
+                if (entry.found_existing) at = entry.value_ptr.* else entry.value_ptr.* = at;
+            }
+            if (at == groups.items.len) try groups.append(arena, .empty);
+            if (groups.items[at].items.len < options.group_limit) try groups.items[at].append(arena, hit.doc);
+        }
+        if (result.found_groups != groups.items.len) return fail(error.FuzzGroupCount, text.items, filter_gen.text.items, options);
+        const first = @min(options.offset, groups.items.len);
+        const end = @min(page_end, groups.items.len);
+        if (result.groups.len != end - first) return fail(error.FuzzGroupPage, text.items, filter_gen.text.items, options);
+        for (groups.items[first..end], result.groups) |members, got| {
+            if (got.first != want_docs.items.len or got.len != members.items.len) return fail(error.FuzzGroupShape, text.items, filter_gen.text.items, options);
+            try want_docs.appendSlice(arena, members.items);
+        }
+    } else {
+        const first = @min(options.offset, all.items.len);
+        const end = @min(page_end, all.items.len);
+        for (all.items[first..end]) |hit| try want_docs.append(arena, hit.doc);
+    }
+    if (!std.mem.eql(u32, want_docs.items, result.docs)) {
+        std.debug.print("want {any}\ngot  {any}\n", .{ want_docs.items, result.docs });
+        return fail(error.FuzzQueryDocs, text.items, filter_gen.text.items, options);
+    }
 }

@@ -22,6 +22,9 @@ pub const fst = @import("fst.zig");
 pub const levenshtein = @import("levenshtein.zig");
 pub const postings = @import("postings.zig");
 pub const segment = @import("segment.zig");
+pub const columns = @import("columns.zig");
+pub const filter = @import("filter.zig");
+pub const query = @import("query.zig");
 
 test {
     std.testing.refAllDecls(@This());

@@ -69,10 +69,11 @@ const analysis = @import("analysis.zig");
 const fst = @import("fst.zig");
 const levenshtein = @import("levenshtein.zig");
 const postings = @import("postings.zig");
+const columns = @import("columns.zig");
 
 const Allocator = std.mem.Allocator;
 
-const magic = "ZSEG0003";
+const magic = "ZSEG0004";
 
 pub const Error = error{InvalidSegment};
 
@@ -98,6 +99,8 @@ pub const Builder = struct {
     sink: ?*std.Io.Writer = null,
     /// How many bytes of stored documents there are so far.
     stored_len: u64 = 0,
+    column_names: [][]const u8 = &.{},
+    column_writers: []columns.Writer = &.{},
 
     const Field = struct {
         name: []const u8,
@@ -195,7 +198,26 @@ pub const Builder = struct {
         return self;
     }
 
+    /// Declares the columns: typed values that filters, sorting, facets, grouping and geo search
+    /// read. Call once, before the first document.
+    pub fn setColumns(self: *Builder, specs: []const columns.Spec) !void {
+        std.debug.assert(self.count() == 0 and self.column_writers.len == 0);
+        const a = self.arena.allocator();
+        const names = try a.alloc([]const u8, specs.len);
+        const writers = try a.alloc(columns.Writer, specs.len);
+        for (specs, names, writers, 0..) |spec, *name, *writer, i| {
+            for (specs[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, spec.name)) return error.DuplicateColumn;
+            }
+            name.* = try a.dupe(u8, spec.name);
+            writer.* = columns.Writer.init(self.allocator, spec.kind);
+        }
+        self.column_names = names;
+        self.column_writers = writers;
+    }
+
     pub fn deinit(self: *Builder) void {
+        for (self.column_writers) |*writer| writer.deinit();
         for (self.fields) |*field| {
             var terms = field.terms.valueIterator();
             while (terms.next()) |term| term.deinit(self.allocator);
@@ -216,8 +238,18 @@ pub const Builder = struct {
     /// Adds a document and returns its id. `stored` is kept as it is and handed back for a hit;
     /// `values[i]` is the text of field `i` (empty when the document has none).
     pub fn add(self: *Builder, stored: []const u8, values: []const []const u8) !u32 {
+        return self.addWith(stored, values, &.{});
+    }
+
+    /// Like `add`, with the document's value in each column, in the order they were declared.
+    /// No `column_values` at all means the document has none.
+    pub fn addWith(self: *Builder, stored: []const u8, values: []const []const u8, column_values: []const columns.Value) !u32 {
         std.debug.assert(values.len == self.fields.len);
+        std.debug.assert(column_values.len == 0 or column_values.len == self.column_writers.len);
         if (self.offsets.items.len >= postings.no_more) return error.TooManyDocuments;
+        // Checked before anything is added, so that a refused document leaves no trace.
+        for (column_values, 0..) |value, i| try self.column_writers[i].check(value);
+        for (self.column_writers, 0..) |*writer, i| try writer.add(if (column_values.len == 0) .none else column_values[i]);
         const doc: u32 = @intCast(self.offsets.items.len);
         try self.offsets.append(self.allocator, self.stored_len);
         if (self.sink) |sink| try sink.writeAll(stored) else try self.stored.appendSlice(self.allocator, stored);
@@ -375,6 +407,17 @@ pub const Builder = struct {
                 try out.writeAll(bytes);
                 pos += bytes.len;
             }
+        }
+
+        try putInt(self.allocator, &footer, u32, @intCast(self.column_writers.len));
+        for (self.column_writers, self.column_names) |*writer, name| {
+            area.clearRetainingCapacity();
+            try writer.finish(&area);
+            try putBytes(self.allocator, &footer, name);
+            try putInt(self.allocator, &footer, u64, pos);
+            try putInt(self.allocator, &footer, u64, area.items.len);
+            try out.writeAll(area.items);
+            pos += area.items.len;
         }
 
         try out.writeAll(footer.items);
@@ -723,7 +766,15 @@ pub const SearchOptions = struct {
     /// Which part of a score matters most, then next, and so on. Every rule must be in it
     /// once. Dropped words always come before all of them.
     rules: [5]Rule = default_rules,
+    /// When set, the search goes as if only the documents it passes were in the index.
+    allow: ?Allow = null,
     tuning: Tuning = .{},
+};
+
+/// Says which documents a search may return.
+pub const Allow = struct {
+    context: *const anyopaque,
+    passes: *const fn (context: *const anyopaque, doc: u32) bool,
 };
 
 /// The parts of a score that can be put in any order. See the top of this file for each.
@@ -792,6 +843,12 @@ pub const Segment = struct {
     stored: []const u8,
     offsets: []const u8,
     fields: []Field,
+    columns: []NamedColumn = &.{},
+
+    pub const NamedColumn = struct {
+        name: []const u8,
+        column: columns.Column,
+    };
 
     pub const Field = struct {
         name: []const u8,
@@ -834,6 +891,13 @@ pub const Segment = struct {
                 .pairs = fst.Fst.init(pairs) catch return error.InvalidSegment,
             };
         }
+        const named = try allocator.alloc(NamedColumn, try footer.int(u32));
+        errdefer allocator.free(named);
+        for (named) |*slot| {
+            const name = try footer.bytes();
+            const bytes = try part(data, try footer.int(u64), try footer.int(u64));
+            slot.* = .{ .name = name, .column = columns.Column.init(bytes, doc_count) catch return error.InvalidSegment };
+        }
         return .{
             .data = data,
             .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols },
@@ -841,12 +905,21 @@ pub const Segment = struct {
             .stored = stored,
             .offsets = offsets,
             .fields = fields,
+            .columns = named,
         };
     }
 
     pub fn deinit(self: *Segment, allocator: Allocator) void {
         allocator.free(self.fields);
+        allocator.free(self.columns);
         self.* = undefined;
+    }
+
+    pub fn column(self: *const Segment, name: []const u8) ?*const columns.Column {
+        for (self.columns) |*candidate| {
+            if (std.mem.eql(u8, candidate.name, name)) return &candidate.column;
+        }
+        return null;
     }
 
     /// The bytes stored for a document.
@@ -967,7 +1040,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .tuning = options.tuning };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -1050,7 +1123,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found)) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .tuning = options.tuning };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -1110,7 +1183,13 @@ const Searcher = struct {
     words: []const Word,
     limit: usize,
     rules: [5]Rule = default_rules,
+    allow: ?Allow = null,
     tuning: Tuning = .{},
+
+    fn allows(self: *const Searcher, doc: u32) bool {
+        const allow = self.allow orelse return true;
+        return allow.passes(allow.context, doc);
+    }
 
     const Which = enum { without_typos, only_typos, all };
 
@@ -1439,6 +1518,7 @@ const Searcher = struct {
     /// Offers a document with a score it is known to reach. It is kept if that is among the
     /// best `limit`, and a document offered twice keeps its better score.
     fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !void {
+        if (!self.allows(doc)) return;
         const key = score.keyBy(self.rules);
         if (kept.contains(doc)) {
             var at: usize = 0;
@@ -1496,7 +1576,7 @@ const Searcher = struct {
             var lists = try Union.init(self.arena, found[first..end]);
             var doc = lists.current();
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                if (taken.contains(doc)) continue;
+                if (taken.contains(doc) or !self.allows(doc)) continue;
                 if (docs.items.len == self.limit) return false;
                 try taken.put(self.arena, doc, {});
                 try docs.append(self.arena, doc);
@@ -1602,15 +1682,17 @@ const Searcher = struct {
         var pass = Pass{};
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
-            pass.matched += 1;
-            const score = try scorer.score(candidate);
-            const key = score.keyBy(self.rules);
-            if (hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key) {
-                if (hits.items.len == self.limit) hits.items.len -= 1;
-                // After every hit that is at least as good: those have lower ids.
-                var at = hits.items.len;
-                while (at > 0 and hits.items[at - 1].key > key) at -= 1;
-                try hits.insert(self.arena, at, .{ .key = key, .doc = candidate, .score = score });
+            if (self.allows(candidate)) {
+                pass.matched += 1;
+                const score = try scorer.score(candidate);
+                const key = score.keyBy(self.rules);
+                if (hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key) {
+                    if (hits.items.len == self.limit) hits.items.len -= 1;
+                    // After every hit that is at least as good: those have lower ids.
+                    var at = hits.items.len;
+                    while (at > 0 and hits.items[at - 1].key > key) at -= 1;
+                    try hits.insert(self.arena, at, .{ .key = key, .doc = candidate, .score = score });
+                }
             }
 
             const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key else std.math.maxInt(u64);

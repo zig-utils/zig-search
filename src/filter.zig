@@ -1,0 +1,598 @@
+//! Filters: which documents a search may return, decided from their columns.
+//!
+//! A filter is written as text, parsed into an `Expr` (a small tree that names columns), and
+//! compiled against one segment into a `Filter` that answers `passes(doc)`. Other ways of
+//! writing a filter build the same `Expr`.
+//!
+//! The text:
+//!
+//!     country = dk AND population >= 10000
+//!     kind IN [street, square] OR NOT (rank < 3)
+//!     name = "Store Kongensgade" AND postcode EXISTS
+//!     geo_radius(location, 55.6761, 12.5683, 2000)
+//!     geo_box(location, 55.6, 12.4, 55.8, 12.7)
+//!
+//! - Comparisons are `=`, `!=`, `<`, `<=`, `>`, `>=`. `IN [a, b]` is `= a OR = b`.
+//! - `AND`, `OR`, `NOT`, `IN` and `EXISTS` are read in any case. `NOT` binds tightest, then
+//!   `AND`, then `OR`; brackets change that.
+//! - A value is a number or a string. A string needs quotes (`"` or `'`, with `\` before a
+//!   quote or a backslash inside) only when it has a space or one of `()[],=!<>'"` in it.
+//! - A keyword column is compared as whole strings, by their bytes. One with several values
+//!   passes a comparison when any of its values does.
+//! - A document with no value in a column passes no comparison on it. `!=` is exactly the
+//!   opposite of `=`, so it does pass a document with no value.
+//! - In an integer column `true` and `false` are 1 and 0.
+//! - `geo_radius(column, latitude, longitude, metres)` passes points at most that far away.
+//!   `geo_box(column, lat1, lng1, lat2, lng2)` passes points with a latitude between the two
+//!   and a longitude from `lng1` eastwards to `lng2`, so a box may cross the date line.
+const std = @import("std");
+const columns = @import("columns.zig");
+const segment = @import("segment.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Error = error{
+    /// The text is not a filter. `parse` says where it stopped.
+    InvalidFilter,
+    /// The filter names a column the segment does not have.
+    UnknownColumn,
+    /// A value cannot be compared with its column: text with a number, say.
+    WrongType,
+    TooComplex,
+};
+
+pub const Op = enum { eq, ne, lt, le, gt, ge };
+
+/// A value as it was written. What it is depends on the column it is compared with.
+pub const Literal = struct {
+    text: []const u8,
+    quoted: bool = false,
+};
+
+pub const Node = union(enum) {
+    /// Passes every document.
+    all,
+    all_of: []const u32,
+    any_of: []const u32,
+    not: u32,
+    compare: struct { column: []const u8, op: Op, value: Literal },
+    in: struct { column: []const u8, values: []const Literal },
+    exists: []const u8,
+    /// Centre as latitude and longitude in degrees.
+    geo_radius: struct { column: []const u8, centre: [2]f64, metres: f64 },
+    geo_box: struct { column: []const u8, from: [2]f64, to: [2]f64 },
+};
+
+/// A filter that is not yet tied to a segment. `root` is an index into `nodes`, as are the
+/// numbers inside a node.
+pub const Expr = struct {
+    nodes: []const Node,
+    root: u32,
+
+    pub const everything = Expr{ .nodes = &.{.all}, .root = 0 };
+};
+
+const max_depth = 64;
+const max_nodes = 4096;
+
+/// Parses a filter. Empty text passes every document. When the text is not a filter and
+/// `failed_at` is given, it is set to the byte where reading stopped.
+pub fn parse(arena: Allocator, text: []const u8, failed_at: ?*usize) (Error || Allocator.Error)!Expr {
+    var parser = Parser{ .arena = arena, .text = text };
+    errdefer if (failed_at) |at| {
+        at.* = parser.token_start;
+    };
+    try parser.advance();
+    if (parser.token == .end) return Expr.everything;
+    const root = try parser.either(0);
+    if (parser.token != .end) return error.InvalidFilter;
+    return .{ .nodes = parser.nodes.items, .root = root };
+}
+
+const Parser = struct {
+    arena: Allocator,
+    text: []const u8,
+    pos: usize = 0,
+    token: Token = .end,
+    token_start: usize = 0,
+    nodes: std.ArrayList(Node) = .empty,
+
+    const Token = union(enum) {
+        end,
+        open,
+        close,
+        open_list,
+        close_list,
+        comma,
+        op: Op,
+        /// A run of characters without quotes.
+        word: []const u8,
+        string: []const u8,
+    };
+
+    const Failure = Error || Allocator.Error;
+
+    fn advance(self: *Parser) Failure!void {
+        while (self.pos < self.text.len and std.ascii.isWhitespace(self.text[self.pos])) self.pos += 1;
+        self.token_start = self.pos;
+        if (self.pos == self.text.len) {
+            self.token = .end;
+            return;
+        }
+        const c = self.text[self.pos];
+        const followed_by_equals = self.pos + 1 < self.text.len and self.text[self.pos + 1] == '=';
+        switch (c) {
+            '(' => self.single(.open),
+            ')' => self.single(.close),
+            '[' => self.single(.open_list),
+            ']' => self.single(.close_list),
+            ',' => self.single(.comma),
+            '=' => self.single(.{ .op = .eq }),
+            '!' => {
+                if (!followed_by_equals) return error.InvalidFilter;
+                self.pos += 2;
+                self.token = .{ .op = .ne };
+            },
+            '<', '>' => {
+                self.pos += if (followed_by_equals) 2 else 1;
+                self.token = .{ .op = if (c == '<') (if (followed_by_equals) .le else .lt) else if (followed_by_equals) .ge else .gt };
+            },
+            '"', '\'' => {
+                var out: std.ArrayList(u8) = .empty;
+                self.pos += 1;
+                while (true) {
+                    if (self.pos == self.text.len) return error.InvalidFilter;
+                    const next = self.text[self.pos];
+                    self.pos += 1;
+                    if (next == c) break;
+                    if (next == '\\') {
+                        if (self.pos == self.text.len) return error.InvalidFilter;
+                        try out.append(self.arena, self.text[self.pos]);
+                        self.pos += 1;
+                    } else {
+                        try out.append(self.arena, next);
+                    }
+                }
+                self.token = .{ .string = out.items };
+            },
+            else => {
+                const start = self.pos;
+                while (self.pos < self.text.len and !std.ascii.isWhitespace(self.text[self.pos]) and
+                    std.mem.indexOfScalar(u8, "()[],=!<>'\"", self.text[self.pos]) == null) self.pos += 1;
+                self.token = .{ .word = self.text[start..self.pos] };
+            },
+        }
+    }
+
+    fn single(self: *Parser, token: Token) void {
+        self.pos += 1;
+        self.token = token;
+    }
+
+    fn isWord(self: *const Parser, word: []const u8) bool {
+        return self.token == .word and std.ascii.eqlIgnoreCase(self.token.word, word);
+    }
+
+    fn add(self: *Parser, node: Node) Failure!u32 {
+        if (self.nodes.items.len == max_nodes) return error.TooComplex;
+        try self.nodes.append(self.arena, node);
+        return @intCast(self.nodes.items.len - 1);
+    }
+
+    fn expect(self: *Parser, comptime tag: std.meta.Tag(Token)) Failure!void {
+        if (self.token != tag) return error.InvalidFilter;
+        try self.advance();
+    }
+
+    fn either(self: *Parser, depth: usize) Failure!u32 {
+        if (depth > max_depth) return error.TooComplex;
+        var parts: std.ArrayList(u32) = .empty;
+        try parts.append(self.arena, try self.both(depth + 1));
+        while (self.isWord("or")) {
+            try self.advance();
+            try parts.append(self.arena, try self.both(depth + 1));
+        }
+        return if (parts.items.len == 1) parts.items[0] else self.add(.{ .any_of = parts.items });
+    }
+
+    fn both(self: *Parser, depth: usize) Failure!u32 {
+        var parts: std.ArrayList(u32) = .empty;
+        try parts.append(self.arena, try self.negated(depth + 1));
+        while (self.isWord("and")) {
+            try self.advance();
+            try parts.append(self.arena, try self.negated(depth + 1));
+        }
+        return if (parts.items.len == 1) parts.items[0] else self.add(.{ .all_of = parts.items });
+    }
+
+    fn negated(self: *Parser, depth: usize) Failure!u32 {
+        if (depth > max_depth) return error.TooComplex;
+        if (self.isWord("not")) {
+            try self.advance();
+            return self.add(.{ .not = try self.negated(depth + 1) });
+        }
+        if (self.token == .open) {
+            try self.advance();
+            const inner = try self.either(depth + 1);
+            try self.expect(.close);
+            return inner;
+        }
+        if (self.token != .word) return error.InvalidFilter;
+        const name = self.token.word;
+        try self.advance();
+
+        if (self.token == .open) {
+            const radius = std.ascii.eqlIgnoreCase(name, "geo_radius");
+            if (!radius and !std.ascii.eqlIgnoreCase(name, "geo_box")) return error.InvalidFilter;
+            try self.advance();
+            if (self.token != .word) return error.InvalidFilter;
+            const column = self.token.word;
+            try self.advance();
+            var numbers: [4]f64 = undefined;
+            const wanted: usize = if (radius) 3 else 4;
+            for (numbers[0..wanted]) |*slot| {
+                try self.expect(.comma);
+                if (self.token != .word) return error.InvalidFilter;
+                slot.* = std.fmt.parseFloat(f64, self.token.word) catch return error.InvalidFilter;
+                if (!std.math.isFinite(slot.*)) return error.InvalidFilter;
+                try self.advance();
+            }
+            try self.expect(.close);
+            if (radius) return self.add(.{ .geo_radius = .{ .column = column, .centre = .{ numbers[0], numbers[1] }, .metres = numbers[2] } });
+            return self.add(.{ .geo_box = .{ .column = column, .from = .{ numbers[0], numbers[1] }, .to = .{ numbers[2], numbers[3] } } });
+        }
+        if (self.isWord("exists")) {
+            try self.advance();
+            return self.add(.{ .exists = name });
+        }
+        if (self.isWord("in")) {
+            try self.advance();
+            try self.expect(.open_list);
+            var values: std.ArrayList(Literal) = .empty;
+            while (self.token != .close_list) {
+                if (values.items.len > 0) try self.expect(.comma);
+                try values.append(self.arena, try self.literal());
+            }
+            try self.advance();
+            return self.add(.{ .in = .{ .column = name, .values = values.items } });
+        }
+        if (self.token != .op) return error.InvalidFilter;
+        const op = self.token.op;
+        try self.advance();
+        return self.add(.{ .compare = .{ .column = name, .op = op, .value = try self.literal() } });
+    }
+
+    fn literal(self: *Parser) Failure!Literal {
+        const value: Literal = switch (self.token) {
+            .word => |text| .{ .text = text },
+            .string => |text| .{ .text = text, .quoted = true },
+            else => return error.InvalidFilter,
+        };
+        try self.advance();
+        return value;
+    }
+};
+
+/// A filter tied to one segment.
+pub const Filter = struct {
+    tests: []const Test,
+    root: u32,
+
+    const Test = union(enum) {
+        all,
+        none,
+        all_of: []const u32,
+        any_of: []const u32,
+        not: u32,
+        exists: *const columns.Column,
+        int: struct { column: *const columns.Column, op: Op, value: i64 },
+        number: struct { column: *const columns.Column, op: Op, value: f64 },
+        /// A keyword column with a value whose number is from `low` up to, not including, `high`.
+        keyword: struct { column: *const columns.Column, low: u32, high: u32 },
+        geo_radius: struct { column: *const columns.Column, centre: [2]f64, metres: f64 },
+        geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
+    };
+
+    pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
+        var tests: std.ArrayList(Test) = .empty;
+        const root = try build(arena, &tests, expr, expr.root, index);
+        return .{ .tests = tests.items, .root = root };
+    }
+
+    fn put(arena: Allocator, tests: *std.ArrayList(Test), made: Test) !u32 {
+        try tests.append(arena, made);
+        return @intCast(tests.items.len - 1);
+    }
+
+    fn find(index: *const segment.Segment, name: []const u8) Error!*const columns.Column {
+        return index.column(name) orelse error.UnknownColumn;
+    }
+
+    fn build(arena: Allocator, tests: *std.ArrayList(Test), expr: Expr, at: u32, index: *const segment.Segment) (Error || Allocator.Error)!u32 {
+        switch (expr.nodes[at]) {
+            .all => return put(arena, tests, .all),
+            .all_of, .any_of => |parts| {
+                const made = try arena.alloc(u32, parts.len);
+                for (parts, made) |part, *slot| slot.* = try build(arena, tests, expr, part, index);
+                return put(arena, tests, if (expr.nodes[at] == .all_of) .{ .all_of = made } else .{ .any_of = made });
+            },
+            .not => |inner| return put(arena, tests, .{ .not = try build(arena, tests, expr, inner, index) }),
+            .exists => |name| return put(arena, tests, .{ .exists = try find(index, name) }),
+            .compare => |compare| return comparison(arena, tests, try find(index, compare.column), compare.op, compare.value),
+            .in => |in| {
+                const column = try find(index, in.column);
+                const made = try arena.alloc(u32, in.values.len);
+                for (in.values, made) |value, *slot| slot.* = try comparison(arena, tests, column, .eq, value);
+                return put(arena, tests, .{ .any_of = made });
+            },
+            .geo_radius => |geo| {
+                const column = try find(index, geo.column);
+                if (column.kind != .geo) return error.WrongType;
+                return put(arena, tests, .{ .geo_radius = .{ .column = column, .centre = geo.centre, .metres = geo.metres } });
+            },
+            .geo_box => |geo| {
+                const column = try find(index, geo.column);
+                if (column.kind != .geo) return error.WrongType;
+                return put(arena, tests, .{ .geo_box = .{ .column = column, .from = geo.from, .to = geo.to } });
+            },
+        }
+    }
+
+    fn comparison(arena: Allocator, tests: *std.ArrayList(Test), column: *const columns.Column, op: Op, value: Literal) (Error || Allocator.Error)!u32 {
+        // `!=` is the opposite of `=`, whatever the column.
+        if (op == .ne) return put(arena, tests, .{ .not = try comparison(arena, tests, column, .eq, value) });
+        switch (column.kind) {
+            .geo => return error.WrongType,
+            .keyword => {
+                const lower = column.lowerBound(value.text);
+                const exact = lower < column.count and std.mem.eql(u8, column.text(lower), value.text);
+                const after = lower + @intFromBool(exact);
+                return put(arena, tests, .{ .keyword = switch (op) {
+                    .eq => .{ .column = column, .low = lower, .high = after },
+                    .lt => .{ .column = column, .low = 0, .high = lower },
+                    .le => .{ .column = column, .low = 0, .high = after },
+                    .gt => .{ .column = column, .low = after, .high = column.count },
+                    .ge => .{ .column = column, .low = lower, .high = column.count },
+                    .ne => unreachable,
+                } });
+            },
+            .int, .float => {
+                if (value.quoted) return error.WrongType;
+                if (column.kind == .int) {
+                    if (std.ascii.eqlIgnoreCase(value.text, "true")) return put(arena, tests, .{ .int = .{ .column = column, .op = op, .value = 1 } });
+                    if (std.ascii.eqlIgnoreCase(value.text, "false")) return put(arena, tests, .{ .int = .{ .column = column, .op = op, .value = 0 } });
+                    if (std.fmt.parseInt(i64, value.text, 10)) |whole| {
+                        return put(arena, tests, .{ .int = .{ .column = column, .op = op, .value = whole } });
+                    } else |_| {}
+                }
+                const number = std.fmt.parseFloat(f64, value.text) catch return error.WrongType;
+                if (std.math.isNan(number)) return error.WrongType;
+                return put(arena, tests, .{ .number = .{ .column = column, .op = op, .value = number } });
+            },
+        }
+    }
+
+    pub fn passes(self: *const Filter, doc: u32) bool {
+        return self.check(self.root, doc);
+    }
+
+    fn check(self: *const Filter, at: u32, doc: u32) bool {
+        switch (self.tests[at]) {
+            .all => return true,
+            .none => return false,
+            .all_of => |parts| {
+                for (parts) |part| {
+                    if (!self.check(part, doc)) return false;
+                }
+                return true;
+            },
+            .any_of => |parts| {
+                for (parts) |part| {
+                    if (self.check(part, doc)) return true;
+                }
+                return false;
+            },
+            .not => |inner| return !self.check(inner, doc),
+            .exists => |column| return column.has(doc),
+            .int => |it| return holds(i64, it.column.int(doc) orelse return false, it.op, it.value),
+            .number => |it| return holds(f64, it.column.number(doc) orelse return false, it.op, it.value),
+            .keyword => |it| {
+                var numbers = it.column.numbers(doc);
+                // Smallest first, so the first one that is not too small decides.
+                while (numbers.next()) |number| {
+                    if (number >= it.low) return number < it.high;
+                }
+                return false;
+            },
+            .geo_radius => |it| {
+                const point = it.column.geo(doc) orelse return false;
+                return columns.distance(it.centre, point) <= it.metres;
+            },
+            .geo_box => |it| {
+                const point = it.column.geo(doc) orelse return false;
+                return inBox(point, it.from, it.to);
+            },
+        }
+    }
+
+    /// For `SearchOptions.allow`. The filter must outlive the search.
+    pub fn allow(self: *const Filter) segment.Allow {
+        return .{ .context = self, .passes = passesOpaque };
+    }
+
+    fn passesOpaque(context: *const anyopaque, doc: u32) bool {
+        const self: *const Filter = @ptrCast(@alignCast(context));
+        return self.passes(doc);
+    }
+};
+
+fn holds(comptime T: type, have: T, op: Op, wanted: T) bool {
+    return switch (op) {
+        .eq => have == wanted,
+        .ne => have != wanted,
+        .lt => have < wanted,
+        .le => have <= wanted,
+        .gt => have > wanted,
+        .ge => have >= wanted,
+    };
+}
+
+/// Whether a point is in the box from one corner to the other: see the top of this file.
+pub fn inBox(point: [2]f64, from: [2]f64, to: [2]f64) bool {
+    if (point[0] < @min(from[0], to[0]) or point[0] > @max(from[0], to[0])) return false;
+    if (from[1] <= to[1]) return point[1] >= from[1] and point[1] <= to[1];
+    return point[1] >= from[1] or point[1] <= to[1];
+}
+
+const TestIndex = struct {
+    bytes: []u8,
+    index: segment.Segment,
+
+    const specs = [_]columns.Spec{
+        .{ .name = "country", .kind = .keyword },
+        .{ .name = "rank", .kind = .int },
+        .{ .name = "area", .kind = .float },
+        .{ .name = "tags", .kind = .keyword },
+        .{ .name = "at", .kind = .geo },
+    };
+
+    fn init() !TestIndex {
+        const allocator = std.testing.allocator;
+        var builder = try segment.Builder.init(allocator, &.{"name"}, .{});
+        defer builder.deinit();
+        try builder.setColumns(&specs);
+        // 0: Copenhagen, 1: Aarhus, 2: Oslo, 3: nothing at all, 4: Suva (east of the date line's west).
+        _ = try builder.addWith("0", &.{"a"}, &.{ .{ .keyword = "dk" }, .{ .int = 1 }, .{ .float = 86.4 }, .{ .keywords = &.{ "capital", "port" } }, .{ .geo = .{ 55.6761, 12.5683 } } });
+        _ = try builder.addWith("1", &.{"b"}, &.{ .{ .keyword = "dk" }, .{ .int = 2 }, .{ .float = 91 }, .{ .keyword = "port" }, .{ .geo = .{ 56.1629, 10.2039 } } });
+        _ = try builder.addWith("2", &.{"c"}, &.{ .{ .keyword = "no" }, .{ .int = -3 }, .none, .{ .keyword = "capital" }, .{ .geo = .{ 59.9139, 10.7522 } } });
+        _ = try builder.add("3", &.{"d"});
+        _ = try builder.addWith("4", &.{"e"}, &.{ .{ .keyword = "fj" }, .{ .int = 0 }, .{ .float = -2.5 }, .none, .{ .geo = .{ -18.1248, 178.4501 } } });
+        const bytes = try builder.finish();
+        errdefer allocator.free(bytes);
+        return .{ .bytes = bytes, .index = try segment.Segment.init(allocator, bytes) };
+    }
+
+    fn deinit(self: *TestIndex) void {
+        self.index.deinit(std.testing.allocator);
+        std.testing.allocator.free(self.bytes);
+    }
+
+    fn expect(self: *const TestIndex, text: []const u8, wanted: []const u32) !void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const expr = try parse(arena.allocator(), text, null);
+        const made = try Filter.init(arena.allocator(), expr, &self.index);
+        var got: std.ArrayList(u32) = .empty;
+        for (0..self.index.doc_count) |doc| {
+            if (made.passes(@intCast(doc))) try got.append(arena.allocator(), @intCast(doc));
+        }
+        std.testing.expectEqualSlices(u32, wanted, got.items) catch |err| {
+            std.debug.print("filter: {s}\n", .{text});
+            return err;
+        };
+    }
+
+    fn expectError(self: *const TestIndex, wanted: anyerror, text: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const expr = parse(arena.allocator(), text, null) catch |err| return std.testing.expectEqual(wanted, err);
+        try std.testing.expectError(wanted, Filter.init(arena.allocator(), expr, &self.index));
+    }
+};
+
+test "comparisons on each kind of column" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    try index.expect("", &.{ 0, 1, 2, 3, 4 });
+    try index.expect("country = dk", &.{ 0, 1 });
+    try index.expect("country != dk", &.{ 2, 3, 4 });
+    try index.expect("country > dk", &.{ 2, 4 });
+    try index.expect("country >= e", &.{ 2, 4 });
+    try index.expect("country < fj", &.{ 0, 1 });
+    try index.expect("country <= fj", &.{ 0, 1, 4 });
+    try index.expect("country = se", &.{});
+    try index.expect("rank = 2", &.{1});
+    try index.expect("rank < 1", &.{ 2, 4 });
+    try index.expect("rank >= 0.5", &.{ 0, 1 });
+    try index.expect("rank = true", &.{0});
+    try index.expect("rank != -3", &.{ 0, 1, 3, 4 });
+    try index.expect("area > 86.4", &.{1});
+    try index.expect("area <= 91", &.{ 0, 1, 4 });
+    try index.expect("area EXISTS", &.{ 0, 1, 4 });
+    try index.expect("NOT area exists", &.{ 2, 3 });
+    try index.expect("tags = port", &.{ 0, 1 });
+    try index.expect("tags = 'capital'", &.{ 0, 2 });
+    try index.expect("tags != port", &.{ 2, 3, 4 });
+    try index.expect("tags in [port, capital]", &.{ 0, 1, 2 });
+    try index.expect("tags IN []", &.{});
+    try index.expect("at exists", &.{ 0, 1, 2, 4 });
+}
+
+test "and, or, not and brackets" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    try index.expect("country = dk AND rank = 2", &.{1});
+    try index.expect("country = no OR country = dk AND rank = 2", &.{ 1, 2 });
+    try index.expect("(country = no OR country = dk) AND rank = 2", &.{1});
+    try index.expect("not (country = dk or country = no)", &.{ 3, 4 });
+    try index.expect("NOT country = dk AND rank EXISTS", &.{ 2, 4 });
+    try index.expect("NOT NOT country = dk", &.{ 0, 1 });
+}
+
+test "points in a circle and in a box" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    // Aarhus is about 157 km from Copenhagen.
+    try index.expect("geo_radius(at, 55.6761, 12.5683, 1000)", &.{0});
+    try index.expect("geo_radius(at, 55.6761, 12.5683, 160000)", &.{ 0, 1 });
+    try index.expect("geo_box(at, 54, 8, 58, 13)", &.{ 0, 1 });
+    try index.expect("geo_box(at, 58, 13, 54, 8)", &.{});
+    // From 170 east, across the date line, to 170 west.
+    try index.expect("geo_box(at, -30, 170, 0, -170)", &.{4});
+    try index.expect("NOT geo_radius(at, 0, 0, 1)", &.{ 0, 1, 2, 3, 4 });
+}
+
+test "what is not a filter" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    try index.expectError(error.InvalidFilter, "country");
+    try index.expectError(error.InvalidFilter, "country = ");
+    try index.expectError(error.InvalidFilter, "country = dk AND");
+    try index.expectError(error.InvalidFilter, "(country = dk");
+    try index.expectError(error.InvalidFilter, "country = dk)");
+    try index.expectError(error.InvalidFilter, "country = 'dk");
+    try index.expectError(error.InvalidFilter, "country ! dk");
+    try index.expectError(error.InvalidFilter, "country IN [dk no]");
+    try index.expectError(error.InvalidFilter, "geo_radius(at, 1, 2)");
+    try index.expectError(error.InvalidFilter, "nearby(at, 1, 2, 3)");
+    try index.expectError(error.UnknownColumn, "nowhere = 1");
+    try index.expectError(error.WrongType, "rank = high");
+    try index.expectError(error.WrongType, "rank = '1'");
+    try index.expectError(error.WrongType, "at = 1");
+    try index.expectError(error.WrongType, "geo_radius(rank, 1, 2, 3)");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var at: usize = 0;
+    try std.testing.expectError(error.InvalidFilter, parse(arena.allocator(), "rank = 1 rank = 2", &at));
+    try std.testing.expectEqual(@as(usize, 9), at);
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendNTimes(arena.allocator(), '(', 200);
+    try deep.appendSlice(arena.allocator(), "rank = 1");
+    try deep.appendNTimes(arena.allocator(), ')', 200);
+    try std.testing.expectError(error.TooComplex, parse(arena.allocator(), deep.items, null));
+}
+
+test "a filter narrows a search" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const made = try Filter.init(arena.allocator(), try parse(arena.allocator(), "country = dk", null), &index.index);
+    const all = try index.index.search(arena.allocator(), "b", .{});
+    try std.testing.expectEqualSlices(u32, &.{1}, all.docs);
+    const none = try index.index.search(arena.allocator(), "c", .{ .allow = made.allow() });
+    try std.testing.expectEqual(@as(usize, 0), none.docs.len);
+    const one = try index.index.search(arena.allocator(), "a", .{ .allow = made.allow() });
+    try std.testing.expectEqualSlices(u32, &.{0}, one.docs);
+}
