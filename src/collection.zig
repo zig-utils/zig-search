@@ -965,7 +965,7 @@ pub const Collection = struct {
 
     /// Takes up the merge done on another thread, once it is done or, with `wait`, now. The
     /// log must be committed: this writes down which documents are removed.
-    fn takeUp(self: *Collection, wait: bool) !void {
+    pub fn takeUp(self: *Collection, wait: bool) !void {
         const running = self.running orelse return;
         if (!wait and !running.done.load(.acquire)) return;
         running.thread.join();

@@ -3,21 +3,513 @@
 //!
 //! Rules:
 //! - Status codes, never Zig errors, cross the boundary.
-//! - Option structs start with their own size, so new fields can be added later.
-//! - Memory allocated here is only ever freed here, through an exported free function.
+//! - Memory allocated here is only ever freed here, through `zig_search_free_v1`.
+//! - No global mutable index state: every handle owns its own Collection and Io instance.
 const std = @import("std");
 const search = @import("search");
+
+const Allocator = std.mem.Allocator;
+const Collection = search.collection.Collection;
+const Value = std.json.Value;
+const gpa = std.heap.smp_allocator;
 
 pub const Status = enum(c_int) {
     ok = 0,
     invalid_argument = 1,
+    not_found = 2,
+    exists = 3,
+    io_error = 4,
+    out_of_memory = 5,
+    internal = 6,
 };
 
-/// The library version as major * 10000 + minor * 100 + patch.
+const Handle = struct {
+    threaded: *std.Io.Threaded,
+    collection: Collection,
+};
+
+threadlocal var last_error_buf: [512]u8 = @splat(0);
+
+fn clearError() void {
+    last_error_buf[0] = 0;
+}
+
+fn setError(msg: []const u8) void {
+    const n = @min(msg.len, last_error_buf.len - 1);
+    @memcpy(last_error_buf[0..n], msg[0..n]);
+    last_error_buf[n] = 0;
+}
+
+fn statusFromErr(err: anyerror) Status {
+    setError(@errorName(err));
+    return switch (err) {
+        error.OutOfMemory => .out_of_memory,
+        error.FileNotFound, error.NoCollection => .not_found,
+        error.CollectionExists => .exists,
+        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.NoFields, error.NoId, error.NotAnObject, error.DimensionMismatch => .invalid_argument,
+        else => .io_error,
+    };
+}
+
 export fn zig_search_version_v1() u32 {
     return search.versionNumber();
 }
 
-test "version through the C ABI" {
+export fn zig_search_free_v1(ptr: ?[*]u8, len: usize) void {
+    if (ptr) |p| {
+        if (len > 0) gpa.free(p[0..len]);
+    }
+}
+
+export fn zig_search_last_error_v1() [*:0]const u8 {
+    return @ptrCast(&last_error_buf);
+}
+
+const SchemaColumnJson = struct { name: []const u8, type: []const u8 };
+const SchemaVectorJson = struct {
+    name: []const u8,
+    dims: u16,
+    metric: []const u8 = "cosine",
+    quantization: []const u8 = "int8",
+    m: u16 = 16,
+    ef_construction: u16 = 128,
+};
+const SchemaTextJson = struct {
+    split: []const u8 = "punctuation",
+    separators: []const u8 = "",
+    symbols: []const u8 = "",
+};
+const SchemaJson = struct {
+    id: []const u8 = "id",
+    fields: []const []const u8 = &.{},
+    columns: []const SchemaColumnJson = &.{},
+    vectors: []const SchemaVectorJson = &.{},
+    text: SchemaTextJson = .{},
+    sync: bool = true,
+};
+
+export fn zig_search_open_v1(
+    path_c: ?[*:0]const u8,
+    schema_c: ?[*:0]const u8,
+    out_handle: ?*?*Handle,
+) c_int {
+    clearError();
+    const path_ptr = path_c orelse {
+        setError("path is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const out = out_handle orelse {
+        setError("out_handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    out.* = null;
+
+    const path = std.mem.span(path_ptr);
+    if (path.len == 0) {
+        setError("path is empty");
+        return @intFromEnum(Status.invalid_argument);
+    }
+
+    const threaded = gpa.create(std.Io.Threaded) catch return @intFromEnum(Status.out_of_memory);
+    threaded.* = std.Io.Threaded.init(gpa, .{ .environ = .empty });
+    errdefer {
+        threaded.deinit();
+        gpa.destroy(threaded);
+    }
+    const io = threaded.io();
+
+    var sync_mode: bool = true;
+    var parsed_schema: ?search.collection.Schema = null;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    if (schema_c) |sp| {
+        const sbytes = std.mem.span(sp);
+        if (sbytes.len > 0) {
+            const parsed = std.json.parseFromSliceLeaky(SchemaJson, arena.allocator(), sbytes, .{ .ignore_unknown_fields = true }) catch |err| {
+                return @intFromEnum(statusFromErr(err));
+            };
+            sync_mode = parsed.sync;
+            const cols = arena.allocator().alloc(search.columns.Spec, parsed.columns.len) catch return @intFromEnum(Status.out_of_memory);
+            for (cols, parsed.columns) |*dst, c| {
+                const kind = std.meta.stringToEnum(search.columns.Kind, c.type) orelse {
+                    setError("unknown column type");
+                    return @intFromEnum(Status.invalid_argument);
+                };
+                dst.* = .{ .name = c.name, .kind = kind };
+            }
+            const vecs = arena.allocator().alloc(search.vector.Spec, parsed.vectors.len) catch return @intFromEnum(Status.out_of_memory);
+            for (vecs, parsed.vectors) |*dst, v| {
+                const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse {
+                    setError("unknown vector metric");
+                    return @intFromEnum(Status.invalid_argument);
+                };
+                const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse {
+                    setError("unknown vector quantization");
+                    return @intFromEnum(Status.invalid_argument);
+                };
+                dst.* = .{
+                    .name = v.name,
+                    .dims = v.dims,
+                    .metric = metric,
+                    .quantization = quant,
+                    .m = v.m,
+                    .ef_construction = v.ef_construction,
+                };
+            }
+            const split = std.meta.stringToEnum(search.analysis.Split, parsed.text.split) orelse {
+                setError("unknown split mode");
+                return @intFromEnum(Status.invalid_argument);
+            };
+            parsed_schema = .{
+                .id = parsed.id,
+                .fields = parsed.fields,
+                .columns = cols,
+                .vectors = vecs,
+                .text = .{
+                    .split = split,
+                    .separators = parsed.text.separators,
+                    .index_symbols = parsed.text.symbols,
+                },
+            };
+        }
+    }
+
+    const opts = search.collection.Options{ .sync = sync_mode, .background = false };
+    var col = Collection.open(gpa, io, std.Io.Dir.cwd(), path, opts) catch |err| switch (err) {
+        error.FileNotFound, error.NoCollection => blk: {
+            const schema = parsed_schema orelse return @intFromEnum(statusFromErr(err));
+            break :blk Collection.create(gpa, io, std.Io.Dir.cwd(), path, schema, opts) catch |cerr| {
+                return @intFromEnum(statusFromErr(cerr));
+            };
+        },
+        else => return @intFromEnum(statusFromErr(err)),
+    };
+    errdefer col.close();
+    col.refresh() catch |err| return @intFromEnum(statusFromErr(err));
+
+    const handle = gpa.create(Handle) catch return @intFromEnum(Status.out_of_memory);
+    handle.* = .{ .threaded = threaded, .collection = col };
+    out.* = handle;
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_close_v1(handle: ?*Handle) void {
+    const h = handle orelse return;
+    h.collection.close();
+    h.threaded.deinit();
+    gpa.destroy(h.threaded);
+    gpa.destroy(h);
+}
+
+export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: usize) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const ptr = json_ptr orelse return @intFromEnum(Status.invalid_argument);
+    const data = ptr[0..json_len];
+
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        h.collection.put(line) catch |err| return @intFromEnum(statusFromErr(err));
+    }
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: usize) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const ptr = id_ptr orelse return @intFromEnum(Status.invalid_argument);
+    _ = h.collection.delete(ptr[0..id_len]) catch |err| return @intFromEnum(statusFromErr(err));
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_commit_v1(handle: ?*Handle) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    h.collection.commit() catch |err| return @intFromEnum(statusFromErr(err));
+    h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_optimize_v1(handle: ?*Handle) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    h.collection.optimize() catch |err| return @intFromEnum(statusFromErr(err));
+    h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_get_v1(
+    handle: ?*Handle,
+    id_ptr: ?[*]const u8,
+    id_len: usize,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const ptr = id_ptr orelse return @intFromEnum(Status.invalid_argument);
+    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
+    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    oj.* = null;
+    ol.* = 0;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const doc = (h.collection.get(arena.allocator(), ptr[0..id_len]) catch |err| return @intFromEnum(statusFromErr(err))) orelse {
+        return @intFromEnum(Status.not_found);
+    };
+    const copy = gpa.dupe(u8, doc) catch return @intFromEnum(Status.out_of_memory);
+    oj.* = copy.ptr;
+    ol.* = copy.len;
+    return @intFromEnum(Status.ok);
+}
+
+const QueryVectorJson = struct {
+    field: []const u8,
+    values: []const f32,
+    k: ?usize = null,
+    ef: usize = 96,
+};
+
+const QueryHybridJson = struct {
+    alpha: f32 = 0.5,
+    rrf_k: f32 = 60.0,
+    candidates: usize = 64,
+};
+
+const QueryJson = struct {
+    q: []const u8 = "",
+    limit: usize = 10,
+    offset: usize = 0,
+    typos: u8 = 2,
+    prefix: bool = true,
+    fields: []const []const u8 = &.{},
+    filter: ?[]const u8 = null,
+    sort: []const []const u8 = &.{},
+    facets: []const []const u8 = &.{},
+    group_by: ?[]const u8 = null,
+    group_limit: usize = 1,
+    count: bool = false,
+    vector: ?QueryVectorJson = null,
+    hybrid: ?QueryHybridJson = null,
+};
+
+fn parseSortSpec(s: []const u8) !search.query.SortBy {
+    if (std.mem.eql(u8, s, "relevance")) return .relevance;
+    if (std.mem.indexOfScalar(u8, s, '@')) |at| {
+        const desc = s.len > 0 and s[0] == '-';
+        const col = if (desc) s[1..at] else s[0..at];
+        const coords = s[at + 1 ..];
+        const colon = std.mem.indexOfScalar(u8, coords, ':') orelse return error.InvalidFilter;
+        const lat = std.fmt.parseFloat(f64, coords[0..colon]) catch return error.InvalidFilter;
+        const lng = std.fmt.parseFloat(f64, coords[colon + 1 ..]) catch return error.InvalidFilter;
+        return .{ .distance = .{ .column = col, .from = .{ lat, lng }, .descending = desc } };
+    }
+    if (std.mem.lastIndexOfScalar(u8, s, ':')) |colon| {
+        const col = s[0..colon];
+        const dir = s[colon + 1 ..];
+        if (std.mem.eql(u8, dir, "desc")) return .{ .column = .{ .name = col, .descending = true } };
+        if (std.mem.eql(u8, dir, "asc")) return .{ .column = .{ .name = col, .descending = false } };
+    }
+    if (s.len > 1 and s[0] == '-') return .{ .column = .{ .name = s[1..], .descending = true } };
+    return .{ .column = .{ .name = s, .descending = false } };
+}
+
+fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const parsed = if (query_bytes.len == 0) QueryJson{} else try std.json.parseFromSliceLeaky(QueryJson, a, query_bytes, .{ .ignore_unknown_fields = true });
+
+    var opts = search.query.Options{
+        .search = .{
+            .fields = parsed.fields,
+            .prefix = parsed.prefix,
+            .typos = parsed.typos,
+        },
+        .limit = parsed.limit,
+        .offset = parsed.offset,
+        .group_by = parsed.group_by,
+        .group_limit = @max(parsed.group_limit, 1),
+        .count = parsed.count,
+    };
+    if (parsed.filter) |flt| if (flt.len > 0) {
+        opts.filter = try search.filter.parse(a, flt, null);
+    };
+    if (parsed.sort.len > 0) {
+        const sorts = try a.alloc(search.query.SortBy, parsed.sort.len);
+        for (sorts, parsed.sort) |*slot, s| slot.* = try parseSortSpec(s);
+        opts.sort = sorts;
+    }
+    if (parsed.facets.len > 0) {
+        const facets = try a.alloc(search.query.FacetRequest, parsed.facets.len);
+        for (facets, parsed.facets) |*slot, f| slot.* = .{ .column = f };
+        opts.facets = facets;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    if (parsed.vector) |vec| {
+        if (parsed.q.len > 0 or parsed.hybrid != null) {
+            const hyb = parsed.hybrid orelse QueryHybridJson{};
+            const hres = try h.collection.hybridFind(a, parsed.q, vec.field, vec.values, .{
+                .query = opts,
+                .ef = vec.ef,
+                .candidates = hyb.candidates,
+                .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
+            });
+            try out.print(gpa, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{hres.found});
+            for (hres.hits, 0..) |hit, i| {
+                if (i > 0) try out.append(gpa, ',');
+                try out.appendSlice(gpa, "{\"document\":");
+                try out.appendSlice(gpa, hit.document);
+                try out.print(gpa, ",\"hybrid_score\":{d:.6}", .{hit.score});
+                if (hit.vector_distance) |d| try out.print(gpa, ",\"vector_distance\":{d:.6}", .{d});
+                try out.append(gpa, '}');
+            }
+            try out.appendSlice(gpa, "]}");
+            return out.toOwnedSlice(gpa);
+        }
+        const vres = try h.collection.vectorFind(a, vec.field, vec.values, .{
+            .filter = opts.filter,
+            .k = vec.k orelse opts.limit,
+            .offset = opts.offset,
+            .ef = vec.ef,
+        });
+        try out.print(gpa, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{vres.found});
+        for (vres.hits, 0..) |hit, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"document\":");
+            try out.appendSlice(gpa, hit.document);
+            try out.print(gpa, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
+        }
+        try out.appendSlice(gpa, "]}");
+        return out.toOwnedSlice(gpa);
+    }
+
+    const res = try h.collection.find(a, parsed.q, opts);
+    try out.print(gpa, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ res.found, res.found_exact });
+    for (res.hits, 0..) |hit, i| {
+        if (i > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, "{\"document\":");
+        try out.appendSlice(gpa, hit.document);
+        try out.print(gpa, ",\"score\":{{\"missing\":{d},\"typos\":{d},\"proximity\":{d},\"attribute\":{d},\"inexact\":{d}}}}}", .{
+            hit.score.missing, hit.score.typos, hit.score.proximity, hit.score.attribute, hit.score.inexact,
+        });
+    }
+    try out.append(gpa, ']');
+    if (res.facets.len > 0) {
+        try out.appendSlice(gpa, ",\"facets\":[");
+        for (res.facets, 0..) |facet, fi| {
+            if (fi > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"column\":");
+            try out.appendSlice(gpa, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
+            try out.print(gpa, ",\"distinct\":{d},\"values\":[", .{facet.distinct});
+            for (facet.values, 0..) |fv, vi| {
+                if (vi > 0) try out.append(gpa, ',');
+                try out.appendSlice(gpa, "{\"value\":");
+                switch (fv.value) {
+                    .keyword => |s| try out.appendSlice(gpa, try std.json.Stringify.valueAlloc(a, s, .{})),
+                    .int => |n| try out.print(gpa, "{d}", .{n}),
+                    .float => |f| try out.print(gpa, "{d}", .{f}),
+                }
+                try out.print(gpa, ",\"count\":{d}}}", .{fv.count});
+            }
+            try out.appendSlice(gpa, "]}");
+        }
+        try out.append(gpa, ']');
+    }
+    try out.append(gpa, '}');
+    return out.toOwnedSlice(gpa);
+}
+
+export fn zig_search_search_v1(
+    handle: ?*Handle,
+    query_ptr: ?[*]const u8,
+    query_len: usize,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
+    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    oj.* = null;
+    ol.* = 0;
+
+    const query_bytes: []const u8 = if (query_ptr) |p| p[0..query_len] else "";
+    const result = searchImpl(h, query_bytes) catch |err| return @intFromEnum(statusFromErr(err));
+    oj.* = result.ptr;
+    ol.* = result.len;
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_stats_v1(
+    handle: ?*Handle,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
+    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    oj.* = null;
+    ol.* = 0;
+
+    const st = h.collection.stats();
+    const buf = std.fmt.allocPrint(gpa, "{{\"documents\":{d},\"segments\":{d},\"fresh\":{d},\"removed\":{d}}}", .{
+        st.documents, st.segments, st.fresh, st.removed,
+    }) catch return @intFromEnum(Status.out_of_memory);
+    oj.* = buf.ptr;
+    ol.* = buf.len;
+    return @intFromEnum(Status.ok);
+}
+
+export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) c_int {
+    clearError();
+    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const dest_ptr = dest_c orelse return @intFromEnum(Status.invalid_argument);
+    const dest = std.mem.span(dest_ptr);
+    if (dest.len == 0) return @intFromEnum(Status.invalid_argument);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    _ = search.snapshot.create(arena.allocator(), h.threaded.io(), &h.collection, std.Io.Dir.cwd(), dest) catch |err| {
+        return @intFromEnum(statusFromErr(err));
+    };
+    return @intFromEnum(Status.ok);
+}
+
+test "version and collection lifecycle through the C ABI" {
     try std.testing.expectEqual(search.versionNumber(), zig_search_version_v1());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const raw_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/capi_col", .{tmp.sub_path});
+    path_buf[raw_path.len] = 0;
+    const dir_path: [*:0]const u8 = @ptrCast(path_buf[0..raw_path.len :0]);
+
+    var handle: ?*Handle = null;
+    const schema = "{\"fields\":[\"title\"],\"columns\":[{\"name\":\"year\",\"type\":\"int\"}],\"sync\":false}";
+    try std.testing.expectEqual(@as(c_int, 0), zig_search_open_v1(dir_path, schema, &handle));
+    defer zig_search_close_v1(handle);
+
+    const docs = "{\"id\":\"1\",\"title\":\"The Hobbit\",\"year\":1937}\n{\"id\":\"2\",\"title\":\"Dune\",\"year\":1965}\n";
+    try std.testing.expectEqual(@as(c_int, 0), zig_search_put_v1(handle, docs.ptr, docs.len));
+    try std.testing.expectEqual(@as(c_int, 0), zig_search_commit_v1(handle));
+
+    var out: ?[*]u8 = null;
+    var out_len: usize = 0;
+    const q = "{\"q\":\"hobbit\",\"filter\":\"year < 1950\",\"facets\":[\"year\"]}";
+    try std.testing.expectEqual(@as(c_int, 0), zig_search_search_v1(handle, q.ptr, q.len, &out, &out_len));
+    defer zig_search_free_v1(out, out_len);
+    const res = out.?[0..out_len];
+    try std.testing.expect(std.mem.indexOf(u8, res, "The Hobbit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res, "Dune") == null);
 }

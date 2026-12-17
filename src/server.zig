@@ -995,6 +995,18 @@ pub const Call = struct {
             .GET, .POST => self.searchCollection(name),
             else => error.MethodNotAllowed,
         };
+        if (std.mem.eql(u8, rest[1], "snapshot") and rest.len == 2) return switch (req.method) {
+            .POST => self.snapshotCollection(name),
+            else => error.MethodNotAllowed,
+        };
+        if (std.mem.eql(u8, rest[1], "manifest") and rest.len == 2) return switch (req.method) {
+            .GET => self.manifestCollection(name),
+            else => error.MethodNotAllowed,
+        };
+        if (std.mem.eql(u8, rest[1], "files") and rest.len == 3) return switch (req.method) {
+            .GET => self.segmentFile(name, rest[2]),
+            else => error.MethodNotAllowed,
+        };
         if (!std.mem.eql(u8, rest[1], "documents")) return error.NotFound;
         if (rest.len == 2) return switch (req.method) {
             .POST => self.putDocuments(name),
@@ -1249,6 +1261,57 @@ pub const Call = struct {
         defer entry.release();
         try self.describe(entry);
         try text(self.res, "\n");
+    }
+
+    fn snapshotCollection(self: *Call, name: []const u8) !void {
+        const Body = struct { path: []const u8 = "" };
+        const req_body = try self.body(Body);
+        if (req_body.path.len == 0) return error.InvalidBody;
+        const entry = try self.enter(name, .write, null);
+        defer entry.release();
+        try self.lockWriter(entry);
+        defer entry.writer.unlock(self.node.io);
+        if (entry.dropped.load(.acquire)) return error.NotFound;
+
+        const info = try search.snapshot.create(self.arena, self.node.io, &entry.collection, std.Io.Dir.cwd(), req_body.path);
+        try text(self.res, "{\"path\":");
+        try string(self.res, req_body.path);
+        try print(self.res, ",\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
+        for (info.files, 0..) |f, i| {
+            if (i > 0) try text(self.res, ",");
+            try text(self.res, "{\"name\":");
+            try string(self.res, f.name);
+            try print(self.res, ",\"size\":{d},\"sha256\":\"{s}\"}}", .{ f.size, std.fmt.bytesToHex(f.sha256, .lower) });
+        }
+        try text(self.res, "]}\n");
+    }
+
+    fn manifestCollection(self: *Call, name: []const u8) !void {
+        const entry = try self.enter(name, .read, null);
+        defer entry.release();
+        const info = try search.snapshot.listFiles(self.arena, self.node.io, &entry.collection);
+        try print(self.res, "{{\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
+        for (info.files, 0..) |f, i| {
+            if (i > 0) try text(self.res, ",");
+            try text(self.res, "{\"name\":");
+            try string(self.res, f.name);
+            try print(self.res, ",\"size\":{d},\"sha256\":\"{s}\"}}", .{ f.size, std.fmt.bytesToHex(f.sha256, .lower) });
+        }
+        try text(self.res, "]}\n");
+    }
+
+    fn segmentFile(self: *Call, name: []const u8, filename: []const u8) !void {
+        if (filename.len == 0 or std.mem.indexOfAny(u8, filename, "/\\") != null or std.mem.eql(u8, filename, "..")) {
+            return error.InvalidName;
+        }
+        const entry = try self.enter(name, .read, null);
+        defer entry.release();
+        const bytes = entry.collection.dir.readFileAlloc(self.node.io, filename, self.arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return error.NotFound,
+            else => return err,
+        };
+        self.res.content_type = "application/octet-stream";
+        try text(self.res, bytes);
     }
 
     fn listCollections(self: *Call) !void {
