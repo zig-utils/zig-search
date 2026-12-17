@@ -107,7 +107,7 @@ The 665,385 streets through this API, on the same busy laptop, times as a client
 
 | | Median | 95th | 99th | Slowest |
 |---|---|---|---|---|
-| As Typesense orders by default (text match, then `default_sorting_field`) | 0.4 ms | 7.9 ms | 15 ms | 150 ms |
+| As Typesense orders by default (text match, then `default_sorting_field`) | 0.3 ms | 3.8 ms | 14 ms | 35 ms |
 | `sort_by=_text_match:desc` | 0.3 ms | 5.4 ms | 11 ms | 26 ms |
 | The same with `count=false` | 0.3 ms | 3.5 ms | 5.9 ms | 8.8 ms |
 | `filter_by=country:=DK` | 2.5 ms | 11 ms | 16 ms | 53 ms |
@@ -127,7 +127,7 @@ Where it is not Typesense:
 - An alias may name a collection that is not there yet, and finds nothing until it is. Dropping a collection drops the aliases that name it, which Typesense keeps.
 - A `PATCH` that changes what is indexed makes the collection again from its own documents and exchanges the two in one step. Searches go on meanwhile; writes to it wait.
 - Every string field is kept twice, as words and as whole values, because any field can be filtered by its whole value with `:=`.
-- With a `default_sorting_field` a search orders by text match and then by that number, and to put equal matches in that order it reads every match: "vej s" (75,849 matches) takes 81 ms this way, 7.8 ms ordered by text match alone with the same exact count, and 1.3 ms without the count.
+- With a `default_sorting_field` a search orders by text match and then by that number. The search is told that order, so it keeps the best page by both and does not read the other matches for it: "vej s" (75,849 matches) takes 18 ms with an exact count and 11 ms without, against 7.7 ms by text match alone. Over the mix that is 0.3 ms at the median, 3.8 ms at the 95th percentile, 14 ms at the 99th and 35 ms at most.
 - A filter by words with no query (`q=*&filter_by=name:vej`, 303,187 streets) asks about each document in turn: 23 ms.
 - Keys made through this API are kept in `node.json` as they are, as Typesense keeps its own, because its scoped keys are signed with the key itself. Keys made through the node's own API are kept as hashes.
 
