@@ -461,8 +461,8 @@ describe('beyond what the driver asks', () => {
 
   test('a number is counted by ranges', async () => {
     const SHELF = name('shelf')
-    expect((await raw('POST', '/collections', KEY, { name: SHELF, fields: [{ name: 'title', type: 'string' }, { name: 'year', type: 'int32', facet: true }, { name: 'pages', type: 'int32' }] })).status).toBe(201)
-    for (const book of books) await raw('POST', `/collections/${SHELF}/documents`, KEY, { id: book.id, title: book.title, year: book.year, pages: 100 })
+    expect((await raw('POST', '/collections', KEY, { name: SHELF, fields: [{ name: 'title', type: 'string' }, { name: 'author', type: 'string', facet: true }, { name: 'year', type: 'int32', facet: true }, { name: 'pages', type: 'int32' }] })).status).toBe(201)
+    for (const book of books) await raw('POST', `/collections/${SHELF}/documents`, KEY, { id: book.id, title: book.title, author: book.author, year: book.year, pages: 100 })
     const ranges = async (query: string) => (await raw('GET', `/collections/${SHELF}/documents/search?${query}`))
     const facets = (await ranges(`q=*&facet_by=${encodeURIComponent('year(old:[1900,1960], new:[1960,2000], none:[2000,2100])')}`)).json.facet_counts
     // Most first, and a range with nothing in it is not there.
@@ -475,6 +475,13 @@ describe('beyond what the driver asks', () => {
     expect(filtered.counts.map((c: any) => [c.value, c.count])).toEqual([['old', 2], ['new', 1]])
     // Only a field that is a facet.
     expect((await ranges(`q=*&facet_by=${encodeURIComponent('pages(a:[0,200])')}`)).status).toBe(404)
+    // In the order asked for, with the field's numbers over everything found.
+    const first = (await ranges(`q=*&facet_by=${encodeURIComponent('year(old:[1900,1960]),author')}`)).json.facet_counts
+    expect(first.map((f: any) => f.field_name)).toEqual(['year', 'author'])
+    expect(first[0].stats).toMatchObject({ min: 1937, max: 1984, sum: 11777, total_values: 1 })
+    expect(first[0].stats.avg).toBeCloseTo(11777 / 6, 3)
+    const second = (await ranges(`q=*&facet_by=${encodeURIComponent('author,year(old:[1900,1960])')}`)).json.facet_counts
+    expect(second.map((f: any) => f.field_name)).toEqual(['author', 'year'])
     await raw('DELETE', `/collections/${SHELF}`)
   })
 
@@ -512,6 +519,35 @@ describe('beyond what the driver asks', () => {
     expect((await raw('GET', `/collections/${ALIAS}/documents/search?q=*`)).status).toBe(200)
     await raw('DELETE', `/aliases/${ALIAS}`)
     await raw('DELETE', `/collections/${LATER}`)
+  })
+
+  test('words asked of a field may be anywhere in it, in any order', async () => {
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:the rings')}`)).toEqual(['2'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:lord rings')}`)).toEqual(['2'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:rings lord')}`)).toEqual(['2'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:the the rings')}`)).toEqual(['2'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:lord hobbit')}`)).toEqual([])
+    // In different values of a list as well.
+    expect(await found(`q=*&filter_by=${encodeURIComponent('genres:fiction science')}`)).toEqual(['3', '4', '5'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('genres:cyberpunk science')}`)).toEqual(['4'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('genres:classic fiction')}`)).toEqual(['5'])
+  })
+
+  test('what a curation leaves out is not counted, and a pin may be asked to pass the filter', async () => {
+    await typesense.upsertCuration(BOOKS, { id: 'fewer', query: 'the', match: 'exact', hide: ['5'] })
+    const one = await search('q=the&query_by=title&sort_by=year:asc&per_page=1')
+    expect([one.found, one.hits.map((h: any) => h.document.id)]).toEqual([2, ['1']])
+    const past = await search('q=the&query_by=title&sort_by=year:asc&per_page=1&page=3')
+    expect([past.found, past.hits.length]).toEqual([2, 0])
+    await typesense.deleteCuration(BOOKS, 'fewer')
+
+    await typesense.upsertCuration(BOOKS, { id: 'pinned', query: 'dune', match: 'exact', pin: [{ id: '1', position: 1 }] })
+    const order = (j: any) => [j.found, j.hits.map((h: any) => h.document.id)]
+    expect(order(await search('q=dune&query_by=title'))).toEqual([2, ['1', '3']])
+    expect(order(await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:>1950')}`))).toEqual([2, ['1', '3']])
+    expect(order(await search(`q=dune&query_by=title&filter_curated_hits=true&filter_by=${encodeURIComponent('year:>1950')}`))).toEqual([1, ['3']])
+    expect(order(await search(`q=dune&query_by=title&filter_curated_hits=true&filter_by=${encodeURIComponent('year:<1950')}`))).toEqual([1, ['1']])
+    await typesense.deleteCuration(BOOKS, 'pinned')
   })
 
   test('a curation outside its time is not read', async () => {

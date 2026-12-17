@@ -68,6 +68,11 @@ pub const Options = struct {
     filter_lists: usize = filter_mod.Filter.most_lists,
     /// Documents to leave out as if they were not in the index: deleted ones.
     deleted: ?Deleted = null,
+    /// Documents by id that are not there for this query. Read by a collection, which knows
+    /// ids; one segment does not.
+    without: []const []const u8 = &.{},
+    /// When set, only these documents by id are there for this query. Read by a collection.
+    only: ?[]const []const u8 = null,
     /// With text and an order by a number or by distance, the column's buckets are read in
     /// that order and each document is asked whether it matches the text, which finds the
     /// first few without reading every match. It is given up after this many documents, and

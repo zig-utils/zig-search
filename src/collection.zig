@@ -1291,6 +1291,18 @@ pub const Collection = struct {
 
     /// Searches the collection as `refresh` last showed it. Any number of threads may call
     /// this at once, and while another writes. What is returned is in `arena`.
+    /// The number in `view`'s segment of the document with this id, when it has one. For the
+    /// documents not yet in a file it is the newest with the id.
+    fn docIn(self: *Collection, arena: Allocator, view: View, id: []const u8) !?u32 {
+        for (self.disks.items) |disk| {
+            if (view.segment == &disk.segment) return disk.find(arena, self.schema, id);
+        }
+        const doc = self.fresh.by_id.get(id) orelse return null;
+        const first = view.deleted.offset;
+        if (doc < first or doc - first >= view.segment.doc_count) return null;
+        return doc - first;
+    }
+
     pub fn find(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
@@ -1308,6 +1320,42 @@ pub const Collection = struct {
         if (fresh.tail) |*tail| {
             if (fresh.tail_docs > fresh.seen_tail) {
                 try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
+            }
+        }
+        if (options.only) |ids| {
+            // Every document is taken as removed but these, where they are not removed already.
+            var kept: std.ArrayList(View) = .empty;
+            for (views.items) |view| {
+                const bits = try arena.alloc(u64, (view.deleted.offset + view.segment.doc_count + 63) / 64);
+                @memset(bits, std.math.maxInt(u64));
+                var narrowed = View{ .segment = view.segment, .deleted = .{ .bits = bits, .count = view.segment.doc_count, .offset = view.deleted.offset } };
+                for (ids) |id| {
+                    const doc = try self.docIn(arena, view, id) orelse continue;
+                    const at = doc + view.deleted.offset;
+                    if (view.deleted.has(doc) or bits[at / 64] >> @intCast(at % 64) & 1 == 0) continue;
+                    bits[at / 64] &= ~(@as(u64, 1) << @intCast(at % 64));
+                    narrowed.deleted.count -= 1;
+                }
+                if (narrowed.deleted.count < view.segment.doc_count) try kept.append(arena, narrowed);
+            }
+            views = kept;
+        }
+        if (options.without.len > 0) {
+            for (views.items) |*view| {
+                var bits: ?[]u64 = null;
+                for (options.without) |id| {
+                    const doc = try self.docIn(arena, view.*, id) orelse continue;
+                    if (view.deleted.has(doc)) continue;
+                    const at = doc + view.deleted.offset;
+                    if (bits == null) {
+                        bits = try arena.alloc(u64, @max(view.deleted.bits.len, (view.deleted.offset + view.segment.doc_count + 63) / 64));
+                        @memset(bits.?, 0);
+                        @memcpy(bits.?[0..view.deleted.bits.len], view.deleted.bits);
+                        view.deleted.bits = bits.?;
+                    }
+                    bits.?[at / 64] |= @as(u64, 1) << @intCast(at % 64);
+                    view.deleted.count += 1;
+                }
             }
         }
         if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
@@ -1677,6 +1725,55 @@ test "documents are put, replaced, removed and found, across a flush and a merge
     try std.testing.expectEqual(@as(u64, 0), collection.stats().removed);
     try expectIds(&collection, "main", .{}, &.{ "b", "c" });
     try expectIds(&collection, "", .{ .sort = &.{.{ .column = .{ .name = "rank" } }} }, &.{ "a", "b", "c" });
+}
+
+test "documents are left out of a search, or are all of it, by id" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, std.testing.io, tmp.dir, "c", test_schema, .{ .auto_merge = false });
+    defer collection.close();
+    // Two files and what is in none yet; "b" is replaced, and "x" is removed.
+    try collection.put("{\"id\":\"a\",\"name\":\"Main Street\"}");
+    try collection.put("{\"id\":\"b\",\"name\":\"Main Road\"}");
+    try collection.put("{\"id\":\"x\",\"name\":\"Main Bridge\"}");
+    try collection.flush();
+    try collection.put("{\"id\":\"c\",\"name\":\"Main Square\"}");
+    try collection.put("{\"id\":\"b\",\"name\":\"Main Row\"}");
+    try collection.flush();
+    try collection.put("{\"id\":\"d\",\"name\":\"Main Lane\"}");
+    try collection.put("{\"id\":\"e\",\"name\":\"Harbour Lane\"}");
+    try std.testing.expect(try collection.delete("x"));
+    try collection.commit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { without: []const []const u8 = &.{}, only: ?[]const []const u8 = null, want: []const u8 };
+    for ([_]Case{
+        .{ .want = "abcd" },
+        .{ .without = &.{"a"}, .want = "bcd" },
+        .{ .without = &.{ "b", "d", "x", "nobody", "e" }, .want = "ac" },
+        .{ .without = &.{ "a", "b", "c", "d" }, .want = "" },
+        .{ .only = &.{ "b", "d", "e", "x" }, .want = "bd" },
+        .{ .only = &.{ "a", "c" }, .without = &.{"c"}, .want = "a" },
+        .{ .only = &.{}, .want = "" },
+    }) |case| {
+        for ([_]usize{ 1, 10 }) |limit| {
+            const result = try collection.search(arena, "main", .{ .without = case.without, .only = case.only, .limit = limit, .count = true });
+            try std.testing.expectEqual(case.want.len, result.found);
+            try std.testing.expectEqual(@min(limit, case.want.len), result.hits.len);
+            for (result.hits) |hit| {
+                const id = (try document.idOf(arena, collection.schema, hit.document)).?;
+                try std.testing.expect(std.mem.indexOf(u8, case.want, id) != null);
+                // The one that is there now, not the one it took the place of.
+                if (std.mem.eql(u8, id, "b")) try std.testing.expect(std.mem.indexOf(u8, hit.document, "Main Row") != null);
+            }
+        }
+    }
+    // With no words as well.
+    const all = try collection.search(arena, "", .{ .without = &.{ "e", "a" }, .limit = 10, .count = true });
+    try std.testing.expectEqual(@as(usize, 3), all.found);
 }
 
 test "a collection opened again is as it was at its last commit" {

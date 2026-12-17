@@ -2390,8 +2390,11 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // `field(label:[from, to], ...)` counts a number by ranges, each from its first bound up
     // to and not including its second.
     const Range = struct { label: []const u8, low: []const u8, high: []const u8 };
-    const Ranged = struct { field: []const u8, ranges: []const Range };
+    const Ranged = struct { field: []const u8, ranges: []const Range, stats_at: usize };
     var ranged: std.ArrayList(Ranged) = .empty;
+    // The facets in the order asked for: one counted by ranges, or one of `facets`.
+    const Asked = struct { ranged: ?usize, plain: usize };
+    var asked_facets: std.ArrayList(Asked) = .empty;
     if (params.get("facet_by")) |list| {
         var depth: usize = 0;
         var start: usize = 0;
@@ -2428,12 +2431,16 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     rest = rest[to + 1 ..];
                 }
                 if (ranges.items.len == 0) return problem(trouble, arena, 400, "Error splitting the facet range values.", .{});
-                try ranged.append(arena, .{ .field = name, .ranges = ranges.items });
+                // The field's numbers over everything found come from the field as a facet.
+                try facets.append(arena, .{ .column = name, .limit = 1 });
+                try asked_facets.append(arena, .{ .ranged = ranged.items.len, .plain = facets.items.len - 1 });
+                try ranged.append(arena, .{ .field = name, .ranges = ranges.items, .stats_at = facets.items.len - 1 });
                 continue;
             }
             const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             const searched = if (among) |it| eql(u8, it.field, name) else false;
+            try asked_facets.append(arena, .{ .ranged = null, .plain = facets.items.len });
             try facets.append(arena, .{ .column = name, .limit = if (searched) most_facet_values_searched else most_values });
         }
     }
@@ -2469,10 +2476,14 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // The query again with words that mean the same, where those are more than one word.
     const variants: []const []const u8 = if (with_synonyms and group_field == null and q.len > 0) try extras.?.variantsOf(arena, declared.synonym_sets, q) else &.{};
     // Either way the page is cut here and not by the search, which is asked for all up to it.
-    const from_start = hidden.items.len > 0 or variants.len > 0;
+    // What is put in a place or left out is not there for the search, which then counts
+    // without it.
+    options.without = hidden.items;
+    const pins = if (curated) |rule| hidden.items.len > 0 and rule.includes.len > 0 else false;
+    const from_start = pins or variants.len > 0;
     if (from_start) {
         options.offset = 0;
-        options.limit = offset + limit + hidden.items.len;
+        options.limit = offset + limit;
     }
     // Words are left out only when no wording finds anything with all of its own.
     const leaves_out = options.search.drop_words;
@@ -2545,15 +2556,9 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     var pinned_ids: []const []const u8 = &.{};
     if (hidden.items.len > 0) {
         const rule = curated.?;
+        const filter_pins = params.flag("filter_curated_hits", rule.filter_curated_hits);
         var list: std.ArrayList(search.collection.Hit) = .empty;
-        var taken: usize = 0;
-        for (result.hits) |hit| {
-            const id = try idOf(arena, hit.document) orelse "";
-            const out_of_it = for (hidden.items) |one| {
-                if (eql(u8, one, id)) break true;
-            } else false;
-            if (out_of_it) taken += 1 else try list.append(arena, hit);
-        }
+        try list.appendSlice(arena, result.hits);
         // Pins go in by place, the earliest place first.
         const order = try arena.dupe(@TypeOf(rule.includes[0]), rule.includes);
         std.mem.sort(@TypeOf(rule.includes[0]), order, {}, struct {
@@ -2564,12 +2569,20 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         var placed: std.ArrayList([]const u8) = .empty;
         for (order) |pin| {
             const document = try entry.collection.get(arena, pin.id) orelse continue;
+            // With `filter_curated_hits` a pin has to pass the filter like any other.
+            if (filter_pins and options.filter != null) {
+                const passing = entry.collection.find(arena, "", .{ .filter = options.filter, .filter_lists = options.filter_lists, .only = &.{pin.id}, .limit = 1 }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
+                };
+                if (passing.hits.len == 0) continue;
+            }
             const at = @min(pin.position -| 1, list.items.len);
             try list.insert(arena, at, .{ .document = document, .score = std.mem.zeroes(search.segment.Score) });
             try placed.append(arena, pin.id);
         }
         pinned_ids = placed.items;
-        result.found = result.found - @min(taken, result.found) + placed.items.len;
+        result.found += placed.items.len;
         result.hits = list.items;
     }
     if (from_start) {
@@ -2669,8 +2682,9 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
 
     // Each range is counted by asking again with the range as one more filter.
-    var range_counts: std.ArrayList(u8) = .empty;
-    for (ranged.items) |one| {
+    const range_parts = try arena.alloc([]const u8, ranged.items.len);
+    for (ranged.items, range_parts) |one, *range_part| {
+        var range_counts: std.ArrayList(u8) = .empty;
         const Counted = struct { label: []const u8, count: usize };
         var counted: std.ArrayList(Counted) = .empty;
         for (one.ranges) |range| {
@@ -2704,18 +2718,25 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 return a.count > b.count;
             }
         }.before);
-        if (range_counts.items.len > 0 or result.facets.len > 0) try range_counts.append(arena, ',');
         try range_counts.appendSlice(arena, "{\"counts\":[");
         for (counted.items, 0..) |it, i| {
             if (i > 0) try range_counts.append(arena, ',');
             try range_counts.print(arena, "{{\"count\":{d},\"highlighted\":\"\",\"value\":{s}}}", .{ it.count, try std.json.Stringify.valueAlloc(arena, it.label, .{}) });
         }
-        try range_counts.print(arena, "],\"field_name\":{s},\"sampled\":false,\"stats\":{{\"total_values\":{d}}}}}", .{ try std.json.Stringify.valueAlloc(arena, one.field, .{}), counted.items.len });
+        try range_counts.print(arena, "],\"field_name\":{s},\"sampled\":false,\"stats\":{{", .{try std.json.Stringify.valueAlloc(arena, one.field, .{})});
+        if (one.stats_at < result.facets.len) if (result.facets[one.stats_at].stats) |stats| if (stats.count > 0) {
+            try range_counts.print(arena, "\"avg\":{d},\"max\":{d},\"min\":{d},\"sum\":{d},", .{ stats.sum / @as(f64, @floatFromInt(stats.count)), stats.max, stats.min, stats.sum });
+        };
+        try range_counts.print(arena, "\"total_values\":{d}}}}}", .{counted.items.len});
+        range_part.* = range_counts.items;
     }
 
     try buf.appendSlice(arena, "{\"facet_counts\":[");
-    for (result.facets, 0..) |facet, at| {
-        if (at > 0) try buf.append(arena, ',');
+    // Each is written and taken out again, to be put in the order asked for.
+    const plain_parts = try arena.alloc([]const u8, result.facets.len);
+    for (result.facets, plain_parts) |facet, *plain_part| {
+        const part_start = buf.items.len;
+        defer buf.shrinkRetainingCapacity(part_start);
         try buf.appendSlice(arena, "{\"counts\":[");
         const is_bool = if (declared.field(facet.column)) |field| eql(u8, field.type, "bool") else false;
         const wanted: ?[]const []const u8 = if (among) |it| (if (eql(u8, it.field, facet.column)) it.words else null) else null;
@@ -2754,8 +2775,12 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             try buf.print(arena, "\"avg\":{d},\"max\":{d},\"min\":{d},\"sum\":{d},", .{ stats.sum / @as(f64, @floatFromInt(stats.count)), stats.max, stats.min, stats.sum });
         };
         try buf.print(arena, "\"total_values\":{d}}}}}", .{facet.distinct});
+        plain_part.* = try arena.dupe(u8, buf.items[part_start..]);
     }
-    try buf.appendSlice(arena, range_counts.items);
+    for (asked_facets.items, 0..) |one, at| {
+        if (at > 0) try buf.append(arena, ',');
+        try buf.appendSlice(arena, if (one.ranged) |range_at| range_parts[range_at] else plain_parts[one.plain]);
+    }
     const documents = entry.collection.stats().documents;
     if (group_field) |name| {
         try buf.print(arena, "],\"found\":{d},\"found_docs\":{d},\"grouped_hits\":[", .{ result.found_groups, result.found });
@@ -3315,7 +3340,10 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try expectStatus(400, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=tags&facet_query=maker:a", "root-key", ""), &t);
     // A number counted by ranges, each up to and not including its second bound.
     try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=maker,year(fifties:%5B1950,1960%5D,later:%5B1960,%5D,never:%5B2000,2010%5D)", "root-key", ""), &t);
-    try testing.expect(t.has("{\"counts\":[{\"count\":2,\"highlighted\":\"\",\"value\":\"fifties\"},{\"count\":2,\"highlighted\":\"\",\"value\":\"later\"}],\"field_name\":\"year\",\"sampled\":false,\"stats\":{\"total_values\":2}}"));
+    try testing.expect(t.has("{\"counts\":[{\"count\":2,\"highlighted\":\"\",\"value\":\"fifties\"},{\"count\":2,\"highlighted\":\"\",\"value\":\"later\"}],\"field_name\":\"year\",\"sampled\":false,\"stats\":{\"avg\":1967.25,\"max\":1986,\"min\":1954,\"sum\":7869,\"total_values\":2}}"));
+    try testing.expect(std.mem.indexOf(u8, t.body, "\"field_name\":\"maker\"").? < std.mem.indexOf(u8, t.body, "\"field_name\":\"year\"").?);
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=year(fifties:%5B1950,1960%5D),maker", "root-key", ""), &t);
+    try testing.expect(std.mem.indexOf(u8, t.body, "\"field_name\":\"maker\"").? > std.mem.indexOf(u8, t.body, "\"field_name\":\"year\"").?);
     try testing.expect(t.has("\"field_name\":\"maker\""));
     try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&filter_by=maker:tarkovsky&facet_by=year(old:%5B,1980%5D)", "root-key", ""), &t);
     try testing.expect(t.has("{\"count\":1,\"highlighted\":\"\",\"value\":\"old\"}"));
@@ -3350,4 +3378,16 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try found(&t, "q=solaris&query_by=title", &.{"2"});
     try found(&t, "q=seven&query_by=title&prefix=false&num_typos=0", &.{"3"});
     try found(&t, "q=seven&query_by=title&prefix=false&num_typos=0&curation_tags=promo", &.{});
+
+    // What a curation leaves out is not counted, on whichever page it would have been; and
+    // a pin is asked to pass the filter only when the curation or the search says so.
+    try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"less\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"excludes\":[{\"id\":\"4\"}]},{\"id\":\"first\",\"rule\":{\"query\":\"samurai\",\"match\":\"exact\"},\"includes\":[{\"id\":\"2\",\"position\":1}]}]}"), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=the&query_by=title&prefix=false&num_typos=0&sort_by=year:desc&per_page=1", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("The Sacrifice"));
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=the&query_by=title&prefix=false&num_typos=0&sort_by=year:desc&per_page=1&page=2", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,\"hits\":[]"));
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0", &.{ "2", "3" });
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3C1960", &.{ "2", "3" });
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3C1960&filter_curated_hits=true", &.{"3"});
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3E1960&filter_curated_hits=true", &.{"2"});
 }
