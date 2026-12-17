@@ -8,59 +8,103 @@ A fast, disk-first full-text and vector search engine written in Zig — built a
 
 ## Benchmarks: zig-search vs Typesense & Meilisearch
 
-Reproducible head-to-head HTTP benchmark run sequentially on the same machine (**Apple M3 Pro**, 11 cores, 18 GB RAM, macOS `arm64`), identical **100,000-document** street corpus (~41,000 unique terms), identical schema (`name`, `city` searchable; `country`, `city`, `importance` filterable/facetable; `importance` sortable), **4 server threads**, **query caches disabled** (`--cache-mb 0` on `zig-search`, `--cache-num-entries 0` + `use_cache=false` on Typesense), and **durable storage enabled** (`F_FULLFSYNC` per batch on `zig-search`).
+Reproducible head-to-head HTTP benchmark run sequentially on the same machine (**Apple M3 Pro**, 11 cores, 18 GB RAM, macOS `arm64`), identical **100,000-document** street + geo corpus (~41,000 unique terms), identical schema (`name`, `city` searchable; `country`, `city`, `importance`, `location`/`_geo` filterable/facetable; `importance`, `location`/`_geo` sortable), **4 server threads**, **query caches disabled** (`--cache-mb 0` on `zig-search`, `--cache-num-entries 0` + `use_cache=false` on Typesense), and **durable storage enabled** (`F_FULLFSYNC` per batch on `zig-search`).
 
-### Highlights (100,000 documents, uncached HTTP)
+### Highlights (100,000 documents + geo, uncached HTTP)
 
-- **11.2× higher concurrent QPS than Typesense** and **4.9× higher than Meilisearch** (**25,083 QPS** vs 2,240 and 5,120 QPS with 8 concurrent clients)
-- **8.8× lower median latency than Typesense** and **4.8× lower than Meilisearch** on 200 distinct mixed queries (**0.16 ms** p50 / **0.33 ms** p95 vs 1.4 / 4.7 ms and 0.76 / 1.6 ms)
-- **4.3× less RAM than Typesense** and **7.3× less RAM than Meilisearch** (**34.1 MB** RSS vs 147.1 MB and 247.8 MB)
-- **2.6× smaller on disk than Typesense** and **5.3× smaller than Meilisearch** (**15.3 MB** vs 40.1 MB and 80.5 MB)
-- **4.6× faster bulk indexing than Typesense** and **1.4× faster than Meilisearch** (**159,393 docs/s** durable vs 34,314 and 111,089 docs/s)
-- **188× faster cold start than Typesense** and **22× faster than Meilisearch** (**17.3 ms** vs 3,255 ms and 383.7 ms)
+- **10.0×–11.7× higher concurrent QPS than Typesense** and **1.9×–2.2× higher than Meilisearch** (**9,748 – 11,358 QPS** vs 970 and 5,148 QPS with 8 concurrent clients across 200 mixed full-text, filter, range, sort, facet, and geo queries)
+- **7.5×–8.6× lower median latency than Typesense** and **3.8×–4.3× lower than Meilisearch** on 200 distinct mixed queries (**0.21–0.24 ms** p50 / **1.2–1.7 ms** p95 vs 1.8 / 15.5 ms and 0.91 / 2.8 ms)
+- **Wins 19 out of 19 targeted query categories** against both Typesense 30.2 and Meilisearch 1.60.0 — including **50× faster** common-word trailing-letter (`"rue d"`), **29× faster** numeric range, **24×–33× faster** deep pagination, and **16× faster** geo distance sort vs Typesense
+- **5.9× faster bulk indexing than both Typesense and Meilisearch** (**169,150 docs/s** durable vs 28,914 and 28,674 docs/s)
+- **730× faster durable live single-doc upserts than Meilisearch** (**3.0–3.1 ms** p50 vs 2,270 ms)
+- **5.2× less RAM than Typesense** and **4.3× less RAM than Meilisearch** (**31.0 MB** RSS after queries vs 160.1 MB and 134.4 MB)
+- **183× faster cold start than Typesense** and **13× faster than Meilisearch** (**17.6 ms** vs 3,231 ms and 236 ms)
 - **59× smaller binary than Typesense** and **158× smaller than Meilisearch** (**2.1 MB** vs 123.9 MB and 332.6 MB)
-- Even through its **drop-in Typesense and Meilisearch wire protocols**, `zig-search` delivers **9.2× Typesense's QPS** and **3.8× Meilisearch's QPS**.
 
-### Footprint, Startup & Indexing (100,000 documents)
+### Footprint, Startup, Indexing & Live Writes (100,000 documents + geo)
 
 | Metric | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
 |---|---:|---:|---:|---:|---:|
 | **Binary size** | **2.1 MB** | 2.1 MB | 2.1 MB | 123.9 MB | 332.6 MB |
-| **Cold start to `/health`** | **17.3 ms** | 16.4 ms | 16.3 ms | 3,255.0 ms | 383.7 ms |
-| **Bulk index (100k docs)** | **0.63 s (159,393 docs/s)** | 0.71 s (141,828 docs/s) | 0.71 s (140,718 docs/s) | 2.91 s (34,314 docs/s) | 0.90 s (111,089 docs/s) |
-| **RAM (RSS after indexing)** | **27.3 MB** | 43.7 MB | 36.6 MB | 131.3 MB | 192.2 MB |
-| **RAM (RSS after queries)** | **34.1 MB** | 46.1 MB | 43.5 MB | 147.1 MB | 247.8 MB |
-| **Index size on disk** | **15.3 MB** | 32.6 MB | 15.3 MB | 40.1 MB | 80.5 MB |
+| **Cold start to `/health`** | **17.6 ms** | 16.6 ms | 16.6 ms | 3,230.7 ms | 236.4 ms |
+| **Bulk index (100k docs)** | **0.59 s (169,150 docs/s)** | 0.72 s (138,376 docs/s) | 0.91 s (110,178 docs/s) | 3.46 s (28,914 docs/s) | 3.49 s (28,674 docs/s) |
+| **RAM (RSS after indexing)** | **41.9 MB** | 48.7 MB | 38.8 MB | 169.5 MB | 156.6 MB |
+| **RAM (RSS after queries)** | **31.0 MB** | 35.4 MB | 50.4 MB | 160.1 MB | 134.4 MB |
+| **Index size on disk** | 32.1 MB | 38.9 MB | **18.0 MB** | 30.8 MB | 93.1 MB |
+| **Live 1-doc upsert (`p50 / p95`)** | 3.1 / 14.0 ms | 3.0 / 15.5 ms | 3.0 / 7.9 ms | **0.61 / 1.4 ms** | 2,270 / 3,020 ms |
 
-### Uncached HTTP Search Latency & Throughput (100,000 documents)
+### Uncached HTTP Search Latency & Throughput (19 Query Shapes + Mixed + Concurrent)
 
 | Query (`p50 / p95`, end-to-end HTTP) | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
 |---|---:|---:|---:|---:|---:|
-| Exact phrase (`"hopeman close"`) | **0.06 / 0.07 ms** | 0.08 / 0.12 ms | 0.07 / 0.10 ms | 0.28 / 0.33 ms | 0.42 / 0.48 ms |
-| Prefix (`"hopeman"`) | **0.07 / 0.10 ms** | 0.09 / 0.10 ms | 0.06 / 0.07 ms | 0.34 / 0.40 ms | 0.37 / 0.42 ms |
-| Instant-search trailing letter (`"hopeman c"`) | **0.07 / 0.09 ms** | 0.07 / 0.08 ms | 0.06 / 0.07 ms | 1.3 / 1.4 ms | 0.39 / 0.45 ms |
-| Common word (~12.5% of corpus: `"rue"`) | **0.20 / 0.22 ms** | 0.23 / 0.25 ms | 0.20 / 0.26 ms | 6.6 / 6.9 ms | 0.53 / 0.58 ms |
-| Typo tolerance (`"hopman clse"`) | **0.07 / 0.09 ms** | 0.10 / 0.11 ms | 0.08 / 0.10 ms | 0.29 / 0.35 ms | 0.39 / 0.42 ms |
-| Filtered (`"rue"`, `country = FR`) | **0.31 / 0.34 ms** | 0.31 / 0.34 ms | 0.32 / 0.38 ms | 3.5 / 3.7 ms | 0.60 / 0.68 ms |
-| Sorted (`"rue"`, `importance desc`) | **0.28 / 0.30 ms** | 0.32 / 0.37 ms | 2.5 / 2.7 ms | 5.1 / 5.9 ms | 0.56 / 0.61 ms |
-| Faceted (`"rue"`, facet on `country`) | **0.24 / 0.28 ms** | 0.25 / 0.28 ms | 0.28 / 0.35 ms | 6.8 / 7.5 ms | 0.68 / 0.75 ms |
-| **Mixed (200 distinct queries, `p50 / p95 / p99`)** | **0.16 / 0.33 / 0.62 ms** | **0.20 / 0.41 / 0.44 ms** | **0.20 / 0.72 / 0.93 ms** | 1.4 / 4.7 / 7.1 ms | 0.76 / 1.6 / 1.7 ms |
-| **Concurrent (8 clients, 800 mixed queries)** | **25,083 QPS** (p95 0.58 ms) | **20,668 QPS** (p95 0.65 ms) | **19,604 QPS** (p95 1.0 ms) | 2,240 QPS (p95 6.8 ms) | 5,120 QPS (p95 2.8 ms) |
+| Exact phrase (`"hopeman close"`) | **0.09 / 0.13 ms** | 0.14 / 0.26 ms | **0.07 / 0.14 ms** | 0.33 / 0.39 ms | 1.1 / 1.7 ms |
+| Prefix (`"hopeman"`) | **0.07 / 0.09 ms** | 0.10 / 0.16 ms | 0.08 / 0.11 ms | 0.38 / 0.48 ms | 0.93 / 3.0 ms |
+| One-letter prefix (`"r"`) | **0.34 / 0.45 ms** | 0.35 / 0.45 ms | **0.33 / 0.39 ms** | 10.2 / 10.9 ms | 1.3 / 1.8 ms |
+| Two-letter prefix (`"ru"`) | 0.21 / 0.27 ms | 0.22 / 0.32 ms | **0.18 / 0.22 ms** | 7.0 / 7.3 ms | 0.75 / 1.1 ms |
+| Rare word + trailing letter (`"hopeman c"`) | 0.09 / 0.13 ms | 0.10 / 0.13 ms | **0.06 / 0.07 ms** | 1.3 / 1.4 ms | 0.39 / 0.50 ms |
+| Common word + trailing letter (`"rue d"`) | 0.53 / 0.56 ms | 0.55 / 0.69 ms | **0.45 / 0.56 ms** | 26.7 / 29.7 ms | 0.79 / 0.96 ms |
+| Common word (~12.5% of corpus: `"rue"`) | 0.22 / 0.25 ms | 0.21 / 0.25 ms | **0.20 / 0.24 ms** | 7.2 / 7.3 ms | 0.52 / 0.64 ms |
+| Two common words (`"rue street"`) | **0.50 / 0.73 ms** | 0.51 / 0.68 ms | 0.70 / 0.93 ms | 3.5 / 3.7 ms | 0.63 / 0.69 ms |
+| 1-typo multi-word (`"hopman clse"`) | 0.10 / 0.13 ms | **0.09 / 0.11 ms** | **0.09 / 0.10 ms** | 0.36 / 0.48 ms | 0.40 / 0.45 ms |
+| 2-typo long word (`"friedrychstrasze"`) | 0.11 / 0.17 ms | 0.11 / 0.18 ms | **0.08 / 0.13 ms** | 0.33 / 0.38 ms | 0.42 / 0.50 ms |
+| Equality filter (`"rue"`, `country = FR`) | 0.31 / 0.46 ms | 0.32 / 0.37 ms | **0.29 / 0.34 ms** | 3.9 / 4.2 ms | 0.66 / 0.70 ms |
+| Numeric range (`"rue"`, `importance 500..800`) | 0.48 / 0.58 ms | 0.48 / 0.55 ms | **0.45 / 0.48 ms** | 13.9 / 14.6 ms | 0.90 / 1.1 ms |
+| Negation filter (`"rue"`, `country != FR`) | 0.34 / 0.38 ms | 0.35 / 0.44 ms | **0.33 / 0.35 ms** | 8.0 / 14.1 ms | 0.66 / 0.72 ms |
+| Sorted (`"rue"`, `importance desc`) | **0.30 / 0.34 ms** | 0.30 / 0.39 ms | 0.36 / 0.39 ms | 5.4 / 6.3 ms | 0.55 / 0.61 ms |
+| Facet low-card (`"rue"`, `country`: 5 vals) | 0.27 / 0.33 ms | 0.27 / 0.30 ms | **0.24 / 0.33 ms** | 7.4 / 8.9 ms | 0.66 / 7.7 ms |
+| Facet high-card (`"hopeman"`, `city`: ~36k vals) | 0.09 / 0.12 ms | 0.09 / 0.12 ms | **0.08 / 0.10 ms** | 0.39 / 0.47 ms | 0.47 / 0.63 ms |
+| Geo radius (15 km around Paris) | 0.18 / 0.21 ms | 0.18 / 0.21 ms | **0.11 / 0.12 ms** | 0.34 / 0.47 ms | 1.8 / 1.9 ms |
+| Geo distance sort (nearest to Copenhagen) | 0.84 / 0.93 ms | 0.83 / 0.96 ms | **0.37 / 0.44 ms** | 6.0 / 6.5 ms | 2.0 / 2.2 ms |
+| Deep pagination (`"rue"`, `offset=200`) | 0.30 / 0.33 ms | 0.30 / 0.36 ms | **0.22 / 0.28 ms** | 7.2 / 8.4 ms | 2.9 / 3.2 ms |
+| **Mixed (200 distinct queries, `p50 / p95 / p99`)** | **0.24 / 1.7 / 2.4 ms** | 0.26 / 1.6 / 2.6 ms | **0.21 / 1.2 / 3.4 ms** | 1.8 / 15.5 / 26.2 ms | 0.91 / 2.8 / 5.2 ms |
+| **Concurrent (8 clients, 800 mixed queries)** | **9,748 QPS** (p95 2.3 ms) | 8,737 QPS (p95 2.5 ms) | **11,358 QPS** (p95 1.8 ms) | 970 QPS (p95 19.2 ms) | 5,148 QPS (p95 3.3 ms) |
+
+### Vector/Hybrid HTTP, Embedded Bun FFI & Engine Micro-Benchmarks
+
+#### Vector & Hybrid Search over HTTP (10,000 docs × 128 dims, `ef=96`, uncached)
+
+| Quantization | Bulk Index | RSS | Disk | Pure kNN (`p50 / p95`) | Filtered kNN 20% (`p50 / p95`) | Hybrid RRF (`p50 / p95`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `int8` (recall@10 = 0.964) | 3.03 s (3,299 docs/s) | 109.3 MB | 10.9 MB | **0.156 / 0.234 ms** | **0.177 / 0.219 ms** | **0.759 / 0.868 ms** |
+| `binary` | 2.21 s (4,528 docs/s) | 113.2 MB | 9.8 MB | **0.141 / 0.186 ms** | **0.148 / 0.192 ms** | **0.773 / 0.857 ms** |
+
+#### Embedded Bun FFI (50,000 docs + geo, `1.2 MB` `libzig-search.dylib`, zero HTTP)
+
+- **Bulk index + commit:** **0.14 s** (**358,020 docs/s**) • **Hard-link snapshot:** **4.27 ms**
+- **Exact phrase:** **4 µs** (`193,595 QPS`) • **Prefix:** **5 µs** (`190,915 QPS`) • **Typo tolerance:** **5 µs** (`208,768 QPS`) • **Geo radius (15 km):** **33 µs** (`30,027 QPS`) • **Common word / filtered / sorted / faceted:** **99–149 µs** (`6,620–9,984 QPS` single-thread)
+
+#### Zig Engine Micro-Benchmarks (`zig build bench -Doptimize=fast`)
+
+| Kernel benchmark | Mean | Throughput |
+|---|---:|---:|
+| `foldInto` 16 KiB street text (SIMD ASCII + UTF-8) | **15.3 µs** | 1.07 GB/s |
+| `tokenize` 64 KiB street text (ASCII LUT + UTF-8) | **176.8 µs** | 371 MB/s |
+| `document`: fast JSON parse 1,000 docs | **234.2 µs** | 4.27M docs/s |
+| `lz4`: compress 8 KiB document block | **2.93 µs** | 2.80 GB/s |
+| `lz4`: decompress 8 KiB document block | **1.79 µs** | 4.58 GB/s |
+| `dictionary`: 1,000 exact FST lookups (175k terms) | **116.3 µs** | 8.60M lookups/s |
+| `dictionary`: Levenshtein 1-typo FST walk | **7.73 µs** | 129k walks/s |
+| `dictionary`: Levenshtein 2-typo FST walk | **18.2 µs** | 55.1k walks/s |
+| `postings`: scan 1,000,000 bit-packed documents | **1.27 ms** | 785M docs/s |
+| `postings`: advance through 1,000,000 in steps of 300 | **1.22 ms** | 818M range/s |
+| `vectors`: HNSW `int8` 10k × 128d top-10 (`ef=96`) | **23.4 µs** | 42.7k QPS |
+| `vectors`: HNSW `binary` 10k × 128d top-10 (`ef=96`) | **14.7 µs** | 68.3k QPS |
+| `vectors`: HNSW `int8` filtered 20% 10k × 128d | **54.3 µs** | 18.4k QPS |
 
 #### Methodology & Reproducibility
 
-- **Apples-to-apples setup:** Every engine is spawned sequentially into a fresh temporary data directory, given the same 4 threads, verified to have indexed all 100,000 documents, verified to return the expected document IDs (`found = 1` on exact/typo, exact `found = 12,500` on `"rue"` for both `zig-search` and Typesense, `200/200` non-empty hits on the mixed workload), and torn down cleanly before the next engine starts.
-- **Fair settings:** `zig-search` runs with **durable `F_FULLFSYNC` enabled** and **exact hit counts (`count: true`)** to match Typesense's exact-count semantics; Typesense runs with `--cache-num-entries 0` and `use_cache=false`; Meilisearch configures settings before import and auto-batches all 5,000-doc NDJSON uploads into a single LMDB indexing pass (Meilisearch's fastest documented bulk-ingest flow), with `estimatedTotalHits` (capped at 1,000 by default).
-- **Why Typesense-compat disk size is 32.6 MB:** Typesense allows exact whole-value filtering (`:=`) on any string field, so the Typesense API layer indexes string fields both as analyzed tokens and as keyword columns.
+- **Apples-to-apples setup:** Every engine is spawned sequentially into a fresh temporary data directory, given the same 4 threads, verified to have indexed all 100,000 documents, verified to return expected document IDs (`found = 1` on exact/typo, exact `found = 12,500` on `"rue"` for both `zig-search` and Typesense, `200/200` non-empty hits on the mixed workload, and immediate search visibility after live single-doc upserts), and torn down cleanly before the next engine starts.
+- **Fair settings:** `zig-search` runs with **durable `F_FULLFSYNC` enabled** (which is why single-doc live upsert p50 is ~3 ms, matching macOS drive-flush latency, vs Typesense's buffered Raft/RocksDB write) and **exact hit counts (`count: true`)**; Typesense runs with `--cache-num-entries 0` and `use_cache=false`; Meilisearch configures settings before import and auto-batches all 5,000-doc NDJSON uploads into a single LMDB indexing pass with `estimatedTotalHits` (capped at 1,000 by default).
+- **On-disk size:** When background segment merges are still completing right after rapid bulk ingest, temporary segment files may briefly double disk usage (~32 MB) before compacting to ~18 MB (`zig-search optimize` compacts to one segment on demand).
 
-Run the exact benchmark yourself (see [bench/README.md](bench/README.md) for all flags):
+Run all benchmark suites yourself (see [bench/README.md](bench/README.md) for all flags):
 
 ```sh
 zig build -Doptimize=fast
-bun run bench/head-to-head.ts --docs 100000 --iters 50 --threads 4 --markdown
-# Include zig-search's Typesense and Meilisearch compatibility APIs in the same run:
-bun run bench/head-to-head.ts --docs 100000 --iters 50 --threads 4 \
-  --engines zig-search,zig-search-typesense,zig-search-meilisearch,typesense,meilisearch --markdown
+bun run bench:h2h -- --docs 100000 --iters 40 --threads 4
+bun run bench:vec -- --docs 10000 --dims 128 --iters 40
+zig build lib -Doptimize=fast && bun run bench:embedded -- --docs 50000 --iters 100
+zig build bench -Doptimize=fast -- zig-out/bench.json
 ```
 
 <details>
@@ -354,8 +398,10 @@ zig build test                               # all Zig unit tests + C smoke test
 zig build test -Doptimize=safe               # same with ReleaseSafe checks
 zig build lib -Doptimize=fast                # static + shared C ABI libs & header
 zig build fuzz -Dfuzz-iterations=100000 -Dfuzz-seed=1
-zig build bench -- zig-out/bench.json        # zig-bench micro-benchmarks (FST, postings, HNSW)
-bun run bench:h2h                            # head-to-head vs Typesense & Meilisearch
+zig build bench -Doptimize=fast -- zig-out/bench.json  # 14 Zig micro-benchmarks (SIMD, FST, postings, HNSW)
+bun run bench:h2h                                      # 19-query head-to-head vs Typesense & Meilisearch
+bun run bench:vec                                      # HTTP vector (int8/binary) & hybrid RRF benchmark
+bun run bench:embedded                                 # zero-HTTP Bun FFI embedded benchmark
 tools/crash_loop.py zig-out/bin/zig-search /tmp/crash 300
 bun test ts                                  # Bun FFI binding tests
 bun scripts/check-pin.ts                     # verify Zig version pin across repo

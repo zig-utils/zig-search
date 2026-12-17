@@ -161,23 +161,69 @@ fn pack(values: *const [block_len]u32, bits: u6, out: []u8) void {
     if (have > 0) out[pos] = @truncate(acc);
 }
 
-fn unpack(in: []const u8, bits: u6, out: *[block_len]u32) void {
-    if (bits == 0) {
-        @memset(out, 0);
+fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[block_len]u32) void {
+    const mask: u64 = (@as(u64, 1) << b) - 1;
+    var prev: u32 = prev_start;
+
+    // Single bounds check for the entire 128-doc block when 8-byte windowed loads stay in-bounds.
+    if ((((block_len - 1) * @as(usize, b)) >> 3) + 8 <= in.len) {
+        var bit: usize = 0;
+        for (out) |*slot| {
+            const window = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little);
+            const v: u32 = @intCast((window >> @intCast(bit & 7)) & mask);
+            prev +%= v +% 1;
+            slot.* = prev;
+            bit += b;
+        }
         return;
     }
-    const mask: u64 = (@as(u64, 1) << bits) - 1;
-    // While eight bytes can be read at once, a value is one load, one shift and one mask.
+
     var done: usize = 0;
     var bit: usize = 0;
     while (done < block_len and (bit >> 3) + 8 <= in.len) : (done += 1) {
         const window = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little);
-        out[done] = @intCast((window >> @intCast(bit & 7)) & mask);
-        bit += bits;
+        const v: u32 = @intCast((window >> @intCast(bit & 7)) & mask);
+        prev +%= v +% 1;
+        out[done] = prev;
+        bit += b;
     }
     if (done == block_len) return;
 
-    // The last values of a block that ends the buffer: byte by byte.
+    var pos: usize = bit >> 3;
+    var acc: u64 = 0;
+    var have: u7 = 0;
+    if (bit & 7 != 0) {
+        acc = @as(u64, in[pos]) >> @intCast(bit & 7);
+        have = @intCast(8 - (bit & 7));
+        pos += 1;
+    }
+    for (out[done..]) |*value| {
+        while (have < b) {
+            acc |= @as(u64, in[pos]) << @intCast(have);
+            pos += 1;
+            have += 8;
+        }
+        const v: u32 = @intCast(acc & mask);
+        acc >>= b;
+        have -= b;
+        prev +%= v +% 1;
+        value.* = prev;
+    }
+}
+
+fn unpackDeltaGeneric(in: []const u8, bits: u6, prev_start: u32, out: *[block_len]u32) void {
+    const mask: u64 = (@as(u64, 1) << bits) - 1;
+    var prev: u32 = prev_start;
+    var done: usize = 0;
+    var bit: usize = 0;
+    while (done < block_len and (bit >> 3) + 8 <= in.len) : (done += 1) {
+        const window = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little);
+        const v: u32 = @intCast((window >> @intCast(bit & 7)) & mask);
+        prev +%= v +% 1;
+        out[done] = prev;
+        bit += bits;
+    }
+    if (done == block_len) return;
     var pos: usize = bit >> 3;
     var acc: u64 = 0;
     var have: u7 = 0;
@@ -192,9 +238,26 @@ fn unpack(in: []const u8, bits: u6, out: *[block_len]u32) void {
             pos += 1;
             have += 8;
         }
-        value.* = @intCast(acc & mask);
+        const v: u32 = @intCast(acc & mask);
         acc >>= bits;
         have -= bits;
+        prev +%= v +% 1;
+        value.* = prev;
+    }
+}
+
+fn unpackDelta(in: []const u8, bits: u6, prev_start: u32, out: *[block_len]u32) void {
+    switch (bits) {
+        0 => {
+            const inc: @Vector(4, u32) = .{ 1, 2, 3, 4 };
+            var i: usize = 0;
+            while (i < block_len) : (i += 4) {
+                const base: @Vector(4, u32) = @splat(prev_start +% @as(u32, @intCast(i)));
+                out[i..][0..4].* = base +% inc;
+            }
+        },
+        inline 1...12 => |b| unpackDeltaFixed(b, in, prev_start, out),
+        else => unpackDeltaGeneric(in, bits, prev_start, out),
     }
 }
 
@@ -207,9 +270,12 @@ fn writeVarint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u64
     try out.append(allocator, @truncate(v));
 }
 
-fn readVarint(data: []const u8, pos: *usize) u64 {
-    var value: u64 = 0;
-    var shift: u6 = 0;
+inline fn readVarint(data: []const u8, pos: *usize) u64 {
+    const b0 = data[pos.*];
+    pos.* += 1;
+    if (b0 < 0x80) return b0;
+    var value: u64 = b0 & 0x7F;
+    var shift: u6 = 7;
     while (true) {
         const byte = data[pos.*];
         pos.* += 1;
@@ -297,7 +363,10 @@ pub const Iterator = struct {
         var pos = self.cursor_pos;
         while (self.cursor_index < self.index) : (self.cursor_index += 1) {
             var skip = readVarint(data, &pos);
-            while (skip > 0) : (skip -= 1) _ = readVarint(data, &pos);
+            while (skip > 0) {
+                if (data[pos] < 0x80) skip -= 1;
+                pos += 1;
+            }
         }
         const count: usize = @intCast(readVarint(data, &pos));
         const dest = try out.addManyAsSlice(allocator, count);
@@ -327,22 +396,19 @@ pub const Iterator = struct {
     fn load(self: *Iterator, block: u32) void {
         self.block = block;
         self.index = 0;
-        var prev: i64 = if (block == 0) -1 else self.lastDocOf(block - 1);
+        const prev_u32: u32 = if (block == 0) std.math.maxInt(u32) else self.lastDocOf(block - 1);
         const start: usize = if (block == 0) 0 else self.payloadEndOf(block - 1);
         if (block < self.full_blocks) {
             const bits: u6 = @intCast(self.payload[start]);
-            unpack(self.payload[start + 1 ..], bits, &self.buf);
-            for (&self.buf) |*value| {
-                prev += @as(i64, value.*) + 1;
-                value.* = @intCast(prev);
-            }
+            unpackDelta(self.payload[start + 1 ..], bits, prev_u32, &self.buf);
             self.buf_len = block_len;
         } else {
             const tail_len = self.count - self.full_blocks * block_len;
             var pos = start;
+            var prev: u32 = prev_u32;
             for (self.buf[0..tail_len]) |*value| {
-                prev += @as(i64, @intCast(readVarint(self.payload, &pos))) + 1;
-                value.* = @intCast(prev);
+                prev +%= @as(u32, @intCast(readVarint(self.payload, &pos))) +% 1;
+                value.* = prev;
             }
             self.tail_end = pos;
             self.buf_len = tail_len;
@@ -358,7 +424,16 @@ pub const Iterator = struct {
     }
 
     /// Moves to the next document and returns it, or `no_more`.
-    pub fn next(self: *Iterator) u32 {
+    pub inline fn next(self: *Iterator) u32 {
+        if (self.index + 1 < self.buf_len) {
+            self.index += 1;
+            self.doc = self.buf[self.index];
+            return self.doc;
+        }
+        return self.nextSlow();
+    }
+
+    fn nextSlow(self: *Iterator) u32 {
         if (self.doc == no_more and self.started) return no_more;
         if (!self.started) {
             self.started = true;
@@ -386,28 +461,29 @@ pub const Iterator = struct {
         // Pick the block: the first full block whose last id reaches the target, else the tail.
         const current_reaches = self.block < self.full_blocks and self.lastDocOf(self.block) >= target;
         const in_tail = self.block == self.full_blocks;
+        var lo: u32 = self.index + 1;
         if (!current_reaches and !in_tail) {
-            var lo: u32 = if (self.block < self.full_blocks) self.block + 1 else 0;
-            var hi: u32 = self.full_blocks;
-            // A target is usually close: look one block on, then two, then four, before
-            // searching what is left.
-            var probe = lo;
+            var blo: u32 = if (self.block < self.full_blocks) self.block + 1 else 0;
+            var bhi: u32 = self.full_blocks;
+            var probe = blo;
             var step: u32 = 1;
-            while (probe < hi and self.lastDocOf(probe) < target) {
-                lo = probe + 1;
+            while (probe < bhi and self.lastDocOf(probe) < target) {
+                blo = probe + 1;
                 probe += step;
                 step *= 2;
             }
-            if (probe < hi) hi = probe;
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (self.lastDocOf(mid) < target) lo = mid + 1 else hi = mid;
+            if (probe < bhi) bhi = probe;
+            while (blo < bhi) {
+                const mid = blo + (bhi - blo) / 2;
+                const lt = self.lastDocOf(mid) < target;
+                blo = if (lt) mid + 1 else blo;
+                bhi = if (lt) bhi else mid;
             }
-            self.load(lo);
+            self.load(blo);
+            lo = 0;
         }
 
         // Then the position inside it, again looking close by first.
-        var lo: u32 = self.index;
         var hi: u32 = self.buf_len;
         var probe = lo;
         var step: u32 = 1;
@@ -419,7 +495,9 @@ pub const Iterator = struct {
         if (probe < hi) hi = probe;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (self.buf[mid] < target) lo = mid + 1 else hi = mid;
+            const lt = self.buf[mid] < target;
+            lo = if (lt) mid + 1 else lo;
+            hi = if (lt) hi else mid;
         }
         if (lo >= self.buf_len) return self.finish();
         self.index = lo;

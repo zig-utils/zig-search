@@ -1,16 +1,27 @@
 #!/usr/bin/env bun
 /**
- * Reproducible head-to-head benchmark comparing zig-search against Typesense
- * and Meilisearch on identical hardware, corpus, schema, and uncached HTTP queries.
+ * Comprehensive, reproducible head-to-head HTTP benchmark comparing zig-search
+ * (native API, Typesense-compat API, Meilisearch-compat API) against real
+ * Typesense and Meilisearch servers on identical hardware, corpus, schema,
+ * and uncached HTTP workloads.
  *
- * Each engine is launched sequentially in its own process group with a clean
- * temporary data directory, benchmarked in isolation, and terminated cleanly
- * before the next engine starts.
+ * Workloads covered:
+ *   - Binary size, cold startup to /health, bulk indexing (100k docs), RSS, disk
+ *   - 18 targeted uncached query shapes: exact, prefix, 1-letter & 2-letter
+ *     instant-search, trailing letter (rare & common), common word, two common
+ *     words, 1-typo & 2-typo, equality filter, numeric range filter, negation
+ *     filter, numeric sort, low- & high-cardinality facets, geo radius, geo
+ *     distance sort, and deep pagination (offset=200)
+ *   - 200 distinct mixed queries sampled from real corpus documents
+ *   - 8-client concurrent uncached throughput (QPS & p95/p99)
+ *   - Live single-document upsert latency (sync write + searchable)
+ *
+ * Each engine runs sequentially in its own detached process group with a clean
+ * temporary data directory and is terminated cleanly before the next starts.
  *
  * Usage:
- *   bun run bench/head-to-head.ts --docs 100000 --iters 50 --markdown
- *   bun run bench/head-to-head.ts --docs 100000 --engines zig-search,typesense,meilisearch --out bench/results.json
- *   bun run bench/head-to-head.ts --docs 50000 --typesense-url http://127.0.0.1:8108 --typesense-key xyz
+ *   bun run bench/head-to-head.ts --docs 100000 --iters 40 --markdown
+ *   bun run bench/head-to-head.ts --docs 100000 --engines zig-search,zig-search-typesense,zig-search-meilisearch,typesense,meilisearch --markdown
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -25,6 +36,7 @@ interface Args {
   mixedCount: number
   concurrency: number
   concurrentRequests: number
+  liveUpserts: number
   threads: number
   batchSize: number
   engines: string[]
@@ -54,10 +66,11 @@ function parseArgs(argv: string[]): Args {
 
   return {
     docs: Math.max(1000, Number(get('--docs', '100000')) || 100000),
-    iters: Math.max(5, Number(get('--iters', '50')) || 50),
+    iters: Math.max(5, Number(get('--iters', '40')) || 40),
     mixedCount: Math.max(20, Number(get('--mixed', '200')) || 200),
     concurrency: Math.max(1, Number(get('--concurrency', '8')) || 8),
     concurrentRequests: Math.max(50, Number(get('--concurrent-requests', '800')) || 800),
+    liveUpserts: Math.max(0, Number(get('--live-upserts', '15')) ?? 15),
     threads: Math.max(1, Number(get('--threads', '4')) || 4),
     batchSize: Math.max(500, Number(get('--batch-size', '5000')) || 5000),
     engines,
@@ -112,7 +125,7 @@ process.on('SIGTERM', () => {
   process.exit(143)
 })
 
-// ---- Deterministic street corpus (MapsHQ / OpenAddresses style) ----
+// ---- Deterministic street + geo corpus (MapsHQ / OpenAddresses style) ----
 
 const PREFIXES = [
   'Rue de', 'Avenue', 'Boulevard', 'Hauptstrasse', 'High', 'Station', 'Church', 'Mill',
@@ -154,16 +167,16 @@ const SUFFIXES = [
   'Terrace', 'Court', 'Square', 'Allee',
 ]
 const CITIES = [
-  { city: 'Paris', country: 'FR' },
-  { city: 'Lyon', country: 'FR' },
-  { city: 'Marseille', country: 'FR' },
-  { city: 'Elgin', country: 'GB' },
-  { city: 'London', country: 'GB' },
-  { city: 'Edinburgh', country: 'GB' },
-  { city: 'Aarhus', country: 'DK' },
-  { city: 'Copenhagen', country: 'DK' },
-  { city: 'Berlin', country: 'DE' },
-  { city: 'Austin', country: 'US' },
+  { city: 'Paris', country: 'FR', lat: 48.8566, lng: 2.3522 },
+  { city: 'Lyon', country: 'FR', lat: 45.7640, lng: 4.8357 },
+  { city: 'Marseille', country: 'FR', lat: 43.2965, lng: 5.3698 },
+  { city: 'Elgin', country: 'GB', lat: 57.6494, lng: -3.3189 },
+  { city: 'London', country: 'GB', lat: 51.5074, lng: -0.1278 },
+  { city: 'Edinburgh', country: 'GB', lat: 55.9533, lng: -3.1883 },
+  { city: 'Aarhus', country: 'DK', lat: 56.1629, lng: 10.2039 },
+  { city: 'Copenhagen', country: 'DK', lat: 55.6761, lng: 12.5683 },
+  { city: 'Berlin', country: 'DE', lat: 52.5200, lng: 13.4050 },
+  { city: 'Austin', country: 'US', lat: 30.2672, lng: -97.7431 },
 ]
 
 interface StreetDoc {
@@ -172,22 +185,48 @@ interface StreetDoc {
   city: string
   country: string
   importance: number
+  lat: number
+  lng: number
 }
 
-function buildCorpus(count: number): { docs: StreetDoc[], ndjson: string[] } {
+function toZigTypesenseJson(doc: StreetDoc): string {
+  return JSON.stringify({
+    id: doc.id,
+    name: doc.name,
+    city: doc.city,
+    country: doc.country,
+    importance: doc.importance,
+    location: [doc.lat, doc.lng],
+  })
+}
+
+function toMeiliJson(doc: StreetDoc): string {
+  return JSON.stringify({
+    id: doc.id,
+    name: doc.name,
+    city: doc.city,
+    country: doc.country,
+    importance: doc.importance,
+    _geo: { lat: doc.lat, lng: doc.lng },
+  })
+}
+
+function buildCorpus(count: number): { docs: StreetDoc[], ndjson: string[], meiliNdjson: string[] } {
   const docs: StreetDoc[] = new Array(count)
   const ndjson: string[] = new Array(count)
+  const meiliNdjson: string[] = new Array(count)
 
   const seeded: StreetDoc[] = [
-    { id: '1', name: 'Hopeman Close', city: 'Elgin', country: 'GB', importance: 980 },
-    { id: '2', name: 'Hopeman Crescent', city: 'Elgin', country: 'GB', importance: 820 },
-    { id: '3', name: 'Rue de Rivoli', city: 'Paris', country: 'FR', importance: 990 },
-    { id: '4', name: 'Kongens Nytorv', city: 'Copenhagen', country: 'DK', importance: 970 },
-    { id: '5', name: 'Friedrichstrasse', city: 'Berlin', country: 'DE', importance: 960 },
+    { id: '1', name: 'Hopeman Close', city: 'Elgin', country: 'GB', importance: 980, lat: 57.6494, lng: -3.3189 },
+    { id: '2', name: 'Hopeman Crescent', city: 'Elgin', country: 'GB', importance: 820, lat: 57.6512, lng: -3.3145 },
+    { id: '3', name: 'Rue de Rivoli', city: 'Paris', country: 'FR', importance: 990, lat: 48.8566, lng: 2.3522 },
+    { id: '4', name: 'Kongens Nytorv', city: 'Copenhagen', country: 'DK', importance: 970, lat: 55.6805, lng: 12.5858 },
+    { id: '5', name: 'Friedrichstrasse', city: 'Berlin', country: 'DE', importance: 960, lat: 52.5200, lng: 13.3889 },
   ]
   for (let i = 0; i < seeded.length && i < count; i++) {
     docs[i] = seeded[i]!
-    ndjson[i] = JSON.stringify(seeded[i]!)
+    ndjson[i] = toZigTypesenseJson(seeded[i]!)
+    meiliNdjson[i] = toMeiliJson(seeded[i]!)
   }
 
   let seed = 0x12345678
@@ -209,17 +248,23 @@ function buildCorpus(count: number): { docs: StreetDoc[], ndjson: string[] } {
     const loc = CITIES[r3 % CITIES.length]!
     const dist = DISTRICTS[r4 % DISTRICTS.length]!
     const zone = ((r4 >>> 8) % 900) + 100
+    // Spread coordinates within ~22 km of the city center
+    const dLat = (((r1 >>> 16) % 4000) - 2000) / 10000
+    const dLng = (((r3 >>> 16) % 4000) - 2000) / 10000
     const doc: StreetDoc = {
       id: String(i + 1),
       name: `${prefix} ${mid} ${suffix}`,
       city: `${loc.city} ${dist}${zone}`,
       country: loc.country,
       importance: (r3 % 1000) + 1,
+      lat: Number((loc.lat + dLat).toFixed(5)),
+      lng: Number((loc.lng + dLng).toFixed(5)),
     }
     docs[i] = doc
-    ndjson[i] = JSON.stringify(doc)
+    ndjson[i] = toZigTypesenseJson(doc)
+    meiliNdjson[i] = toMeiliJson(doc)
   }
-  return { docs, ndjson }
+  return { docs, ndjson, meiliNdjson }
 }
 
 // ---- Query definitions ----
@@ -229,21 +274,37 @@ interface QuerySpec {
   label: string
   q: string
   countryFilter?: string
+  notCountryFilter?: string
   minImportance?: number
+  maxImportance?: number
   sortImportanceDesc?: boolean
-  facetCountry?: boolean
+  facetColumns?: string[]
+  geoRadius?: { lat: number, lng: number, metres: number }
+  geoSort?: { lat: number, lng: number }
+  offset?: number
   expectedId?: string
 }
 
 const TARGETED_QUERIES: QuerySpec[] = [
   { id: 'exact', label: 'Exact phrase ("hopeman close")', q: 'hopeman close', expectedId: '1' },
   { id: 'prefix', label: 'Prefix ("hopeman")', q: 'hopeman', expectedId: '1' },
-  { id: 'one_letter_last', label: 'Instant-search trailing letter ("hopeman c")', q: 'hopeman c', expectedId: '1' },
+  { id: 'one_letter', label: 'One-letter prefix ("r")', q: 'r' },
+  { id: 'two_letter', label: 'Two-letter prefix ("ru")', q: 'ru' },
+  { id: 'one_letter_last', label: 'Rare word + trailing letter ("hopeman c")', q: 'hopeman c', expectedId: '1' },
+  { id: 'common_trailing', label: 'Common word + trailing letter ("rue d")', q: 'rue d' },
   { id: 'common_word', label: 'Common word (~12.5% of corpus: "rue")', q: 'rue' },
-  { id: 'typo', label: 'Typo tolerance ("hopman clse")', q: 'hopman clse', expectedId: '1' },
-  { id: 'filtered', label: 'Filtered ("rue", country = FR)', q: 'rue', countryFilter: 'FR' },
+  { id: 'common_two', label: 'Two common words ("rue street")', q: 'rue street' },
+  { id: 'typo_1', label: '1-typo multi-word ("hopman clse")', q: 'hopman clse', expectedId: '1' },
+  { id: 'typo_2', label: '2-typo long word ("friedrychstrasze")', q: 'friedrychstrasze', expectedId: '5' },
+  { id: 'filtered', label: 'Equality filter ("rue", country = FR)', q: 'rue', countryFilter: 'FR' },
+  { id: 'range_filter', label: 'Numeric range ("rue", importance 500..800)', q: 'rue', minImportance: 500, maxImportance: 800 },
+  { id: 'negation_filter', label: 'Negation filter ("rue", country != FR)', q: 'rue', notCountryFilter: 'FR' },
   { id: 'sorted', label: 'Sorted ("rue", importance desc)', q: 'rue', sortImportanceDesc: true },
-  { id: 'faceted', label: 'Faceted ("rue", facet on country)', q: 'rue', facetCountry: true },
+  { id: 'faceted_low', label: 'Facet low-card ("rue", country: 5 vals)', q: 'rue', facetColumns: ['country'] },
+  { id: 'faceted_high', label: 'Facet high-card ("hopeman", city: ~36k vals)', q: 'hopeman', facetColumns: ['city'] },
+  { id: 'geo_radius', label: 'Geo radius (15 km around Paris)', q: '', geoRadius: { lat: 48.8566, lng: 2.3522, metres: 15_000 } },
+  { id: 'geo_sort', label: 'Geo distance sort (nearest to Copenhagen)', q: '', geoSort: { lat: 55.6761, lng: 12.5683 } },
+  { id: 'deep_page', label: 'Deep pagination ("rue", offset=200)', q: 'rue', offset: 200 },
 ]
 
 function buildMixedQueries(count: number, docs: StreetDoc[]): QuerySpec[] {
@@ -258,44 +319,42 @@ function buildMixedQueries(count: number, docs: StreetDoc[]): QuerySpec[] {
     const r2 = next()
     const doc = docs[5 + (r1 % (docs.length - 5))]!
     const parts = doc.name.toLowerCase().split(/\s+/)
-    // Typical shape: [prefix..., compoundMid, suffix]
     const suf = parts[parts.length - 1]!
     const mid = parts[parts.length - 2] ?? parts[0]!
     const cityWord = doc.city.toLowerCase().split(/\s+/)[0]!
-    const kind = i % 8
+    const kind = i % 10
 
     if (kind === 0) {
-      // Exact two-word street name from corpus
       queries.push({ id: `m${i}`, label: 'mixed-exact', q: `${mid} ${suf}` })
     }
     else if (kind === 1) {
-      // Prefix search (5-char prefix of real compound street term)
       queries.push({ id: `m${i}`, label: 'mixed-prefix', q: mid.slice(0, Math.min(mid.length, 5)) })
     }
     else if (kind === 2) {
-      // Instant search: compound street word + single trailing letter of suffix
       queries.push({ id: `m${i}`, label: 'mixed-instant', q: `${mid} ${suf[0]}` })
     }
     else if (kind === 3) {
-      // Single-char typo on real compound street term
       const typo = mid.length >= 6 ? `${mid.slice(0, 2)}${mid.slice(3)}` : mid
       queries.push({ id: `m${i}`, label: 'mixed-typo', q: typo })
     }
     else if (kind === 4) {
-      // Country filter + street term
       queries.push({ id: `m${i}`, label: 'mixed-filter', q: mid, countryFilter: doc.country })
     }
     else if (kind === 5) {
-      // Numeric range filter + common word
-      queries.push({ id: `m${i}`, label: 'mixed-range', q: 'rue', minImportance: 500 + (r2 % 400) })
+      queries.push({ id: `m${i}`, label: 'mixed-range', q: 'rue', minImportance: 500 + (r2 % 350), maxImportance: 950 })
     }
     else if (kind === 6) {
-      // Prefix + sort by importance desc
       queries.push({ id: `m${i}`, label: 'mixed-sort', q: mid.slice(0, Math.min(mid.length, 6)), sortImportanceDesc: true })
     }
+    else if (kind === 7) {
+      queries.push({ id: `m${i}`, label: 'mixed-facet', q: `${mid} ${cityWord}`, facetColumns: ['country'] })
+    }
+    else if (kind === 8) {
+      const c = CITIES[r2 % CITIES.length]!
+      queries.push({ id: `m${i}`, label: 'mixed-geo-radius', q: '', geoRadius: { lat: c.lat, lng: c.lng, metres: 10_000 } })
+    }
     else {
-      // Street + city + country facet
-      queries.push({ id: `m${i}`, label: 'mixed-facet', q: `${mid} ${cityWord}`, facetCountry: true })
+      queries.push({ id: `m${i}`, label: 'mixed-common-trailing', q: `rue ${suf[0]}` })
     }
   }
   return queries
@@ -331,7 +390,6 @@ function resolveRealBinary(binPath: string): string {
   if (!binPath || !existsSync(binPath)) return binPath
   const real = realpathSync(binPath)
   const st = statSync(real)
-  // Pantry shims are tiny #!/bin/sh scripts that exec the real binary.
   if (st.size < 4096) {
     try {
       const content = readFileSync(real, 'utf8')
@@ -431,6 +489,12 @@ interface ConcurrentMetrics {
   p99Ms: number
 }
 
+interface LiveWriteMetrics {
+  writes: number
+  p50Ms: number
+  p95Ms: number
+}
+
 interface EngineResult {
   engine: string
   version: string
@@ -446,21 +510,28 @@ interface EngineResult {
   queries: Record<string, QueryMetrics>
   mixed: QueryMetrics
   concurrent: ConcurrentMetrics
+  liveUpsert: LiveWriteMetrics | null
 }
 
 type SearchFn = (spec: QuerySpec) => Promise<{ found: number, hitIds: string[] }>
+type UpsertFn = (doc: StreetDoc) => Promise<void>
 
 async function runQueryBenchmarks(
   args: Args,
   mixedQueries: QuerySpec[],
   search: SearchFn,
-): Promise<{ queries: Record<string, QueryMetrics>, mixed: QueryMetrics, concurrent: ConcurrentMetrics }> {
+  upsert?: UpsertFn,
+): Promise<{
+  queries: Record<string, QueryMetrics>
+  mixed: QueryMetrics
+  concurrent: ConcurrentMetrics
+  liveUpsert: LiveWriteMetrics | null
+}> {
   const queries: Record<string, QueryMetrics> = {}
 
   for (const tc of TARGETED_QUERIES) {
     let found = 0
     let verified = true
-    // 5 warmup iterations
     for (let w = 0; w < 5; w++) {
       const res = await search(tc)
       found = res.found
@@ -512,7 +583,7 @@ async function runQueryBenchmarks(
   const mixed: QueryMetrics = {
     label: `Mixed workload (${mixedQueries.length} distinct queries)`,
     found: mixedNonEmpty,
-    verified: mixedNonEmpty > mixedQueries.length * 0.8,
+    verified: mixedNonEmpty > mixedQueries.length * 0.9,
     p50Ms: percentile(mixedSamples, 50),
     p95Ms: percentile(mixedSamples, 95),
     p99Ms: percentile(mixedSamples, 99),
@@ -547,7 +618,40 @@ async function runQueryBenchmarks(
     p99Ms: percentile(concSamples, 99),
   }
 
-  return { queries, mixed, concurrent }
+  // Live single-doc upsert + immediate visibility latency
+  let liveUpsert: LiveWriteMetrics | null = null
+  if (upsert && args.liveUpserts > 0) {
+    const writeSamples: number[] = []
+    for (let i = 0; i < args.liveUpserts; i++) {
+      const token = `liveupsert${i}z`
+      const doc: StreetDoc = {
+        id: String(args.docs + 1000 + i),
+        name: `Rue ${token} Lane`,
+        city: 'Paris Centre100',
+        country: 'FR',
+        importance: 777,
+        lat: 48.8566,
+        lng: 2.3522,
+      }
+      const t0 = performance.now()
+      await upsert(doc)
+      writeSamples.push(performance.now() - t0)
+      if (i === args.liveUpserts - 1) {
+        const check = await search({ id: 'live-verify', label: 'live-verify', q: token })
+        if (!check.hitIds.includes(doc.id)) {
+          throw new Error(`Live upsert verification failed for ${doc.id}`)
+        }
+      }
+    }
+    writeSamples.sort((a, b) => a - b)
+    liveUpsert = {
+      writes: args.liveUpserts,
+      p50Ms: percentile(writeSamples, 50),
+      p95Ms: percentile(writeSamples, 95),
+    }
+  }
+
+  return { queries, mixed, concurrent, liveUpsert }
 }
 
 // ---- Engine 1: zig-search (native HTTP API) ----
@@ -589,6 +693,7 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
           { name: 'country', type: 'keyword' },
           { name: 'city', type: 'keyword' },
           { name: 'importance', type: 'int' },
+          { name: 'location', type: 'geo' },
         ],
       }),
     })
@@ -614,37 +719,58 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
     if (indexedDocs !== ndjson.length) {
       throw new Error(`zig-search indexed ${indexedDocs} docs, expected ${ndjson.length}`)
     }
+    await Bun.sleep(300)
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
 
-    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
-      const filterParts: string[] = []
-      if (spec.countryFilter) filterParts.push(`country = ${spec.countryFilter}`)
-      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+    const { queries, mixed, concurrent, liveUpsert } = await runQueryBenchmarks(
+      args,
+      mixedQueries,
+      async (spec) => {
+        const filterParts: string[] = []
+        if (spec.countryFilter) filterParts.push(`country = ${spec.countryFilter}`)
+        if (spec.notCountryFilter) filterParts.push(`country != ${spec.notCountryFilter}`)
+        if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+        if (spec.maxImportance !== undefined) filterParts.push(`importance <= ${spec.maxImportance}`)
+        if (spec.geoRadius) {
+          filterParts.push(`geo_radius(location, ${spec.geoRadius.lat}, ${spec.geoRadius.lng}, ${spec.geoRadius.metres})`)
+        }
 
-      const body: Record<string, unknown> = {
-        q: spec.q,
-        limit: 10,
-        typos: 2,
-        count: args.exactCount,
-      }
-      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
-      if (spec.sortImportanceDesc) body.sort = '-importance'
-      if (spec.facetCountry) body.facets = 'country'
+        const body: Record<string, unknown> = {
+          q: spec.q,
+          limit: 10,
+          offset: spec.offset ?? 0,
+          typos: 2,
+          count: args.exactCount,
+        }
+        if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+        if (spec.sortImportanceDesc) body.sort = '-importance'
+        else if (spec.geoSort) body.sort = `location@${spec.geoSort.lat}:${spec.geoSort.lng}`
+        if (spec.facetColumns?.length) body.facets = spec.facetColumns.join(',')
 
-      const r = await fetch(`${url}/v1/collections/streets/search`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) throw new Error(`zig-search query failed (${r.status}): ${await r.text()}`)
-      const json = await r.json() as any
-      return {
-        found: Number(json.found ?? 0),
-        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
-      }
-    })
+        const r = await fetch(`${url}/v1/collections/streets/search`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        })
+        if (!r.ok) throw new Error(`zig-search query failed (${r.status}): ${await r.text()}`)
+        const json = await r.json() as any
+        return {
+          found: Number(json.found ?? 0),
+          hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
+        }
+      },
+      async (doc) => {
+        const r = await fetch(`${url}/v1/collections/streets/documents`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminKey}`, 'Content-Type': 'application/x-ndjson' },
+          body: `${toZigTypesenseJson(doc)}\n`,
+        })
+        if (!r.ok) throw new Error(`zig-search upsert failed: ${await r.text()}`)
+        await r.text()
+      },
+    )
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
@@ -663,6 +789,7 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
       queries,
       mixed,
       concurrent,
+      liveUpsert,
     }
   }
   finally {
@@ -725,6 +852,7 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
           { name: 'city', type: 'string', facet: true },
           { name: 'country', type: 'string', facet: true },
           { name: 'importance', type: 'int32', sort: true },
+          { name: 'location', type: 'geopoint' },
         ],
       }),
     })
@@ -753,35 +881,57 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
     if (indexedDocs !== ndjson.length) {
       throw new Error(`Typesense indexed ${indexedDocs} docs, expected ${ndjson.length}`)
     }
+    await Bun.sleep(300)
 
     const rssAfterImportBytes = proc?.pid ? processRssBytes(proc.pid) : 0
     const diskBytes = dir ? dirSizeBytes(dir) : 0
 
-    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
-      const params = new URLSearchParams({
-        q: spec.q,
-        query_by: 'name,city',
-        per_page: '10',
-        num_typos: '2',
-        use_cache: 'false',
-      })
-      const filterParts: string[] = []
-      if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
-      if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
-      if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
-      if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
-      if (spec.facetCountry) params.set('facet_by', 'country')
+    const { queries, mixed, concurrent, liveUpsert } = await runQueryBenchmarks(
+      args,
+      mixedQueries,
+      async (spec) => {
+        const params = new URLSearchParams({
+          q: spec.q || '*',
+          query_by: 'name,city',
+          per_page: '10',
+          page: String(Math.floor((spec.offset ?? 0) / 10) + 1),
+          num_typos: '2',
+          use_cache: 'false',
+        })
+        const filterParts: string[] = []
+        if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
+        if (spec.notCountryFilter) filterParts.push(`country:!=${spec.notCountryFilter}`)
+        if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
+        if (spec.maxImportance !== undefined) filterParts.push(`importance:<=${spec.maxImportance}`)
+        if (spec.geoRadius) {
+          const km = Number((spec.geoRadius.metres / 1000).toFixed(3))
+          filterParts.push(`location:(${spec.geoRadius.lat}, ${spec.geoRadius.lng}, ${km} km)`)
+        }
+        if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
+        if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
+        else if (spec.geoSort) params.set('sort_by', `location(${spec.geoSort.lat}, ${spec.geoSort.lng}):asc`)
+        if (spec.facetColumns?.length) params.set('facet_by', spec.facetColumns.join(','))
 
-      const r = await fetch(`${url}/collections/${colName}/documents/search?${params.toString()}`, {
-        headers: { 'X-TYPESENSE-API-KEY': apiKey },
-      })
-      if (!r.ok) throw new Error(`Typesense query failed (${r.status}): ${await r.text()}`)
-      const json = await r.json() as any
-      return {
-        found: Number(json.found ?? 0),
-        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
-      }
-    })
+        const r = await fetch(`${url}/collections/${colName}/documents/search?${params.toString()}`, {
+          headers: { 'X-TYPESENSE-API-KEY': apiKey },
+        })
+        if (!r.ok) throw new Error(`Typesense query failed (${r.status}): ${await r.text()}`)
+        const json = await r.json() as any
+        return {
+          found: Number(json.found ?? 0),
+          hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
+        }
+      },
+      async (doc) => {
+        const r = await fetch(`${url}/collections/${colName}/documents?action=upsert`, {
+          method: 'POST',
+          headers,
+          body: toZigTypesenseJson(doc),
+        })
+        if (!r.ok) throw new Error(`Typesense upsert failed: ${await r.text()}`)
+        await r.text()
+      },
+    )
 
     const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
 
@@ -804,6 +954,7 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
       queries,
       mixed,
       concurrent,
+      liveUpsert,
     }
   }
   finally {
@@ -823,12 +974,12 @@ async function waitForMeiliTask(url: string, headers: Record<string, string>, ta
     if (task.status === 'failed' || task.status === 'canceled') {
       throw new Error(`Meilisearch task ${taskUid} ${task.status}: ${JSON.stringify(task.error)}`)
     }
-    await Bun.sleep(20)
+    await Bun.sleep(10)
   }
   throw new Error(`Meilisearch task ${taskUid} timed out after ${timeoutMs}ms`)
 }
 
-async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+async function benchMeilisearch(args: Args, meiliNdjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
   const external = Boolean(args.meilisearchUrl)
   let proc: ChildProcess | null = null
   let dir: string | null = null
@@ -869,7 +1020,6 @@ async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: Quer
     const verJson = verRes.ok ? await verRes.json() as any : {}
     const version = String(verJson.pkgVersion ?? 'unknown')
 
-    // Create index & configure settings BEFORE importing (Meilisearch best practice).
     const createRes = await fetch(`${url}/indexes`, {
       method: 'POST',
       headers,
@@ -884,20 +1034,18 @@ async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: Quer
       headers,
       body: JSON.stringify({
         searchableAttributes: ['name', 'city'],
-        filterableAttributes: ['country', 'city', 'importance'],
-        sortableAttributes: ['importance'],
+        filterableAttributes: ['country', 'city', 'importance', '_geo'],
+        sortableAttributes: ['importance', '_geo'],
       }),
     })
     if (!settingsRes.ok) throw new Error(`Meilisearch settings failed: ${await settingsRes.text()}`)
     const settingsTask = await settingsRes.json() as any
     await waitForMeiliTask(url, headers, settingsTask.taskUid)
 
-    // Enqueue all NDJSON batches so Meilisearch's auto-batcher indexes optimally,
-    // then wait until the final indexing task finishes (when all docs are searchable).
     const importStart = performance.now()
     let lastTaskUid = -1
-    for (let i = 0; i < ndjson.length; i += args.batchSize) {
-      const payload = `${ndjson.slice(i, i + args.batchSize).join('\n')}\n`
+    for (let i = 0; i < meiliNdjson.length; i += args.batchSize) {
+      const payload = `${meiliNdjson.slice(i, i + args.batchSize).join('\n')}\n`
       const r = await fetch(`${url}/indexes/${indexUid}/documents?primaryKey=id`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/x-ndjson' },
@@ -907,47 +1055,67 @@ async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: Quer
       const task = await r.json() as any
       lastTaskUid = task.taskUid
     }
-    if (lastTaskUid >= 0) {
-      await waitForMeiliTask(url, headers, lastTaskUid)
-    }
+    if (lastTaskUid >= 0) await waitForMeiliTask(url, headers, lastTaskUid)
     const importTimeMs = Number((performance.now() - importStart).toFixed(2))
-    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+    const importDocsPerSec = Math.round((meiliNdjson.length / importTimeMs) * 1000)
 
     const statsRes = await fetch(`${url}/indexes/${indexUid}/stats`, { headers })
     const statsJson = statsRes.ok ? await statsRes.json() as any : {}
     const indexedDocs = Number(statsJson.numberOfDocuments ?? 0)
-    if (indexedDocs !== ndjson.length) {
-      throw new Error(`Meilisearch indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    if (indexedDocs !== meiliNdjson.length) {
+      throw new Error(`Meilisearch indexed ${indexedDocs} docs, expected ${meiliNdjson.length}`)
     }
+    await Bun.sleep(300)
 
     const rssAfterImportBytes = proc?.pid ? processRssBytes(proc.pid) : 0
     const diskBytes = dir ? dirSizeBytes(dir) : 0
 
-    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
-      const filterParts: string[] = []
-      if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
-      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+    const { queries, mixed, concurrent, liveUpsert } = await runQueryBenchmarks(
+      args,
+      mixedQueries,
+      async (spec) => {
+        const filterParts: string[] = []
+        if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
+        if (spec.notCountryFilter) filterParts.push(`country != "${spec.notCountryFilter}"`)
+        if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+        if (spec.maxImportance !== undefined) filterParts.push(`importance <= ${spec.maxImportance}`)
+        if (spec.geoRadius) {
+          filterParts.push(`_geoRadius(${spec.geoRadius.lat}, ${spec.geoRadius.lng}, ${spec.geoRadius.metres})`)
+        }
 
-      const body: Record<string, unknown> = {
-        q: spec.q,
-        limit: 10,
-      }
-      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
-      if (spec.sortImportanceDesc) body.sort = ['importance:desc']
-      if (spec.facetCountry) body.facets = ['country']
+        const body: Record<string, unknown> = {
+          q: spec.q,
+          limit: 10,
+          offset: spec.offset ?? 0,
+        }
+        if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+        if (spec.sortImportanceDesc) body.sort = ['importance:desc']
+        else if (spec.geoSort) body.sort = [`_geoPoint(${spec.geoSort.lat}, ${spec.geoSort.lng}):asc`]
+        if (spec.facetColumns?.length) body.facets = spec.facetColumns
 
-      const r = await fetch(`${url}/indexes/${indexUid}/search`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) throw new Error(`Meilisearch query failed (${r.status}): ${await r.text()}`)
-      const json = await r.json() as any
-      return {
-        found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
-        hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
-      }
-    })
+        const r = await fetch(`${url}/indexes/${indexUid}/search`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        })
+        if (!r.ok) throw new Error(`Meilisearch query failed (${r.status}): ${await r.text()}`)
+        const json = await r.json() as any
+        return {
+          found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
+          hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
+        }
+      },
+      async (doc) => {
+        const r = await fetch(`${url}/indexes/${indexUid}/documents?primaryKey=id`, {
+          method: 'POST',
+          headers,
+          body: `[${toMeiliJson(doc)}]`,
+        })
+        if (!r.ok) throw new Error(`Meilisearch upsert failed: ${await r.text()}`)
+        const task = await r.json() as any
+        await waitForMeiliTask(url, headers, task.taskUid)
+      },
+    )
 
     const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
 
@@ -959,7 +1127,7 @@ async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: Quer
       engine: 'Meilisearch',
       version,
       api: 'HTTP (auto-batched LMDB)',
-      docs: ndjson.length,
+      docs: meiliNdjson.length,
       binaryBytes,
       startupMs,
       importTimeMs,
@@ -970,6 +1138,7 @@ async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: Quer
       queries,
       mixed,
       concurrent,
+      liveUpsert,
     }
   }
   finally {
@@ -1017,6 +1186,7 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
           { name: 'city', type: 'string', facet: true },
           { name: 'country', type: 'string', facet: true },
           { name: 'importance', type: 'int32', sort: true },
+          { name: 'location', type: 'geopoint' },
         ],
       }),
     })
@@ -1042,35 +1212,57 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
     if (indexedDocs !== ndjson.length) {
       throw new Error(`zig-search (Typesense API) indexed ${indexedDocs} docs, expected ${ndjson.length}`)
     }
+    await Bun.sleep(300)
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
 
-    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
-      const params = new URLSearchParams({
-        q: spec.q,
-        query_by: 'name,city',
-        per_page: '10',
-        num_typos: '2',
-        use_cache: 'false',
-      })
-      const filterParts: string[] = []
-      if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
-      if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
-      if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
-      if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
-      if (spec.facetCountry) params.set('facet_by', 'country')
+    const { queries, mixed, concurrent, liveUpsert } = await runQueryBenchmarks(
+      args,
+      mixedQueries,
+      async (spec) => {
+        const params = new URLSearchParams({
+          q: spec.q || '*',
+          query_by: 'name,city',
+          per_page: '10',
+          page: String(Math.floor((spec.offset ?? 0) / 10) + 1),
+          num_typos: '2',
+          use_cache: 'false',
+        })
+        const filterParts: string[] = []
+        if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
+        if (spec.notCountryFilter) filterParts.push(`country:!=${spec.notCountryFilter}`)
+        if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
+        if (spec.maxImportance !== undefined) filterParts.push(`importance:<=${spec.maxImportance}`)
+        if (spec.geoRadius) {
+          const km = Number((spec.geoRadius.metres / 1000).toFixed(3))
+          filterParts.push(`location:(${spec.geoRadius.lat}, ${spec.geoRadius.lng}, ${km} km)`)
+        }
+        if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
+        if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
+        else if (spec.geoSort) params.set('sort_by', `location(${spec.geoSort.lat}, ${spec.geoSort.lng}):asc`)
+        if (spec.facetColumns?.length) params.set('facet_by', spec.facetColumns.join(','))
 
-      const r = await fetch(`${url}/collections/streets/documents/search?${params.toString()}`, {
-        headers: { 'X-TYPESENSE-API-KEY': adminKey },
-      })
-      if (!r.ok) throw new Error(`zig-search (Typesense API) query failed (${r.status}): ${await r.text()}`)
-      const json = await r.json() as any
-      return {
-        found: Number(json.found ?? 0),
-        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
-      }
-    })
+        const r = await fetch(`${url}/collections/streets/documents/search?${params.toString()}`, {
+          headers: { 'X-TYPESENSE-API-KEY': adminKey },
+        })
+        if (!r.ok) throw new Error(`zig-search (Typesense API) query failed (${r.status}): ${await r.text()}`)
+        const json = await r.json() as any
+        return {
+          found: Number(json.found ?? 0),
+          hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
+        }
+      },
+      async (doc) => {
+        const r = await fetch(`${url}/collections/streets/documents?action=upsert`, {
+          method: 'POST',
+          headers,
+          body: toZigTypesenseJson(doc),
+        })
+        if (!r.ok) throw new Error(`zig-search (Typesense API) upsert failed: ${await r.text()}`)
+        await r.text()
+      },
+    )
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
@@ -1089,6 +1281,7 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
       queries,
       mixed,
       concurrent,
+      liveUpsert,
     }
   }
   finally {
@@ -1098,7 +1291,7 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
 
 // ---- Optional: zig-search speaking Meilisearch API ----
 
-async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+async function benchZigSearchMeilisearchApi(args: Args, meiliNdjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
   if (!existsSync(args.bin)) {
     throw new Error(`zig-search binary not found at ${args.bin}. Run: zig build -j1 -Doptimize=fast`)
   }
@@ -1140,8 +1333,8 @@ async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQ
       headers,
       body: JSON.stringify({
         searchableAttributes: ['name', 'city'],
-        filterableAttributes: ['country', 'city', 'importance'],
-        sortableAttributes: ['importance'],
+        filterableAttributes: ['country', 'city', 'importance', '_geo'],
+        sortableAttributes: ['importance', '_geo'],
       }),
     })
     if (!settingsRes.ok) throw new Error(`zig-search (Meilisearch API) settings failed: ${await settingsRes.text()}`)
@@ -1150,11 +1343,11 @@ async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQ
 
     const importStart = performance.now()
     let lastTaskUid = -1
-    for (let i = 0; i < ndjson.length; i += args.batchSize) {
-      const payload = `[${ndjson.slice(i, i + args.batchSize).join(',')}]`
+    for (let i = 0; i < meiliNdjson.length; i += args.batchSize) {
+      const payload = `[${meiliNdjson.slice(i, i + args.batchSize).join(',')}]`
       const r = await fetch(`${url}/indexes/streets/documents?primaryKey=id`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/json' },
+        headers,
         body: payload,
       })
       if (!r.ok) throw new Error(`zig-search (Meilisearch API) import failed: ${await r.text()}`)
@@ -1163,40 +1356,65 @@ async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQ
     }
     if (lastTaskUid >= 0) await waitForMeiliTask(url, headers, lastTaskUid)
     const importTimeMs = Number((performance.now() - importStart).toFixed(2))
-    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+    const importDocsPerSec = Math.round((meiliNdjson.length / importTimeMs) * 1000)
 
     const statsRes = await fetch(`${url}/indexes/streets/stats`, { headers })
     const statsJson = statsRes.ok ? await statsRes.json() as any : {}
     const indexedDocs = Number(statsJson.numberOfDocuments ?? 0)
-    if (indexedDocs !== ndjson.length) {
-      throw new Error(`zig-search (Meilisearch API) indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    if (indexedDocs !== meiliNdjson.length) {
+      throw new Error(`zig-search (Meilisearch API) indexed ${indexedDocs} docs, expected ${meiliNdjson.length}`)
     }
+    await Bun.sleep(300)
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
 
-    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
-      const filterParts: string[] = []
-      if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
-      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+    const { queries, mixed, concurrent, liveUpsert } = await runQueryBenchmarks(
+      args,
+      mixedQueries,
+      async (spec) => {
+        const filterParts: string[] = []
+        if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
+        if (spec.notCountryFilter) filterParts.push(`country != "${spec.notCountryFilter}"`)
+        if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+        if (spec.maxImportance !== undefined) filterParts.push(`importance <= ${spec.maxImportance}`)
+        if (spec.geoRadius) {
+          filterParts.push(`_geoRadius(${spec.geoRadius.lat}, ${spec.geoRadius.lng}, ${spec.geoRadius.metres})`)
+        }
 
-      const body: Record<string, unknown> = { q: spec.q, limit: 10 }
-      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
-      if (spec.sortImportanceDesc) body.sort = ['importance:desc']
-      if (spec.facetCountry) body.facets = ['country']
+        const body: Record<string, unknown> = {
+          q: spec.q,
+          limit: 10,
+          offset: spec.offset ?? 0,
+        }
+        if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+        if (spec.sortImportanceDesc) body.sort = ['importance:desc']
+        else if (spec.geoSort) body.sort = [`_geoPoint(${spec.geoSort.lat}, ${spec.geoSort.lng}):asc`]
+        if (spec.facetColumns?.length) body.facets = spec.facetColumns
 
-      const r = await fetch(`${url}/indexes/streets/search`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) throw new Error(`zig-search (Meilisearch API) query failed (${r.status}): ${await r.text()}`)
-      const json = await r.json() as any
-      return {
-        found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
-        hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
-      }
-    })
+        const r = await fetch(`${url}/indexes/streets/search`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        })
+        if (!r.ok) throw new Error(`zig-search (Meilisearch API) query failed (${r.status}): ${await r.text()}`)
+        const json = await r.json() as any
+        return {
+          found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
+          hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
+        }
+      },
+      async (doc) => {
+        const r = await fetch(`${url}/indexes/streets/documents?primaryKey=id`, {
+          method: 'POST',
+          headers,
+          body: `[${toMeiliJson(doc)}]`,
+        })
+        if (!r.ok) throw new Error(`zig-search (Meilisearch API) upsert failed: ${await r.text()}`)
+        const task = await r.json() as any
+        await waitForMeiliTask(url, headers, task.taskUid)
+      },
+    )
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
@@ -1204,7 +1422,7 @@ async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQ
       engine: 'zig-search (Meilisearch API)',
       version,
       api: 'Meilisearch-compat HTTP (uncached)',
-      docs: ndjson.length,
+      docs: meiliNdjson.length,
       binaryBytes: binarySizeBytes(args.bin),
       startupMs,
       importTimeMs,
@@ -1215,6 +1433,7 @@ async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQ
       queries,
       mixed,
       concurrent,
+      liveUpsert,
     }
   }
   finally {
@@ -1248,6 +1467,9 @@ function renderMarkdown(engines: EngineResult[], args: Args): string {
   lines.push(`| RAM (RSS after indexing) | ${engines.map(e => fmtMb(e.rssAfterImportBytes)).join(' | ')} |`)
   lines.push(`| RAM (RSS after queries) | ${engines.map(e => fmtMb(e.rssAfterQueriesBytes)).join(' | ')} |`)
   lines.push(`| Index size on disk | ${engines.map(e => fmtMb(e.diskBytes)).join(' | ')} |`)
+  if (engines.some(e => e.liveUpsert)) {
+    lines.push(`| Live 1-doc upsert (p50 / p95) | ${engines.map(e => e.liveUpsert ? `${fmtMs(e.liveUpsert.p50Ms)} / ${fmtMs(e.liveUpsert.p95Ms)}` : 'n/a').join(' | ')} |`)
+  }
   lines.push('')
   lines.push(`### Uncached HTTP Search Latency (p50 / p95)`)
   lines.push('')
@@ -1267,7 +1489,7 @@ function renderMarkdown(engines: EngineResult[], args: Args): string {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  const { docs, ndjson } = buildCorpus(args.docs)
+  const { docs, ndjson, meiliNdjson } = buildCorpus(args.docs)
   const mixedQueries = buildMixedQueries(args.mixedCount, docs)
 
   const results: EngineResult[] = []
@@ -1280,13 +1502,13 @@ async function main() {
       results.push(await benchZigSearchTypesenseApi(args, ndjson, mixedQueries))
     }
     else if (name === 'zig-search-meilisearch') {
-      results.push(await benchZigSearchMeilisearchApi(args, ndjson, mixedQueries))
+      results.push(await benchZigSearchMeilisearchApi(args, meiliNdjson, mixedQueries))
     }
     else if (name === 'typesense') {
       results.push(await benchTypesense(args, ndjson, mixedQueries))
     }
     else if (name === 'meilisearch') {
-      results.push(await benchMeilisearch(args, ndjson, mixedQueries))
+      results.push(await benchMeilisearch(args, meiliNdjson, mixedQueries))
     }
     else {
       throw new Error(`Unknown engine "${name}". Supported: zig-search, zig-search-typesense, zig-search-meilisearch, typesense, meilisearch`)
@@ -1310,6 +1532,7 @@ async function main() {
       mixedQueries: args.mixedCount,
       concurrency: args.concurrency,
       concurrentRequests: args.concurrentRequests,
+      liveUpserts: args.liveUpserts,
       threads: args.threads,
       cacheEnabled: false,
       durableSync: !args.noSync,

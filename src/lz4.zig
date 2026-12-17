@@ -21,48 +21,73 @@ const hash_bits = 13;
 /// Appends `input`, packed, to `out`. Input of up to 4 GiB.
 pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
     std.debug.assert(input.len <= std.math.maxInt(u32));
+    // Pre-reserve exact worst-case output capacity once so sequence writes never reallocate.
+    try out.ensureTotalCapacityPrecise(allocator, out.items.len + input.len + input.len / 255 + 16);
+    if (input.len <= std.math.maxInt(u16)) {
+        compressTable(u16, input, out);
+    } else {
+        compressTable(u32, input, out);
+    }
+}
+
+fn compressTable(comptime Entry: type, input: []const u8, out: *std.ArrayList(u8)) void {
     // Where a run of four bytes with this hash was last seen, plus one: 0 is never.
-    var seen: [1 << hash_bits]u32 = @splat(0);
+    var seen: [1 << hash_bits]Entry = @splat(0);
     var anchor: usize = 0;
     var at: usize = 0;
+    var misses: usize = 0;
+    const match_end = if (input.len >= last_literals) input.len - last_literals else 0;
     while (input.len >= match_limit and at <= input.len - match_limit) {
         const four = std.mem.readInt(u32, input[at..][0..4], .little);
         const slot = &seen[(four *% 2654435761) >> (32 - hash_bits)];
-        const before = slot.*;
+        const before: usize = slot.*;
         slot.* = @intCast(at + 1);
         if (before == 0 or at - (before - 1) > std.math.maxInt(u16) or
             std.mem.readInt(u32, input[before - 1 ..][0..4], .little) != four)
         {
-            at += 1;
+            misses += 1;
+            at += 1 + (misses >> 6);
             continue;
         }
+        misses = 0;
         const from: usize = before - 1;
         var len: usize = min_match;
-        while (at + len < input.len - last_literals and input[from + len] == input[at + len]) len += 1;
-        try putSequence(allocator, out, input[anchor..at], @intCast(at - from), len);
+        while (at + len + 8 <= match_end) {
+            const a = std.mem.readInt(u64, input[from + len ..][0..8], .little);
+            const b = std.mem.readInt(u64, input[at + len ..][0..8], .little);
+            const diff = a ^ b;
+            if (diff != 0) {
+                len += @ctz(diff) >> 3;
+                break;
+            }
+            len += 8;
+        } else {
+            while (at + len < match_end and input[from + len] == input[at + len]) len += 1;
+        }
+        putSequenceAssume(out, input[anchor..at], @intCast(at - from), len);
         at += len;
         anchor = at;
     }
-    try putSequence(allocator, out, input[anchor..], 0, 0);
+    putSequenceAssume(out, input[anchor..], 0, 0);
 }
 
 /// One sequence: the literals, then a match of `len` bytes `distance` back. A distance of 0 is
 /// the last sequence, which has no match.
-fn putSequence(allocator: Allocator, out: *std.ArrayList(u8), literals: []const u8, distance: u16, len: usize) !void {
+inline fn putSequenceAssume(out: *std.ArrayList(u8), literals: []const u8, distance: u16, len: usize) void {
     const match_part: usize = if (distance == 0) 0 else len - min_match;
     const token: u8 = (@as(u8, @intCast(@min(literals.len, 15))) << 4) | @as(u8, @intCast(@min(match_part, 15)));
-    try out.append(allocator, token);
-    if (literals.len >= 15) try putLength(allocator, out, literals.len - 15);
-    try out.appendSlice(allocator, literals);
+    out.appendAssumeCapacity(token);
+    if (literals.len >= 15) putLengthAssume(out, literals.len - 15);
+    out.appendSliceAssumeCapacity(literals);
     if (distance == 0) return;
-    try out.appendSlice(allocator, &.{ @truncate(distance), @truncate(distance >> 8) });
-    if (match_part >= 15) try putLength(allocator, out, match_part - 15);
+    out.appendSliceAssumeCapacity(&.{ @truncate(distance), @truncate(distance >> 8) });
+    if (match_part >= 15) putLengthAssume(out, match_part - 15);
 }
 
-fn putLength(allocator: Allocator, out: *std.ArrayList(u8), length: usize) !void {
+inline fn putLengthAssume(out: *std.ArrayList(u8), length: usize) void {
     var rest = length;
-    while (rest >= 255) : (rest -= 255) try out.append(allocator, 255);
-    try out.append(allocator, @intCast(rest));
+    while (rest >= 255) : (rest -= 255) out.appendAssumeCapacity(255);
+    out.appendAssumeCapacity(@intCast(rest));
 }
 
 /// Unpacks `input` into `out`, which must be exactly as long as what was packed. Bytes that
@@ -77,7 +102,11 @@ pub fn decompress(input: []const u8, out: []u8) Error!void {
         var literals: usize = token >> 4;
         if (literals == 15) literals += try takeLength(input, &ip);
         if (literals > input.len - ip or literals > out.len - op) return error.InvalidData;
-        @memcpy(out[op..][0..literals], input[ip..][0..literals]);
+        if (literals <= 16 and ip + 16 <= input.len and op + 16 <= out.len) {
+            out[op..][0..16].* = input[ip..][0..16].*;
+        } else if (literals > 0) {
+            @memcpy(out[op..][0..literals], input[ip..][0..literals]);
+        }
         ip += literals;
         op += literals;
         if (ip == input.len) break;
@@ -91,8 +120,20 @@ pub fn decompress(input: []const u8, out: []u8) Error!void {
         len += min_match;
         if (len > out.len - op) return error.InvalidData;
         // A match may run into the bytes it is writing, so it is copied in order.
-        if (distance >= len) {
+        if (distance >= 16 and len <= 16 and op + 16 <= out.len) {
+            out[op..][0..16].* = out[op - distance ..][0..16].*;
+        } else if (distance >= len) {
             @memcpy(out[op..][0..len], out[op - distance ..][0..len]);
+        } else if (distance == 1) {
+            @memset(out[op..][0..len], out[op - 1]);
+        } else if (distance >= 8) {
+            var copied: usize = 0;
+            while (copied + 8 <= len) : (copied += 8) {
+                out[op + copied ..][0..8].* = out[op - distance + copied ..][0..8].*;
+            }
+            while (copied < len) : (copied += 1) {
+                out[op + copied] = out[op - distance + copied];
+            }
         } else {
             for (0..len) |i| out[op + i] = out[op - distance + i];
         }

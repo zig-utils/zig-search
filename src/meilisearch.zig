@@ -2688,6 +2688,17 @@ fn tokenizeQuery(arena: Allocator, q: []const u8) ![]const []const u8 {
 
 fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: []const []const u8, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
     const a = call.arena;
+    const use_disp = !isStar(exec.declared.displayed_attributes);
+    const use_ret = !isStar(req.attributes_to_retrieve);
+    // Zero-copy fast path when no projection, geo distance, highlight, score, or federation metadata is needed.
+    if (!use_disp and !use_ret and exec.geo_point == null and !req.show_ranking_score and
+        req.attributes_to_highlight.len == 0 and req.attributes_to_crop.len == 0 and
+        !req.show_matches_position and fed_meta == null)
+    {
+        try out.appendSlice(a, hit.document);
+        return;
+    }
+
     const parsed = std.json.parseFromSliceLeaky(Value, a, hit.document, .{}) catch {
         try out.appendSlice(a, hit.document);
         return;
@@ -2698,8 +2709,6 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
     }
 
     var obj: std.json.ObjectMap = .empty;
-    const use_disp = !isStar(exec.declared.displayed_attributes);
-    const use_ret = !isStar(req.attributes_to_retrieve);
     var it = parsed.object.iterator();
     while (it.next()) |kv| {
         const k = kv.key_ptr.*;

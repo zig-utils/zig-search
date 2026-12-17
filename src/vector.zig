@@ -124,22 +124,36 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
     }
 }
 
-/// SIMD int8 dot product over `dims` signed bytes.
+/// SIMD int8 dot product over `dims` signed bytes with dual accumulators.
 inline fn dotInt8(a: []const u8, b: []const u8) i32 {
     const len = a.len;
-    var acc: @Vector(8, i32) = @splat(0);
+    var acc0: @Vector(8, i32) = @splat(0);
+    var acc1: @Vector(8, i32) = @splat(0);
     var i: usize = 0;
+    while (i + 32 <= len) : (i += 32) {
+        const va0: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+        const vb0: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
+        const p0 = @as(@Vector(16, i16), va0) * @as(@Vector(16, i16), vb0);
+        const lo0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, p0, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+        const hi0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, p0, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+        acc0 += lo0 + hi0;
+
+        const va1: @Vector(16, i8) = @bitCast(a[i + 16 ..][0..16].*);
+        const vb1: @Vector(16, i8) = @bitCast(b[i + 16 ..][0..16].*);
+        const p1 = @as(@Vector(16, i16), va1) * @as(@Vector(16, i16), vb1);
+        const lo1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, p1, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+        const hi1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, p1, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+        acc1 += lo1 + hi1;
+    }
     while (i + 16 <= len) : (i += 16) {
         const va: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
         const vb: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
-        const wa: @Vector(16, i16) = va;
-        const wb: @Vector(16, i16) = vb;
-        const prod = wa * wb;
+        const prod = @as(@Vector(16, i16), va) * @as(@Vector(16, i16), vb);
         const lo: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
         const hi: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
-        acc += lo + hi;
+        acc0 += lo + hi;
     }
-    var sum: i32 = @reduce(.Add, acc);
+    var sum: i32 = @reduce(.Add, acc0 + acc1);
     while (i < len) : (i += 1) {
         const ai: i8 = @bitCast(a[i]);
         const bi: i8 = @bitCast(b[i]);
@@ -148,10 +162,24 @@ inline fn dotInt8(a: []const u8, b: []const u8) i32 {
     return sum;
 }
 
-/// SIMD Hamming distance over packed binary u64 words.
+/// SIMD Hamming distance over packed binary bytes.
 inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
+    if (a.len == 16) {
+        // Common 128-dim binary vector: two 64-bit XOR+popcount ops directly in GPRs.
+        const w0 = std.mem.readInt(u64, a[0..8], .little) ^ std.mem.readInt(u64, b[0..8], .little);
+        const w1 = std.mem.readInt(u64, a[8..16], .little) ^ std.mem.readInt(u64, b[8..16], .little);
+        return @as(u32, @popCount(w0)) + @as(u32, @popCount(w1));
+    }
     var total: u32 = 0;
     var i: usize = 0;
+    while (i + 32 <= a.len) : (i += 32) {
+        const va0: @Vector(16, u8) = a[i..][0..16].*;
+        const vb0: @Vector(16, u8) = b[i..][0..16].*;
+        const va1: @Vector(16, u8) = a[i + 16 ..][0..16].*;
+        const vb1: @Vector(16, u8) = b[i + 16 ..][0..16].*;
+        const pc = @as(@Vector(16, u16), @popCount(va0 ^ vb0)) + @as(@Vector(16, u16), @popCount(va1 ^ vb1));
+        total += @reduce(.Add, pc);
+    }
     while (i + 8 <= a.len) : (i += 8) {
         const wa = std.mem.readInt(u64, a[i..][0..8], .little);
         const wb = std.mem.readInt(u64, b[i..][0..8], .little);
@@ -161,18 +189,27 @@ inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
 }
 
 /// SIMD asymmetric dot product: f32 query against quantized i8 stored vector.
-/// Eliminates query quantization error with zero extra index memory.
+/// Dual-accumulator unrolling hides FMA pipeline latency.
 inline fn dotF32Int8(q: []const f32, doc_q: []const u8) f32 {
     const len = q.len;
-    var acc: @Vector(8, f32) = @splat(0.0);
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
     var i: usize = 0;
+    while (i + 16 <= len) : (i += 16) {
+        const vq0: @Vector(8, f32) = q[i..][0..8].*;
+        const raw0: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
+        acc0 = @mulAdd(@Vector(8, f32), vq0, @as(@Vector(8, f32), @floatFromInt(raw0)), acc0);
+
+        const vq1: @Vector(8, f32) = q[i + 8 ..][0..8].*;
+        const raw1: @Vector(8, i8) = @bitCast(doc_q[i + 8 ..][0..8].*);
+        acc1 = @mulAdd(@Vector(8, f32), vq1, @as(@Vector(8, f32), @floatFromInt(raw1)), acc1);
+    }
     while (i + 8 <= len) : (i += 8) {
         const vq: @Vector(8, f32) = q[i..][0..8].*;
         const raw: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
-        const vd: @Vector(8, f32) = @floatFromInt(raw);
-        acc += vq * vd;
+        acc0 = @mulAdd(@Vector(8, f32), vq, @as(@Vector(8, f32), @floatFromInt(raw)), acc0);
     }
-    var sum: f32 = @reduce(.Add, acc);
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
     while (i < len) : (i += 1) {
         const di: i8 = @bitCast(doc_q[i]);
         sum += q[i] * @as(f32, @floatFromInt(di));
@@ -282,9 +319,16 @@ pub const Builder = struct {
     entry_point: u32 = 0,
     max_level: u8 = 0,
 
-    // Reusable visited-stamp table during construction.
+    // Reusable visited-stamp table and scratch buffers during construction.
     visited: std.ArrayList(u32) = .empty,
     stamp: u32 = 0,
+    scratch: std.ArrayList(Candidate) = .empty,
+    selected: std.ArrayList(u32) = .empty,
+    pruned: std.ArrayList(u32) = .empty,
+    shrink_cands: std.ArrayList(Candidate) = .empty,
+    shrink_kept: std.ArrayList(u32) = .empty,
+    cand_q: std.PriorityQueue(Candidate, void, Candidate.orderMin) = .empty,
+    res_q: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty,
 
     pub fn init(allocator: Allocator, spec: Spec) Builder {
         const m: u16 = @max(4, spec.m);
@@ -312,6 +356,13 @@ pub const Builder = struct {
         }
         self.neighbors.deinit(self.allocator);
         self.visited.deinit(self.allocator);
+        self.scratch.deinit(self.allocator);
+        self.selected.deinit(self.allocator);
+        self.pruned.deinit(self.allocator);
+        self.shrink_cands.deinit(self.allocator);
+        self.shrink_kept.deinit(self.allocator);
+        self.cand_q.deinit(self.allocator);
+        self.res_q.deinit(self.allocator);
     }
 
     pub fn count(self: *const Builder) u32 {
@@ -402,27 +453,23 @@ pub const Builder = struct {
 
         // Insert on layers min(level, max_level) down to 0.
         var top: i32 = @min(@as(i32, level), @as(i32, self.max_level));
-        var scratch: std.ArrayList(Candidate) = .empty;
-        defer scratch.deinit(a);
-        var selected: std.ArrayList(u32) = .empty;
-        defer selected.deinit(a);
 
         while (top >= 0) : (top -= 1) {
             const layer: usize = @intCast(top);
-            scratch.clearRetainingCapacity();
-            try self.searchLayer(q, curr, self.ef_construction, layer, &scratch);
-            if (scratch.items.len > 0) {
-                curr = scratch.items[0].node;
+            self.scratch.clearRetainingCapacity();
+            try self.searchLayer(q, curr, self.ef_construction, layer);
+            if (self.scratch.items.len > 0) {
+                curr = self.scratch.items[0].node;
             }
             const max_m: usize = if (layer == 0) self.m0 else self.m;
-            selected.clearRetainingCapacity();
-            try self.selectNeighborsHeuristic(scratch.items, max_m, &selected);
+            self.selected.clearRetainingCapacity();
+            try self.selectNeighborsHeuristic(self.scratch.items, max_m, &self.selected);
 
             // Set node_id's neighbors on this layer.
-            try self.neighbors.items[node_id].items[layer].appendSlice(a, selected.items);
+            try self.neighbors.items[node_id].items[layer].appendSlice(a, self.selected.items);
 
             // Add bidirectional links and shrink if needed.
-            for (selected.items) |nb| {
+            for (self.selected.items) |nb| {
                 const nb_list = &self.neighbors.items[nb].items[layer];
                 try nb_list.append(a, node_id);
                 if (nb_list.items.len > max_m) {
@@ -437,47 +484,48 @@ pub const Builder = struct {
         }
     }
 
-    fn searchLayer(self: *Builder, q: []const u8, entry: u32, ef: usize, layer: usize, out: *std.ArrayList(Candidate)) !void {
+    fn searchLayer(self: *Builder, q: []const u8, entry: u32, ef: usize, layer: usize) !void {
         const a = self.allocator;
         const mark = try self.nextStamp();
 
-        var candidates: std.PriorityQueue(Candidate, void, Candidate.orderMin) = .empty;
-        defer candidates.deinit(a);
-        var results: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
-        defer results.deinit(a);
+        self.cand_q.items.len = 0;
+        self.res_q.items.len = 0;
 
         self.visited.items[entry] = mark;
         const entry_dist = self.distQuery(q, entry);
-        try candidates.push(a, .{ .node = entry, .dist = entry_dist });
-        try results.push(a, .{ .node = entry, .dist = entry_dist });
+        try self.cand_q.push(a, .{ .node = entry, .dist = entry_dist });
+        try self.res_q.push(a, .{ .node = entry, .dist = entry_dist });
 
-        while (candidates.pop()) |c| {
-            const worst = results.peek().?;
-            if (c.dist > worst.dist and results.items.len >= ef) break;
+        while (self.cand_q.pop()) |c| {
+            const worst = self.res_q.peek().?;
+            if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
 
             for (self.neighbors.items[c.node].items[layer].items) |nb| {
                 if (self.visited.items[nb] == mark) continue;
                 self.visited.items[nb] = mark;
                 const d = self.distQuery(q, nb);
-                if (results.items.len < ef or d < results.peek().?.dist) {
-                    try candidates.push(a, .{ .node = nb, .dist = d });
-                    try results.push(a, .{ .node = nb, .dist = d });
-                    if (results.items.len > ef) _ = results.pop();
+                if (self.res_q.items.len < ef or d < self.res_q.peek().?.dist) {
+                    try self.cand_q.push(a, .{ .node = nb, .dist = d });
+                    try self.res_q.push(a, .{ .node = nb, .dist = d });
+                    if (self.res_q.items.len > ef) _ = self.res_q.pop();
                 }
             }
         }
 
-        try out.ensureTotalCapacity(a, results.items.len);
-        while (results.pop()) |item| out.appendAssumeCapacity(item);
-        std.mem.sort(Candidate, out.items, {}, Candidate.closer);
+        const n = self.res_q.items.len;
+        try self.scratch.resize(a, n);
+        var idx = n;
+        while (self.res_q.pop()) |item| {
+            idx -= 1;
+            self.scratch.items[idx] = item;
+        }
     }
 
     /// Algorithm 4 (HNSW diversity heuristic): prefer neighbors that are closer to the
     /// target than to any already-selected neighbor, keeping pruned backups to fill `max_m`.
-    fn selectNeighborsHeuristic(self: *const Builder, sorted_candidates: []const Candidate, max_m: usize, out: *std.ArrayList(u32)) !void {
+    fn selectNeighborsHeuristic(self: *Builder, sorted_candidates: []const Candidate, max_m: usize, out: *std.ArrayList(u32)) !void {
         const a = self.allocator;
-        var pruned: std.ArrayList(u32) = .empty;
-        defer pruned.deinit(a);
+        self.pruned.clearRetainingCapacity();
 
         for (sorted_candidates) |cand| {
             if (out.items.len >= max_m) break;
@@ -491,11 +539,11 @@ pub const Builder = struct {
             if (good) {
                 try out.append(a, cand.node);
             } else {
-                try pruned.append(a, cand.node);
+                try self.pruned.append(a, cand.node);
             }
         }
         // Keep pruned candidates if we have fewer than max_m.
-        for (pruned.items) |p| {
+        for (self.pruned.items) |p| {
             if (out.items.len >= max_m) break;
             try out.append(a, p);
         }
@@ -504,19 +552,17 @@ pub const Builder = struct {
     fn shrinkNeighbors(self: *Builder, node: u32, layer: usize, max_m: usize) !void {
         const a = self.allocator;
         const list = &self.neighbors.items[node].items[layer];
-        var cands: std.ArrayList(Candidate) = .empty;
-        defer cands.deinit(a);
-        try cands.ensureTotalCapacity(a, list.items.len);
+        self.shrink_cands.clearRetainingCapacity();
+        try self.shrink_cands.ensureTotalCapacity(a, list.items.len);
         for (list.items) |nb| {
-            cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
+            self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
         }
-        std.mem.sort(Candidate, cands.items, {}, Candidate.closer);
+        std.mem.sort(Candidate, self.shrink_cands.items, {}, Candidate.closer);
 
-        var kept: std.ArrayList(u32) = .empty;
-        defer kept.deinit(a);
-        try self.selectNeighborsHeuristic(cands.items, max_m, &kept);
+        self.shrink_kept.clearRetainingCapacity();
+        try self.selectNeighborsHeuristic(self.shrink_cands.items, max_m, &self.shrink_kept);
         list.clearRetainingCapacity();
-        try list.appendSlice(a, kept.items);
+        try list.appendSlice(a, self.shrink_kept.items);
     }
 
     /// Serializes the HNSW graph into a flat, aligned, memory-mappable byte slice.
@@ -764,26 +810,66 @@ pub const Index = struct {
         const visited = try arena.alloc(u64, bitset_words);
         @memset(visited, 0);
 
+        const effective_ef = if (options.allow != null) @max(ef * 2, k * 4) else ef;
         var candidates: std.PriorityQueue(Candidate, void, Candidate.orderMin) = .empty;
         var beam: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
-        var allowed_hits: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
-
-        const effective_ef = if (options.allow != null) @max(ef * 2, k * 4) else ef;
+        try candidates.ensureTotalCapacity(arena, effective_ef * 2);
+        try beam.ensureTotalCapacity(arena, effective_ef + 1);
 
         visited[curr / 64] |= @as(u64, 1) << @intCast(curr % 64);
         try candidates.push(arena, .{ .node = curr, .dist = curr_dist });
         try beam.push(arena, .{ .node = curr, .dist = curr_dist });
+
+        if (options.allow == null) {
+            // Unfiltered fast path: single-loop traversal, no third heap, no per-edge docOf() loads,
+            // and single-sift max-heap replacement on beam overflow.
+            while (candidates.pop()) |c| {
+                if (beam.items.len >= effective_ef and c.dist > beam.peek().?.dist) break;
+                const slice = self.neighborSlice(c.node, 0);
+                for (0..slice.len) |j| {
+                    const nb = self.neighborAt(slice.start + @as(u32, @intCast(j)));
+                    const w = nb / 64;
+                    const bit = @as(u64, 1) << @intCast(nb % 64);
+                    if (visited[w] & bit != 0) continue;
+                    visited[w] |= bit;
+
+                    const d = self.distPrepared(pq, nb);
+                    if (beam.items.len < effective_ef) {
+                        try candidates.push(arena, .{ .node = nb, .dist = d });
+                        try beam.push(arena, .{ .node = nb, .dist = d });
+                    } else if (d < beam.peek().?.dist) {
+                        try candidates.push(arena, .{ .node = nb, .dist = d });
+                        _ = beam.pop();
+                        try beam.push(arena, .{ .node = nb, .dist = d });
+                    }
+                }
+            }
+            while (beam.items.len > k) _ = beam.pop();
+            const out = try arena.alloc(Hit, beam.items.len);
+            var i = out.len;
+            while (beam.pop()) |item| {
+                i -= 1;
+                out[i] = .{ .doc = self.docOf(item.node), .distance = item.dist };
+            }
+            return out;
+        }
+
+        // Filtered path with reachable expansion budget guard.
+        var allowed_hits: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
+        try allowed_hits.ensureTotalCapacity(arena, k + 1);
         if (Allow.ok(options.allow, self.docOf(curr))) {
             try allowed_hits.push(arena, .{ .node = curr, .dist = curr_dist });
         }
 
+        var expansions: usize = 0;
+        const max_expansions = effective_ef * 4;
         while (candidates.pop()) |c| {
             const beam_full = beam.items.len >= effective_ef;
             const have_enough = allowed_hits.items.len >= k;
             if (beam_full and c.dist > beam.peek().?.dist) {
-                if (have_enough or options.allow == null) break;
-                if (beam.items.len >= effective_ef * 4) break;
+                if (have_enough or expansions >= max_expansions) break;
             }
+            expansions += 1;
 
             const slice = self.neighborSlice(c.node, 0);
             for (0..slice.len) |j| {
@@ -808,7 +894,7 @@ pub const Index = struct {
             }
         }
 
-        if (options.allow != null and options.fallback_scan and allowed_hits.items.len < k) {
+        if (options.fallback_scan and allowed_hits.items.len < k) {
             return self.exactScanPrepared(arena, pq, k, options.allow);
         }
 
@@ -892,16 +978,21 @@ pub fn hybridFuse(
 
     var by_id: std.StringHashMapUnmanaged(usize) = .empty;
     var entries: std.ArrayList(FusedEntry) = .empty;
+    const est_cap = lexical.len + semantic.len;
+    try by_id.ensureTotalCapacity(arena, @intCast(est_cap));
+    try entries.ensureTotalCapacity(arena, est_cap);
 
     for (lexical, 0..) |doc, rank| {
         const contrib = lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
-        if (by_id.get(doc.id)) |idx| {
+        const gop = by_id.getOrPutAssumeCapacity(doc.id);
+        if (gop.found_existing) {
+            const idx = gop.value_ptr.*;
             entries.items[idx].score += contrib;
             if (entries.items[idx].lexical_rank == null) entries.items[idx].lexical_rank = rank;
         } else {
             const idx = entries.items.len;
-            try by_id.put(arena, doc.id, idx);
-            try entries.append(arena, .{
+            gop.value_ptr.* = idx;
+            entries.appendAssumeCapacity(.{
                 .id = doc.id,
                 .document = doc.document,
                 .score = contrib,
@@ -912,14 +1003,16 @@ pub fn hybridFuse(
 
     for (semantic, 0..) |doc, rank| {
         const contrib = vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
-        if (by_id.get(doc.id)) |idx| {
+        const gop = by_id.getOrPutAssumeCapacity(doc.id);
+        if (gop.found_existing) {
+            const idx = gop.value_ptr.*;
             entries.items[idx].score += contrib;
             entries.items[idx].vector_distance = doc.distance;
             if (entries.items[idx].vector_rank == null) entries.items[idx].vector_rank = rank;
         } else {
             const idx = entries.items.len;
-            try by_id.put(arena, doc.id, idx);
-            try entries.append(arena, .{
+            gop.value_ptr.* = idx;
+            entries.appendAssumeCapacity(.{
                 .id = doc.id,
                 .document = doc.document,
                 .score = contrib,

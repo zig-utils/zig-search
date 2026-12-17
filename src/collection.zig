@@ -1476,9 +1476,10 @@ pub const Collection = struct {
             else
                 null;
             const gate = Gate{ .deleted = view.deleted, .compiled = compiled };
+            const need_gate = view.deleted.count > 0 or compiled != null;
             const hits = try vidx.search(arena, query_vec, want, .{
                 .ef = options.ef,
-                .allow = .{ .context = &gate, .passes = Gate.passes },
+                .allow = if (need_gate) .{ .context = &gate, .passes = Gate.passes } else null,
             });
             for (hits) |h| {
                 const doc_bytes = try view.segment.document(arena, h.doc);

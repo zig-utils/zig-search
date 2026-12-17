@@ -1073,6 +1073,9 @@ pub const Tie = struct {
     context: *const anyopaque,
     /// Whether `a` comes before `b`. A strict order: one of two different documents is first.
     before: *const fn (context: *const anyopaque, a: u32, b: u32) bool,
+    /// Optional single-value sort key (smaller comes first; ties broken by smaller doc id).
+    /// When provided, `takeByClass` evaluates it once per candidate instead of O(log N) times.
+    key: ?*const fn (context: *const anyopaque, doc: u32) u128 = null,
 
     fn first(tie: ?Tie, a: u32, b: u32) bool {
         return if (tie) |it| it.before(it.context, a, b) else a < b;
@@ -2398,24 +2401,112 @@ const Searcher = struct {
             lists.stop = self.stop;
             var doc = lists.advance(0);
             if (self.tie) |tie| {
-                // The whole class is read, and the first of it by the caller's order taken.
-                var members: std.ArrayList(u32) = .empty;
-                while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                    if (taken.contains(doc) or !self.allows(doc)) continue;
-                    try members.append(self.arena, doc);
-                }
-                std.mem.sort(u32, members.items, tie, struct {
-                    fn before(by: Tie, a: u32, b: u32) bool {
-                        return a != b and by.before(by.context, a, b);
-                    }
-                }.before);
+                // Keep only the best `room` documents of this class in a streaming max-heap,
+                // avoiding O(N log N) sorting of the entire posting class.
                 const room = self.limit - docs.items.len;
-                for (members.items[0..@min(room, members.items.len)]) |member| {
-                    try taken.put(self.arena, member, {});
-                    try docs.append(self.arena, member);
-                    try scores.append(self.arena, score);
+                var more = false;
+                if (room == 0) {
+                    while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        return false;
+                    }
+                    first = end;
+                    continue;
                 }
-                if (members.items.len > room) return false;
+                if (tie.key) |key_fn| {
+                    const Keyed = struct {
+                        key: u128,
+                        doc: u32,
+                        inline fn better(a: @This(), b: @This()) bool {
+                            return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                        }
+                    };
+                    var heap: std.ArrayList(Keyed) = .empty;
+                    if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
+                    while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        const k = key_fn(tie.context, doc);
+                        const item = Keyed{ .key = k, .doc = doc };
+                        if (heap.items.len < room) {
+                            try heap.append(self.arena, item);
+                            var at = heap.items.len - 1;
+                            while (at > 0) {
+                                const parent = (at - 1) / 2;
+                                // Max-heap: worst (comes last) stays at index 0.
+                                if (!Keyed.better(heap.items[parent], heap.items[at])) break;
+                                std.mem.swap(Keyed, &heap.items[parent], &heap.items[at]);
+                                at = parent;
+                            }
+                        } else {
+                            more = true;
+                            if (!Keyed.better(item, heap.items[0])) continue;
+                            heap.items[0] = item;
+                            var at: usize = 0;
+                            while (true) {
+                                var worst = at;
+                                const l = 2 * at + 1;
+                                const r = 2 * at + 2;
+                                if (l < heap.items.len and Keyed.better(heap.items[worst], heap.items[l])) worst = l;
+                                if (r < heap.items.len and Keyed.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (worst == at) break;
+                                std.mem.swap(Keyed, &heap.items[at], &heap.items[worst]);
+                                at = worst;
+                            }
+                        }
+                    }
+                    std.mem.sort(Keyed, heap.items, {}, struct {
+                        fn lt(_: void, a: Keyed, b: Keyed) bool {
+                            return Keyed.better(a, b);
+                        }
+                    }.lt);
+                    for (heap.items) |member| {
+                        try taken.put(self.arena, member.doc, {});
+                        try docs.append(self.arena, member.doc);
+                        try scores.append(self.arena, score);
+                    }
+                } else {
+                    var heap: std.ArrayList(u32) = .empty;
+                    if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
+                    while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        if (heap.items.len < room) {
+                            try heap.append(self.arena, doc);
+                            var at = heap.items.len - 1;
+                            while (at > 0) {
+                                const parent = (at - 1) / 2;
+                                if (!tie.before(tie.context, heap.items[parent], heap.items[at])) break;
+                                std.mem.swap(u32, &heap.items[parent], &heap.items[at]);
+                                at = parent;
+                            }
+                        } else {
+                            more = true;
+                            if (!tie.before(tie.context, doc, heap.items[0])) continue;
+                            heap.items[0] = doc;
+                            var at: usize = 0;
+                            while (true) {
+                                var worst = at;
+                                const l = 2 * at + 1;
+                                const r = 2 * at + 2;
+                                if (l < heap.items.len and tie.before(tie.context, heap.items[worst], heap.items[l])) worst = l;
+                                if (r < heap.items.len and tie.before(tie.context, heap.items[worst], heap.items[r])) worst = r;
+                                if (worst == at) break;
+                                std.mem.swap(u32, &heap.items[at], &heap.items[worst]);
+                                at = worst;
+                            }
+                        }
+                    }
+                    std.mem.sort(u32, heap.items, tie, struct {
+                        fn before(by: Tie, a: u32, b: u32) bool {
+                            return a != b and by.before(by.context, a, b);
+                        }
+                    }.before);
+                    for (heap.items) |member| {
+                        try taken.put(self.arena, member, {});
+                        try docs.append(self.arena, member);
+                        try scores.append(self.arena, score);
+                    }
+                }
+                if (more) return false;
                 first = end;
                 continue;
             }

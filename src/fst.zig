@@ -263,6 +263,9 @@ pub const Prefix = struct {
     pub fn canMatch(_: *const Prefix, state: State) bool {
         return state != dead;
     }
+    pub fn requiredByte(self: *const Prefix, state: State) ?u8 {
+        return if (state < self.prefix.len) self.prefix[state] else null;
+    }
 };
 
 pub const Entry = struct {
@@ -296,14 +299,57 @@ pub fn Stream(comptime AutomatonPtr: type) type {
         pub fn next(self: *Self) ?Entry {
             if (!self.started) {
                 self.started = true;
-                const state = self.automaton.start();
+                var state = self.automaton.start();
                 if (!self.automaton.canMatch(state)) return null;
-                const root = self.fst.node(self.fst.root);
-                self.frames[0] = .{ .node = root, .next = 0, .out = 0, .state = state };
-                self.depth = 1;
-                if (root.final and self.automaton.isMatch(state)) {
-                    return .{ .key = self.key[0..0], .value = root.final_out };
+                var node = self.fst.node(self.fst.root);
+                var out: u64 = 0;
+                // Prefix fast seek: jump directly to the prefix's subtree root once.
+                if (Automaton == Prefix) {
+                    const p = self.automaton.prefix;
+                    if (p.len > max_key_len) return null;
+                    for (p, 0..) |byte, i| {
+                        const t = node.find(byte) orelse return null;
+                        self.key[i] = byte;
+                        out += t.out;
+                        node = self.fst.node(t.target);
+                        state += 1;
+                    }
+                    self.frames[0] = .{ .node = node, .next = 0, .out = out, .state = state };
+                    self.depth = p.len + 1;
+                    // Store prefix subtree root at frames[p.len] so key indices match depth - 1.
+                    self.frames[p.len] = .{ .node = node, .next = 0, .out = out, .state = state };
+                    if (node.final) {
+                        return .{ .key = self.key[0..p.len], .value = out + node.final_out };
+                    }
+                } else {
+                    self.frames[0] = .{ .node = node, .next = 0, .out = 0, .state = state };
+                    self.depth = 1;
+                    if (node.final and self.automaton.isMatch(state)) {
+                        return .{ .key = self.key[0..0], .value = node.final_out };
+                    }
                 }
+            }
+            const min_depth: usize = if (Automaton == Prefix) self.automaton.prefix.len else 0;
+            if (Automaton == Prefix) {
+                // Tight subtree DFS with zero automaton calls once past the prefix.
+                while (self.depth > min_depth) {
+                    const frame = &self.frames[self.depth - 1];
+                    if (frame.next >= frame.node.count or self.depth > max_key_len) {
+                        self.depth -= 1;
+                        continue;
+                    }
+                    const t = frame.node.at(frame.next);
+                    frame.next += 1;
+                    self.key[self.depth - 1] = t.label;
+                    const out = frame.out + t.out;
+                    const child = self.fst.node(t.target);
+                    self.frames[self.depth] = .{ .node = child, .next = 0, .out = out, .state = frame.state };
+                    self.depth += 1;
+                    if (child.final) {
+                        return .{ .key = self.key[0 .. self.depth - 1], .value = out + child.final_out };
+                    }
+                }
+                return null;
             }
             while (self.depth > 0) {
                 const frame = &self.frames[self.depth - 1];
@@ -311,12 +357,37 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     self.depth -= 1;
                     continue;
                 }
-                const t = frame.node.at(frame.next);
+                if (comptime @hasDecl(Automaton, "requiredByte")) {
+                    if (self.automaton.requiredByte(frame.state)) |req| {
+                        frame.next = frame.node.count;
+                        const t = frame.node.find(req) orelse {
+                            self.depth -= 1;
+                            continue;
+                        };
+                        const state = self.automaton.accept(frame.state, t.label);
+                        if (!self.automaton.canMatch(state)) {
+                            self.depth -= 1;
+                            continue;
+                        }
+                        self.key[self.depth - 1] = t.label;
+                        const out = frame.out + t.out;
+                        const child = self.fst.node(t.target);
+                        self.frames[self.depth] = .{ .node = child, .next = 0, .out = out, .state = state };
+                        self.depth += 1;
+                        if (child.final and self.automaton.isMatch(state)) {
+                            return .{ .key = self.key[0 .. self.depth - 1], .value = out + child.final_out };
+                        }
+                        continue;
+                    }
+                }
+                const idx = frame.next;
                 frame.next += 1;
-                const state = self.automaton.accept(frame.state, t.label);
+                const label = frame.node.data[frame.node.labels + idx];
+                const state = self.automaton.accept(frame.state, label);
                 if (!self.automaton.canMatch(state)) continue;
 
-                self.key[self.depth - 1] = t.label;
+                const t = frame.node.at(idx);
+                self.key[self.depth - 1] = label;
                 const out = frame.out + t.out;
                 const child = self.fst.node(t.target);
                 self.frames[self.depth] = .{ .node = child, .next = 0, .out = out, .state = state };

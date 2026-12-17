@@ -72,8 +72,13 @@ pub const Automaton = struct {
     }
 
     pub fn accept(self: *const Automaton, state: State, byte: u8) State {
+        if (state.dead) return state;
+        if (state.need == 0 and byte < 0x80) {
+            // Once prefix mode has already reached distance 0, every continuation matches at 0.
+            if (self.prefix and state.best == 0 and state.penalty == 0) return state;
+            return self.step(&state, byte);
+        }
         var next = state;
-        if (state.dead) return next;
         if (state.need > 0) {
             if (byte & 0xC0 != 0x80) {
                 next.dead = true;
@@ -82,9 +87,8 @@ pub const Automaton = struct {
             next.partial = (state.partial << 6) | (byte & 0x3F);
             next.need = state.need - 1;
             if (next.need > 0) return next;
-            return self.step(next, next.partial);
+            return self.step(&next, next.partial);
         }
-        if (byte < 0x80) return self.step(next, byte);
         if (byte & 0xE0 == 0xC0) {
             next.partial = byte & 0x1F;
             next.need = 1;
@@ -100,20 +104,45 @@ pub const Automaton = struct {
         return next;
     }
 
-    fn step(self: *const Automaton, state: State, cp: u21) State {
+    /// With max == 1, a wrong first ASCII character incurs both penalty=1 and edit>=1 (total >= 2),
+    /// so at read == 0 only the exact first byte can lead to a match.
+    pub fn requiredByte(self: *const Automaton, state: State) ?u8 {
+        if (state.read == 0 and state.need == 0 and !state.dead and self.max == 1 and self.len > 0 and self.word[0] < 0x80) {
+            return @intCast(self.word[0]);
+        }
+        return null;
+    }
+
+    fn step(self: *const Automaton, state: *const State, cp: u21) State {
         const limit = self.max + 1;
-        var next = state;
-        next.before = state.row;
+        var next: State = undefined;
         next.last = cp;
+        next.partial = 0;
+        next.need = 0;
         next.read = state.read +| 1;
-        if (state.read == 0 and self.len > 0 and self.word[0] != cp) next.penalty = 1;
-        next.row[0] = @min(state.row[0] + 1, limit);
-        // After j characters only the cells within `max` of j can hold `max` or less: the rest
-        // of the row is over the limit and stays as it was written, over the limit.
+        next.penalty = if (state.read == 0 and self.len > 0 and self.word[0] != cp) 1 else state.penalty;
+        if (next.penalty > self.max) {
+            next.dead = true;
+            next.best = limit;
+            return next;
+        }
+        const budget = self.max - next.penalty;
+        const len: usize = self.len;
         const read: usize = next.read;
+
+        // Only copy the active window of `row` into `before` (cells outside stay over `limit`).
+        const prev_first = if (state.read > self.max) @as(usize, state.read) - self.max else 0;
+        const prev_last = @min(len, @as(usize, state.read) + self.max);
+        next.before = @splat(limit);
+        next.row = @splat(limit);
+        if (prev_first <= prev_last) {
+            @memcpy(next.before[prev_first .. prev_last + 1], state.row[prev_first .. prev_last + 1]);
+        }
+
+        next.row[0] = @min(state.row[0] + 1, limit);
         const first = if (read > self.max) read - self.max else 1;
-        const last = @min(@as(usize, self.len), read + self.max);
-        if (first > 1 and first - 1 <= self.len) next.row[first - 1] = limit;
+        const last = @min(len, read + self.max);
+        var alive = (first == 1 and (next.row[0] <= budget or next.before[0] < budget));
         var i: usize = first;
         while (i <= last) : (i += 1) {
             const replace = state.row[i - 1] + @intFromBool(self.word[i - 1] != cp);
@@ -121,9 +150,16 @@ pub const Automaton = struct {
             if (i > 1 and state.last != 0 and self.word[i - 1] == state.last and self.word[i - 2] == cp) {
                 cell = @min(cell, state.before[i - 2] + 1);
             }
-            next.row[i] = @min(cell, limit);
+            const clamped = @min(cell, limit);
+            next.row[i] = clamped;
+            if (clamped <= budget or next.before[i] < budget) alive = true;
         }
-        next.best = @min(state.best, next.row[self.len]);
+        // Check one cell before `first` in `before` for a pending swap reach.
+        if (!alive and first > 1 and first - 1 <= len and next.before[first - 1] < budget) alive = true;
+
+        next.best = @min(state.best, next.row[len]);
+        if (self.prefix and next.best <= budget) alive = true;
+        next.dead = !alive;
         return next;
     }
 
@@ -138,22 +174,8 @@ pub const Automaton = struct {
         return self.distance(state) <= self.max;
     }
 
-    pub fn canMatch(self: *const Automaton, state: State) bool {
-        if (state.dead) return false;
-        if (state.need > 0) return true;
-        if (state.penalty > self.max) return false;
-        const budget = self.max - state.penalty;
-        if (self.prefix and state.best <= budget) return true;
-        // Only the cells near the diagonal can be within reach.
-        const read: usize = state.read;
-        const first = if (read > self.max + 1) read - self.max - 1 else 0;
-        const last = @min(@as(usize, self.len), read + self.max);
-        if (first > last) return false;
-        for (state.row[first .. last + 1], state.before[first .. last + 1]) |cell, older| {
-            // A swap can reach back to the row before, at the price of one more typo.
-            if (cell <= budget or older < budget) return true;
-        }
-        return false;
+    pub fn canMatch(_: *const Automaton, state: State) bool {
+        return !state.dead;
     }
 
     /// The distance of a whole term.

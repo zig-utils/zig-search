@@ -2643,10 +2643,14 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
             try to.appendSlice(a, "\"document\":");
             try to.appendSlice(a, try as.of(a, one.document));
+            // Parse the hit document at most once if either geo distance or highlighting needs it.
+            const parsed_doc: ?Value = if (point != null or shown != null)
+                std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null
+            else
+                null;
             if (point) |from| {
                 // How far the document's own point is, which is read from the document.
-                const parsed = std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null;
-                if (parsed) |doc| if (doc == .object) if (doc.object.get(from.name)) |at| {
+                if (parsed_doc) |doc| if (doc == .object) if (doc.object.get(from.name)) |at| {
                     if (at == .array and at.array.items.len == 2) {
                         const lat: ?f64 = switch (at.array.items[0]) {
                             .float => |n| n,
@@ -2669,8 +2673,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             const match = textMatch(one.score);
             written: {
                 if (shown) |it| {
-                    const parsed = std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null;
-                    if (parsed) |doc| if (doc == .object) {
+                    if (parsed_doc) |doc| if (doc == .object) {
                         try it.of(a, to, doc.object);
                         break :written;
                     };

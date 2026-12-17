@@ -246,11 +246,20 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             }
             return a < b;
         }
+        fn keyOne(context: *const anyopaque, doc: u32) u128 {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+            return sortKey(self.sort[0], self.columns[0], doc, unscored, self.rules);
+        }
     };
     var rest: Rest = undefined;
     if (then_other) {
         rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules };
-        search.tie = .{ .context = &rest, .before = Rest.before };
+        search.tie = .{
+            .context = &rest,
+            .before = Rest.before,
+            .key = if (rest.sort.len == 1) Rest.keyOne else null,
+        };
     }
     const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0;
     var read: ?InOrder = null;
@@ -294,10 +303,18 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             exact = result.exhaustive;
         }
     } else {
-        if (order_only) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop);
+        // When there are no words and no filter, the exact count is known in O(1) so
+        // bucket-ordered reads (`readInOrder`) can always run even with `count: true`.
+        const can_read_in_order = !by_relevance and options.facets.len == 0 and group_column == null and page_end > 0 and (compiled == null or !options.count);
+        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop);
         if (read) |in_order| {
             docs = in_order.docs;
-            exact = in_order.all;
+            if (compiled == null) {
+                known = index.doc_count - (if (options.deleted) |it| it.count else 0);
+                exact = true;
+            } else {
+                exact = in_order.all;
+            }
         } else if (if (compiled) |*made| made.listed() else null) |passing| {
             // The filter is the list of its documents: nothing is asked of any other.
             const limit = if (everything) std.math.maxInt(usize) else page_end;
@@ -329,95 +346,168 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs);
     result.facets = facets;
 
-    // The order to return them in, as places in `docs`.
-    var order = try arena.alloc(u32, docs.len);
-    for (order, 0..) |*slot, i| slot.* = @intCast(i);
-    if (!by_relevance) {
-        const keys = try arena.alloc(u128, docs.len * options.sort.len);
-        const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
-        for (docs, 0..) |doc, i| {
-            const score = if (scores) |known_scores| known_scores[i] else unscored;
-            for (options.sort, sort_columns, 0..) |by, column, k| {
-                keys[i * options.sort.len + k] = sortKey(by, column, doc, score, options.search.rules);
-            }
-        }
-        const Context = struct {
-            keys: []const u128,
-            width: usize,
-            docs: []const u32,
-
-            fn before(self: @This(), a: u32, b: u32) bool {
-                const left = self.keys[a * self.width ..][0..self.width];
-                const right = self.keys[b * self.width ..][0..self.width];
-                for (left, right) |x, y| {
-                    if (x != y) return x < y;
-                }
-                return self.docs[a] < self.docs[b];
-            }
-        };
-        const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs };
-        if (group_column == null and page_end < order.len) {
-            // Only the page needs to be in order: keep the best `page_end` in a heap with the
-            // worst of them on top, then sort those.
-            const heap = order[0..page_end];
-            var i = heap.len / 2;
-            while (i > 0) {
-                i -= 1;
-                siftDown(heap, i, context);
-            }
-            for (order[page_end..]) |place| {
-                if (heap.len == 0 or !context.before(place, heap[0])) continue;
-                heap[0] = place;
-                siftDown(heap, 0, context);
-            }
-            order = heap;
-        }
-        std.sort.pdq(u32, order, context, Context.before);
-    }
-
     var out_docs: std.ArrayList(u32) = .empty;
     // The place in `docs` of each document of the page.
     var out_places: std.ArrayList(u32) = .empty;
-    if (group_column) |column| {
-        const Members = struct { places: std.ArrayList(u32) = .empty };
-        var groups: std.ArrayList(Members) = .empty;
-        var by_value: std.StringHashMapUnmanaged(u32) = .empty;
-        var key: std.ArrayList(u8) = .empty;
-        for (order) |place| {
-            key.clearRetainingCapacity();
-            try groupKey(arena, column, docs[place], &key);
-            if (key.items.len == 0) {
-                try groups.append(arena, .{});
-                try groups.items[groups.items.len - 1].places.append(arena, place);
-                continue;
-            }
-            const entry = try by_value.getOrPut(arena, key.items);
-            if (!entry.found_existing) {
-                entry.key_ptr.* = try arena.dupe(u8, key.items);
-                entry.value_ptr.* = @intCast(groups.items.len);
-                try groups.append(arena, .{});
-            }
-            const members = &groups.items[entry.value_ptr.*];
-            if (members.places.items.len < options.group_limit) try members.places.append(arena, place);
+
+    const already_ordered = by_relevance or (then_other and scores != null);
+    if (already_ordered and group_column == null) {
+        // Fast path: `docs` is already in final order, no `order` array allocation needed.
+        const first = @min(options.offset, docs.len);
+        const end = @min(page_end, docs.len);
+        try out_docs.ensureTotalCapacity(arena, end - first);
+        try out_places.ensureTotalCapacity(arena, end - first);
+        for (first..end) |i| {
+            out_docs.appendAssumeCapacity(docs[i]);
+            out_places.appendAssumeCapacity(@intCast(i));
         }
-        result.found_groups = groups.items.len;
-        var page: std.ArrayList(Group) = .empty;
-        const first = @min(options.offset, groups.items.len);
-        const end = @min(page_end, groups.items.len);
-        for (groups.items[first..end]) |members| {
-            try page.append(arena, .{ .first = out_docs.items.len, .len = members.places.items.len });
-            for (members.places.items) |place| {
+    } else if (!already_ordered and group_column == null and options.sort.len == 1 and page_end < docs.len) {
+        // Streaming single-column top-K heap: avoids allocating O(N) keys + order arrays.
+        const Single = struct {
+            key: u128,
+            doc: u32,
+            place: u32,
+            inline fn better(a: @This(), b: @This()) bool {
+                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+            }
+        };
+        const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+        const sort_by = options.sort[0];
+        const sort_col = sort_columns[0];
+        var heap: std.ArrayList(Single) = .empty;
+        if (page_end > 0) {
+            try heap.ensureTotalCapacity(arena, page_end);
+            for (docs, 0..) |doc, i| {
+                const score = if (scores) |known_scores| known_scores[i] else unscored;
+                const item = Single{
+                    .key = sortKey(sort_by, sort_col, doc, score, options.search.rules),
+                    .doc = doc,
+                    .place = @intCast(i),
+                };
+                if (heap.items.len < page_end) {
+                    heap.appendAssumeCapacity(item);
+                    var at = heap.items.len - 1;
+                    while (at > 0) {
+                        const parent = (at - 1) / 2;
+                        if (!Single.better(heap.items[parent], heap.items[at])) break;
+                        std.mem.swap(Single, &heap.items[parent], &heap.items[at]);
+                        at = parent;
+                    }
+                } else if (Single.better(item, heap.items[0])) {
+                    heap.items[0] = item;
+                    var at: usize = 0;
+                    while (true) {
+                        var worst = at;
+                        const l = 2 * at + 1;
+                        const r = 2 * at + 2;
+                        if (l < heap.items.len and Single.better(heap.items[worst], heap.items[l])) worst = l;
+                        if (r < heap.items.len and Single.better(heap.items[worst], heap.items[r])) worst = r;
+                        if (worst == at) break;
+                        std.mem.swap(Single, &heap.items[at], &heap.items[worst]);
+                        at = worst;
+                    }
+                }
+            }
+            std.sort.pdq(Single, heap.items, {}, struct {
+                fn lt(_: void, a: Single, b: Single) bool {
+                    return Single.better(a, b);
+                }
+            }.lt);
+            const first = @min(options.offset, heap.items.len);
+            const end = @min(page_end, heap.items.len);
+            try out_docs.ensureTotalCapacity(arena, end - first);
+            try out_places.ensureTotalCapacity(arena, end - first);
+            for (heap.items[first..end]) |item| {
+                out_docs.appendAssumeCapacity(item.doc);
+                out_places.appendAssumeCapacity(item.place);
+            }
+        }
+    } else {
+        // The order to return them in, as places in `docs`.
+        var order = try arena.alloc(u32, docs.len);
+        for (order, 0..) |*slot, i| slot.* = @intCast(i);
+        if (!already_ordered) {
+            const keys = try arena.alloc(u128, docs.len * options.sort.len);
+            const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+            for (docs, 0..) |doc, i| {
+                const score = if (scores) |known_scores| known_scores[i] else unscored;
+                for (options.sort, sort_columns, 0..) |by, column, k| {
+                    keys[i * options.sort.len + k] = sortKey(by, column, doc, score, options.search.rules);
+                }
+            }
+            const Context = struct {
+                keys: []const u128,
+                width: usize,
+                docs: []const u32,
+
+                fn before(self: @This(), a: u32, b: u32) bool {
+                    const left = self.keys[a * self.width ..][0..self.width];
+                    const right = self.keys[b * self.width ..][0..self.width];
+                    for (left, right) |x, y| {
+                        if (x != y) return x < y;
+                    }
+                    return self.docs[a] < self.docs[b];
+                }
+            };
+            const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs };
+            if (group_column == null and page_end < order.len) {
+                const heap = order[0..page_end];
+                var i = heap.len / 2;
+                while (i > 0) {
+                    i -= 1;
+                    siftDown(heap, i, context);
+                }
+                for (order[page_end..]) |place| {
+                    if (heap.len == 0 or !context.before(place, heap[0])) continue;
+                    heap[0] = place;
+                    siftDown(heap, 0, context);
+                }
+                order = heap;
+            }
+            std.sort.pdq(u32, order, context, Context.before);
+        }
+
+        if (group_column) |column| {
+            const Members = struct { places: std.ArrayList(u32) = .empty };
+            var groups: std.ArrayList(Members) = .empty;
+            var by_value: std.StringHashMapUnmanaged(u32) = .empty;
+            var key: std.ArrayList(u8) = .empty;
+            for (order) |place| {
+                key.clearRetainingCapacity();
+                try groupKey(arena, column, docs[place], &key);
+                if (key.items.len == 0) {
+                    try groups.append(arena, .{});
+                    try groups.items[groups.items.len - 1].places.append(arena, place);
+                    continue;
+                }
+                const entry = try by_value.getOrPut(arena, key.items);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try arena.dupe(u8, key.items);
+                    entry.value_ptr.* = @intCast(groups.items.len);
+                    try groups.append(arena, .{});
+                }
+                const members = &groups.items[entry.value_ptr.*];
+                if (members.places.items.len < options.group_limit) try members.places.append(arena, place);
+            }
+            result.found_groups = groups.items.len;
+            var page: std.ArrayList(Group) = .empty;
+            const first = @min(options.offset, groups.items.len);
+            const end = @min(page_end, groups.items.len);
+            for (groups.items[first..end]) |members| {
+                try page.append(arena, .{ .first = out_docs.items.len, .len = members.places.items.len });
+                for (members.places.items) |place| {
+                    try out_docs.append(arena, docs[place]);
+                    try out_places.append(arena, place);
+                }
+            }
+            result.groups = page.items;
+        } else {
+            const first = @min(options.offset, order.len);
+            const end = @min(page_end, order.len);
+            for (order[first..end]) |place| {
                 try out_docs.append(arena, docs[place]);
                 try out_places.append(arena, place);
             }
-        }
-        result.groups = page.items;
-    } else {
-        const first = @min(options.offset, order.len);
-        const end = @min(page_end, order.len);
-        for (order[first..end]) |place| {
-            try out_docs.append(arena, docs[place]);
-            try out_places.append(arena, place);
         }
     }
     result.docs = out_docs.items;
@@ -624,14 +714,33 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
     var stats: ?Stats = null;
     switch (column.kind) {
         .keyword => {
-            const counts = try arena.alloc(u64, column.count);
-            @memset(counts, 0);
-            for (docs) |doc| {
-                var numbers = column.numbers(doc);
-                while (numbers.next()) |number| counts[number] += 1;
-            }
-            for (counts, 0..) |count, number| {
-                if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });
+            if (column.count > 256 and docs.len * 16 < column.count) {
+                // Sparse path for high-cardinality keyword facets when few docs matched:
+                // avoids allocating, zeroing, and scanning `column.count` entries.
+                var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
+                try counts.ensureTotalCapacity(arena, @intCast(@min(docs.len, column.count)));
+                for (docs) |doc| {
+                    var numbers = column.numbers(doc);
+                    while (numbers.next()) |number| {
+                        const entry = try counts.getOrPut(arena, number);
+                        if (!entry.found_existing) entry.value_ptr.* = 0;
+                        entry.value_ptr.* += 1;
+                    }
+                }
+                try values.ensureTotalCapacity(arena, counts.count());
+                for (counts.keys(), counts.values()) |number, count| {
+                    values.appendAssumeCapacity(.{ .value = .{ .keyword = column.text(number) }, .count = count });
+                }
+            } else {
+                const counts = try arena.alloc(u32, column.count);
+                @memset(counts, 0);
+                for (docs) |doc| {
+                    var numbers = column.numbers(doc);
+                    while (numbers.next()) |number| counts[number] += 1;
+                }
+                for (counts, 0..) |count, number| {
+                    if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });
+                }
             }
         },
         .int, .float => {

@@ -37,6 +37,28 @@ pub const Token = struct {
     end: u32,
 };
 
+const ascii_punct_lut: [128]u8 = blk: {
+    var t: [128]u8 = @splat(0);
+    for (0..128) |c| {
+        if (c >= '0' and c <= '9') t[c] = @intCast(c)
+        else if (c >= 'a' and c <= 'z') t[c] = @intCast(c)
+        else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32)
+        else t[c] = 0; // separator
+    }
+    break :blk t;
+};
+
+const ascii_ws_lut: [128]u8 = blk: {
+    var t: [128]u8 = @splat(1); // ignored punctuation
+    for (0..128) |c| {
+        if (c >= '0' and c <= '9') t[c] = @intCast(c)
+        else if (c >= 'a' and c <= 'z') t[c] = @intCast(c)
+        else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32)
+        else if (c < 0x20 or c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) t[c] = 0; // separator
+    }
+    break :blk t;
+};
+
 pub const Tokenizer = struct {
     input: []const u8,
     config: Config,
@@ -54,6 +76,70 @@ pub const Tokenizer = struct {
         var full = false;
         var start: usize = 0;
         var end: usize = 0;
+
+        // Fast path for default configs on ASCII bytes (avoids UTF-8 decode + Unicode switches).
+        if (self.config.separators.len == 0 and self.config.index_symbols.len == 0) {
+            const lut = if (self.config.split == .punctuation) &ascii_punct_lut else &ascii_ws_lut;
+            const inp = self.input;
+            var off = self.offset;
+            while (off < inp.len) {
+                const b = inp[off];
+                if (b >= 0x80) break;
+                const mapped = lut[b];
+                if (mapped == 0) {
+                    off += 1;
+                    continue;
+                }
+                if (mapped == 1) {
+                    off += 1;
+                    continue;
+                }
+                // Found ASCII token start.
+                started = true;
+                start = off;
+                while (off < inp.len) {
+                    const c = inp[off];
+                    if (c >= 0x80) break;
+                    const m = lut[c];
+                    if (m == 0) {
+                        off += 1;
+                        self.offset = off;
+                        const tok = Token{
+                            .text = buf[0..len],
+                            .position = self.position,
+                            .start = @intCast(start),
+                            .end = @intCast(end),
+                        };
+                        self.position += 1;
+                        return tok;
+                    }
+                    off += 1;
+                    end = off;
+                    if (m >= 0x20) {
+                        if (!full and len < buf.len) {
+                            buf[len] = m;
+                            len += 1;
+                        } else {
+                            full = true;
+                        }
+                    }
+                }
+                self.offset = off;
+                if (off == inp.len) {
+                    const tok = Token{
+                        .text = buf[0..len],
+                        .position = self.position,
+                        .start = @intCast(start),
+                        .end = @intCast(end),
+                    };
+                    self.position += 1;
+                    return tok;
+                }
+                // Hit non-ASCII byte mid-token: continue in the full Unicode loop below.
+                break;
+            }
+            self.offset = off;
+        }
 
         while (self.offset < self.input.len) {
             const at = self.offset;
@@ -402,7 +488,28 @@ pub fn fold(cp: u21) Folded {
 pub fn foldInto(input: []const u8, out: []u8) []const u8 {
     var len: usize = 0;
     var offset: usize = 0;
+    const upper_a: @Vector(16, u8) = @splat('A');
+    const upper_z: @Vector(16, u8) = @splat('Z');
+    const to_lower: @Vector(16, u8) = @splat(32);
+    const zero_v: @Vector(16, u8) = @splat(0);
     while (offset < input.len) {
+        // Fast SIMD ASCII run (resumes after every non-ASCII codepoint).
+        while (offset + 16 <= input.len and len + 16 <= out.len) {
+            const chunk: @Vector(16, u8) = input[offset..][0..16].*;
+            if (@reduce(.Or, chunk) >= 0x80) break;
+            const is_upper = (chunk >= upper_a) & (chunk <= upper_z);
+            out[len..][0..16].* = chunk + @select(u8, is_upper, to_lower, zero_v);
+            offset += 16;
+            len += 16;
+        }
+        while (offset < input.len and len < out.len) {
+            const b = input[offset];
+            if (b >= 0x80) break;
+            out[len] = if (b >= 'A' and b <= 'Z') b + 32 else b;
+            offset += 1;
+            len += 1;
+        }
+        if (offset >= input.len or len >= out.len) break;
         const decoded = decode(input[offset..]);
         offset += decoded.len;
         const cp = canonical(decoded.cp);
