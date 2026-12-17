@@ -1,6 +1,6 @@
 .{
     .name = .zig_search,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xf8a00020c730bbf4, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0-dev.1857",
 
