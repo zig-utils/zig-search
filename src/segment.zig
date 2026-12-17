@@ -73,11 +73,13 @@ const columns = @import("columns.zig");
 
 const Allocator = std.mem.Allocator;
 
-const magic = "ZSEG0004";
+const magic = "ZSEG0005";
 
 pub const Error = error{InvalidSegment};
 
 /// Most words of a query that are searched; the rest are ignored.
+/// At most this many groups of a filter's lists are used to narrow a search.
+const max_required = 4;
 pub const max_query_words = 32;
 /// Most fields one search can cover.
 pub const max_search_fields = 64;
@@ -775,7 +777,50 @@ pub const SearchOptions = struct {
 pub const Allow = struct {
     context: *const anyopaque,
     passes: *const fn (context: *const anyopaque, doc: u32) bool,
+    /// Optional, and only ever a way to be quicker: groups of posting lists such that every
+    /// document that passes is in at least one list of each group. A group with no lists says
+    /// that nothing passes.
+    required: []const []const []const u8 = &.{},
 };
+
+/// The documents a search may return, from first to last: all of them, or with `allow` those
+/// it passes. Stops after `limit`; `more` says whether there was another.
+pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usize) !struct { docs: []u32, more: bool } {
+    var docs: std.ArrayList(u32) = .empty;
+    const required: []const []const []const u8 = if (allow) |it| it.required else &.{};
+    if (required.len == 0) {
+        for (0..doc_count) |doc| {
+            if (allow) |it| {
+                if (!it.passes(it.context, @intCast(doc))) continue;
+            }
+            if (docs.items.len == limit) return .{ .docs = docs.items, .more = true };
+            try docs.append(arena, @intCast(doc));
+        }
+        return .{ .docs = docs.items, .more = false };
+    }
+    const unions = (try requiredUnions(arena, required)) orelse return .{ .docs = docs.items, .more = false };
+    var both = try Intersection.of(arena, unions);
+    var doc = both.advance(0);
+    while (doc != postings.no_more) : (doc = both.advance(doc + 1)) {
+        if (!allow.?.passes(allow.?.context, doc)) continue;
+        if (docs.items.len == limit) return .{ .docs = docs.items, .more = true };
+        try docs.append(arena, doc);
+    }
+    return .{ .docs = docs.items, .more = false };
+}
+
+/// One union for each group of required lists, or null when a group is empty and so nothing
+/// can pass.
+fn requiredUnions(arena: Allocator, required: []const []const []const u8) !?[]Union {
+    const unions = try arena.alloc(Union, required.len);
+    for (required, unions) |group, *slot| {
+        if (group.len == 0) return null;
+        const sources = try arena.alloc(Source, group.len);
+        for (group, sources) |list, *source| source.* = .{ .list = list, .rank = 0, .typos = 0, .exact = true };
+        slot.* = try Union.init(arena, sources);
+    }
+    return unions;
+}
 
 /// The parts of a score that can be put in any order. See the top of this file for each.
 pub const Rule = enum { typos, proximity, exactness, position, attribute };
@@ -1191,6 +1236,13 @@ const Searcher = struct {
         return allow.passes(allow.context, doc);
     }
 
+    /// Fresh unions over the lists the filter needs a document to be in: none when it names
+    /// none. Null when nothing can pass.
+    fn narrowing(self: *const Searcher, arena: Allocator) !?[]Union {
+        const allow = self.allow orelse return &.{};
+        return requiredUnions(arena, allow.required[0..@min(allow.required.len, max_required)]);
+    }
+
     const Which = enum { without_typos, only_typos, all };
 
     /// Every posting list `word` can match through.
@@ -1243,6 +1295,11 @@ const Searcher = struct {
     /// The best `limit` documents that match every word, through the kinds of match `which`
     /// names.
     fn run(self: *Searcher, which: Which) !Pass {
+        if (self.allow) |allow| {
+            for (allow.required) |group| {
+                if (group.len == 0) return .{};
+            }
+        }
         // The quick ways take a word's best list as its match. That is only right when lists
         // with fewer typos always come first, or when no list has typos.
         if (self.rules[0] == .typos or which == .without_typos) {
@@ -1411,7 +1468,7 @@ const Searcher = struct {
             }
             _ = scratch_state.reset(.retain_capacity);
             const scratch = scratch_state.allocator();
-            var unions: [4]Union = undefined;
+            var unions: [4 + max_required]Union = undefined;
             var count: usize = 2;
             if (next.kind != .field) {
                 unions[0] = try Union.init(scratch, firsts[next.first].sources);
@@ -1444,6 +1501,10 @@ const Searcher = struct {
                     unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two.items, next.rank, seconds[next.second].typos));
                     count = 4;
                 },
+            }
+            for ((try self.narrowing(scratch)).?) |narrow| {
+                unions[count] = narrow;
+                count += 1;
             }
             var both = try Intersection.of(scratch, unions[0..count]);
             defer work += both.steps;
@@ -1573,8 +1634,13 @@ const Searcher = struct {
                 .attribute = found[first].rank,
                 .inexact = @intFromBool(!found[first].exact),
             };
-            var lists = try Union.init(self.arena, found[first..end]);
-            var doc = lists.current();
+            // With lists from the filter, only documents on those too.
+            const narrow = (try self.narrowing(self.arena)).?;
+            const together = try self.arena.alloc(Union, 1 + narrow.len);
+            together[0] = try Union.init(self.arena, found[first..end]);
+            @memcpy(together[1..], narrow);
+            var lists = try Intersection.of(self.arena, together);
+            var doc = lists.advance(0);
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                 if (taken.contains(doc) or !self.allows(doc)) continue;
                 if (docs.items.len == self.limit) return false;
@@ -1670,13 +1736,23 @@ const Searcher = struct {
         }
 
         var main = try Intersection.init(self.arena, found, null, false);
+        const narrow = (try self.narrowing(self.arena)).?;
+        if (narrow.len > 0) {
+            // After the words, so that a word's union is still at the word's place.
+            const together = try self.arena.alloc(Union, main.unions.len + narrow.len);
+            @memcpy(together[0..main.unions.len], main.unions);
+            @memcpy(together[main.unions.len..], narrow);
+            const was_empty = main.empty;
+            main = try Intersection.of(self.arena, together);
+            main.empty = was_empty;
+        }
         // How many earlier words of the query each word repeats.
         const repeats = try self.arena.alloc(u8, n);
         for (repeats, 0..) |*repeat, w| {
             repeat.* = 0;
             for (self.words[0..w]) |earlier| repeat.* += @intFromBool(repeatsWord(self.words[w], earlier));
         }
-        var scorer = try Scorer.init(self.arena, main.unions, repeats);
+        var scorer = try Scorer.init(self.arena, main.unions[0..n], repeats);
         scorer.rules = self.rules;
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
@@ -1716,7 +1792,8 @@ const Searcher = struct {
             }
             if (next == postings.no_more) break;
             candidate = main.advance(next);
-            std.debug.assert(candidate == next);
+            // A filter's lists narrow `main` and not the streams, so it may land further on.
+            std.debug.assert(candidate == next or narrow.len > 0);
         }
 
         pass.docs = try self.arena.alloc(u32, hits.items.len);

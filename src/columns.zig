@@ -22,7 +22,10 @@
 //!               one per document:  a 0, bytes per number, each document's number plus one
 //!               several:           a 1, bytes per number, bytes per offset, where each
 //!                                  document's numbers start, the numbers
+//!               then, for each string, where its posting list starts, and the lists: the
+//!               documents that have the string
 const std = @import("std");
+const postings = @import("postings.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -257,7 +260,7 @@ pub const Writer = struct {
                 const end = if (doc + 1 < self.starts.items.len) self.starts.items[doc + 1] else self.held.items.len;
                 try putWidth(allocator, out, if (end > first) number_of[self.held.items[first]] + 1 else 0, width);
             }
-            return;
+            return self.putLists(out, sorted);
         }
         const offset_width = bytesFor(self.held.items.len);
         try out.append(allocator, offset_width);
@@ -273,6 +276,39 @@ pub const Writer = struct {
             std.mem.sort(u32, numbers.items, {}, std.sort.asc(u32));
             for (numbers.items) |number| try putWidth(allocator, out, number, width);
         }
+        try self.putLists(out, sorted);
+    }
+
+    /// For each string, in sorted order, the documents that have it.
+    fn putLists(self: *Writer, out: *std.ArrayList(u8), sorted: []const u32) !void {
+        const allocator = self.allocator;
+        // The documents of each string, by the order the string was first seen: counted, then
+        // filled, so that they sit in one array.
+        const firsts = try allocator.alloc(u32, self.texts.items.len + 1);
+        defer allocator.free(firsts);
+        @memset(firsts, 0);
+        for (self.held.items) |seen_as| firsts[seen_as + 1] += 1;
+        for (firsts[1..], firsts[0 .. firsts.len - 1]) |*end, before| end.* += before;
+        const docs = try allocator.alloc(u32, self.held.items.len);
+        defer allocator.free(docs);
+        const filled = try allocator.dupe(u32, firsts[0..self.texts.items.len]);
+        defer allocator.free(filled);
+        for (self.starts.items, 0..) |first, doc| {
+            const end = if (doc + 1 < self.starts.items.len) self.starts.items[doc + 1] else self.held.items.len;
+            for (self.held.items[first..end]) |seen_as| {
+                docs[filled[seen_as]] = @intCast(doc);
+                filled[seen_as] += 1;
+            }
+        }
+
+        var lists: std.ArrayList(u8) = .empty;
+        defer lists.deinit(allocator);
+        for (sorted) |seen_as| {
+            try putInt(allocator, out, u64, lists.items.len);
+            try postings.encode(allocator, docs[firsts[seen_as]..firsts[seen_as + 1]], &lists);
+        }
+        try putInt(allocator, out, u64, lists.items.len);
+        try out.appendSlice(allocator, lists.items);
     }
 };
 
@@ -318,6 +354,8 @@ pub const Column = struct {
     several: bool = false,
     offset_width: u8 = 0,
     offsets: []const u8 = &.{},
+    list_starts: []const u8 = &.{},
+    lists: []const u8 = &.{},
 
     /// `data` is one column as `Writer.finish` wrote it, for `docs` documents.
     pub fn init(data: []const u8, docs: u32) Error!Column {
@@ -336,13 +374,17 @@ pub const Column = struct {
             if (self.width > 4) return error.InvalidColumn;
             if (!self.several) {
                 self.values = try take(&rest, count * self.width);
-                return self;
+            } else {
+                self.offset_width = try takeInt(&rest, u8);
+                if (self.offset_width > 8) return error.InvalidColumn;
+                self.offsets = try take(&rest, (count + 1) * self.offset_width);
+                const total = takeWidth(self.offsets, count, self.offset_width);
+                const numbers_len = std.math.mul(u64, total, self.width) catch return error.InvalidColumn;
+                self.values = try take(&rest, std.math.cast(usize, numbers_len) orelse return error.InvalidColumn);
             }
-            self.offset_width = try takeInt(&rest, u8);
-            if (self.offset_width > 8) return error.InvalidColumn;
-            self.offsets = try take(&rest, (count + 1) * self.offset_width);
-            const total = takeWidth(self.offsets, count, self.offset_width);
-            self.values = try take(&rest, @as(usize, @intCast(total)) * self.width);
+            self.list_starts = try take(&rest, (@as(usize, self.count) + 1) * 8);
+            const lists_len = std.mem.readInt(u64, self.list_starts[@as(usize, self.count) * 8 ..][0..8], .little);
+            self.lists = try take(&rest, std.math.cast(usize, lists_len) orelse return error.InvalidColumn);
             return self;
         }
         const flags = try takeInt(&rest, u8);
@@ -451,6 +493,13 @@ pub const Column = struct {
         const first = std.mem.readInt(u32, self.starts[@as(usize, number_of) * 4 ..][0..4], .little);
         const end = std.mem.readInt(u32, self.starts[(@as(usize, number_of) + 1) * 4 ..][0..4], .little);
         return self.strings[first..end];
+    }
+
+    /// The posting list of the documents that have the string with this number.
+    pub fn docsWith(self: *const Column, number_of: u32) []const u8 {
+        const first = std.mem.readInt(u64, self.list_starts[@as(usize, number_of) * 8 ..][0..8], .little);
+        const end = std.mem.readInt(u64, self.list_starts[(@as(usize, number_of) + 1) * 8 ..][0..8], .little);
+        return self.lists[@intCast(first)..@intCast(end)];
     }
 
     /// The number of the first string that is not less than `wanted`: `count` when all are.

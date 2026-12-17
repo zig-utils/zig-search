@@ -37,9 +37,9 @@ One pipeline of rules (words matched, typos, proximity, field weight, exactness,
 
 What is built so far, in order of importance:
 
-1. **Words.** A document must match every word of the query. When none does, words are dropped from the end of the query until some do, and the number dropped is reported.
-2. **Typos.** Words of four characters or more may have one typo, words of seven or more two. A typo is a character added, removed or replaced, or two neighbours swapped. A wrong first character costs one typo more, which also keeps the search of the dictionary small. Typos are only looked for when too few documents match as typed (by default: none).
-3. **Proximity.** For each word and the next: how close together and in order they are, in a field that has both.
+1. **Words.** A document must match every word of the query. When none does, any one word may be left out; when that finds nothing either, words are dropped from the end of the query until some do. The number left out is reported. A word typed twice needs two places in the document.
+2. **Typos.** Words of four characters or more may have one typo, words of seven or more two. A typo is a character added, removed or replaced, or two neighbours swapped. A wrong first character costs one typo more, which also keeps the search of the dictionary small. A missing space ("mainstreet") or an extra one ("main st reet") counts as one typo. Typos are only looked for when too few documents match as typed (by default: none).
+3. **Proximity.** For each word and the next: how close together and in order they are, in a field that has both, up to four words apart.
 4. **Exactness.** A word that matches a whole term beats one that only starts it.
 5. **Place in the value.** A word that is a whole value beats one at the start or end of a value, which beats one in the middle. A field may hold several values, one to a line.
 6. **Field.** Earlier in the list of searched fields is better.
@@ -47,11 +47,41 @@ What is built so far, in order of importance:
 
 A query of one word is answered by merging its posting lists best class first, and stops when it has enough. A query of several words follows every matching document until it has enough, and from then on only narrower streams of documents that can still score better than the worst one kept. Both give exactly the result of scoring every document, which the fuzzer checks against a brute-force ranker.
 
-Still to come: the order of the rules as a setting, custom sort, a pair index so that a very common word followed by a short prefix does not have to read every document with both, and counting a repeated query word against two different occurrences.
+The order of rules 2 to 6 is a setting.
+
+A query of two common words is read as streams, best score first: the lists of each word that score one way, crossed with how near the two are. It stops at the first stream that cannot beat the worst document kept. For a common word followed by one or two letters still being typed ("vej s"), how near they are comes from **neighbour lists**: a term in 4,096 documents or more of a field keeps, for each one- and two-character start of a nearby word, the documents where the two are next to each other, one word apart, and two words apart.
 
 ## Columns and documents
 
-Per-field columns for filtering, sorting, faceting, grouping and geo (radius, bounding box, distance sort). Stored documents are kept in compressed blocks.
+A column holds one typed value per document, read in constant time: an integer (booleans are 0 and 1), a float, any number of keywords, or a geo point. Integers are stored as the difference from the least value in as few whole bytes as that takes. Keywords are stored once each, sorted, and a document holds their numbers; each keyword also has a posting list of its documents. A document may have no value in any column.
+
+Stored documents are kept as they were given. Compressed blocks are still to come.
+
+## Filters
+
+```
+country = dk AND population >= 10000
+kind IN [street, square] OR NOT (rank < 3)
+name = "Store Kongensgade" AND postcode EXISTS
+geo_radius(location, 55.6761, 12.5683, 2000)
+geo_box(location, 55.6, 12.4, 55.8, 12.7)
+```
+
+- Comparisons are `=`, `!=`, `<`, `<=`, `>`, `>=`; `IN [a, b]` is `= a OR = b`. `NOT` binds tightest, then `AND`, then `OR`.
+- A keyword is compared as a whole string. A column with several keywords passes when any of them does.
+- A document with no value passes no comparison. `!=` is exactly the opposite of `=`, so it does pass a document with no value.
+- `geo_radius` takes metres. `geo_box` takes two corners, and its longitudes run eastwards from the first to the second, so a box may cross the date line.
+
+The filter is applied inside the text search: the search goes as if the other documents were not in the index, so typos are allowed and words are left out by what is left after filtering. Keyword tests that every passing document must meet give posting lists, and the search intersects with those instead of checking documents one at a time. The text is parsed into a small tree that the Typesense and Meilisearch layers will build from their own syntax.
+
+## A whole query
+
+1. The filter decides which documents exist for the query.
+2. The text is searched. Text with no words matches every document.
+3. Facets are counted over every match: how many documents have each value, most common first, and for numbers also the least, the greatest and the sum.
+4. The matches are sorted by each sort in turn (relevance, a column either way, or distance from a point), then by document id. A document with no value comes last whichever way the sort goes. Only the page asked for is put in order.
+5. With grouping, documents with the same value gather behind the best of them.
+6. A page is taken, of groups or of documents, with the number of matches. When the page can be had without reading every match, the count is a lower bound and says so.
 
 ## Vectors
 

@@ -12,7 +12,9 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Typo tolerance (one or two typos, by word length) | Working, tested and fuzzed |
 | Ranking by typos, proximity, exactness, place in the value, and field | Working, tested and fuzzed against a brute-force ranker |
 | Ready lists for one- and two-letter prefixes | Working, tested and fuzzed |
-| Filters, sort, facets, geo | Planned |
+| Columns (integer, float, keyword, geo point) | Working, tested and fuzzed |
+| Filters, sorting, facets, grouping, geo radius and box, distance sort, paging | Working, tested and fuzzed against a brute-force check |
+| Compressed document store | Planned |
 | Live writes, crash recovery | Planned |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
@@ -25,9 +27,18 @@ zig build -Doptimize=fast
 # One JSON object per line; index the fields "name" and "city".
 ./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city
 ./zig-out/bin/zig-search search streets.zseg "main st" 5
+
+# With columns, which filters, sorting, facets and grouping read.
+./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city country:keyword,population:int,location:geo
+./zig-out/bin/zig-search search streets.zseg "main st" 5 \
+  --filter "country = dk AND population >= 10000" \
+  --sort "-population" --facet country
+./zig-out/bin/zig-search search streets.zseg "" 5 \
+  --filter "geo_radius(location, 55.6761, 12.5683, 2000)" \
+  --sort "location@55.6761:12.5683"
 ```
 
-Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#ranking)); equal matches come back in the order the documents were indexed, so index the most important documents first. There is no custom sort yet.
+Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#ranking)); equal matches come back in the order the documents were indexed, so index the most important documents first. `--sort` puts them in another order, `--group` gathers them by a column, and `--offset` pages. The filter language is described in [docs/DESIGN.md](docs/DESIGN.md#filters).
 
 `zig-search bench streets.zseg queries.txt` runs a file of queries, one per line, and prints the time of each.
 
@@ -37,18 +48,34 @@ Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#r
 
 | | Typesense 30.2 | zig-search |
 |---|---|---|
-| Median | 1 ms | 0.007 ms |
-| 95th percentile | 260 ms | 0.7 ms |
-| 99th percentile | 620 ms | 1.5 ms |
-| Slowest query | 1,152 ms | 10 ms |
+| Median | 1 ms | 0.008 ms |
+| 95th percentile | 260 ms | 0.85 ms |
+| 99th percentile | 620 ms | 1.7 ms |
+| Slowest query | 1,152 ms | 4.3 ms |
 | One-letter queries, slowest | 127 ms | 0.001 ms |
-| Memory while serving | 516 MB | 58 MB |
-| On disk | 609 MB | 319 MB, of which about 50 MB is the index and the rest the stored documents |
-| Indexing | 44 s, 528 MB peak | 3.8 s, 1.3 GB peak |
+| Memory while serving | 516 MB | 58 MB (measured before columns were added) |
+| On disk | 609 MB | 322 MB, of which about 55 MB is the index and the rest the stored documents; 339 MB with six columns |
+| Indexing | 44 s, 528 MB peak | 4.0 s, 395 MB peak; 429 MB with six columns |
 
-The two engines return the same first result for 246 of the 250 full-address queries. They differ more often on short prefixes, where the ranking rules differ by design.
+The two engines return the same first result for 246 of the 250 full-address queries and 179 of the 200 with typos. They differ more often on short prefixes, where the ranking rules differ by design.
 
-Two things in these numbers are not good enough yet: indexing holds the whole index in memory (bounded-memory indexing comes with live writes), and a very common word followed by one letter ("vej s") reads every document that has both, which is the 10 ms above and grows with the index.
+With columns on the same index (not compared with Typesense yet):
+
+| Query | Time |
+|---|---|
+| The 1,190 queries filtered to one country (a sixth of the index) | median 0.5 ms, 95th percentile 4.4 ms, slowest 21 ms |
+| The same filtered to one postcode | median 0.7 ms, 95th percentile 3.8 ms, slowest 12 ms |
+| Every street of one postcode, grouped by country | under 0.01 ms |
+| The 112,178 streets of one country, largest first | 1.7 ms |
+| "vej" (304,416 matches) sorted by a number, or with a facet over all of them | 15 ms |
+| All 665,385 streets, nearest to a point first | 18 ms |
+
+Not good enough yet:
+
+- A query that matches nothing under its filter is the slow end of the filtered rows: each fallback (typos, a missing space, leaving a word out) walks the dictionary again for the same words.
+- Sorting or faceting reads every match, so its time grows with the number of matches. Sorting by distance has no spatial index to start from.
+- A filter that is only numbers or geo (no keyword test) is checked one document at a time.
+- Indexing memory still grows with the index; a fixed bound comes with live writes.
 
 ## What it will be
 

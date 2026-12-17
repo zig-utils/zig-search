@@ -277,6 +277,13 @@ const Parser = struct {
 pub const Filter = struct {
     tests: []const Test,
     root: u32,
+    /// Groups of posting lists: every document that passes is in a list of each group. A
+    /// search starts from these instead of trying every document. See `segment.Allow`.
+    required: []const []const []const u8 = &.{},
+
+    /// A keyword test of more values than this is not turned into lists.
+    const most_lists = 64;
+    const most_groups = 4;
 
     const Test = union(enum) {
         all,
@@ -296,7 +303,44 @@ pub const Filter = struct {
     pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
         var tests: std.ArrayList(Test) = .empty;
         const root = try build(arena, &tests, expr, expr.root, index);
-        return .{ .tests = tests.items, .root = root };
+        var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root)) orelse &.{};
+        if (required.len > most_groups) required = required[0..most_groups];
+        return .{ .tests = tests.items, .root = root, .required = required };
+    }
+
+    /// The groups of lists that a test needs a document to be in, or null when it is not
+    /// known to need any.
+    fn requiredOf(arena: Allocator, tests: []const Test, at: u32) Allocator.Error!?[]const []const []const u8 {
+        switch (tests[at]) {
+            .none => return try arena.dupe([]const []const u8, &.{&.{}}),
+            .keyword => |it| {
+                if (it.high > it.low and it.high - it.low > most_lists) return null;
+                var lists: std.ArrayList([]const u8) = .empty;
+                var number = it.low;
+                while (number < it.high) : (number += 1) try lists.append(arena, it.column.docsWith(number));
+                return try arena.dupe([]const []const u8, &.{lists.items});
+            },
+            .all_of => |parts| {
+                var groups: std.ArrayList([]const []const u8) = .empty;
+                for (parts) |part| {
+                    if (try requiredOf(arena, tests, part)) |more| try groups.appendSlice(arena, more);
+                }
+                return if (groups.items.len == 0) null else groups.items;
+            },
+            .any_of => |parts| {
+                // A document passes one of them, so it is in a list of one of them: that is one
+                // group, as long as each of them is.
+                var lists: std.ArrayList([]const u8) = .empty;
+                for (parts) |part| {
+                    const groups = (try requiredOf(arena, tests, part)) orelse return null;
+                    if (groups.len != 1) return null;
+                    try lists.appendSlice(arena, groups[0]);
+                    if (lists.items.len > most_lists) return null;
+                }
+                return try arena.dupe([]const []const u8, &.{lists.items});
+            },
+            else => return null,
+        }
     }
 
     fn put(arena: Allocator, tests: *std.ArrayList(Test), made: Test) !u32 {
@@ -417,7 +461,7 @@ pub const Filter = struct {
 
     /// For `SearchOptions.allow`. The filter must outlive the search.
     pub fn allow(self: *const Filter) segment.Allow {
-        return .{ .context = self, .passes = passesOpaque };
+        return .{ .context = self, .passes = passesOpaque, .required = self.required };
     }
 
     fn passesOpaque(context: *const anyopaque, doc: u32) bool {
@@ -581,6 +625,34 @@ test "what is not a filter" {
     try deep.appendSlice(arena.allocator(), "rank = 1");
     try deep.appendNTimes(arena.allocator(), ')', 200);
     try std.testing.expectError(error.TooComplex, parse(arena.allocator(), deep.items, null));
+}
+
+test "keyword tests give the lists a search can start from" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const groups = struct {
+        fn of(allocator: Allocator, text: []const u8, in: *const segment.Segment) ![]const []const []const u8 {
+            return (try Filter.init(allocator, try parse(allocator, text, null), in)).required;
+        }
+    }.of;
+
+    const one = try groups(a, "country = dk", &index.index);
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqual(@as(usize, 1), one[0].len);
+    // A value no document has: one group with no lists, which says nothing passes.
+    const nothing = try groups(a, "country = se", &index.index);
+    try std.testing.expectEqual(@as(usize, 1), nothing.len);
+    try std.testing.expectEqual(@as(usize, 0), nothing[0].len);
+    const either = try groups(a, "country IN [dk, no] AND tags = port AND rank > 0", &index.index);
+    try std.testing.expectEqual(@as(usize, 2), either.len);
+    try std.testing.expectEqual(@as(usize, 2), either[0].len);
+    // Nothing is known from these: a document that passes need not be on any list.
+    try std.testing.expectEqual(@as(usize, 0), (try groups(a, "country != dk", &index.index)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try groups(a, "country = dk OR rank = 2", &index.index)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try groups(a, "rank = 2", &index.index)).len);
 }
 
 test "a filter narrows a search" {

@@ -153,19 +153,17 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         scores = result.scores;
         exact = result.exhaustive;
     } else {
-        var all: std.ArrayList(u32) = .empty;
-        for (0..index.doc_count) |doc| {
-            if (compiled) |*made| {
-                if (!made.passes(@intCast(doc))) continue;
-            }
-            if (!everything and all.items.len == page_end) {
-                // With no filter every document matches, however few are read.
-                if (compiled == null) known = index.doc_count else exact = false;
-                break;
-            }
-            try all.append(arena, @intCast(doc));
+        const all = try segment.everyDocument(
+            arena,
+            index.doc_count,
+            if (compiled) |*made| made.allow() else null,
+            if (everything) std.math.maxInt(usize) else page_end,
+        );
+        // With no filter every document matches, however few are read.
+        if (all.more) {
+            if (compiled == null) known = index.doc_count else exact = false;
         }
-        docs = all.items;
+        docs = all.docs;
         const none = try arena.alloc(Score, docs.len);
         @memset(none, .{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 });
         scores = none;
@@ -178,7 +176,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     result.facets = facets;
 
     // The order to return them in, as places in `docs`.
-    const order = try arena.alloc(u32, docs.len);
+    var order = try arena.alloc(u32, docs.len);
     for (order, 0..) |*slot, i| slot.* = @intCast(i);
     if (!by_relevance) {
         const keys = try arena.alloc(u128, docs.len * options.sort.len);
@@ -201,7 +199,24 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 return self.docs[a] < self.docs[b];
             }
         };
-        std.sort.pdq(u32, order, Context{ .keys = keys, .width = options.sort.len, .docs = docs }, Context.before);
+        const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs };
+        if (group_column == null and page_end < order.len) {
+            // Only the page needs to be in order: keep the best `page_end` in a heap with the
+            // worst of them on top, then sort those.
+            const heap = order[0..page_end];
+            var i = heap.len / 2;
+            while (i > 0) {
+                i -= 1;
+                siftDown(heap, i, context);
+            }
+            for (order[page_end..]) |place| {
+                if (heap.len == 0 or !context.before(place, heap[0])) continue;
+                heap[0] = place;
+                siftDown(heap, 0, context);
+            }
+            order = heap;
+        }
+        std.sort.pdq(u32, order, context, Context.before);
     }
 
     var out_docs: std.ArrayList(u32) = .empty;
@@ -251,6 +266,20 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     result.docs = out_docs.items;
     result.scores = out_scores.items;
     return result;
+}
+
+/// Restores a heap whose top is the entry that comes last, after the entry at `start` changed.
+fn siftDown(heap: []u32, start: usize, context: anytype) void {
+    var at = start;
+    while (true) {
+        var last = at;
+        for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+            if (child < heap.len and context.before(heap[last], heap[child])) last = child;
+        }
+        if (last == at) return;
+        std.mem.swap(u32, &heap[at], &heap[last]);
+        at = last;
+    }
 }
 
 /// A number that orders documents by one sort: smaller comes first, and a document with no
