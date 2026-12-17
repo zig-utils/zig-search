@@ -68,6 +68,7 @@ const Args = struct {
     text: search.analysis.Config = .{},
     batch: usize = 1000,
     sync: bool = true,
+    background: bool = true,
     flush: usize = (search.collection.Options{}).flush_docs,
 
     fn parse(args: []const []const u8) !Args {
@@ -77,6 +78,10 @@ const Args = struct {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--no-sync")) {
                 self.sync = false;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--no-background")) {
+                self.background = false;
                 continue;
             }
             if (!std.mem.startsWith(u8, arg, "--")) {
@@ -509,7 +514,7 @@ fn queryCollection(init: std.process.Init, out: *std.Io.Writer, args: Args) !voi
 fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     const io = init.io;
     const gpa = init.gpa;
-    var collection = try Collection.open(gpa, io, std.Io.Dir.cwd(), args.plain[0], .{ .sync = args.sync, .flush_docs = args.flush, .flush_bytes = std.math.maxInt(usize) });
+    var collection = try Collection.open(gpa, io, std.Io.Dir.cwd(), args.plain[0], .{ .sync = args.sync, .flush_docs = args.flush, .flush_bytes = std.math.maxInt(usize), .background = args.background });
     defer collection.close();
     const start = std.Io.Timestamp.now(io, .awake);
 
@@ -522,6 +527,7 @@ fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
 
     var done: usize = 0;
     var skipped: usize = 0;
+    var slowest: f64 = 0;
     while (try in.takeDelimiter('\n')) |raw| {
         if (std.mem.trim(u8, raw, " \t\r").len == 0) continue;
         collection.put(raw) catch |err| switch (err) {
@@ -532,12 +538,18 @@ fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
             else => return err,
         };
         done += 1;
-        if (done % args.batch == 0) try collection.commit();
+        if (done % args.batch == 0) {
+            const before = std.Io.Timestamp.now(io, .awake);
+            try collection.commit();
+            slowest = @max(slowest, milliseconds(before, io));
+        }
     }
     try collection.commit();
+    const put_ms = milliseconds(start, io);
+    try collection.settle();
     const stats = collection.stats();
-    try out.print("put {d} documents ({d} lines skipped) in {d:.0} ms: {d} documents in {d} segments, {d} not yet in one\n", .{
-        done, skipped, milliseconds(start, io), stats.documents, stats.segments, stats.fresh,
+    try out.print("put {d} documents ({d} lines skipped) in {d:.0} ms, and {d:.0} ms more for merges to finish: {d} documents in {d} segments, {d} not yet in one; the slowest commit took {d:.0} ms\n", .{
+        done, skipped, put_ms, milliseconds(start, io) - put_ms, stats.documents, stats.segments, stats.fresh, slowest,
     });
 }
 

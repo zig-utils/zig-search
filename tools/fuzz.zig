@@ -1461,6 +1461,7 @@ fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, 
             .max_merged_docs = ([_]u32{ 6, 40, 1_000_000 })[random.uintLessThan(usize, 3)],
             .auto_merge = random.uintLessThan(u8, 4) != 0,
             .fresh_tail = ([_]usize{ 0, 2, 64 })[random.uintLessThan(usize, 3)],
+            .background = random.boolean(),
         };
         var collection = try Collection.create(allocator, io, parent, "c", schema, options);
         var open = true;
@@ -1494,7 +1495,7 @@ fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, 
                     committed = try model.copy(arena);
                 },
                 75...76 => {
-                    try collection.merge();
+                    if (random.boolean()) try collection.merge() else try collection.settle();
                     committed = try model.copy(arena);
                 },
                 77 => {

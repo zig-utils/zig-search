@@ -58,6 +58,11 @@ pub const Options = struct {
     max_merged_docs: u32 = 1_000_000,
     /// Merge after a flush when there is something to merge.
     auto_merge: bool = true,
+    /// Such a merge runs on a thread of its own while the collection goes on being written
+    /// and searched, and is taken up by a later `commit`. The allocator must then be one
+    /// that threads can share. Off, a merge is done before the commit that set it off
+    /// returns.
+    background: bool = true,
     /// A search builds a segment of the fresh documents. When only a few have come since it
     /// last did, it builds a second small one of just those: up to this many, or a quarter of
     /// what the first holds if that is more.
@@ -190,6 +195,64 @@ const Disk = struct {
         }
     }
 };
+
+/// Writes one segment, with its table of ids, of the documents of `old` that are not in
+/// `removed`: from what the segments hold and not from their documents, see `merge.zig`.
+/// False, and nothing written, when no document is left. Touches nothing but the two files
+/// it makes, so it can run beside everything else.
+fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, id: u64, old: []const *Disk, removed: []const ?[]u64) !bool {
+    const sources = try allocator.alloc(merge_mod.Source, old.len);
+    defer allocator.free(sources);
+    for (sources, old, removed) |*source, disk, bits| source.* = .{ .segment = &disk.segment, .deleted = bits };
+    const maps = try merge_mod.remaps(allocator, sources);
+    defer merge_mod.freeRemaps(allocator, maps, maps);
+    var total: u64 = 0;
+    for (maps) |map| total += map.live;
+    if (total == 0) return false;
+
+    var name_buf: [32]u8 = undefined;
+    var ids_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
+    const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
+    errdefer {
+        dir.deleteFile(io, name) catch {};
+        dir.deleteFile(io, ids_name) catch {};
+    }
+    {
+        const file = try dir.createFile(io, name, .{});
+        defer file.close(io);
+        const buffer = try allocator.alloc(u8, 256 * 1024);
+        defer allocator.free(buffer);
+        var writer = file.writer(io, buffer);
+        _ = try merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false });
+        try writer.interface.flush();
+        try file.sync(io);
+    }
+    {
+        const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
+        const table = try allocator.alloc(u8, ids_head + slots * 8);
+        defer allocator.free(table);
+        @memset(table, 0);
+        @memcpy(table[0..ids_magic.len], ids_magic);
+        std.mem.writeInt(u64, table[8..16], slots, .little);
+        for (old, maps) |disk, map| {
+            const ids = disk.ids_map.memory;
+            var at: usize = ids_head;
+            while (at < ids.len) : (at += 8) {
+                const slot = std.mem.readInt(u64, ids[at..][0..8], .little);
+                if (slot == 0) continue;
+                const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
+                if (doc >= disk.segment.doc_count) return error.CorruptCollection;
+                idsPut(table, slots, slot >> 32, map.of(doc) orelse continue);
+            }
+        }
+        const file = try dir.createFile(io, ids_name, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, table, 0);
+        try file.sync(io);
+    }
+    return true;
+}
 
 /// Documents not yet in a segment on disk.
 const Fresh = struct {
@@ -325,6 +388,37 @@ pub const Collection = struct {
     next_segment: u64,
     /// For the work of one call.
     scratch: std.heap.ArenaAllocator,
+    /// The merge that is being done on another thread, if any.
+    running: ?*Running = null,
+
+    /// A merge on its own thread. It reads segments, which never change, and a copy of which
+    /// documents were removed when it began; it writes two new files and touches nothing else.
+    const Running = struct {
+        thread: std.Thread,
+        done: std.atomic.Value(bool) = .init(false),
+        allocator: Allocator,
+        io: Io,
+        dir: Io.Dir,
+        id: u64,
+        old: []*Disk,
+        /// Which documents of each were removed when the merge began: null for none.
+        removed: []?[]u64,
+        /// Whether a segment was written: not when every document was removed.
+        result: anyerror!bool = false,
+
+        fn work(self: *Running) void {
+            self.result = writeMerged(self.allocator, self.io, self.dir, self.id, self.old, self.removed);
+            self.done.store(true, .release);
+        }
+
+        fn free(self: *Running) void {
+            const allocator = self.allocator;
+            for (self.removed) |maybe| if (maybe) |bits| allocator.free(bits);
+            allocator.free(self.removed);
+            allocator.free(self.old);
+            allocator.destroy(self);
+        }
+    };
 
     /// Makes a new collection in `path` under `parent`, which must not hold one already.
     pub fn create(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, schema: Schema, options: Options) !Collection {
@@ -411,6 +505,13 @@ pub const Collection = struct {
 
     /// Closes the collection. Changes since the last commit are lost.
     pub fn close(self: *Collection) void {
+        // A merge still running is waited for and thrown away: taking it up would write
+        // down removals that may not have been committed.
+        if (self.running) |running| {
+            running.thread.join();
+            self.removeFiles(running.id);
+            running.free();
+        }
         self.log.close();
         for (self.disks.items) |disk| disk.close(self.allocator, self.io);
         self.disks.deinit(self.allocator);
@@ -454,7 +555,8 @@ pub const Collection = struct {
     /// `optimize` commit too.
     pub fn commit(self: *Collection) !void {
         try self.log.commit(self.options.sync);
-        if (self.fresh.docs.items.len >= self.options.flush_docs or self.fresh.bytes >= self.options.flush_bytes) try self.flush();
+        if (self.fresh.docs.items.len >= self.options.flush_docs or self.fresh.bytes >= self.options.flush_bytes) return self.flush();
+        try self.takeUp(false);
     }
 
     fn applyPut(self: *Collection, id: []const u8, json: []const u8) !void {
@@ -625,7 +727,9 @@ pub const Collection = struct {
         self.disks = list;
         self.fresh.clear(self.allocator);
 
-        if (self.options.auto_merge) try self.merge();
+        try self.takeUp(false);
+        if (!self.options.auto_merge) return;
+        if (self.options.background) try self.startMerge() else try self.merge();
     }
 
     /// Merges segments until none are due: neighbours of about one size once there are
@@ -633,10 +737,87 @@ pub const Collection = struct {
     /// writes down which documents are removed, and that must not run ahead of the log.
     pub fn merge(self: *Collection) !void {
         try self.log.commit(self.options.sync);
+        try self.takeUp(true);
         while (self.dueForMerge()) |run| try self.mergeRun(run.start, run.len);
     }
 
+    /// Starts on another thread the merge that is due, if one is and none is running.
+    fn startMerge(self: *Collection) !void {
+        if (self.running != null) return;
+        const run = self.dueForMerge() orelse return;
+        const allocator = self.allocator;
+        const running = try allocator.create(Running);
+        errdefer allocator.destroy(running);
+        const old = try allocator.dupe(*Disk, self.disks.items[run.start..][0..run.len]);
+        errdefer allocator.free(old);
+        const removed = try allocator.alloc(?[]u64, old.len);
+        var copied: usize = 0;
+        errdefer {
+            for (removed[0..copied]) |maybe| if (maybe) |bits| allocator.free(bits);
+            allocator.free(removed);
+        }
+        for (removed, old) |*slot, disk| {
+            slot.* = if (disk.deleted_count > 0) try allocator.dupe(u64, disk.deleted) else null;
+            copied += 1;
+        }
+        running.* = .{ .thread = undefined, .allocator = allocator, .io = self.io, .dir = self.dir, .id = self.next_segment, .old = old, .removed = removed };
+        running.thread = try std.Thread.spawn(.{}, Running.work, .{running});
+        self.next_segment += 1;
+        self.running = running;
+    }
+
+    /// Takes up the merge done on another thread, once it is done or, with `wait`, now. The
+    /// log must be committed: this writes down which documents are removed.
+    fn takeUp(self: *Collection, wait: bool) !void {
+        const running = self.running orelse return;
+        if (!wait and !running.done.load(.acquire)) return;
+        running.thread.join();
+        self.running = null;
+        defer running.free();
+        var start: usize = 0;
+        while (self.disks.items[start] != running.old[0]) start += 1;
+        const wrote = running.result catch |err| switch (err) {
+            // See `mergeRun`, which does it the other way.
+            error.KeyOutOfOrder => return self.mergeRun(start, running.old.len),
+            else => return err,
+        };
+        const made = if (wrote) try Disk.open(self.allocator, self.io, self.dir, running.id) else null;
+        errdefer if (made) |disk| {
+            disk.close(self.allocator, self.io);
+            self.removeFiles(running.id);
+        };
+        // What was removed while the merge ran is removed from what it made.
+        const sources = try self.allocator.alloc(merge_mod.Source, running.old.len);
+        defer self.allocator.free(sources);
+        for (sources, running.old, running.removed) |*source, disk, before| source.* = .{ .segment = &disk.segment, .deleted = before };
+        const maps = try merge_mod.remaps(self.allocator, sources);
+        defer merge_mod.freeRemaps(self.allocator, maps, maps);
+        for (running.old, maps) |disk, map| {
+            if (disk.deleted_count == 0) continue;
+            for (0..disk.segment.doc_count) |at| {
+                const doc: u32 = @intCast(at);
+                if (!bitHas(disk.deleted, doc)) continue;
+                const to = map.of(doc) orelse continue;
+                bitSet(made.?.deleted, to);
+                made.?.deleted_count += 1;
+            }
+        }
+        try self.replace(start, running.old.len, made);
+        if (!wait and self.options.auto_merge) try self.startMerge();
+    }
+
+    /// Waits for the merges going on in the background, and those they set off, and takes
+    /// them up. Commits first.
+    pub fn settle(self: *Collection) !void {
+        try self.log.commit(self.options.sync);
+        while (self.running != null) {
+            try self.takeUp(true);
+            if (self.options.auto_merge and self.options.background) try self.startMerge();
+        }
+    }
+
     fn dueForMerge(self: *const Collection) ?struct { start: usize, len: usize } {
+        std.debug.assert(self.running == null);
         const disks = self.disks.items;
         for (disks, 0..) |disk, at| {
             if (@as(u64, disk.deleted_count) * 2 > disk.segment.doc_count) return .{ .start = at, .len = 1 };
@@ -669,81 +850,44 @@ pub const Collection = struct {
     /// Makes one segment of all that is in the collection, dropping every removed document.
     pub fn optimize(self: *Collection) !void {
         try self.flush();
+        try self.takeUp(true);
         var removed = false;
         for (self.disks.items) |disk| removed = removed or disk.deleted_count > 0;
         if (self.disks.items.len > 1 or removed) try self.mergeRun(0, self.disks.items.len);
     }
 
-    /// Writes one segment of the documents of `old` that are not removed, from what the
-    /// segments hold and not from their documents: see `merge.zig`.
-    fn mergeSegments(self: *Collection, old: []const *Disk) !?*Disk {
-        const allocator = self.allocator;
-        const io = self.io;
-        const sources = try allocator.alloc(merge_mod.Source, old.len);
-        defer allocator.free(sources);
-        for (sources, old) |*source, disk| source.* = .{ .segment = &disk.segment, .deleted = if (disk.deleted_count > 0) disk.deleted else null };
-        const maps = try merge_mod.remaps(allocator, sources);
-        defer merge_mod.freeRemaps(allocator, maps, maps);
-        var total: u64 = 0;
-        for (maps) |map| total += map.live;
-        if (total == 0) return null;
-
+    /// Merges the segments `start` to `start + len` here and now.
+    fn mergeRun(self: *Collection, start: usize, len: usize) !void {
+        std.debug.assert(self.running == null);
+        const old = self.disks.items[start..][0..len];
         const id = self.next_segment;
         self.next_segment += 1;
-        errdefer self.removeFiles(id);
-        var name_buf: [32]u8 = undefined;
-        {
-            const file = try self.dir.createFile(io, try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id}), .{});
-            defer file.close(io);
-            const buffer = try allocator.alloc(u8, 256 * 1024);
-            defer allocator.free(buffer);
-            var writer = file.writer(io, buffer);
-            _ = try merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false });
-            try writer.interface.flush();
-            try file.sync(io);
-        }
-        {
-            const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
-            const table = try allocator.alloc(u8, ids_head + slots * 8);
-            defer allocator.free(table);
-            @memset(table, 0);
-            @memcpy(table[0..ids_magic.len], ids_magic);
-            std.mem.writeInt(u64, table[8..16], slots, .little);
-            for (old, maps) |disk, map| {
-                const ids = disk.ids_map.memory;
-                var at: usize = ids_head;
-                while (at < ids.len) : (at += 8) {
-                    const slot = std.mem.readInt(u64, ids[at..][0..8], .little);
-                    if (slot == 0) continue;
-                    const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
-                    if (doc >= disk.segment.doc_count) return error.CorruptCollection;
-                    idsPut(table, slots, slot >> 32, map.of(doc) orelse continue);
-                }
-            }
-            const file = try self.dir.createFile(io, try std.fmt.bufPrint(&name_buf, "{d}.ids", .{id}), .{});
-            defer file.close(io);
-            try file.writePositionalAll(io, table, 0);
-            try file.sync(io);
-        }
-        return try Disk.open(allocator, io, self.dir, id);
-    }
-
-    fn mergeRun(self: *Collection, start: usize, len: usize) !void {
-        const old = self.disks.items[start..][0..len];
-        const made = self.mergeSegments(old) catch |err| switch (err) {
-            // A term with a byte in it that the order of neighbour lists does not allow for:
-            // the segment is built from the documents instead.
-            error.KeyOutOfOrder => again: {
-                var feed = Feed{ .disks = old };
-                break :again try self.writeSegment(&feed);
-            },
-            else => return err,
+        const removed = try self.allocator.alloc(?[]u64, len);
+        defer self.allocator.free(removed);
+        for (removed, old) |*slot, disk| slot.* = if (disk.deleted_count > 0) disk.deleted else null;
+        const made = made: {
+            const wrote = writeMerged(self.allocator, self.io, self.dir, id, old, removed) catch |err| switch (err) {
+                // A term with a byte in it that the order of neighbour lists does not allow
+                // for: the segment is built from the documents instead.
+                error.KeyOutOfOrder => {
+                    var feed = Feed{ .disks = old };
+                    break :made try self.writeSegment(&feed);
+                },
+                else => return err,
+            };
+            break :made if (wrote) try Disk.open(self.allocator, self.io, self.dir, id) else null;
         };
         errdefer if (made) |disk| {
-            const id = disk.id;
+            const made_id = disk.id;
             disk.close(self.allocator, self.io);
-            self.removeFiles(id);
+            self.removeFiles(made_id);
         };
+        try self.replace(start, len, made);
+    }
+
+    /// Puts `made`, or nothing, in the place of the segments `start` to `start + len`, writes
+    /// that down, and clears the old ones away.
+    fn replace(self: *Collection, start: usize, len: usize, made: ?*Disk) !void {
         var list: std.ArrayList(*Disk) = .empty;
         errdefer list.deinit(self.allocator);
         try list.appendSlice(self.allocator, self.disks.items[0..start]);
@@ -751,7 +895,7 @@ pub const Collection = struct {
         try list.appendSlice(self.allocator, self.disks.items[start + len ..]);
         try self.writeManifest(list.items, self.wal_id);
 
-        for (old) |disk| {
+        for (self.disks.items[start..][0..len]) |disk| {
             const id = disk.id;
             disk.close(self.allocator, self.io);
             self.removeFiles(id);
@@ -1323,6 +1467,36 @@ test "a collection opened again is as it was at its last commit" {
         try expectIds(&collection, "main", .{}, &.{ "b", "c", "e" });
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "c/99.zseg", .{}));
     }
+}
+
+test "what is removed or replaced while a merge runs stays so in what the merge made" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{ .flush_docs = 2, .merge_factor = 2, .background = true });
+    defer collection.close();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "a", "b", "c", "d" }) |id| {
+        try collection.put(try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"name\":\"Main Street\"}}", .{id}));
+        try collection.commit();
+    }
+    // The second flush set a merge of the two segments going, which nothing has taken up.
+    try std.testing.expect(collection.running != null);
+    try std.testing.expectEqual(@as(usize, 2), collection.stats().segments);
+    try std.testing.expect(try collection.delete("b"));
+    try collection.put("{\"id\":\"c\",\"name\":\"Main Road\"}");
+    try expectIds(&collection, "main", .{}, &.{ "a", "d", "c" });
+    try collection.settle();
+    try std.testing.expect(collection.running == null);
+    try std.testing.expectEqual(@as(usize, 1), collection.stats().segments);
+    try std.testing.expectEqual(@as(u64, 3), collection.stats().documents);
+    try expectIds(&collection, "main", .{}, &.{ "a", "d", "c" });
+    try std.testing.expect(try collection.get(arena, "b") == null);
+    try std.testing.expectEqualStrings("{\"id\":\"c\",\"name\":\"Main Road\"}", (try collection.get(arena, "c")).?);
 }
 
 test "how text is split is kept with the collection" {
