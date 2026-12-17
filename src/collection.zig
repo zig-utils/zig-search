@@ -1219,9 +1219,18 @@ pub const Collection = struct {
         if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
         const page_end = options.offset +| options.limit;
         var partial = false;
-        const results = try staged(arena, views.items, text, options, page_end, &partial);
-        var result = try gather(arena, views.items, results, options, page_end);
+        var timed = options;
+        var stop: segment_mod.Stop = undefined;
+        if (options.deadline) |deadline| {
+            stop = .{ .context = deadline.context, .expired = deadline.expired };
+            timed.search.stop = &stop;
+        }
+        const results = try staged(arena, views.items, text, timed, page_end, &partial);
+        var result = try gather(arena, views.items, results, timed, page_end);
+        // A step that was cut short has not seen every match.
+        if (timed.search.stop != null and stop.hit) partial = true;
         result.partial = partial;
+        if (partial) result.found_exact = false;
         return result;
     }
 };
@@ -1316,8 +1325,8 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
 
 /// Whether the search has run out of time, which it then says of its result.
 fn late(options: query.Options, partial: *bool) bool {
-    const deadline = options.deadline orelse return false;
-    if (!deadline.passed()) return false;
+    const stop = options.search.stop orelse return false;
+    if (!stop.look()) return false;
     partial.* = true;
     return true;
 }
@@ -1677,6 +1686,57 @@ test "a search out of time returns what it has and says so" {
     const full = try collection.search(arena, "main nowhere", .{});
     try std.testing.expectEqual(@as(usize, 1), full.found);
     try std.testing.expect(!full.partial);
+}
+
+const LateAfter = struct {
+    asks_left: usize,
+
+    fn expired(context: *const anyopaque) bool {
+        const self: *LateAfter = @ptrCast(@alignCast(@constCast(context)));
+        if (self.asks_left == 0) return true;
+        self.asks_left -= 1;
+        return false;
+    }
+};
+
+test "a search out of time in the middle of a step returns what it had found" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+    var buf: [96]u8 = undefined;
+    for (0..3000) |i| try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Main Street {d}\"}}", .{ i, i }));
+    try collection.commit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const all = try collection.search(arena, "main", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 3000), all.found);
+    try std.testing.expect(all.found_exact and !all.partial);
+
+    // The clock is looked at every few hundred documents, and says no the third time: the
+    // one step this search has is cut short, not waited for.
+    var clock = LateAfter{ .asks_left = 2 };
+    const cut = try collection.search(arena, "main", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    try std.testing.expect(cut.partial);
+    try std.testing.expect(!cut.found_exact);
+    try std.testing.expect(cut.found > 0 and cut.found < 3000);
+    try std.testing.expect(cut.hits.len > 0);
+    for (cut.hits) |hit| try std.testing.expect(std.mem.indexOf(u8, hit.document, "Main Street") != null);
+
+    // With a filter and no words, and in the order of a column, the same.
+    clock = .{ .asks_left = 2 };
+    const filtered = try collection.search(arena, "main", .{ .count = true, .sort = &.{.{ .relevance = {} }}, .limit = 5, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    try std.testing.expect(filtered.partial and filtered.found < 3000);
+
+    // Time enough: nothing is cut.
+    clock = .{ .asks_left = 1_000_000 };
+    const whole = try collection.search(arena, "main", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    try std.testing.expectEqual(@as(usize, 3000), whole.found);
+    try std.testing.expect(whole.found_exact and !whole.partial);
 }
 
 const Onlooker = struct {

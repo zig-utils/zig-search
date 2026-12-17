@@ -48,8 +48,9 @@ pub const Deadline = struct {
 };
 
 pub const Options = struct {
-    /// Used by a search of a collection, between its steps: once passed, what has been found
-    /// is returned as it is and the result says so.
+    /// Used by a search of a collection: once passed, what has been found is returned as it is
+    /// and the result says so. It is asked between the steps of a search and, every few
+    /// hundred documents, by the loops that read lists.
     deadline: ?Deadline = null,
     /// How the text is searched. Its `limit` and `allow` are not used: see `limit` and `filter`.
     search: segment.SearchOptions = .{},
@@ -222,7 +223,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // Worth it when the words are common: with rare ones, reading every match is
             // little work and most buckets would be read for nothing.
             if (as_typed.fewest >= index.doc_count / 64) {
-                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16));
+                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop);
             }
         }
     }
@@ -235,7 +236,11 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         // how well each does.
         const page_by_search = by_relevance and group_column == null;
         const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
-        if (all != null and page_by_search) {
+        // Out of time while those were read: the ones read are the answer, as they come.
+        const cut = if (search.stop) |stop| stop.hit else false;
+        if (all != null and cut) {
+            docs = all.?;
+        } else if (all != null and page_by_search) {
             // The page is the best few, which a search finds without reading the rest.
             search.limit = page_end;
             const result = try index.search(arena, text, search);
@@ -253,12 +258,12 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             exact = result.exhaustive;
         }
     } else {
-        if (order_only) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize));
+        if (order_only) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop);
         if (read) |in_order| {
             docs = in_order.docs;
             exact = in_order.all;
         } else {
-            const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end);
+            const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end, search.stop);
             // With no filter every document matches, however few are read.
             if (all.more) {
                 if (compiled == null) known = index.doc_count - (if (options.deleted) |it| it.count else 0) else exact = false;
@@ -404,6 +409,7 @@ fn readInOrder(
     wanted: usize,
     typed: ?*const segment.Typed,
     most: usize,
+    stop: ?*segment.Stop,
 ) !?InOrder {
     const from = column orelse return null;
     if (from.buckets == 0) return null;
@@ -472,6 +478,9 @@ fn readInOrder(
         var doc = list.next();
         while (doc != postings.no_more) : (doc = list.next()) {
             looked_at += 1;
+            if (stop) |out_of_time| {
+                if (out_of_time.now()) return null;
+            }
             if (allow) |it| {
                 if (!it.passes(it.context, doc)) continue;
             }

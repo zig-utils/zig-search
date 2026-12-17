@@ -920,6 +920,30 @@ fn part(data: []const u8, start: u64, len: u64) Error![]const u8 {
     return data[@intCast(start)..][0..@intCast(len)];
 }
 
+/// Tells a search that it is out of time. The loops that read lists ask it as they go; once it
+/// has said so, every list is at its end, and what was found until then is what is returned.
+pub const Stop = struct {
+    context: *const anyopaque,
+    expired: *const fn (context: *const anyopaque) bool,
+    asked: u32 = 0,
+    hit: bool = false,
+
+    /// How many documents are looked at between two looks at the clock.
+    const every = 256;
+
+    pub fn now(self: *Stop) bool {
+        if (self.hit) return true;
+        self.asked +%= 1;
+        if (self.asked % every != 0) return false;
+        return self.look();
+    }
+
+    pub fn look(self: *Stop) bool {
+        if (!self.hit) self.hit = self.expired(self.context);
+        return self.hit;
+    }
+};
+
 pub const SearchOptions = struct {
     /// Fields to search, most important first. Empty means every indexed field, in the order
     /// the segment was built with.
@@ -945,6 +969,8 @@ pub const SearchOptions = struct {
     rules: [5]Rule = default_rules,
     /// When set, the search goes as if only the documents it passes were in the index.
     allow: ?Allow = null,
+    /// When set, the search ends early once this says so: see `Stop`.
+    stop: ?*Stop = null,
     /// When set, one step of the search is done and no other: see `Stage`.
     stage: ?Stage = null,
     tuning: Tuning = .{},
@@ -994,7 +1020,7 @@ pub const Allow = struct {
 
 /// The documents a search may return, from first to last: all of them, or with `allow` those
 /// it passes. Stops after `limit`; `more` says whether there was another.
-pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usize) !struct { docs: []u32, more: bool } {
+pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usize, stop: ?*Stop) !struct { docs: []u32, more: bool } {
     var docs: std.ArrayList(u32) = .empty;
     var required: []const []const []const u8 = if (allow) |it| it.required else &.{};
     // One group of lists is read, the smallest, and only when it leaves most documents out:
@@ -1005,6 +1031,9 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
     if (required.len == 0) {
         for (0..doc_count) |doc| {
             if (allow) |it| {
+                if (stop) |out_of_time| {
+                    if (out_of_time.now()) return .{ .docs = docs.items, .more = true };
+                }
                 if (!it.passes(it.context, @intCast(doc))) continue;
             }
             if (docs.items.len == limit) return .{ .docs = docs.items, .more = true };
@@ -1014,6 +1043,7 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
     }
     const unions = (try requiredUnions(arena, required)) orelse return .{ .docs = docs.items, .more = false };
     var both = try Intersection.of(arena, unions);
+    both.stop = stop;
     var doc = both.advance(0);
     while (doc != postings.no_more) : (doc = both.advance(doc + 1)) {
         if (!allow.?.passes(allow.?.context, doc)) continue;
@@ -1350,6 +1380,7 @@ pub const Segment = struct {
             main = try Intersection.of(arena, together);
         }
         main.allow = options.allow;
+        main.stop = options.stop;
         var docs: std.ArrayList(u32) = .empty;
         var doc = main.advance(0);
         while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
@@ -1537,7 +1568,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -1551,7 +1582,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -1634,7 +1665,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -1740,6 +1771,7 @@ const Searcher = struct {
     allow: ?Allow = null,
     tuning: Tuning = .{},
     memo: ?*Memo = null,
+    stop: ?*Stop = null,
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -2117,6 +2149,7 @@ const Searcher = struct {
             if (work > budget) return null;
             var both = try Intersection.of(scratch, unions[0..count]);
             both.allow = self.allow;
+            both.stop = self.stop;
             defer work += both.steps;
             var doc = both.advance(0);
             while (doc != postings.no_more) : (doc = both.advance(doc + 1)) {
@@ -2256,6 +2289,7 @@ const Searcher = struct {
             @memcpy(together[1..], narrow);
             var lists = try Intersection.of(self.arena, together);
             lists.allow = self.allow;
+            lists.stop = self.stop;
             var doc = lists.advance(0);
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                 if (taken.contains(doc) or !self.allows(doc)) continue;
@@ -2364,6 +2398,8 @@ const Searcher = struct {
             main = try Intersection.of(self.arena, together);
             main.empty = was_empty;
         }
+        // Only what leads a loop is stopped: the lists read beside it end with it.
+        main.stop = self.stop;
         main.allow = self.allow;
         // How many earlier words of the query each word repeats.
         const repeats = try self.arena.alloc(u8, n);
@@ -2449,6 +2485,8 @@ const Intersection = struct {
     /// When set, a document it does not pass is not in the intersection. It is asked before
     /// the other unions are moved, which costs more than asking.
     allow: ?Allow = null,
+    /// When set and out of time, there are no more documents.
+    stop: ?*Stop = null,
 
     /// Without `field` and `exact`: one union per word of all its lists, in the order of the
     /// query. With `field`, every word must be in that field. With `exact`, every word that
@@ -2495,6 +2533,9 @@ const Intersection = struct {
         self.steps += 1;
         next_candidate: while (candidate != postings.no_more) {
             if (self.steps > self.step_limit) return postings.no_more;
+            if (self.stop) |stop| {
+                if (stop.now()) return postings.no_more;
+            }
             if (self.allow) |allow| {
                 if (!allow.passes(allow.context, candidate)) {
                     candidate = lead.advance(candidate + 1);
