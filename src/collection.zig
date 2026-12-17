@@ -139,6 +139,10 @@ const Disk = struct {
     ids_map: Io.File.MemoryMap,
     deleted: []u64,
     deleted_count: u32 = 0,
+    /// Which documents are removed as searches see it: `deleted` as it was when what has
+    /// changed was last shown, see `Collection.refresh`.
+    seen: []u64,
+    seen_count: u32 = 0,
 
     fn open(allocator: Allocator, io: Io, dir: Io.Dir, id: u64) !*Disk {
         var name_buf: [32]u8 = undefined;
@@ -166,13 +170,17 @@ const Disk = struct {
         const deleted = try allocator.alloc(u64, (@as(usize, segment.doc_count) + 63) / 64);
         errdefer allocator.free(deleted);
         @memset(deleted, 0);
+        const seen = try allocator.alloc(u64, deleted.len);
+        errdefer allocator.free(seen);
+        @memset(seen, 0);
         const self = try allocator.create(Disk);
-        self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted };
+        self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted, .seen = seen };
         return self;
     }
 
     fn close(self: *Disk, allocator: Allocator, io: Io) void {
         allocator.free(self.deleted);
+        allocator.free(self.seen);
         self.segment.deinit(allocator);
         self.ids_map.destroy(io);
         self.ids_file.close(io);
@@ -183,6 +191,12 @@ const Disk = struct {
 
     fn live(self: *const Disk) u32 {
         return self.segment.doc_count - self.deleted_count;
+    }
+
+    /// Shows searches every removal so far.
+    fn show(self: *Disk) void {
+        @memcpy(self.seen, self.deleted);
+        self.seen_count = self.deleted_count;
     }
 
     /// The document with this id, removed or not.
@@ -279,6 +293,11 @@ const Fresh = struct {
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     deleted: std.ArrayList(u64) = .empty,
     deleted_count: u32 = 0,
+    /// `deleted` as searches see it, and how many of the documents of each of the two
+    /// segments below it removes.
+    seen: std.ArrayList(u64) = .empty,
+    seen_built: u32 = 0,
+    seen_tail: u32 = 0,
     bytes: usize = 0,
     /// A segment of the first `built_docs` documents, when one has been built.
     built: ?Segment = null,
@@ -294,6 +313,7 @@ const Fresh = struct {
         self.docs.deinit(allocator);
         self.by_id.deinit(allocator);
         self.deleted.deinit(allocator);
+        self.seen.deinit(allocator);
         self.arena.deinit();
     }
 
@@ -329,6 +349,9 @@ const Fresh = struct {
         self.by_id.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
         self.deleted_count = 0;
+        self.seen.clearRetainingCapacity();
+        self.seen_built = 0;
+        self.seen_tail = 0;
         self.bytes = 0;
         _ = self.arena.reset(.retain_capacity);
     }
@@ -342,6 +365,7 @@ const Fresh = struct {
         const doc: u32 = @intCast(self.docs.items.len);
         try self.docs.ensureUnusedCapacity(allocator, 1);
         try self.by_id.ensureUnusedCapacity(allocator, 1);
+        try self.seen.ensureTotalCapacity(allocator, self.deleted.items.len + 1);
         if (doc / 64 == self.deleted.items.len) try self.deleted.append(allocator, 0);
         const kept_id = try a.dupe(u8, id);
         self.docs.appendAssumeCapacity(try a.dupe(u8, json));
@@ -408,6 +432,15 @@ pub const Collection = struct {
     scratch: std.heap.ArenaAllocator,
     /// The merge that is being done on another thread, if any.
     running: ?*Running = null,
+    /// Held shared by whoever reads what searches see, and alone by the one thread that
+    /// writes while it changes any of it. See `find`.
+    guard: Io.RwLock = .init,
+    /// Removals from segments on disk that searches have not been shown yet.
+    pending: std.ArrayList(Pending) = .empty,
+    /// Whether anything has changed since searches were last shown.
+    dirty: bool = true,
+
+    const Pending = struct { disk: *Disk, doc: u32 };
 
     /// A merge on its own thread. It reads segments, which never change, and a copy of which
     /// documents were removed when it began; it writes two new files and touches nothing else.
@@ -497,6 +530,7 @@ pub const Collection = struct {
         errdefer {
             for (self.disks.items) |disk| disk.close(allocator, io);
             self.disks.deinit(allocator);
+            self.pending.deinit(allocator);
             self.fresh.deinit(allocator);
             self.scratch.deinit();
         }
@@ -520,6 +554,8 @@ pub const Collection = struct {
             }
         }
         self.log = try wal.Log.openAt(allocator, io, dir, log_name, reader.good, options.power);
+        for (self.disks.items) |disk| disk.show();
+        self.pending.clearRetainingCapacity();
         return self;
     }
 
@@ -535,6 +571,7 @@ pub const Collection = struct {
         self.log.close();
         for (self.disks.items) |disk| disk.close(self.allocator, self.io);
         self.disks.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
         self.fresh.deinit(self.allocator);
         self.scratch.deinit();
         self.arena.deinit();
@@ -542,7 +579,9 @@ pub const Collection = struct {
         self.* = undefined;
     }
 
-    pub fn stats(self: *const Collection) Stats {
+    pub fn stats(self: *Collection) Stats {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
         var out = Stats{ .documents = self.fresh.live(), .segments = self.disks.items.len, .fresh = self.fresh.live(), .removed = 0 };
         for (self.disks.items) |disk| {
             out.documents += disk.live();
@@ -580,12 +619,23 @@ pub const Collection = struct {
     }
 
     fn applyPut(self: *Collection, id: []const u8, json: []const u8) !void {
-        _ = try self.applyDelete(id);
+        self.guard.lockUncancelable(self.io);
+        defer self.guard.unlock(self.io);
+        _ = try self.removeOne(id);
         try self.fresh.add(self.allocator, id, json);
+        self.dirty = true;
     }
 
     fn applyDelete(self: *Collection, id: []const u8) !bool {
+        self.guard.lockUncancelable(self.io);
+        defer self.guard.unlock(self.io);
+        return self.removeOne(id);
+    }
+
+    fn removeOne(self: *Collection, id: []const u8) !bool {
+        self.dirty = true;
         if (self.fresh.remove(id)) return true;
+        try self.pending.ensureUnusedCapacity(self.allocator, 1);
         // At most one segment has it and not removed.
         var at = self.disks.items.len;
         while (at > 0) {
@@ -595,6 +645,7 @@ pub const Collection = struct {
             if (bitHas(disk.deleted, doc)) continue;
             bitSet(disk.deleted, doc);
             disk.deleted_count += 1;
+            self.pending.appendAssumeCapacity(.{ .disk = disk, .doc = doc });
             return true;
         }
         return false;
@@ -602,6 +653,8 @@ pub const Collection = struct {
 
     /// The document with this id as it was put, or null.
     pub fn get(self: *Collection, arena: Allocator, id: []const u8) !?[]const u8 {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
         if (self.fresh.by_id.get(id)) |doc| return try arena.dupe(u8, self.fresh.docs.items[doc]);
         var at = self.disks.items.len;
         while (at > 0) {
@@ -754,9 +807,26 @@ pub const Collection = struct {
         power.remove(self.options.power, self.io, self.dir, old_name);
         self.log = new_log;
         self.wal_id += 1;
+        self.guard.lockUncancelable(self.io);
+        defer self.guard.unlock(self.io);
         self.disks.deinit(self.allocator);
         self.disks = list;
         self.fresh.clear(self.allocator);
+        // Searches go from the fresh documents they had to the segment of all of them, and
+        // are shown what was removed with what took its place.
+        self.showRemoved();
+        self.dirty = false;
+    }
+
+    /// Shows searches the removals from segments on disk that they have not seen. The guard
+    /// is held alone.
+    fn showRemoved(self: *Collection) void {
+        for (self.pending.items) |item| {
+            if (bitHas(item.disk.seen, item.doc)) continue;
+            bitSet(item.disk.seen, item.doc);
+            item.disk.seen_count += 1;
+        }
+        self.pending.clearRetainingCapacity();
     }
 
     /// Merges segments until none are due: neighbours of about one size once there are
@@ -923,8 +993,13 @@ pub const Collection = struct {
         try list.appendSlice(self.allocator, self.disks.items[0..start]);
         if (made) |disk| try list.append(self.allocator, disk);
         try list.appendSlice(self.allocator, self.disks.items[start + len ..]);
+        // So that nothing waits to be shown in a segment that is about to go.
+        try self.refresh();
         try self.writeManifest(list.items, self.wal_id);
 
+        self.guard.lockUncancelable(self.io);
+        defer self.guard.unlock(self.io);
+        if (made) |disk| disk.show();
         for (self.disks.items[start..][0..len]) |disk| {
             const id = disk.id;
             disk.close(self.allocator, self.io);
@@ -1064,49 +1139,78 @@ pub const Collection = struct {
         return builder.finish();
     }
 
-    /// Builds the segments of fresh documents that are not up to date: one of nearly all of
-    /// them, and one of the few that have come since.
-    fn buildFresh(self: *Collection) !void {
+    /// Shows searches every change made so far: until this is called `find` answers as the
+    /// collection was when it was last called, with each document either as it was or as it
+    /// is now, never gone in between. For the thread that writes. It builds segments of the
+    /// fresh documents that are not up to date, one of nearly all of them and one of the few
+    /// that have come since, and holds searches up only while it puts them in place.
+    pub fn refresh(self: *Collection) !void {
+        if (!self.dirty) return;
+        const allocator = self.allocator;
         const fresh = &self.fresh;
         const count = fresh.docs.items.len;
-        if (fresh.built != null and fresh.built_docs + fresh.tail_docs == count) return;
-        if (fresh.built == null or count - fresh.built_docs > @max(self.options.fresh_tail, fresh.built_docs / 4)) {
-            fresh.dropBuilt(self.allocator);
-            if (count == 0) return;
-            const bytes = try self.buildFrom(0, count);
-            errdefer self.allocator.free(bytes);
-            fresh.built = try Segment.init(self.allocator, bytes);
-            fresh.built_bytes = bytes;
-            fresh.built_docs = count;
-            return;
+        const whole = fresh.built == null or count - fresh.built_docs > @max(self.options.fresh_tail, fresh.built_docs / 4);
+        const from = if (whole) 0 else fresh.built_docs;
+        var bytes: []u8 = &.{};
+        var made: ?Segment = null;
+        if (count > from) {
+            bytes = try self.buildFrom(from, count);
+            errdefer allocator.free(bytes);
+            made = try Segment.init(allocator, bytes);
         }
-        fresh.dropTail(self.allocator);
-        const bytes = try self.buildFrom(fresh.built_docs, count);
-        errdefer self.allocator.free(bytes);
-        fresh.tail = try Segment.init(self.allocator, bytes);
-        fresh.tail_bytes = bytes;
-        fresh.tail_docs = count - fresh.built_docs;
+
+        self.guard.lockUncancelable(self.io);
+        defer self.guard.unlock(self.io);
+        if (whole) {
+            fresh.dropBuilt(allocator);
+            if (made) |segment| {
+                fresh.built = segment;
+                fresh.built_bytes = bytes;
+                fresh.built_docs = count;
+            }
+        } else {
+            fresh.dropTail(allocator);
+            if (made) |segment| {
+                fresh.tail = segment;
+                fresh.tail_bytes = bytes;
+                fresh.tail_docs = count - fresh.built_docs;
+            }
+        }
+        fresh.seen.clearRetainingCapacity();
+        fresh.seen.appendSliceAssumeCapacity(fresh.deleted.items);
+        fresh.seen_tail = fresh.removedIn(fresh.built_docs, count);
+        fresh.seen_built = fresh.deleted_count - fresh.seen_tail;
+        self.showRemoved();
+        self.dirty = false;
     }
 
     /// Searches the collection as it is now, with every change made so far. `options` are
     /// those of a search of one segment; `deleted` and the stage of `search` are not used.
+    /// For the thread that writes: other threads call `find`.
     pub fn search(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
-        try self.buildFresh();
+        try self.refresh();
+        return self.find(arena, text, options);
+    }
+
+    /// Searches the collection as `refresh` last showed it. Any number of threads may call
+    /// this at once, and while another writes. What is returned is in `arena`.
+    pub fn find(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
         var views: std.ArrayList(View) = .empty;
         for (self.disks.items) |disk| {
-            if (disk.live() == 0) continue;
-            try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.deleted, .count = disk.deleted_count } });
+            if (disk.segment.doc_count == disk.seen_count) continue;
+            try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
-        if (self.fresh.built) |*built| {
-            const fresh = &self.fresh;
-            const removed = fresh.removedIn(fresh.built_docs, fresh.docs.items.len);
-            if (fresh.built_docs > fresh.deleted_count - removed) {
-                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.deleted.items, .count = fresh.deleted_count - removed } });
+        const fresh = &self.fresh;
+        if (fresh.built) |*built| {
+            if (fresh.built_docs > fresh.seen_built) {
+                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_built } });
             }
-            if (fresh.tail) |*tail| {
-                if (fresh.tail_docs > removed) {
-                    try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.deleted.items, .count = removed, .offset = @intCast(fresh.built_docs) } });
-                }
+        }
+        if (fresh.tail) |*tail| {
+            if (fresh.tail_docs > fresh.seen_tail) {
+                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
             }
         }
         if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
@@ -1526,6 +1630,78 @@ test "what is removed or replaced while a merge runs stays so in what the merge 
     try expectIds(&collection, "main", .{}, &.{ "a", "d", "c" });
     try std.testing.expect(try collection.get(arena, "b") == null);
     try std.testing.expectEqualStrings("{\"id\":\"c\",\"name\":\"Main Road\"}", (try collection.get(arena, "c")).?);
+}
+
+const Onlooker = struct {
+    collection: *Collection,
+    stop: std.atomic.Value(bool) = .init(false),
+    searches: usize = 0,
+    wrong: usize = 0,
+    failed: bool = false,
+
+    fn look(self: *Onlooker) void {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena_state.deinit();
+        while (!self.stop.load(.acquire)) {
+            _ = arena_state.reset(.retain_capacity);
+            const result = self.collection.find(arena_state.allocator(), "main", .{ .limit = 100 }) catch {
+                self.failed = true;
+                return;
+            };
+            self.searches += 1;
+            if (result.found != 40 or result.hits.len != 40) self.wrong += 1;
+        }
+    }
+};
+
+test "a search beside writes sees every document once, as it was or as it is" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{ .flush_docs = 16, .merge_factor = 2, .background = true, .sync = false });
+    defer collection.close();
+    var buf: [96]u8 = undefined;
+    for (0..40) |id| try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Main Street\"}}", .{id}));
+    try collection.commit();
+    try collection.refresh();
+
+    var onlookers: [3]Onlooker = undefined;
+    var threads: [3]std.Thread = undefined;
+    for (&onlookers, &threads) |*onlooker, *thread| {
+        onlooker.* = .{ .collection = &collection };
+        thread.* = try std.Thread.spawn(.{}, Onlooker.look, .{onlooker});
+    }
+    var failure: ?anyerror = null;
+    for (0..1500) |round| {
+        // Each is put again, which removes it and adds it: neither is seen without the other.
+        const id = round * 7 % 40;
+        collection.put(std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Main Road {d}\"}}", .{ id, round }) catch unreachable) catch |err| {
+            failure = err;
+            break;
+        };
+        if (round % 3 != 0) continue;
+        collection.commit() catch |err| {
+            failure = err;
+            break;
+        };
+        collection.refresh() catch |err| {
+            failure = err;
+            break;
+        };
+    }
+    for (&onlookers, &threads) |*onlooker, *thread| {
+        onlooker.stop.store(true, .release);
+        thread.join();
+    }
+    if (failure) |err| return err;
+    for (&onlookers) |*onlooker| {
+        try std.testing.expect(!onlooker.failed);
+        try std.testing.expect(onlooker.searches > 0);
+        try std.testing.expectEqual(@as(usize, 0), onlooker.wrong);
+    }
+    try collection.settle();
+    try expectIds(&collection, "road 1499", .{}, &.{"13"});
 }
 
 test "how text is split is kept with the collection" {
