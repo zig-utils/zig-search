@@ -837,7 +837,41 @@ pub const SearchOptions = struct {
     rules: [5]Rule = default_rules,
     /// When set, the search goes as if only the documents it passes were in the index.
     allow: ?Allow = null,
+    /// When set, one step of the search is done and no other: see `Stage`.
+    stage: ?Stage = null,
     tuning: Tuning = .{},
+};
+
+/// How the words of a query are looked for.
+pub const Way = enum {
+    /// As they were typed.
+    as_typed,
+    /// Also with typos, and with a space taken out or put in.
+    every_way,
+};
+
+/// One step of a search. A search over one segment decides for itself how far to go: whether
+/// enough match as typed, and which words to leave out when nothing has them all. Over several
+/// segments that has to be decided for all of them together, by whoever asks each for a step.
+pub const Stage = struct {
+    part: union(enum) {
+        /// Every word.
+        all,
+        /// All but one word, for each word in turn.
+        one_out,
+        /// All but this word.
+        without: usize,
+        /// This many words from the start.
+        first: usize,
+    },
+    /// With `one_out`, the way for each word left out; otherwise one way.
+    ways: []const Way,
+};
+
+/// What a query is made of: for whoever chooses its stages.
+pub const Outline = struct {
+    /// For each word, whether it is long enough to be looked for with typos.
+    typos: []const bool,
 };
 
 /// Says which documents a search may return.
@@ -1175,6 +1209,11 @@ pub const Segment = struct {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
         var more_ways = options.split_join;
         for (ready.words) |word| more_ways = more_ways or word.typos > 0;
+        if (options.stage) |stage| {
+            // Only the plain step is this simple; and whether it is enough is not for us to say.
+            if (stage.part != .all or stage.ways[0] != .as_typed) return null;
+            more_ways = false;
+        }
         if (options.allow) |allow| {
             for (allow.required) |group| {
                 if (group.len == 0) return null;
@@ -1216,6 +1255,9 @@ pub const Segment = struct {
         const found = try arena.alloc([]const Source, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
         var more_ways = options.split_join;
+        if (options.stage) |stage| {
+            if (stage.part != .all or stage.ways[0] != .as_typed) return null;
+        }
         for (found, ready.words) |*slot, word| {
             slot.* = try searcher.sources(word, .without_typos);
             if (slot.len == 0) return null;
@@ -1224,6 +1266,7 @@ pub const Segment = struct {
             fewest = @min(fewest, docs);
             more_ways = more_ways or word.typos > 0;
         }
+        if (options.stage != null) more_ways = false;
         return .{ .found = found, .fewest = fewest, .enough = if (more_ways) @max(options.typos_below, 1) else 1 };
     }
 
@@ -1263,6 +1306,14 @@ pub const Segment = struct {
         return scores;
     }
 
+    /// The words of a query, or null when it has nothing to search for.
+    pub fn outline(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Outline {
+        const ready = (try self.prepare(arena, query, options)) orelse return null;
+        const typos = try arena.alloc(bool, ready.words.len);
+        for (typos, ready.words) |*slot, word| slot.* = word.typos > 0;
+        return .{ .typos = typos };
+    }
+
     pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
         const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
         const prepared = try self.prepare(arena, query, options);
@@ -1271,6 +1322,43 @@ pub const Segment = struct {
         const searched = ready.fields;
         const all = ready.words;
         var memo = Memo{};
+        if (options.stage) |stage| switch (stage.part) {
+            .all => return searchWay(arena, searched, all, options, &memo, stage.ways[0]),
+            .first => |kept| {
+                std.debug.assert(kept > 0 and kept < all.len);
+                const result = try searchWay(arena, searched, all[0..kept], options, &memo, stage.ways[0]);
+                for (result.scores) |*score| score.missing += @intCast(all.len - kept);
+                return result;
+            },
+            .without => |left_out| {
+                std.debug.assert(all.len > 1 and left_out < all.len);
+                const rest = try arena.alloc(Word, all.len - 1);
+                @memcpy(rest[0..left_out], all[0..left_out]);
+                @memcpy(rest[left_out..], all[left_out + 1 ..]);
+                const result = try searchWay(arena, searched, rest, options, &memo, stage.ways[0]);
+                for (result.scores) |*score| score.missing += 1;
+                return result;
+            },
+            .one_out => {
+                std.debug.assert(all.len > 1 and stage.ways.len == all.len);
+                var found: std.ArrayList(Found) = .empty;
+                var complete = true;
+                for (0..all.len) |left_out| {
+                    const rest = try arena.alloc(Word, all.len - 1);
+                    @memcpy(rest[0..left_out], all[0..left_out]);
+                    @memcpy(rest[left_out..], all[left_out + 1 ..]);
+                    const result = try searchWay(arena, searched, rest, options, &memo, stage.ways[left_out]);
+                    for (result.docs, result.scores) |doc, score| {
+                        var charged = score;
+                        charged.missing += 1;
+                        try found.append(arena, .{ .key = charged.keyBy(options.rules), .doc = doc, .score = charged });
+                    }
+                    complete = complete and result.exhaustive;
+                }
+                if (found.items.len == 0) return none;
+                return bestOf(arena, found.items, options.limit, complete);
+            },
+        };
         const whole = try searchWords(arena, searched, all, options, &memo);
         if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
 
@@ -1323,6 +1411,24 @@ fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool) !Searc
         try scores.append(arena, hit.score);
     }
     return .{ .docs = docs.items, .scores = scores.items, .exhaustive = complete and !more };
+}
+
+/// The best documents for these words, looked for one way and no other.
+fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo, way: Way) !SearchResult {
+    switch (way) {
+        .every_way => {
+            var forced = options;
+            // Whoever chose this way has seen that too few match as typed, in all segments
+            // together: fewer than the limit, so the other ways are looked at here too.
+            forced.typos_below = std.math.maxInt(usize);
+            return searchWords(arena, fields, words, forced, memo);
+        },
+        .as_typed => {
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
+            const typed = try searcher.run(.without_typos);
+            return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
+        },
+    }
 }
 
 /// The best documents for these words: as typed when enough match that way, and otherwise with

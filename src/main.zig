@@ -5,6 +5,16 @@
 //!     zig-search search <segment> <query> [limit] [typos] [options]
 //!     zig-search bench <segment> <queries.txt> [limit] [typos] [--filter <filter>]
 //!
+//!     zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
+//!     zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
+//!     zig-search delete <collection> <id>...
+//!     zig-search get <collection> <id>
+//!     zig-search optimize <collection>
+//!     zig-search stats <collection>
+//!
+//! A segment is one file, written once. A collection is a directory that documents can be put
+//! into and removed from while it is searched; `search` and `bench` take either.
+//!
 //! `index` reads one JSON object per line and writes a segment that indexes the named fields
 //! as text. Documents are returned in the order they were read, so put the best ones first.
 //! Columns are what filters, sorting, facets and grouping read: each is a key of the documents
@@ -19,6 +29,15 @@ const usage =
     \\  zig-search index <documents.jsonl> <segment> <field[,field...]> [column:kind[,...]]
     \\  zig-search search <segment> <query> [limit] [typos] [options]
     \\  zig-search bench <segment> <queries.txt> [limit] [typos] [--filter <filter>]
+    \\
+    \\  zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
+    \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
+    \\  zig-search delete <collection> <id>...
+    \\  zig-search get <collection> <id>
+    \\  zig-search optimize <collection>
+    \\  zig-search stats <collection>
+    \\
+    \\search and bench take a segment file or a collection directory.
     \\
     \\kinds of column: int, float, keyword, geo
     \\
@@ -35,7 +54,7 @@ const usage =
 
 /// What came after the command: the plain arguments in order, and the value of each option.
 const Args = struct {
-    plain: [4][]const u8 = undefined,
+    plain: [16][]const u8 = undefined,
     count: usize = 0,
     filter: ?[]const u8 = null,
     sort: ?[]const u8 = null,
@@ -43,12 +62,20 @@ const Args = struct {
     group: ?[]const u8 = null,
     group_limit: usize = 1,
     offset: usize = 0,
+    id: []const u8 = "id",
+    batch: usize = 1000,
+    sync: bool = true,
+    flush: usize = (search.collection.Options{}).flush_docs,
 
     fn parse(args: []const []const u8) !Args {
         var self = Args{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (std.mem.eql(u8, arg, "--no-sync")) {
+                self.sync = false;
+                continue;
+            }
             if (!std.mem.startsWith(u8, arg, "--")) {
                 if (self.count == self.plain.len) return error.InvalidArguments;
                 self.plain[self.count] = arg;
@@ -78,6 +105,14 @@ const Args = struct {
                 self.group_limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
             } else if (std.mem.eql(u8, name, "--offset")) {
                 self.offset = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+            } else if (std.mem.eql(u8, name, "--batch")) {
+                self.batch = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+                if (self.batch == 0) return error.InvalidArguments;
+            } else if (std.mem.eql(u8, name, "--flush")) {
+                self.flush = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+                if (self.flush == 0) return error.InvalidArguments;
+            } else if (std.mem.eql(u8, name, "--id")) {
+                self.id = value;
             } else return error.InvalidArguments;
         }
         return self;
@@ -104,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         },
         // Mistakes in what was asked, not in the program: said plainly, with no stack trace.
-        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.TooComplex, error.InvalidSort, error.InvalidColumns => {
+        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.TooComplex, error.InvalidSort, error.InvalidColumns, error.NoFields, error.NoCollection, error.CollectionExists => {
             try out.flush();
             std.debug.print("zig-search: {s}\n", .{switch (err) {
                 error.InvalidFilter => "that is not a filter",
@@ -112,6 +147,9 @@ pub fn main(init: std.process.Init) !void {
                 error.WrongType => "a value or a column is of the wrong kind for that",
                 error.TooComplex => "the filter is too complex",
                 error.InvalidSort => "that is not a sort",
+                error.NoFields => "name at least one field to search",
+                error.NoCollection => "there is no collection there",
+                error.CollectionExists => "there is a collection there already",
                 else => "columns are written name:kind, with a kind of int, float, keyword or geo",
             }});
             std.process.exit(1);
@@ -130,10 +168,53 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
     if (std.mem.eql(u8, command, "index") and (args.count == 3 or args.count == 4)) {
         try index(init, out, args.plain[0], args.plain[1], args.plain[2], if (args.count == 4) args.plain[3] else "");
     } else if (std.mem.eql(u8, command, "search") and args.count >= 2) {
-        try query(init, out, args);
+        if (isDirectory(init.io, args.plain[0])) try queryCollection(init, out, args) else try query(init, out, args);
     } else if (std.mem.eql(u8, command, "bench") and args.count >= 2) {
         try bench(init, out, args);
+    } else if (std.mem.eql(u8, command, "create") and (args.count == 2 or args.count == 3)) {
+        const schema = try search.document.Schema.parse(init.arena.allocator(), args.id, args.plain[1], if (args.count == 3) args.plain[2] else "");
+        var collection = try Collection.create(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], schema, .{});
+        collection.close();
+    } else if (std.mem.eql(u8, command, "put") and args.count == 2) {
+        try put(init, out, args);
+    } else if (std.mem.eql(u8, command, "delete") and args.count >= 2) {
+        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        defer collection.close();
+        var removed: usize = 0;
+        for (args.plain[1..args.count]) |id| removed += @intFromBool(try collection.delete(id));
+        try collection.commit();
+        try out.print("removed {d} of {d}\n", .{ removed, args.count - 1 });
+    } else if (std.mem.eql(u8, command, "get") and args.count == 2) {
+        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        defer collection.close();
+        if (try collection.get(init.arena.allocator(), args.plain[1])) |json| try out.print("{s}\n", .{json}) else {
+            try out.flush();
+            std.process.exit(1);
+        }
+    } else if (std.mem.eql(u8, command, "optimize") and args.count == 1) {
+        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        defer collection.close();
+        const start = std.Io.Timestamp.now(init.io, .awake);
+        try collection.optimize();
+        try out.print("{d} documents in {d} segments, in {d:.0} ms\n", .{ collection.stats().documents, collection.stats().segments, milliseconds(start, init.io) });
+    } else if (std.mem.eql(u8, command, "stats") and args.count == 1) {
+        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        defer collection.close();
+        const stats = collection.stats();
+        try out.print("{d} documents: {d} segments, {d} not yet in one, {d} removed and not yet dropped\n", .{ stats.documents, stats.segments, stats.fresh, stats.removed });
+    } else if (std.mem.eql(u8, command, "stress") and args.count == 3) {
+        try stress(init, out, args);
+    } else if (std.mem.eql(u8, command, "stress-check") and args.count == 3) {
+        try stressCheck(init, out, args);
     } else return error.InvalidArguments;
+}
+
+const Collection = search.collection.Collection;
+
+fn isDirectory(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
 }
 
 fn milliseconds(start: std.Io.Timestamp, io: std.Io) f64 {
@@ -147,21 +228,7 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
     const arena = init.arena.allocator();
     const start = std.Io.Timestamp.now(io, .awake);
 
-    var names: std.ArrayList([]const u8) = .empty;
-    var name_parts = std.mem.tokenizeScalar(u8, field_list, ',');
-    while (name_parts.next()) |name| try names.append(arena, name);
-    if (names.items.len == 0) return error.NoFields;
-    const values = try arena.alloc([]const u8, names.items.len);
-
-    var specs: std.ArrayList(search.columns.Spec) = .empty;
-    var column_parts = std.mem.tokenizeScalar(u8, column_list, ',');
-    while (column_parts.next()) |part| {
-        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return error.InvalidColumns;
-        const kind = std.meta.stringToEnum(search.columns.Kind, part[colon + 1 ..]) orelse return error.InvalidColumns;
-        if (colon == 0) return error.InvalidColumns;
-        try specs.append(arena, .{ .name = part[0..colon], .kind = kind });
-    }
-    const column_values = try arena.alloc(search.columns.Value, specs.items.len);
+    const schema = try search.document.Schema.parse(arena, "id", field_list, column_list);
     // Values that were not of their column's kind, and so were left out.
     var mistyped: usize = 0;
 
@@ -181,12 +248,9 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
     var output_writer = output.writer(io, output_buffer);
     const segment = &output_writer.interface;
 
-    var builder = try search.segment.Builder.initTo(gpa, names.items, .{}, segment);
+    var builder = try search.segment.Builder.initTo(gpa, schema.fields, .{}, segment);
     defer builder.deinit();
-    builder.setColumns(specs.items) catch |err| switch (err) {
-        error.DuplicateColumn => return error.InvalidColumns,
-        else => return err,
-    };
+    try builder.setColumns(schema.columns);
 
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
@@ -198,19 +262,15 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
         if (line.len == 0) continue;
         _ = line_arena.reset(.retain_capacity);
         const scratch = line_arena.allocator();
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, line, .{}) catch {
-            skipped += 1;
-            continue;
+        const document = search.document.read(scratch, schema, line) catch |err| switch (err) {
+            error.NotAnObject => {
+                skipped += 1;
+                continue;
+            },
+            else => return err,
         };
-        if (parsed != .object) {
-            skipped += 1;
-            continue;
-        }
-        for (names.items, values) |name, *value| value.* = try textOf(scratch, parsed.object.get(name));
-        for (specs.items, column_values) |spec, *value| {
-            value.* = try columnValue(scratch, spec.kind, parsed.object.get(spec.name), &mistyped);
-        }
-        _ = try builder.addWith(line, values, column_values);
+        mistyped += document.mistyped;
+        _ = try builder.addWith(line, document.values, document.column_values);
     }
 
     const documents = builder.count();
@@ -223,76 +283,8 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
     if (mistyped > 0) try out.print("{d} values were not of their column's kind and were left out\n", .{mistyped});
 }
 
-/// What a document has in a column, from its JSON. A value of the wrong kind counts as none
-/// and is added to `mistyped`.
-fn columnValue(scratch: std.mem.Allocator, kind: search.columns.Kind, maybe_value: ?std.json.Value, mistyped: *usize) !search.columns.Value {
-    const value = maybe_value orelse return .none;
-    if (value == .null) return .none;
-    switch (kind) {
-        .int => switch (value) {
-            .integer => |number| return .{ .int = number },
-            .bool => |yes| return .{ .int = @intFromBool(yes) },
-            else => {},
-        },
-        .float => switch (value) {
-            .integer => |number| return .{ .float = @floatFromInt(number) },
-            .float => |number| return .{ .float = number },
-            else => {},
-        },
-        .keyword => switch (value) {
-            .string => |text| return .{ .keyword = text },
-            .integer => |number| return .{ .keyword = try std.fmt.allocPrint(scratch, "{d}", .{number}) },
-            .array => |items| {
-                var texts: std.ArrayList([]const u8) = .empty;
-                for (items.items) |item| {
-                    if (item == .string) try texts.append(scratch, item.string) else mistyped.* += 1;
-                }
-                return if (texts.items.len == 0) .none else .{ .keywords = texts.items };
-            },
-            else => {},
-        },
-        .geo => if (value == .array and value.array.items.len == 2) {
-            const lat = numberOf(value.array.items[0]);
-            const lng = numberOf(value.array.items[1]);
-            if (lat != null and lng != null and @abs(lat.?) <= 90 and @abs(lng.?) <= 180) return .{ .geo = .{ lat.?, lng.? } };
-        },
-    }
-    mistyped.* += 1;
-    return .none;
-}
-
-fn numberOf(value: std.json.Value) ?f64 {
-    return switch (value) {
-        .integer => |number| @floatFromInt(number),
-        .float => |number| number,
-        else => null,
-    };
-}
-
 /// The longest line of input that can be read: one document.
 const max_line = 16 * 1024 * 1024;
-
-/// The text to index for a JSON value: a string as it is, a number as written, the strings of
-/// an array one per line. Anything else has no text.
-fn textOf(scratch: std.mem.Allocator, maybe_value: ?std.json.Value) ![]const u8 {
-    const value = maybe_value orelse return "";
-    return switch (value) {
-        .string => |text| text,
-        .number_string => |text| text,
-        .integer => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
-        .float => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
-        .array => |items| joined: {
-            var text: std.ArrayList(u8) = .empty;
-            for (items.items) |item| {
-                if (item != .string) continue;
-                try text.appendSlice(scratch, item.string);
-                try text.append(scratch, '\n');
-            }
-            break :joined text.items;
-        },
-        else => "",
-    };
-}
 
 /// A segment file, mapped into memory.
 const Opened = struct {
@@ -396,20 +388,7 @@ fn query(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
             doc, score.typos, score.proximity, score.attribute, score.inexact, try segment.document(init.arena.allocator(), doc),
         });
     }
-    for (result.facets) |facet| {
-        try out.print("{s}: {d} values", .{ facet.column, facet.distinct });
-        if (facet.stats) |stats| {
-            if (stats.count > 0) try out.print(", from {d} to {d}, sum {d}", .{ stats.min, stats.max, stats.sum });
-        }
-        try out.writeAll("\n");
-        for (facet.values) |value| {
-            switch (value.value) {
-                .keyword => |text| try out.print("  {d}\t{s}\n", .{ value.count, text }),
-                .int => |number| try out.print("  {d}\t{d}\n", .{ value.count, number }),
-                .float => |number| try out.print("  {d}\t{d}\n", .{ value.count, number }),
-            }
-        }
-    }
+    try printFacets(out, result.facets);
     if (options.group_by != null) try out.print("{d} groups, ", .{result.found_groups});
     try out.print("{d}{s} of {d} documents in {d:.3} ms\n", .{
         result.found, if (result.found_exact) "" else "+", segment.doc_count, best,
@@ -420,15 +399,34 @@ fn query(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
 /// milliseconds, how many documents came back, the query, and the best document.
 fn bench(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     const io = init.io;
-    var opened = try Opened.init(init, args.plain[0]);
-    defer opened.deinit(init);
-    const segment = &opened.segment;
     const options = try optionsOf(init.arena.allocator(), args);
-
     const queries = try std.Io.Dir.cwd().readFileAlloc(io, args.plain[1], init.gpa, .unlimited);
     defer init.gpa.free(queries);
     var scratch = std.heap.ArenaAllocator.init(init.gpa);
     defer scratch.deinit();
+
+    if (isDirectory(io, args.plain[0])) {
+        var collection = try Collection.open(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
+        defer collection.close();
+        var lines = std.mem.splitScalar(u8, queries, '\n');
+        while (lines.next()) |raw| {
+            const text = std.mem.trim(u8, raw, " \t\r");
+            if (text.len == 0) continue;
+            var best: f64 = std.math.inf(f64);
+            var result: search.collection.Result = undefined;
+            for (0..3) |_| {
+                _ = scratch.reset(.retain_capacity);
+                const start = std.Io.Timestamp.now(io, .awake);
+                result = try collection.search(scratch.allocator(), text, options);
+                best = @min(best, milliseconds(start, io));
+            }
+            try out.print("{d:.4}\t{d}\t{s}\t{s}\n", .{ best, result.hits.len, text, if (result.hits.len > 0) result.hits[0].document else "" });
+        }
+        return;
+    }
+    var opened = try Opened.init(init, args.plain[0]);
+    defer opened.deinit(init);
+    const segment = &opened.segment;
 
     var lines = std.mem.splitScalar(u8, queries, '\n');
     while (lines.next()) |raw| {
@@ -445,4 +443,196 @@ fn bench(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
         const top = if (result.docs.len > 0) try segment.document(scratch.allocator(), result.docs[0]) else "";
         try out.print("{d:.4}\t{d}\t{s}\t{s}\n", .{ best, result.docs.len, text, top });
     }
+}
+
+fn printFacets(out: *std.Io.Writer, facets: []const search.query.Facet) !void {
+    for (facets) |facet| {
+        try out.print("{s}: {d} values", .{ facet.column, facet.distinct });
+        if (facet.stats) |stats| {
+            if (stats.count > 0) try out.print(", from {d} to {d}, sum {d}", .{ stats.min, stats.max, stats.sum });
+        }
+        try out.writeAll("\n");
+        for (facet.values) |value| {
+            switch (value.value) {
+                .keyword => |text| try out.print("  {d}\t{s}\n", .{ value.count, text }),
+                .int => |number| try out.print("  {d}\t{d}\n", .{ value.count, number }),
+                .float => |number| try out.print("  {d}\t{d}\n", .{ value.count, number }),
+            }
+        }
+    }
+}
+
+fn queryCollection(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
+    const io = init.io;
+    var collection = try Collection.open(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
+    defer collection.close();
+    const options = try optionsOf(init.arena.allocator(), args);
+
+    var best: f64 = std.math.inf(f64);
+    var result: search.collection.Result = undefined;
+    var scratch = std.heap.ArenaAllocator.init(init.gpa);
+    defer scratch.deinit();
+    for (0..5) |_| {
+        _ = scratch.reset(.retain_capacity);
+        const start = std.Io.Timestamp.now(io, .awake);
+        result = try collection.search(scratch.allocator(), args.plain[1], options);
+        best = @min(best, milliseconds(start, io));
+    }
+
+    var group: usize = 0;
+    for (result.hits, 0..) |hit, place| {
+        if (group < result.groups.len and result.groups[group].first == place) {
+            try out.print("group {d}\n", .{options.offset + group + 1});
+            group += 1;
+        }
+        try out.print("typos {d} proximity {d} attribute {d} inexact {d}\t{s}\n", .{ hit.score.typos, hit.score.proximity, hit.score.attribute, hit.score.inexact, hit.document });
+    }
+    try printFacets(out, result.facets);
+    if (options.group_by != null) try out.print("{d} groups, ", .{result.found_groups});
+    const stats = collection.stats();
+    try out.print("{d}{s} of {d} documents in {d} segments in {d:.3} ms\n", .{
+        result.found, if (result.found_exact) "" else "+", stats.documents, stats.segments + @intFromBool(stats.fresh > 0), best,
+    });
+}
+
+/// Puts every line of a file into a collection, committing after each `--batch` of them.
+fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    var collection = try Collection.open(gpa, io, std.Io.Dir.cwd(), args.plain[0], .{ .sync = args.sync, .flush_docs = args.flush, .flush_bytes = std.math.maxInt(usize) });
+    defer collection.close();
+    const start = std.Io.Timestamp.now(io, .awake);
+
+    const input = try std.Io.Dir.cwd().openFile(io, args.plain[1], .{});
+    defer input.close(io);
+    const line_buffer = try gpa.alloc(u8, max_line);
+    defer gpa.free(line_buffer);
+    var input_reader = input.reader(io, line_buffer);
+    const in = &input_reader.interface;
+
+    var done: usize = 0;
+    var skipped: usize = 0;
+    while (try in.takeDelimiter('\n')) |raw| {
+        if (std.mem.trim(u8, raw, " \t\r").len == 0) continue;
+        collection.put(raw) catch |err| switch (err) {
+            error.NotAnObject, error.NoId => {
+                skipped += 1;
+                continue;
+            },
+            else => return err,
+        };
+        done += 1;
+        if (done % args.batch == 0) try collection.commit();
+    }
+    try collection.commit();
+    const stats = collection.stats();
+    try out.print("put {d} documents ({d} lines skipped) in {d:.0} ms: {d} documents in {d} segments, {d} not yet in one\n", .{
+        done, skipped, milliseconds(start, io), stats.documents, stats.segments, stats.fresh,
+    });
+}
+
+// ---- A test of what a killed process leaves behind ----
+//
+// `stress` writes an endless, repeatable run of puts and deletes, and says after each commit how
+// far it has got. `stress-check` opens what is left after the writer was killed and finds how
+// far the collection got: every change the writer said was done must be there, and what is
+// there must be the run up to some point, with nothing after it. See tools/crash_loop.py.
+
+const stress_ids = 300;
+const stress_options = search.collection.Options{ .flush_docs = 64, .merge_factor = 3, .max_merged_docs = 2000 };
+
+const StressOp = struct {
+    id_buf: [16]u8 = undefined,
+    id_len: usize = 0,
+    json_buf: [96]u8 = undefined,
+    /// Zero for a delete.
+    json_len: usize = 0,
+    /// Whether to commit after it.
+    commit: bool,
+
+    fn at(seed: u64, n: u64) StressOp {
+        var prng = std.Random.DefaultPrng.init(seed ^ (n *% 0x9e3779b97f4a7c15));
+        const random = prng.random();
+        var op = StressOp{ .commit = random.uintLessThan(u8, 8) == 0 };
+        op.id_len = (std.fmt.bufPrint(&op.id_buf, "k{d}", .{random.uintLessThan(u32, stress_ids)}) catch unreachable).len;
+        if (random.uintLessThan(u8, 4) != 0) {
+            op.json_len = (std.fmt.bufPrint(&op.json_buf, "{{\"id\":\"{s}\",\"name\":\"common w{d} v{d}\",\"seq\":{d}}}", .{
+                op.id_buf[0..op.id_len], random.uintLessThan(u8, 50), n, n,
+            }) catch unreachable).len;
+        }
+        return op;
+    }
+
+    fn id(self: *const StressOp) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+};
+
+fn stress(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
+    const seed = std.fmt.parseInt(u64, args.plain[1], 10) catch return error.InvalidArguments;
+    var n = std.fmt.parseInt(u64, args.plain[2], 10) catch return error.InvalidArguments;
+    var options = stress_options;
+    options.sync = args.sync;
+    var collection = Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], options) catch |err| switch (err) {
+        error.FileNotFound, error.NoCollection => try Collection.create(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{ .fields = &.{"name"}, .columns = &.{.{ .name = "seq", .kind = .int }} }, options),
+        else => return err,
+    };
+    defer collection.close();
+    while (true) : (n += 1) {
+        const op = StressOp.at(seed, n);
+        if (op.json_len > 0) try collection.put(op.json_buf[0..op.json_len]) else _ = try collection.delete(op.id());
+        if (!op.commit) continue;
+        try collection.commit();
+        try out.print("acked {d}\n", .{n + 1});
+        try out.flush();
+    }
+}
+
+fn stressCheck(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
+    const seed = std.fmt.parseInt(u64, args.plain[1], 10) catch return error.InvalidArguments;
+    const acked = std.fmt.parseInt(u64, args.plain[2], 10) catch return error.InvalidArguments;
+    const arena = init.arena.allocator();
+    var collection = Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], stress_options) catch |err| switch (err) {
+        // The writer was killed before there was a collection at all.
+        error.FileNotFound, error.NoCollection => if (acked == 0) return out.writeAll("state 0\n") else return err,
+        else => return err,
+    };
+    defer collection.close();
+
+    // What each id should hold after the first `n` changes: the change that last put it.
+    const model = try arena.alloc(?u64, stress_ids);
+    @memset(model, null);
+    var n: u64 = 0;
+    var scratch = std.heap.ArenaAllocator.init(init.gpa);
+    defer scratch.deinit();
+    // The writer may have got a little further than it had time to say.
+    while (n <= acked + 4096) : (n += 1) {
+        if (n >= acked) same: {
+            var live: u64 = 0;
+            for (model, 0..) |last, slot| {
+                _ = scratch.reset(.retain_capacity);
+                var id_buf: [16]u8 = undefined;
+                const got = try collection.get(scratch.allocator(), try std.fmt.bufPrint(&id_buf, "k{d}", .{slot}));
+                if ((got == null) != (last == null)) break :same;
+                const put_by = last orelse continue;
+                live += 1;
+                const op = StressOp.at(seed, put_by);
+                if (!std.mem.eql(u8, got.?, op.json_buf[0..op.json_len])) break :same;
+            }
+            // Searching agrees with reading by id.
+            _ = scratch.reset(.retain_capacity);
+            const found = try collection.search(scratch.allocator(), "common", .{ .count = true, .limit = 1 });
+            if (collection.stats().documents != live or found.found != live or !found.found_exact) {
+                std.debug.print("zig-search: {d} documents by id, {d} counted, {d} found by search\n", .{ live, collection.stats().documents, found.found });
+                std.process.exit(1);
+            }
+            try out.print("state {d}\n", .{n});
+            return;
+        }
+        const op = StressOp.at(seed, n);
+        const slot = std.fmt.parseInt(usize, op.id()[1..], 10) catch unreachable;
+        model[slot] = if (op.json_len > 0) n else null;
+    }
+    std.debug.print("zig-search: the collection is not the run of changes up to any point from {d} on\n", .{acked});
+    std.process.exit(1);
 }

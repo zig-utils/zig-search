@@ -1,0 +1,1282 @@
+//! A collection: documents that can be added, replaced and removed while they are searched.
+//!
+//! A segment is written once and never changed, so a collection is several of them and the
+//! little that is not in one yet:
+//!
+//! - **The log.** Every change is first a record in a write-ahead log (wal.zig). `commit`
+//!   writes the records out, and a change is done when `commit` returns.
+//! - **Fresh documents.** Documents added since the last flush are kept in memory, and a small
+//!   segment is built from them when a search needs it.
+//! - **Segments on disk.** A flush writes the fresh documents as a segment file. Each segment
+//!   has a table beside it that finds a document by its id.
+//! - **Removed documents.** Removing or replacing a document sets a bit for it in its segment.
+//!   Searches leave those out, and a merge drops them for good.
+//! - **The manifest.** One small file says which segments make up the collection, which of
+//!   their documents are removed, and which log goes with them. It is replaced whole, by
+//!   writing a new file and renaming it over the old one, so it is always one state or the
+//!   next and never between.
+//!
+//! Opening a collection reads the manifest, opens its segments, and plays the log back over
+//! them. Playing a record twice does no harm: a put removes whatever has its id first, and a
+//! delete of a document that is gone does nothing. So a log may be older than the manifest
+//! beside it, which is what a merge leaves.
+//!
+//! A segment is merged with its neighbours when enough small ones have gathered, by building
+//! a new segment from their stored documents. Merging only neighbours keeps documents in the
+//! order they were last written, which is the order equal matches come back in.
+//!
+//! A search asks every segment and puts the answers together. What it returns does not depend
+//! on how the documents happen to be spread over segments: whether enough match as typed, and
+//! which words to leave out when nothing has them all, is decided for all segments together
+//! and each is then asked for that step (`segment.Stage`).
+//!
+//! One thread at a time: a collection has no locks of its own.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const columns = @import("columns.zig");
+const document = @import("document.zig");
+const query = @import("query.zig");
+const segment_mod = @import("segment.zig");
+const wal = @import("wal.zig");
+const Segment = segment_mod.Segment;
+const Score = segment_mod.Score;
+
+pub const Schema = document.Schema;
+
+pub const Options = struct {
+    /// Whether `commit` waits until its records are on disk. Without, they are with the
+    /// operating system when it returns: safe from this process dying, not from a power cut.
+    sync: bool = true,
+    /// Fresh documents are written as a segment once there are this many, or this many bytes.
+    flush_docs: usize = 8192,
+    flush_bytes: usize = 16 * 1024 * 1024,
+    /// This many neighbouring segments of about one size are merged into one.
+    merge_factor: usize = 8,
+    /// A merge never makes a segment of more documents than this.
+    max_merged_docs: u32 = 1_000_000,
+    /// Merge after a flush when there is something to merge.
+    auto_merge: bool = true,
+    /// A search builds a segment of the fresh documents. When only a few have come since it
+    /// last did, it builds a second small one of just those: up to this many, or a quarter of
+    /// what the first holds if that is more.
+    fresh_tail: usize = 64,
+};
+
+pub const Hit = struct {
+    /// The document as it was put.
+    document: []const u8,
+    score: Score,
+};
+
+pub const Result = struct {
+    /// The page, in order.
+    hits: []const Hit,
+    /// With `group_by`: the page's groups, as places in `hits`.
+    groups: []const query.Group = &.{},
+    /// How many documents match. When `found_exact` is false there are at least this many.
+    found: usize,
+    found_exact: bool,
+    found_groups: usize = 0,
+    facets: []const query.Facet = &.{},
+};
+
+pub const Stats = struct {
+    /// Documents that a search can find.
+    documents: u64,
+    /// Segments on disk.
+    segments: usize,
+    /// Documents not yet in a segment on disk.
+    fresh: usize,
+    /// Removed documents still taking up room in segments on disk.
+    removed: u64,
+};
+
+const manifest_name = "MANIFEST";
+const manifest_tmp = "MANIFEST.tmp";
+const manifest_magic = "ZCOL0001";
+const ids_magic = "ZIDS0001";
+const ids_head = 16;
+
+fn bitSet(bits: []u64, doc: u32) void {
+    bits[doc / 64] |= @as(u64, 1) << @intCast(doc % 64);
+}
+
+fn bitHas(bits: []const u64, doc: u32) bool {
+    return bits[doc / 64] >> @intCast(doc % 64) & 1 != 0;
+}
+
+fn idHash(id: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x5ea5c4, id);
+}
+
+/// A segment on disk, with the table that finds its documents by id.
+const Disk = struct {
+    id: u64,
+    file: Io.File,
+    map: Io.File.MemoryMap,
+    segment: Segment,
+    ids_file: Io.File,
+    ids_map: Io.File.MemoryMap,
+    deleted: []u64,
+    deleted_count: u32 = 0,
+
+    fn open(allocator: Allocator, io: Io, dir: Io.Dir, id: u64) !*Disk {
+        var name_buf: [32]u8 = undefined;
+        const file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id}), .{});
+        errdefer file.close(io);
+        var map = try file.createMemoryMap(io, .{ .len = @intCast(try file.length(io)), .protection = .{ .read = true }, .populate = false });
+        errdefer map.destroy(io);
+        var segment = try Segment.init(allocator, map.memory);
+        errdefer segment.deinit(allocator);
+
+        const ids_file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "{d}.ids", .{id}), .{});
+        errdefer ids_file.close(io);
+        var ids_map = try ids_file.createMemoryMap(io, .{ .len = @intCast(try ids_file.length(io)), .protection = .{ .read = true }, .populate = false });
+        errdefer ids_map.destroy(io);
+        const ids = ids_map.memory;
+        if (ids.len < ids_head or !std.mem.eql(u8, ids[0..ids_magic.len], ids_magic)) return error.CorruptCollection;
+        const slots = std.mem.readInt(u64, ids[8..16], .little);
+        if (slots == 0 or slots & (slots - 1) != 0 or ids.len != ids_head + slots * 8 or slots <= segment.doc_count) return error.CorruptCollection;
+
+        const deleted = try allocator.alloc(u64, (@as(usize, segment.doc_count) + 63) / 64);
+        errdefer allocator.free(deleted);
+        @memset(deleted, 0);
+        const self = try allocator.create(Disk);
+        self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted };
+        return self;
+    }
+
+    fn close(self: *Disk, allocator: Allocator, io: Io) void {
+        allocator.free(self.deleted);
+        self.segment.deinit(allocator);
+        self.ids_map.destroy(io);
+        self.ids_file.close(io);
+        self.map.destroy(io);
+        self.file.close(io);
+        allocator.destroy(self);
+    }
+
+    fn live(self: *const Disk) u32 {
+        return self.segment.doc_count - self.deleted_count;
+    }
+
+    /// The document with this id, removed or not.
+    fn find(self: *const Disk, scratch: Allocator, schema: Schema, id: []const u8) !?u32 {
+        const ids = self.ids_map.memory;
+        const mask = std.mem.readInt(u64, ids[8..16], .little) - 1;
+        const hash = idHash(id);
+        const tag: u64 = hash >> 32;
+        var at = hash & mask;
+        while (true) : (at = (at + 1) & mask) {
+            const slot = std.mem.readInt(u64, ids[ids_head + at * 8 ..][0..8], .little);
+            if (slot == 0) return null;
+            if (slot >> 32 != tag) continue;
+            const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
+            if (doc >= self.segment.doc_count) return error.CorruptCollection;
+            // Two ids can share a tag, so the document is asked.
+            const have = try document.idOf(scratch, schema, try self.segment.document(scratch, doc)) orelse continue;
+            if (std.mem.eql(u8, have, id)) return doc;
+        }
+    }
+};
+
+/// Documents not yet in a segment on disk.
+const Fresh = struct {
+    arena: std.heap.ArenaAllocator,
+    docs: std.ArrayList([]const u8) = .empty,
+    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    deleted: std.ArrayList(u64) = .empty,
+    deleted_count: u32 = 0,
+    bytes: usize = 0,
+    /// A segment of the first `built_docs` documents, when one has been built.
+    built: ?Segment = null,
+    built_bytes: []u8 = &.{},
+    built_docs: usize = 0,
+    /// A segment of the `tail_docs` documents after those.
+    tail: ?Segment = null,
+    tail_bytes: []u8 = &.{},
+    tail_docs: usize = 0,
+
+    fn deinit(self: *Fresh, allocator: Allocator) void {
+        self.dropBuilt(allocator);
+        self.docs.deinit(allocator);
+        self.by_id.deinit(allocator);
+        self.deleted.deinit(allocator);
+        self.arena.deinit();
+    }
+
+    fn dropBuilt(self: *Fresh, allocator: Allocator) void {
+        self.dropTail(allocator);
+        if (self.built) |*built| {
+            built.deinit(allocator);
+            allocator.free(self.built_bytes);
+            self.built = null;
+        }
+        self.built_docs = 0;
+    }
+
+    fn dropTail(self: *Fresh, allocator: Allocator) void {
+        if (self.tail) |*tail| {
+            tail.deinit(allocator);
+            allocator.free(self.tail_bytes);
+            self.tail = null;
+        }
+        self.tail_docs = 0;
+    }
+
+    /// How many of the documents from `from` up to `to` are removed.
+    fn removedIn(self: *const Fresh, from: usize, to: usize) u32 {
+        var count: u32 = 0;
+        for (from..to) |doc| count += @intFromBool(bitHas(self.deleted.items, @intCast(doc)));
+        return count;
+    }
+
+    fn clear(self: *Fresh, allocator: Allocator) void {
+        self.dropBuilt(allocator);
+        self.docs.clearRetainingCapacity();
+        self.by_id.clearRetainingCapacity();
+        self.deleted.clearRetainingCapacity();
+        self.deleted_count = 0;
+        self.bytes = 0;
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn live(self: *const Fresh) usize {
+        return self.docs.items.len - self.deleted_count;
+    }
+
+    fn add(self: *Fresh, allocator: Allocator, id: []const u8, json: []const u8) !void {
+        const a = self.arena.allocator();
+        const doc: u32 = @intCast(self.docs.items.len);
+        try self.docs.ensureUnusedCapacity(allocator, 1);
+        try self.by_id.ensureUnusedCapacity(allocator, 1);
+        if (doc / 64 == self.deleted.items.len) try self.deleted.append(allocator, 0);
+        const kept_id = try a.dupe(u8, id);
+        self.docs.appendAssumeCapacity(try a.dupe(u8, json));
+        self.by_id.putAssumeCapacity(kept_id, doc);
+        self.bytes += json.len;
+    }
+
+    fn remove(self: *Fresh, id: []const u8) bool {
+        const entry = self.by_id.fetchRemove(id) orelse return false;
+        bitSet(self.deleted.items, entry.value);
+        self.deleted_count += 1;
+        return true;
+    }
+};
+
+/// One segment as a search sees it.
+const View = struct {
+    segment: *const Segment,
+    deleted: query.Deleted,
+};
+
+/// What one document is ordered by, for one of the orders asked for.
+const Key = struct {
+    /// A document with no value comes last, whichever way the order goes.
+    missing: bool = false,
+    number: u128 = 0,
+    text: []const u8 = "",
+    text_descending: bool = false,
+};
+
+const Candidate = struct {
+    view: u32,
+    doc: u32,
+    score: Score,
+    keys: []const Key,
+
+    fn before(_: void, a: Candidate, b: Candidate) bool {
+        for (a.keys, b.keys) |x, y| {
+            if (x.missing != y.missing) return y.missing;
+            if (x.missing) continue;
+            if (x.number != y.number) return x.number < y.number;
+            const order = std.mem.order(u8, x.text, y.text);
+            if (order != .eq) return (order == .lt) != x.text_descending;
+        }
+        if (a.view != b.view) return a.view < b.view;
+        return a.doc < b.doc;
+    }
+};
+
+pub const Collection = struct {
+    allocator: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    options: Options,
+    /// Holds the schema.
+    arena: std.heap.ArenaAllocator,
+    schema: Schema,
+    disks: std.ArrayList(*Disk) = .empty,
+    fresh: Fresh,
+    log: wal.Log,
+    wal_id: u64,
+    next_segment: u64,
+    /// For the work of one call.
+    scratch: std.heap.ArenaAllocator,
+
+    /// Makes a new collection in `path` under `parent`, which must not hold one already.
+    pub fn create(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, schema: Schema, options: Options) !Collection {
+        if (schema.fields.len == 0) return error.NoFields;
+        var dir = try parent.createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
+        errdefer dir.close(io);
+        if (dir.access(io, manifest_name, .{})) |_| return error.CollectionExists else |_| {}
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const kept = try schema.dupe(arena.allocator());
+        var log = try wal.Log.create(allocator, io, dir, "wal-1.log");
+        errdefer log.close();
+        var self = Collection{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir,
+            .options = options,
+            .arena = arena,
+            .schema = kept,
+            .fresh = .{ .arena = std.heap.ArenaAllocator.init(allocator) },
+            .log = log,
+            .wal_id = 1,
+            .next_segment = 1,
+            .scratch = std.heap.ArenaAllocator.init(allocator),
+        };
+        try self.writeManifest(self.disks.items, 1);
+        return self;
+    }
+
+    /// Opens the collection in `path` under `parent`, as it was at its last commit.
+    pub fn open(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !Collection {
+        var dir = try parent.openDir(io, path, .{ .iterate = true });
+        errdefer dir.close(io);
+        const bytes = dir.readFileAlloc(io, manifest_name, allocator, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return error.NoCollection,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        var self = Collection{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir,
+            .options = options,
+            .arena = arena,
+            .schema = undefined,
+            .fresh = .{ .arena = std.heap.ArenaAllocator.init(allocator) },
+            .log = undefined,
+            .wal_id = 0,
+            .next_segment = 0,
+            .scratch = std.heap.ArenaAllocator.init(allocator),
+        };
+        errdefer {
+            for (self.disks.items) |disk| disk.close(allocator, io);
+            self.disks.deinit(allocator);
+            self.fresh.deinit(allocator);
+            self.scratch.deinit();
+        }
+        try self.readManifest(bytes);
+        try self.sweep();
+
+        // What the log holds is done again over the segments.
+        var name_buf: [40]u8 = undefined;
+        const log_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{self.wal_id});
+        const logged = try dir.readFileAlloc(io, log_name, allocator, .unlimited);
+        defer allocator.free(logged);
+        var reader = try wal.Reader.init(logged);
+        while (reader.next()) |record| {
+            _ = self.scratch.reset(.retain_capacity);
+            switch (record.kind) {
+                .put => {
+                    const id = try document.idOf(self.scratch.allocator(), self.schema, record.payload) orelse return error.CorruptLog;
+                    try self.applyPut(id, record.payload);
+                },
+                .delete => _ = try self.applyDelete(record.payload),
+            }
+        }
+        self.log = try wal.Log.openAt(allocator, io, dir, log_name, reader.good);
+        return self;
+    }
+
+    /// Closes the collection. Changes since the last commit are lost.
+    pub fn close(self: *Collection) void {
+        self.log.close();
+        for (self.disks.items) |disk| disk.close(self.allocator, self.io);
+        self.disks.deinit(self.allocator);
+        self.fresh.deinit(self.allocator);
+        self.scratch.deinit();
+        self.arena.deinit();
+        self.dir.close(self.io);
+        self.* = undefined;
+    }
+
+    pub fn stats(self: *const Collection) Stats {
+        var out = Stats{ .documents = self.fresh.live(), .segments = self.disks.items.len, .fresh = self.fresh.live(), .removed = 0 };
+        for (self.disks.items) |disk| {
+            out.documents += disk.live();
+            out.removed += disk.deleted_count;
+        }
+        return out;
+    }
+
+    /// Adds a document, in place of any other with its id. It can be searched for at once,
+    /// and is done when `commit` returns.
+    pub fn put(self: *Collection, json: []const u8) !void {
+        _ = self.scratch.reset(.retain_capacity);
+        const line = std.mem.trim(u8, json, " \t\r\n");
+        // Read whole, so that what is logged can always be played back.
+        const read = try document.read(self.scratch.allocator(), self.schema, line);
+        const id = read.id orelse return error.NoId;
+        try self.log.append(.put, line);
+        try self.applyPut(id, line);
+    }
+
+    /// Removes the document with this id. Returns whether there was one.
+    pub fn delete(self: *Collection, id: []const u8) !bool {
+        _ = self.scratch.reset(.retain_capacity);
+        try self.log.append(.delete, id);
+        return self.applyDelete(id);
+    }
+
+    /// Makes every change so far done: they outlast this process. Now and then this also
+    /// writes the fresh documents as a segment, and merges segments. `flush`, `merge` and
+    /// `optimize` commit too.
+    pub fn commit(self: *Collection) !void {
+        try self.log.commit(self.options.sync);
+        if (self.fresh.docs.items.len >= self.options.flush_docs or self.fresh.bytes >= self.options.flush_bytes) try self.flush();
+    }
+
+    fn applyPut(self: *Collection, id: []const u8, json: []const u8) !void {
+        _ = try self.applyDelete(id);
+        try self.fresh.add(self.allocator, id, json);
+    }
+
+    fn applyDelete(self: *Collection, id: []const u8) !bool {
+        if (self.fresh.remove(id)) return true;
+        // At most one segment has it and not removed.
+        var at = self.disks.items.len;
+        while (at > 0) {
+            at -= 1;
+            const disk = self.disks.items[at];
+            const doc = try disk.find(self.scratch.allocator(), self.schema, id) orelse continue;
+            if (bitHas(disk.deleted, doc)) continue;
+            bitSet(disk.deleted, doc);
+            disk.deleted_count += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// The document with this id as it was put, or null.
+    pub fn get(self: *Collection, arena: Allocator, id: []const u8) !?[]const u8 {
+        if (self.fresh.by_id.get(id)) |doc| return try arena.dupe(u8, self.fresh.docs.items[doc]);
+        var at = self.disks.items.len;
+        while (at > 0) {
+            at -= 1;
+            const disk = self.disks.items[at];
+            const doc = try disk.find(arena, self.schema, id) orelse continue;
+            if (bitHas(disk.deleted, doc)) continue;
+            return try disk.segment.document(arena, doc);
+        }
+        return null;
+    }
+
+    // ---- Flushing and merging ----
+
+    /// The documents a new segment is made of, in order.
+    const Feed = struct {
+        fresh: ?*const Fresh = null,
+        disks: []const *Disk = &.{},
+        at: usize = 0,
+        doc: u32 = 0,
+
+        fn next(self: *Feed, scratch: Allocator) !?[]const u8 {
+            if (self.fresh) |fresh| {
+                while (self.doc < fresh.docs.items.len) {
+                    const doc = self.doc;
+                    self.doc += 1;
+                    if (!bitHas(fresh.deleted.items, doc)) return fresh.docs.items[doc];
+                }
+                return null;
+            }
+            while (self.at < self.disks.len) {
+                const disk = self.disks[self.at];
+                while (self.doc < disk.segment.doc_count) {
+                    const doc = self.doc;
+                    self.doc += 1;
+                    if (!bitHas(disk.deleted, doc)) return try disk.segment.document(scratch, doc);
+                }
+                self.at += 1;
+                self.doc = 0;
+            }
+            return null;
+        }
+    };
+
+    /// Writes a segment of the documents `feed` gives, with its table of ids, and opens it.
+    /// Null when there were no documents. The files are on disk when this returns, and are
+    /// part of the collection only once a manifest names them.
+    fn writeSegment(self: *Collection, feed: *Feed) !?*Disk {
+        const allocator = self.allocator;
+        const io = self.io;
+        const id = self.next_segment;
+        self.next_segment += 1;
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
+        var ids_buf: [32]u8 = undefined;
+        const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
+
+        var hashes: std.ArrayList(u64) = .empty;
+        defer hashes.deinit(allocator);
+        {
+            const file = try self.dir.createFile(io, name, .{});
+            defer file.close(io);
+            const buffer = try allocator.alloc(u8, 256 * 1024);
+            defer allocator.free(buffer);
+            var writer = file.writer(io, buffer);
+            var builder = try segment_mod.Builder.initTo(allocator, self.schema.fields, .{}, &writer.interface);
+            defer builder.deinit();
+            try builder.setColumns(self.schema.columns);
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            while (try feed.next(scratch.allocator())) |json| {
+                const read = try document.read(scratch.allocator(), self.schema, json);
+                _ = try builder.addWith(json, read.values, read.column_values);
+                try hashes.append(allocator, idHash(read.id orelse return error.CorruptCollection));
+                _ = scratch.reset(.retain_capacity);
+            }
+            if (hashes.items.len == 0) {
+                self.dir.deleteFile(io, name) catch {};
+                return null;
+            }
+            _ = try builder.finishTo();
+            try writer.interface.flush();
+            try file.sync(io);
+        }
+        {
+            // At most half full, so a search for an id that is not there soon ends.
+            const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.items.len * 2, 2));
+            const table = try allocator.alloc(u8, ids_head + slots * 8);
+            defer allocator.free(table);
+            @memset(table, 0);
+            @memcpy(table[0..ids_magic.len], ids_magic);
+            std.mem.writeInt(u64, table[8..16], slots, .little);
+            for (hashes.items, 0..) |hash, doc| {
+                var at = hash & (slots - 1);
+                while (std.mem.readInt(u64, table[ids_head + at * 8 ..][0..8], .little) != 0) at = (at + 1) & (slots - 1);
+                std.mem.writeInt(u64, table[ids_head + at * 8 ..][0..8], (hash >> 32) << 32 | (doc + 1), .little);
+            }
+            const file = try self.dir.createFile(io, ids_name, .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, table, 0);
+            try file.sync(io);
+        }
+        return try Disk.open(allocator, io, self.dir, id);
+    }
+
+    fn removeFiles(self: *Collection, id: u64) void {
+        var name_buf: [32]u8 = undefined;
+        if (std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id})) |name| self.dir.deleteFile(self.io, name) catch {} else |_| {}
+        if (std.fmt.bufPrint(&name_buf, "{d}.ids", .{id})) |name| self.dir.deleteFile(self.io, name) catch {} else |_| {}
+    }
+
+    /// Writes the fresh documents as a segment and starts a new log. After an error the
+    /// collection should be closed and opened again.
+    pub fn flush(self: *Collection) !void {
+        try self.log.commit(self.options.sync);
+        // Nothing has changed since the last flush.
+        if (self.log.written == wal.magic.len) return;
+
+        var feed = Feed{ .fresh = &self.fresh };
+        const made = try self.writeSegment(&feed);
+        errdefer if (made) |disk| {
+            const id = disk.id;
+            disk.close(self.allocator, self.io);
+            self.removeFiles(id);
+        };
+        var list: std.ArrayList(*Disk) = .empty;
+        errdefer list.deinit(self.allocator);
+        try list.appendSlice(self.allocator, self.disks.items);
+        if (made) |disk| try list.append(self.allocator, disk);
+
+        var name_buf: [40]u8 = undefined;
+        const new_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{self.wal_id + 1});
+        var new_log = try wal.Log.create(self.allocator, self.io, self.dir, new_name);
+        errdefer new_log.close();
+        try self.writeManifest(list.items, self.wal_id + 1);
+
+        // The new state is the collection now.
+        var old_buf: [40]u8 = undefined;
+        const old_name = try std.fmt.bufPrint(&old_buf, "wal-{d}.log", .{self.wal_id});
+        self.log.close();
+        self.dir.deleteFile(self.io, old_name) catch {};
+        self.log = new_log;
+        self.wal_id += 1;
+        self.disks.deinit(self.allocator);
+        self.disks = list;
+        self.fresh.clear(self.allocator);
+
+        if (self.options.auto_merge) try self.merge();
+    }
+
+    /// Merges segments until none are due: neighbours of about one size once there are
+    /// `merge_factor` of them, and any segment more than half removed. Commits first: a merge
+    /// writes down which documents are removed, and that must not run ahead of the log.
+    pub fn merge(self: *Collection) !void {
+        try self.log.commit(self.options.sync);
+        while (self.dueForMerge()) |run| try self.mergeRun(run.start, run.len);
+    }
+
+    fn dueForMerge(self: *const Collection) ?struct { start: usize, len: usize } {
+        const disks = self.disks.items;
+        for (disks, 0..) |disk, at| {
+            if (@as(u64, disk.deleted_count) * 2 > disk.segment.doc_count) return .{ .start = at, .len = 1 };
+        }
+        // Segments are of a size when they hold more documents than the size below and no
+        // more than their own: only neighbours of one size are merged, so that a document
+        // is written again only when its segment has grown `factor` times.
+        const factor = @max(self.options.merge_factor, 2);
+        var below: u64 = 0;
+        var bound: u64 = @max(self.options.flush_docs, 1);
+        while (true) {
+            var start: usize = 0;
+            while (start < disks.len) {
+                var len: usize = 0;
+                var total: u64 = 0;
+                while (start + len < disks.len) : (len += 1) {
+                    const live = disks[start + len].live();
+                    if (live <= below or live > bound or total + live > self.options.max_merged_docs) break;
+                    total += live;
+                }
+                if (len >= factor) return .{ .start = start, .len = len };
+                start += len + 1;
+            }
+            if (bound >= self.options.max_merged_docs) return null;
+            below = bound;
+            bound *|= factor;
+        }
+    }
+
+    /// Makes one segment of all that is in the collection, dropping every removed document.
+    pub fn optimize(self: *Collection) !void {
+        try self.flush();
+        var removed = false;
+        for (self.disks.items) |disk| removed = removed or disk.deleted_count > 0;
+        if (self.disks.items.len > 1 or removed) try self.mergeRun(0, self.disks.items.len);
+    }
+
+    fn mergeRun(self: *Collection, start: usize, len: usize) !void {
+        const old = self.disks.items[start..][0..len];
+        var feed = Feed{ .disks = old };
+        const made = try self.writeSegment(&feed);
+        errdefer if (made) |disk| {
+            const id = disk.id;
+            disk.close(self.allocator, self.io);
+            self.removeFiles(id);
+        };
+        var list: std.ArrayList(*Disk) = .empty;
+        errdefer list.deinit(self.allocator);
+        try list.appendSlice(self.allocator, self.disks.items[0..start]);
+        if (made) |disk| try list.append(self.allocator, disk);
+        try list.appendSlice(self.allocator, self.disks.items[start + len ..]);
+        try self.writeManifest(list.items, self.wal_id);
+
+        for (old) |disk| {
+            const id = disk.id;
+            disk.close(self.allocator, self.io);
+            self.removeFiles(id);
+        }
+        self.disks.deinit(self.allocator);
+        self.disks = list;
+    }
+
+    // ---- The manifest ----
+
+    fn writeManifest(self: *Collection, disks: []const *Disk, wal_id: u64) !void {
+        const allocator = self.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, manifest_magic);
+        try out.appendNTimes(allocator, 0, 4);
+        try putInt(allocator, &out, u64, wal_id);
+        try putInt(allocator, &out, u64, self.next_segment);
+        try putText(allocator, &out, self.schema.id);
+        try putInt(allocator, &out, u32, @intCast(self.schema.fields.len));
+        for (self.schema.fields) |name| try putText(allocator, &out, name);
+        try putInt(allocator, &out, u32, @intCast(self.schema.columns.len));
+        for (self.schema.columns) |spec| {
+            try putText(allocator, &out, spec.name);
+            try out.append(allocator, @backingInt(spec.kind));
+        }
+        try putInt(allocator, &out, u32, @intCast(disks.len));
+        for (disks) |disk| {
+            try putInt(allocator, &out, u64, disk.id);
+            try putInt(allocator, &out, u32, disk.segment.doc_count);
+            try putInt(allocator, &out, u32, disk.deleted_count);
+            for (disk.deleted) |word| try putInt(allocator, &out, u64, word);
+        }
+        std.mem.writeInt(u32, out.items[8..12], std.hash.Crc32.hash(out.items[12..]), .little);
+
+        const io = self.io;
+        {
+            const file = try self.dir.createFile(io, manifest_tmp, .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, out.items, 0);
+            try file.sync(io);
+        }
+        try self.dir.rename(manifest_tmp, self.dir, manifest_name, io);
+        // The new name is in the directory, which is a file to be made safe like any other.
+        if (self.dir.openFile(io, ".", .{})) |file| {
+            file.sync(io) catch {};
+            file.close(io);
+        } else |_| {}
+    }
+
+    fn readManifest(self: *Collection, bytes: []const u8) !void {
+        if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..8], manifest_magic)) return error.CorruptCollection;
+        if (std.hash.Crc32.hash(bytes[12..]) != std.mem.readInt(u32, bytes[8..12], .little)) return error.CorruptCollection;
+        const a = self.arena.allocator();
+        var pos: usize = 12;
+        self.wal_id = try takeInt(bytes, &pos, u64);
+        self.next_segment = try takeInt(bytes, &pos, u64);
+        const id = try a.dupe(u8, try takeText(bytes, &pos));
+        const fields = try a.alloc([]const u8, try takeInt(bytes, &pos, u32));
+        for (fields) |*slot| slot.* = try a.dupe(u8, try takeText(bytes, &pos));
+        const specs = try a.alloc(columns.Spec, try takeInt(bytes, &pos, u32));
+        for (specs) |*slot| {
+            const name = try a.dupe(u8, try takeText(bytes, &pos));
+            if (pos >= bytes.len) return error.CorruptCollection;
+            const kind = std.enums.fromInt(columns.Kind, bytes[pos]) orelse return error.CorruptCollection;
+            pos += 1;
+            slot.* = .{ .name = name, .kind = kind };
+        }
+        self.schema = .{ .id = id, .fields = fields, .columns = specs };
+        const count = try takeInt(bytes, &pos, u32);
+        for (0..count) |_| {
+            const disk_id = try takeInt(bytes, &pos, u64);
+            const docs = try takeInt(bytes, &pos, u32);
+            const deleted_count = try takeInt(bytes, &pos, u32);
+            const disk = try Disk.open(self.allocator, self.io, self.dir, disk_id);
+            errdefer disk.close(self.allocator, self.io);
+            if (disk.segment.doc_count != docs) return error.CorruptCollection;
+            for (disk.deleted) |*word| word.* = try takeInt(bytes, &pos, u64);
+            var set: u32 = 0;
+            for (disk.deleted) |word| set += @popCount(word);
+            if (set != deleted_count) return error.CorruptCollection;
+            disk.deleted_count = deleted_count;
+            try self.disks.append(self.allocator, disk);
+        }
+        if (pos != bytes.len) return error.CorruptCollection;
+    }
+
+    /// Removes files that are not part of the collection: what a flush or a merge was writing
+    /// when the process died, and what it had not yet cleared away.
+    fn sweep(self: *Collection) !void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (stale.items) |name| self.allocator.free(name);
+            stale.deinit(self.allocator);
+        }
+        var entries = self.dir.iterate();
+        while (try entries.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const name = entry.name;
+            var keep = std.mem.eql(u8, name, manifest_name);
+            if (std.mem.startsWith(u8, name, "wal-") and std.mem.endsWith(u8, name, ".log")) {
+                const number = std.fmt.parseInt(u64, name[4 .. name.len - 4], 10) catch continue;
+                keep = number == self.wal_id;
+            } else if (std.mem.endsWith(u8, name, ".zseg") or std.mem.endsWith(u8, name, ".ids")) {
+                const dot = std.mem.lastIndexOfScalar(u8, name, '.').?;
+                const number = std.fmt.parseInt(u64, name[0..dot], 10) catch continue;
+                for (self.disks.items) |disk| keep = keep or disk.id == number;
+            } else if (!std.mem.eql(u8, name, manifest_tmp)) continue;
+            if (!keep) try stale.append(self.allocator, try self.allocator.dupe(u8, name));
+        }
+        for (stale.items) |name| self.dir.deleteFile(self.io, name) catch {};
+    }
+
+    // ---- Searching ----
+
+    /// A segment of the fresh documents from `from` up to `to`.
+    fn buildFrom(self: *Collection, from: usize, to: usize) ![]u8 {
+        var builder = try segment_mod.Builder.init(self.allocator, self.schema.fields, .{});
+        defer builder.deinit();
+        try builder.setColumns(self.schema.columns);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        // Removed ones too, so that a document's number is its place among the fresh ones.
+        for (self.fresh.docs.items[from..to]) |json| {
+            const read = try document.read(scratch.allocator(), self.schema, json);
+            _ = try builder.addWith(json, read.values, read.column_values);
+            _ = scratch.reset(.retain_capacity);
+        }
+        return builder.finish();
+    }
+
+    /// Builds the segments of fresh documents that are not up to date: one of nearly all of
+    /// them, and one of the few that have come since.
+    fn buildFresh(self: *Collection) !void {
+        const fresh = &self.fresh;
+        const count = fresh.docs.items.len;
+        if (fresh.built != null and fresh.built_docs + fresh.tail_docs == count) return;
+        if (fresh.built == null or count - fresh.built_docs > @max(self.options.fresh_tail, fresh.built_docs / 4)) {
+            fresh.dropBuilt(self.allocator);
+            if (count == 0) return;
+            const bytes = try self.buildFrom(0, count);
+            errdefer self.allocator.free(bytes);
+            fresh.built = try Segment.init(self.allocator, bytes);
+            fresh.built_bytes = bytes;
+            fresh.built_docs = count;
+            return;
+        }
+        fresh.dropTail(self.allocator);
+        const bytes = try self.buildFrom(fresh.built_docs, count);
+        errdefer self.allocator.free(bytes);
+        fresh.tail = try Segment.init(self.allocator, bytes);
+        fresh.tail_bytes = bytes;
+        fresh.tail_docs = count - fresh.built_docs;
+    }
+
+    /// Searches the collection as it is now, with every change made so far. `options` are
+    /// those of a search of one segment; `deleted` and the stage of `search` are not used.
+    pub fn search(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
+        try self.buildFresh();
+        var views: std.ArrayList(View) = .empty;
+        for (self.disks.items) |disk| {
+            if (disk.live() == 0) continue;
+            try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.deleted, .count = disk.deleted_count } });
+        }
+        if (self.fresh.built) |*built| {
+            const fresh = &self.fresh;
+            const removed = fresh.removedIn(fresh.built_docs, fresh.docs.items.len);
+            if (fresh.built_docs > fresh.deleted_count - removed) {
+                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.deleted.items, .count = fresh.deleted_count - removed } });
+            }
+            if (fresh.tail) |*tail| {
+                if (fresh.tail_docs > removed) {
+                    try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.deleted.items, .count = removed, .offset = @intCast(fresh.built_docs) } });
+                }
+            }
+        }
+        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
+        const page_end = options.offset +| options.limit;
+        const results = try staged(arena, views.items, text, options, page_end);
+        return gather(arena, views.items, results, options, page_end);
+    }
+};
+
+fn anyFound(results: []const query.Result) bool {
+    for (results) |result| {
+        if (result.found > 0) return true;
+    }
+    return false;
+}
+
+/// Asks every segment for one step of the search.
+fn runAll(arena: Allocator, views: []const View, text: []const u8, options: query.Options, stage: ?segment_mod.Stage, page_end: usize) ![]query.Result {
+    var each = options;
+    each.search.stage = stage;
+    each.offset = 0;
+    each.limit = page_end;
+    if (options.group_by != null) {
+        // Every group of every segment: a group may be in several of them.
+        each.limit = std.math.maxInt(usize);
+    }
+    // Every value of every segment, for the same reason.
+    const facets = try arena.alloc(query.FacetRequest, options.facets.len);
+    for (facets, options.facets) |*slot, request| slot.* = .{ .column = request.column, .limit = std.math.maxInt(usize) };
+    each.facets = facets;
+    const results = try arena.alloc(query.Result, views.len);
+    for (results, views) |*slot, view| {
+        each.deleted = view.deleted;
+        slot.* = try query.run(arena, view.segment, text, each);
+    }
+    return results;
+}
+
+/// How the words of one step are to be looked for: as typed when enough match that way in all
+/// segments together, and every way otherwise.
+fn wayFor(arena: Allocator, views: []const View, text: []const u8, options: query.Options, part: @FieldType(segment_mod.Stage, "part"), may_have_typos: bool, enough: usize) !segment_mod.Way {
+    if (enough == 0 or !(may_have_typos or options.search.split_join)) return .as_typed;
+    var each = query.Options{ .search = options.search, .filter = options.filter, .filter_lists = options.filter_lists, .limit = enough };
+    each.search.stage = .{ .part = part, .ways = &.{.as_typed} };
+    var matched: usize = 0;
+    for (views) |view| {
+        each.deleted = view.deleted;
+        matched += (try query.run(arena, view.segment, text, each)).docs.len;
+        if (matched >= enough) return .as_typed;
+    }
+    return .every_way;
+}
+
+fn any(flags: []const bool) bool {
+    for (flags) |flag| {
+        if (flag) return true;
+    }
+    return false;
+}
+
+/// Does for all segments together what a search of one segment does for itself: the query as
+/// typed if enough match, else every way; and if nothing has every word, without one of them,
+/// and then with fewer and fewer from the start.
+fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize) ![]query.Result {
+    const outline = try views[0].segment.outline(arena, text, options.search) orelse return runAll(arena, views, text, options, null, page_end);
+    const typos = outline.typos;
+    const n = typos.len;
+    const enough = @min(options.search.typos_below, @max(page_end, 1));
+
+    const one = try arena.alloc(segment_mod.Way, 1);
+    one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
+    var results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
+    if (anyFound(results) or n == 1 or !options.search.drop_words) return results;
+
+    const ways = try arena.alloc(segment_mod.Way, n);
+    for (ways, 0..) |*slot, left_out| {
+        var rest = false;
+        for (typos, 0..) |flag, i| rest = rest or (flag and i != left_out);
+        slot.* = try wayFor(arena, views, text, options, .{ .without = left_out }, rest, enough);
+    }
+    results = try runAll(arena, views, text, options, .{ .part = .one_out, .ways = ways }, page_end);
+    if (anyFound(results)) return results;
+
+    var kept = n - 1;
+    while (kept > 1) {
+        kept -= 1;
+        const way = try arena.alloc(segment_mod.Way, 1);
+        way[0] = try wayFor(arena, views, text, options, .{ .first = kept }, any(typos[0..kept]), enough);
+        results = try runAll(arena, views, text, options, .{ .part = .{ .first = kept }, .ways = way }, page_end);
+        if (!anyFound(results) and kept > 1) continue;
+        return results;
+    }
+    return results;
+}
+
+fn keyOf(by: query.SortBy, view: View, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
+    switch (by) {
+        .relevance => return .{ .number = score.keyBy(rules) },
+        .column => |it| {
+            const column = view.segment.column(it.name).?;
+            if (!column.has(doc)) return .{ .missing = true };
+            switch (column.kind) {
+                .int => {
+                    const key: u64 = @as(u64, @bitCast(column.int(doc).?)) ^ (1 << 63);
+                    return .{ .number = if (it.descending) ~key else key };
+                },
+                .float => {
+                    const key = columns.floatKey(column.float(doc).?);
+                    return .{ .number = if (it.descending) ~key else key };
+                },
+                .keyword => {
+                    var numbers = column.numbers(doc);
+                    const first = numbers.next() orelse return .{ .missing = true };
+                    return .{ .text = column.text(first), .text_descending = it.descending };
+                },
+                .geo => unreachable,
+            }
+        },
+        .distance => |it| {
+            const point = view.segment.column(it.column).?.geo(doc) orelse return .{ .missing = true };
+            const key = columns.floatKey(columns.distance(it.from, point));
+            return .{ .number = if (it.descending) ~key else key };
+        },
+    }
+}
+
+/// What makes two documents the same group, in any segment: empty for a document with none.
+fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32) ![]const u8 {
+    var key: std.ArrayList(u8) = .empty;
+    switch (column.kind) {
+        .keyword => {
+            var numbers = column.numbers(doc);
+            while (numbers.next()) |number| {
+                const text = column.text(number);
+                try key.appendSlice(arena, std.mem.asBytes(&@as(u32, @intCast(text.len))));
+                try key.appendSlice(arena, text);
+            }
+        },
+        .int => if (column.int(doc)) |value| try key.appendSlice(arena, std.mem.asBytes(&value)),
+        .float => if (column.float(doc)) |value| try key.appendSlice(arena, std.mem.asBytes(&value)),
+        .geo => unreachable,
+    }
+    return key.items;
+}
+
+/// Puts the answers of the segments together into one.
+fn gather(arena: Allocator, views: []const View, results: []const query.Result, options: query.Options, page_end: usize) !Result {
+    const implied = [_]query.SortBy{.relevance};
+    const sorts: []const query.SortBy = if (options.sort.len == 0) &implied else options.sort;
+
+    var out = Result{ .hits = &.{}, .found = 0, .found_exact = true };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    for (results, views, 0..) |result, view, at| {
+        out.found += result.found;
+        out.found_exact = out.found_exact and result.found_exact;
+        for (result.docs, result.scores) |doc, score| {
+            const keys = try arena.alloc(Key, sorts.len);
+            for (keys, sorts) |*slot, by| slot.* = keyOf(by, view, doc, score, options.search.rules);
+            try candidates.append(arena, .{ .view = @intCast(at), .doc = doc, .score = score, .keys = keys });
+        }
+    }
+    std.mem.sort(Candidate, candidates.items, {}, Candidate.before);
+
+    var page: std.ArrayList(Candidate) = .empty;
+    if (options.group_by) |name| {
+        const Members = struct { all: std.ArrayList(Candidate) = .empty };
+        var groups: std.ArrayList(Members) = .empty;
+        var by_value: std.StringHashMapUnmanaged(u32) = .empty;
+        for (candidates.items) |candidate| {
+            const key = try groupKey(arena, views[candidate.view].segment.column(name).?, candidate.doc);
+            if (key.len == 0) {
+                try groups.append(arena, .{});
+                try groups.items[groups.items.len - 1].all.append(arena, candidate);
+                continue;
+            }
+            const entry = try by_value.getOrPut(arena, key);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = @intCast(groups.items.len);
+                try groups.append(arena, .{});
+            }
+            const members = &groups.items[entry.value_ptr.*];
+            if (members.all.items.len < options.group_limit) try members.all.append(arena, candidate);
+        }
+        out.found_groups = groups.items.len;
+        var shown: std.ArrayList(query.Group) = .empty;
+        const first = @min(options.offset, groups.items.len);
+        const end = @min(page_end, groups.items.len);
+        for (groups.items[first..end]) |members| {
+            try shown.append(arena, .{ .first = page.items.len, .len = members.all.items.len });
+            try page.appendSlice(arena, members.all.items);
+        }
+        out.groups = shown.items;
+    } else {
+        const first = @min(options.offset, candidates.items.len);
+        const end = @min(page_end, candidates.items.len);
+        try page.appendSlice(arena, candidates.items[first..end]);
+    }
+
+    const hits = try arena.alloc(Hit, page.items.len);
+    for (hits, page.items) |*hit, candidate| {
+        hit.* = .{ .document = try views[candidate.view].segment.document(arena, candidate.doc), .score = candidate.score };
+    }
+    out.hits = hits;
+
+    const facets = try arena.alloc(query.Facet, options.facets.len);
+    for (facets, options.facets, 0..) |*slot, request, at| {
+        var values: std.ArrayList(query.FacetValue) = .empty;
+        var places: std.StringHashMapUnmanaged(u32) = .empty;
+        var stats: ?query.Stats = null;
+        for (results) |result| {
+            const part = result.facets[at];
+            for (part.values) |value| {
+                const key: []const u8 = switch (value.value) {
+                    .keyword => |text| text,
+                    .int => |*number| std.mem.asBytes(number),
+                    .float => |*number| std.mem.asBytes(number),
+                };
+                const entry = try places.getOrPut(arena, key);
+                if (entry.found_existing) {
+                    values.items[entry.value_ptr.*].count += value.count;
+                } else {
+                    entry.key_ptr.* = try arena.dupe(u8, key);
+                    entry.value_ptr.* = @intCast(values.items.len);
+                    try values.append(arena, value);
+                }
+            }
+            if (part.stats) |more| {
+                if (stats) |*all| {
+                    if (more.count > 0) {
+                        all.min = if (all.count == 0) more.min else @min(all.min, more.min);
+                        all.max = if (all.count == 0) more.max else @max(all.max, more.max);
+                        all.sum += more.sum;
+                        all.count += more.count;
+                    }
+                } else stats = more;
+            }
+        }
+        std.mem.sort(query.FacetValue, values.items, {}, query.facetBefore);
+        slot.* = .{
+            .column = request.column,
+            .values = values.items[0..@min(request.limit, values.items.len)],
+            .distinct = values.items.len,
+            .stats = stats,
+        };
+    }
+    out.facets = facets;
+    return out;
+}
+
+fn putInt(allocator: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &bytes, value, .little);
+    try out.appendSlice(allocator, &bytes);
+}
+
+fn putText(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    try putInt(allocator, out, u32, @intCast(text.len));
+    try out.appendSlice(allocator, text);
+}
+
+fn takeInt(bytes: []const u8, pos: *usize, comptime T: type) !T {
+    if (bytes.len - pos.* < @sizeOf(T)) return error.CorruptCollection;
+    const value = std.mem.readInt(T, bytes[pos.*..][0..@sizeOf(T)], .little);
+    pos.* += @sizeOf(T);
+    return value;
+}
+
+fn takeText(bytes: []const u8, pos: *usize) ![]const u8 {
+    const len = try takeInt(bytes, pos, u32);
+    if (bytes.len - pos.* < len) return error.CorruptCollection;
+    const text = bytes[pos.*..][0..len];
+    pos.* += len;
+    return text;
+}
+
+const test_schema = Schema{
+    .fields = &.{"name"},
+    .columns = &.{ .{ .name = "country", .kind = .keyword }, .{ .name = "rank", .kind = .int } },
+};
+
+fn expectIds(collection: *Collection, text: []const u8, options: query.Options, want: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const result = try collection.search(arena, text, options);
+    var got: std.ArrayList([]const u8) = .empty;
+    for (result.hits) |hit| try got.append(arena, (try document.idOf(arena, collection.schema, hit.document)).?);
+    errdefer std.debug.print("query '{s}': got {f}\n", .{ text, std.json.fmt(got.items, .{}) });
+    try std.testing.expectEqual(want.len, got.items.len);
+    for (want, got.items) |a, b| try std.testing.expectEqualStrings(a, b);
+}
+
+test "documents are put, replaced, removed and found, across a flush and a merge" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{ .merge_factor = 2, .auto_merge = false });
+    defer collection.close();
+    try std.testing.expectError(error.CollectionExists, Collection.create(allocator, io, tmp.dir, "c", test_schema, .{}));
+    try std.testing.expectError(error.NoId, collection.put("{\"name\":\"nameless\"}"));
+    try std.testing.expectError(error.NotAnObject, collection.put("nonsense"));
+
+    try collection.put("{\"id\":\"a\",\"name\":\"Main Street\",\"country\":\"dk\",\"rank\":3}");
+    try collection.put("{\"id\":\"b\",\"name\":\"Main Road\",\"country\":\"no\",\"rank\":9}");
+    try collection.put("{\"id\":7,\"name\":\"Harbour Road\",\"country\":\"dk\",\"rank\":5}");
+    try collection.commit();
+    try expectIds(&collection, "main", .{}, &.{ "a", "b" });
+    try expectIds(&collection, "road", .{ .sort = &.{.{ .column = .{ .name = "rank" } }} }, &.{ "7", "b" });
+
+    try collection.flush();
+    try std.testing.expectEqual(@as(usize, 1), collection.stats().segments);
+    try expectIds(&collection, "main", .{}, &.{ "a", "b" });
+
+    // A new version of one, and one gone, with the old ones in a segment on disk.
+    try collection.put("{\"id\":\"a\",\"name\":\"Mill Lane\",\"country\":\"se\",\"rank\":1}");
+    try std.testing.expect(try collection.delete("7"));
+    try std.testing.expect(!try collection.delete("7"));
+    try std.testing.expect(!try collection.delete("nobody"));
+    try expectIds(&collection, "main", .{}, &.{"b"});
+    try expectIds(&collection, "road", .{}, &.{"b"});
+    try expectIds(&collection, "", .{ .sort = &.{.{ .column = .{ .name = "rank" } }} }, &.{ "a", "b" });
+    try std.testing.expectEqual(@as(u64, 2), collection.stats().documents);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect(std.mem.indexOf(u8, (try collection.get(arena, "a")).?, "Mill Lane") != null);
+    try std.testing.expect(try collection.get(arena, "7") == null);
+    try std.testing.expect(std.mem.indexOf(u8, (try collection.get(arena, "b")).?, "Main Road") != null);
+
+    // Facets and groups are put together from both segments.
+    try collection.put("{\"id\":\"c\",\"name\":\"Main Square\",\"country\":\"no\",\"rank\":9}");
+    const counted = try collection.search(arena, "", .{ .facets = &.{.{ .column = "country" }}, .group_by = "country" });
+    try std.testing.expectEqual(@as(usize, 3), counted.found);
+    try std.testing.expectEqual(@as(usize, 2), counted.found_groups);
+    try std.testing.expectEqualStrings("no", counted.facets[0].values[0].value.keyword);
+    try std.testing.expectEqual(@as(u64, 2), counted.facets[0].values[0].count);
+
+    try collection.flush();
+    try std.testing.expectEqual(@as(usize, 2), collection.stats().segments);
+    try collection.merge();
+    try std.testing.expectEqual(@as(usize, 1), collection.stats().segments);
+    try std.testing.expectEqual(@as(u64, 0), collection.stats().removed);
+    try expectIds(&collection, "main", .{}, &.{ "b", "c" });
+    try expectIds(&collection, "", .{ .sort = &.{.{ .column = .{ .name = "rank" } }} }, &.{ "a", "b", "c" });
+}
+
+test "a collection opened again is as it was at its last commit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.FileNotFound, Collection.open(allocator, io, tmp.dir, "c", .{}));
+
+    {
+        var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+        defer collection.close();
+        try collection.put("{\"id\":\"a\",\"name\":\"Main Street\"}");
+        try collection.put("{\"id\":\"b\",\"name\":\"Main Road\"}");
+        try collection.flush();
+        try collection.put("{\"id\":\"c\",\"name\":\"Main Square\"}");
+        try std.testing.expect(try collection.delete("a"));
+        try collection.commit();
+        // Never committed, so never done.
+        try collection.put("{\"id\":\"d\",\"name\":\"Main Lane\"}");
+        try std.testing.expect(try collection.delete("b"));
+    }
+    {
+        var collection = try Collection.open(allocator, io, tmp.dir, "c", .{});
+        defer collection.close();
+        try std.testing.expectEqualStrings("name", collection.schema.fields[0]);
+        try std.testing.expectEqual(columns.Kind.int, collection.schema.columns[1].kind);
+        try expectIds(&collection, "main", .{}, &.{ "b", "c" });
+        // The log is played back over a merge as well.
+        try collection.optimize();
+        try collection.put("{\"id\":\"e\",\"name\":\"Main Gate\"}");
+        try collection.commit();
+    }
+    {
+        // A stray file from a flush that never finished is cleared away.
+        const stray = try tmp.dir.createFile(io, "c/99.zseg", .{});
+        stray.close(io);
+        var collection = try Collection.open(allocator, io, tmp.dir, "c", .{});
+        defer collection.close();
+        try expectIds(&collection, "main", .{}, &.{ "b", "c", "e" });
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "c/99.zseg", .{}));
+    }
+}
+
+test "documents put after a search are found by the next, and counted once" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |id| {
+        try collection.put(try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"name\":\"Main Street\"}}", .{id}));
+    }
+    try expectIds(&collection, "main", .{}, &.{ "a", "b", "c", "d", "e" });
+    // The first five have a segment now; these come after it.
+    try collection.put("{\"id\":\"f\",\"name\":\"Main Road\"}");
+    try collection.put("{\"id\":\"g\",\"name\":\"Main Road\"}");
+    try std.testing.expect(try collection.delete("g"));
+    try std.testing.expect(try collection.delete("b"));
+    try expectIds(&collection, "main", .{}, &.{ "a", "c", "d", "e", "f" });
+    try std.testing.expect(collection.fresh.tail != null);
+    for ([_]usize{ 1, 4, 5 }) |limit| {
+        const few = try collection.search(arena, "", .{ .limit = limit });
+        try std.testing.expectEqual(limit, few.hits.len);
+        try std.testing.expectEqual(@as(usize, 5), few.found);
+        try std.testing.expect(few.found_exact);
+    }
+    // Replacing one of the first five moves it behind the others.
+    try collection.put("{\"id\":\"a\",\"name\":\"Main Gate\"}");
+    try expectIds(&collection, "main", .{}, &.{ "c", "d", "e", "f", "a" });
+}

@@ -52,11 +52,41 @@ pub const Options = struct {
     /// At most how many posting lists a filter reads for one of its tests: more values or
     /// buckets than this, and that test is asked document by document.
     filter_lists: usize = filter_mod.Filter.most_lists,
+    /// Documents to leave out as if they were not in the index: deleted ones.
+    deleted: ?Deleted = null,
     /// With text and an order by a number or by distance, the column's buckets are read in
     /// that order and each document is asked whether it matches the text, which finds the
     /// first few without reading every match. It is given up after this many documents, and
     /// a sixteenth as many again for each one wanted. 0 is: never try.
     read_ahead: usize = 4096,
+};
+
+/// A set of documents by number: document `doc` is bit `(doc + offset) % 64` of word
+/// `(doc + offset) / 64`. Documents past the end are not in it.
+pub const Deleted = struct {
+    bits: []const u64,
+    /// How many of the segment's documents are in it.
+    count: u32,
+    /// Where the segment's first document is in `bits`.
+    offset: u32 = 0,
+
+    pub fn has(self: Deleted, doc: u32) bool {
+        const at = doc + self.offset;
+        const word = at / 64;
+        return word < self.bits.len and self.bits[word] >> @intCast(at % 64) & 1 != 0;
+    }
+};
+
+/// A filter, if there is one, and the deleted documents, as one thing to ask.
+const Live = struct {
+    deleted: Deleted,
+    filter: ?segment.Allow,
+
+    fn passes(context: *const anyopaque, doc: u32) bool {
+        const self: *const Live = @ptrCast(@alignCast(context));
+        if (self.deleted.has(doc)) return false;
+        return if (self.filter) |it| it.passes(it.context, doc) else true;
+    }
 };
 
 pub const Group = struct {
@@ -149,7 +179,16 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     // Whether the order asked for looks at how well a document matches.
     var by_score = options.sort.len == 0;
     for (options.sort) |by| by_score = by_score or by == .relevance;
-    const allow: ?segment.Allow = if (compiled) |*made| made.allow() else null;
+    var allow: ?segment.Allow = if (compiled) |*made| made.allow() else null;
+    var live: Live = undefined;
+    if (options.deleted) |deleted| {
+        if (deleted.count > 0) {
+            live = .{ .deleted = deleted, .filter = allow };
+            // Read before `allow` is written over.
+            const required: []const []const []const u8 = if (allow) |it| it.required else &.{};
+            allow = .{ .context = &live, .passes = Live.passes, .required = required };
+        }
+    }
 
     var docs: []const u32 = &.{};
     // Null while the documents have no scores yet: the page gets them at the end.
@@ -209,7 +248,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end);
             // With no filter every document matches, however few are read.
             if (all.more) {
-                if (compiled == null) known = index.doc_count else exact = false;
+                if (compiled == null) known = index.doc_count - (if (options.deleted) |it| it.count else 0) else exact = false;
             }
             docs = all.docs;
         }
@@ -556,7 +595,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
     };
 }
 
-fn facetBefore(_: void, a: FacetValue, b: FacetValue) bool {
+pub fn facetBefore(_: void, a: FacetValue, b: FacetValue) bool {
     if (a.count != b.count) return a.count > b.count;
     return switch (a.value) {
         .keyword => |text| std.mem.lessThan(u8, text, b.value.keyword),

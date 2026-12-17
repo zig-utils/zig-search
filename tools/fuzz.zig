@@ -16,6 +16,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzFst(init.gpa, random, iterations / 50 + 1);
     try fuzzLz4(init.gpa, random, iterations / 20 + 1);
     try fuzzSegment(init.gpa, random, iterations / 100 + 1);
+    try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -1160,6 +1161,334 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
         if (want.missing != got.missing or want.keyBy(options.search.rules) != got.keyBy(options.search.rules)) {
             std.debug.print("doc {d}\n want {any}\n got  {any}\n", .{ doc, want, got });
             return fail(error.FuzzQueryScores, text.items, filter_gen.text.items, options);
+        }
+    }
+}
+
+// ---- A collection against a model of it ----
+
+const CollectionModel = struct {
+    const Doc = struct { id: []const u8, json: []const u8 };
+
+    /// Live documents, in the order they were last put.
+    docs: std.ArrayList(Doc) = .empty,
+
+    fn remove(self: *CollectionModel, id: []const u8) bool {
+        for (self.docs.items, 0..) |doc, at| {
+            if (std.mem.eql(u8, doc.id, id)) {
+                _ = self.docs.orderedRemove(at);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn copy(self: *const CollectionModel, arena: std.mem.Allocator) !CollectionModel {
+        var out = CollectionModel{};
+        try out.docs.appendSlice(arena, self.docs.items);
+        return out;
+    }
+};
+
+const collection_filters = [_][]const u8{
+    "",            "",                                "country = dk",
+    "rank > 2",    "NOT country = dk",                "tags = a AND rank >= 0",
+    "score < 1.5", "country IN [dk, no] OR rank = 5", "geo_radius(at, 55.6, 12.5, 60000)",
+    "rank != 3",   "tags = b",
+};
+
+fn collectionDoc(arena: std.mem.Allocator, random: std.Random, id: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{{\"id\":\"{s}\",\"name\":\"", .{id});
+    for (0..1 + random.uintLessThan(usize, 3)) |i| {
+        if (i > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, fuzz_vocabulary[random.uintLessThan(usize, fuzz_vocabulary.len)]);
+    }
+    try out.append(arena, '"');
+    if (random.boolean()) {
+        try out.appendSlice(arena, ",\"city\":[");
+        for (0..1 + random.uintLessThan(usize, 2)) |i| {
+            if (i > 0) try out.append(arena, ',');
+            try out.print(arena, "\"{s} {s}\"", .{
+                fuzz_vocabulary[random.uintLessThan(usize, fuzz_vocabulary.len)],
+                fuzz_vocabulary[random.uintLessThan(usize, fuzz_vocabulary.len)],
+            });
+        }
+        try out.append(arena, ']');
+    }
+    if (random.uintLessThan(u8, 5) != 0) try out.print(arena, ",\"country\":\"{s}\"", .{([_][]const u8{ "dk", "no", "se" })[random.uintLessThan(usize, 3)]});
+    if (random.uintLessThan(u8, 5) != 0) try out.print(arena, ",\"rank\":{d}", .{@as(i64, random.uintLessThan(u8, 9)) - 3});
+    if (random.uintLessThan(u8, 4) != 0) try out.print(arena, ",\"score\":{d}", .{([_]f64{ -1.5, 0, 0.25, 1.5, 3 })[random.uintLessThan(usize, 5)]});
+    if (random.uintLessThan(u8, 4) != 0) try out.print(arena, ",\"at\":[{d},{d}]", .{ 55 + @as(f64, @floatFromInt(random.uintLessThan(u8, 40))) / 20, 12 + @as(f64, @floatFromInt(random.uintLessThan(u8, 40))) / 20 });
+    if (random.boolean()) {
+        try out.appendSlice(arena, ",\"tags\":[");
+        for (0..random.uintLessThan(usize, 3)) |i| {
+            if (i > 0) try out.append(arena, ',');
+            try out.print(arena, "\"{s}\"", .{([_][]const u8{ "a", "b", "c" })[random.uintLessThan(usize, 3)]});
+        }
+        try out.append(arena, ']');
+    }
+    try out.append(arena, '}');
+    return out.items;
+}
+
+/// Random puts, deletes, commits, flushes, merges and reopenings, some of them after dying
+/// with changes that were never committed and rubbish at the end of the log. Whatever is
+/// asked, the collection answers as one segment built from the model's documents does.
+fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterations: usize) !void {
+    const Collection = search.collection.Collection;
+    const schema = search.document.Schema{
+        .fields = &fuzz_fields,
+        .columns = &.{
+            .{ .name = "country", .kind = .keyword },
+            .{ .name = "rank", .kind = .int },
+            .{ .name = "score", .kind = .float },
+            .{ .name = "at", .kind = .geo },
+            .{ .name = "tags", .kind = .keyword },
+        },
+    };
+    var parent = try std.Io.Dir.cwd().createDirPathOpen(io, ".zig-cache/tmp/fuzz-collection", .{});
+    defer parent.close(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        parent.deleteTree(io, "c") catch {};
+        const options = search.collection.Options{
+            .sync = false,
+            .flush_docs = 1 + random.uintLessThan(usize, 12),
+            .merge_factor = 2 + random.uintLessThan(usize, 3),
+            .max_merged_docs = ([_]u32{ 6, 40, 1_000_000 })[random.uintLessThan(usize, 3)],
+            .auto_merge = random.uintLessThan(u8, 4) != 0,
+            .fresh_tail = ([_]usize{ 0, 2, 64 })[random.uintLessThan(usize, 3)],
+        };
+        var collection = try Collection.create(allocator, io, parent, "c", schema, options);
+        var open = true;
+        defer if (open) collection.close();
+
+        var model = CollectionModel{};
+        var committed = CollectionModel{};
+        const ids = 4 + random.uintLessThan(usize, 36);
+        var query_arena = std.heap.ArenaAllocator.init(allocator);
+        defer query_arena.deinit();
+
+        for (0..40 + random.uintLessThan(usize, 160)) |step| {
+            const id = try std.fmt.allocPrint(arena, "d{d}", .{random.uintLessThan(usize, ids)});
+            switch (random.uintLessThan(u8, 100)) {
+                0...44 => {
+                    const json = try collectionDoc(arena, random, id);
+                    try collection.put(json);
+                    _ = model.remove(id);
+                    try model.docs.append(arena, .{ .id = id, .json = json });
+                },
+                45...59 => {
+                    const was = try collection.delete(id);
+                    if (was != model.remove(id)) return error.FuzzCollectionDelete;
+                },
+                60...69 => {
+                    try collection.commit();
+                    committed = try model.copy(arena);
+                },
+                70...74 => {
+                    try collection.flush();
+                    committed = try model.copy(arena);
+                },
+                75...76 => {
+                    try collection.merge();
+                    committed = try model.copy(arena);
+                },
+                77 => {
+                    try collection.optimize();
+                    committed = try model.copy(arena);
+                },
+                78...84 => {
+                    // Closed and opened: properly, or as a process that died.
+                    const died = random.boolean();
+                    if (!died) {
+                        try collection.commit();
+                        committed = try model.copy(arena);
+                    }
+                    var name_buf: [40]u8 = undefined;
+                    const log_name = try std.fmt.bufPrint(&name_buf, "c/wal-{d}.log", .{collection.wal_id});
+                    collection.close();
+                    open = false;
+                    if (died and random.boolean()) {
+                        // What a write cut short leaves at the end of the log.
+                        const file = try parent.openFile(io, log_name, .{ .mode = .read_write });
+                        defer file.close(io);
+                        var junk: [40]u8 = undefined;
+                        random.bytes(&junk);
+                        var len = 1 + random.uintLessThan(usize, junk.len);
+                        switch (random.uintLessThan(u8, 3)) {
+                            0 => {},
+                            // The start of a record that looks right, and no more.
+                            1 => std.mem.writeInt(u32, junk[0..4], 20, .little),
+                            // A whole record to remove a document, but for its checksum.
+                            else => {
+                                const victim = try std.fmt.bufPrint(junk[9..], "d{d}", .{random.uintLessThan(usize, ids)});
+                                std.mem.writeInt(u32, junk[0..4], @intCast(victim.len), .little);
+                                junk[8] = 2;
+                                len = 9 + victim.len;
+                            },
+                        }
+                        try file.writePositionalAll(io, junk[0..len], try file.length(io));
+                    }
+                    collection = try Collection.open(allocator, io, parent, "c", options);
+                    open = true;
+                    model = try committed.copy(arena);
+                },
+                else => {
+                    _ = query_arena.reset(.retain_capacity);
+                    fuzzCollectionQuery(allocator, query_arena.allocator(), random, &collection, schema, &model) catch |err| {
+                        std.debug.print("collection fuzz: step {d}, {d} documents, {d} segments, {d} fresh\n", .{ step, model.docs.items.len, collection.stats().segments, collection.stats().fresh });
+                        return err;
+                    };
+                },
+            }
+            if (collection.stats().documents != model.docs.items.len) {
+                std.debug.print("collection fuzz: step {d}: {d} documents, the model has {d}\n", .{ step, collection.stats().documents, model.docs.items.len });
+                return error.FuzzCollectionCount;
+            }
+        }
+        // Every document is there by its id, and no other.
+        _ = query_arena.reset(.retain_capacity);
+        for (0..ids) |n| {
+            const id = try std.fmt.allocPrint(query_arena.allocator(), "d{d}", .{n});
+            const got = try collection.get(query_arena.allocator(), id);
+            var want: ?[]const u8 = null;
+            for (model.docs.items) |doc| {
+                if (std.mem.eql(u8, doc.id, id)) want = doc.json;
+            }
+            if ((got == null) != (want == null)) return error.FuzzCollectionGet;
+            if (got != null and !std.mem.eql(u8, got.?, want.?)) return error.FuzzCollectionGet;
+        }
+    }
+}
+
+fn fuzzCollectionQuery(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    random: std.Random,
+    collection: *search.collection.Collection,
+    schema: search.document.Schema,
+    model: *const CollectionModel,
+) !void {
+    const query = search.query;
+    var text: std.ArrayList(u8) = .empty;
+    for (0..random.uintLessThan(usize, 4)) |_| {
+        const pick = random.uintLessThan(usize, fuzz_vocabulary.len + fuzz_misspelt.len);
+        try text.appendSlice(arena, if (pick < fuzz_vocabulary.len) fuzz_vocabulary[pick] else fuzz_misspelt[pick - fuzz_vocabulary.len]);
+        try text.append(arena, ' ');
+    }
+    var rules = segment_mod.default_rules;
+    if (random.boolean()) random.shuffle(segment_mod.Rule, &rules);
+    var options = query.Options{
+        .search = .{
+            .rules = rules,
+            .prefix = random.boolean(),
+            .typos = random.uintLessThan(u8, 3),
+            .typos_below = ([_]usize{ 1, 3, std.math.maxInt(usize) })[random.uintLessThan(usize, 3)],
+            .drop_words = random.uintLessThan(u8, 4) != 0,
+            .split_join = random.uintLessThan(u8, 4) != 0,
+        },
+        .offset = random.uintLessThan(usize, 4),
+        .limit = random.uintLessThan(usize, 12),
+        .count = random.uintLessThan(u8, 4) == 0,
+        .group_limit = 1 + random.uintLessThan(usize, 3),
+    };
+    const filter_text = collection_filters[random.uintLessThan(usize, collection_filters.len)];
+    options.filter = try search.filter.parse(arena, filter_text, null);
+    const sort_choices = [_]query.SortBy{
+        .relevance,
+        .{ .column = .{ .name = "rank" } },
+        .{ .column = .{ .name = "rank", .descending = true } },
+        .{ .column = .{ .name = "score" } },
+        .{ .column = .{ .name = "score", .descending = true } },
+        .{ .column = .{ .name = "country" } },
+        .{ .column = .{ .name = "tags", .descending = true } },
+        .{ .distance = .{ .column = "at", .from = .{ 55.7, 12.6 } } },
+        .{ .distance = .{ .column = "at", .from = .{ 56, 13 }, .descending = true } },
+    };
+    var sort_by: [2]query.SortBy = undefined;
+    const sort_count = random.uintLessThan(usize, 3);
+    for (sort_by[0..sort_count]) |*by| by.* = sort_choices[random.uintLessThan(usize, sort_choices.len)];
+    options.sort = sort_by[0..sort_count];
+    const facet_choices = [_]query.FacetRequest{ .{ .column = "country", .limit = 2 }, .{ .column = "rank" }, .{ .column = "tags" }, .{ .column = "score", .limit = 1 } };
+    var facet_requests: [2]query.FacetRequest = undefined;
+    const facet_count = if (random.uintLessThan(u8, 3) == 0) 1 + random.uintLessThan(usize, 2) else 0;
+    for (facet_requests[0..facet_count]) |*request| request.* = facet_choices[random.uintLessThan(usize, facet_choices.len)];
+    options.facets = facet_requests[0..facet_count];
+    options.group_by = ([_]?[]const u8{ null, null, null, "country", "rank", "tags", "score" })[random.uintLessThan(usize, 7)];
+
+    const got = try collection.search(arena, text.items, options);
+
+    const fail = struct {
+        fn because(what: anyerror, query_text: []const u8, filter: []const u8, with: query.Options) anyerror {
+            std.debug.print("collection query '{s}' filter '{s}' sort {any} facets {d} group {?s} offset {d} limit {d} count {} prefix {} typos {d} below {d} drop {} sj {}\n", .{
+                query_text,         filter,            with.sort,               with.facets.len,        with.group_by,          with.offset, with.limit, with.count,
+                with.search.prefix, with.search.typos, with.search.typos_below, with.search.drop_words, with.search.split_join,
+            });
+            return what;
+        }
+    }.because;
+
+    if (model.docs.items.len == 0) {
+        if (got.hits.len != 0 or got.found != 0) return fail(error.FuzzCollectionEmpty, text.items, filter_text, options);
+        return;
+    }
+    // One segment of the same documents in the same order.
+    var builder = try segment_mod.Builder.init(allocator, schema.fields, .{});
+    defer builder.deinit();
+    try builder.setColumns(schema.columns);
+    for (model.docs.items) |doc| {
+        const read = try search.document.read(arena, schema, doc.json);
+        _ = try builder.addWith(doc.json, read.values, read.column_values);
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var one = try segment_mod.Segment.init(allocator, bytes);
+    defer one.deinit(allocator);
+    const want = try query.run(arena, &one, text.items, options);
+
+    if (got.hits.len != want.docs.len) {
+        std.debug.print("want {d} documents, got {d}\n", .{ want.docs.len, got.hits.len });
+        return fail(error.FuzzCollectionPage, text.items, filter_text, options);
+    }
+    for (got.hits, want.docs, want.scores, 0..) |hit, doc, score, place| {
+        if (!std.mem.eql(u8, hit.document, model.docs.items[doc].json)) {
+            std.debug.print("place {d}: want {s}\n got {s}\n", .{ place, model.docs.items[doc].json, hit.document });
+            return fail(error.FuzzCollectionDocs, text.items, filter_text, options);
+        }
+        if (hit.score.missing != score.missing or hit.score.keyBy(rules) != score.keyBy(rules)) {
+            std.debug.print("place {d}: want {any}\n got {any}\n", .{ place, score, hit.score });
+            return fail(error.FuzzCollectionScores, text.items, filter_text, options);
+        }
+    }
+    if (want.found_exact and got.found_exact and want.found != got.found) return fail(error.FuzzCollectionFound, text.items, filter_text, options);
+    if (want.found_exact and got.found > want.found) return fail(error.FuzzCollectionFound, text.items, filter_text, options);
+    if ((facet_count > 0 or options.group_by != null or options.count) and !got.found_exact) return fail(error.FuzzCollectionNotCounted, text.items, filter_text, options);
+    if (options.group_by != null) {
+        if (got.found_groups != want.found_groups or got.groups.len != want.groups.len) return fail(error.FuzzCollectionGroups, text.items, filter_text, options);
+        for (got.groups, want.groups) |a, b| {
+            if (a.first != b.first or a.len != b.len) return fail(error.FuzzCollectionGroups, text.items, filter_text, options);
+        }
+    }
+    for (got.facets, want.facets) |a, b| {
+        if (a.distinct != b.distinct or a.values.len != b.values.len) return fail(error.FuzzCollectionFacets, text.items, filter_text, options);
+        for (a.values, b.values) |x, y| {
+            const same = switch (x.value) {
+                .keyword => |value| std.mem.eql(u8, value, y.value.keyword),
+                .int => |value| value == y.value.int,
+                .float => |value| @as(u64, @bitCast(value)) == @as(u64, @bitCast(y.value.float)),
+            };
+            if (!same or x.count != y.count) return fail(error.FuzzCollectionFacets, text.items, filter_text, options);
+        }
+        if ((a.stats == null) != (b.stats == null)) return fail(error.FuzzCollectionFacets, text.items, filter_text, options);
+        if (a.stats) |stats| {
+            const other = b.stats.?;
+            if (stats.count != other.count or stats.min != other.min or stats.max != other.max or @abs(stats.sum - other.sum) > 1e-9) return fail(error.FuzzCollectionFacets, text.items, filter_text, options);
         }
     }
 }

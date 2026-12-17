@@ -1,0 +1,184 @@
+//! The write-ahead log: every change to a collection is written here before it is anything
+//! else, so that a process that dies loses nothing it said was done.
+//!
+//! A log is a file of records after an eight-byte header. A record is the length of its
+//! payload (four bytes, little-endian), a CRC-32 of the kind and the payload, one byte for the
+//! kind, and the payload. Records are gathered in memory and written by `commit`, which is
+//! when they count as done.
+//!
+//! A process can die part-way through a write, which leaves a record cut short or half old
+//! bytes at the end of the file. Reading stops at the first record that is not whole and
+//! right, and the file is cut there before anything is added. Nothing after a bad record is
+//! used, wherever it is.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const magic = "ZWAL0001";
+
+pub const Kind = enum(u8) {
+    /// The payload is a document, which replaces any other with its id.
+    put = 1,
+    /// The payload is the id of a document to remove.
+    delete = 2,
+};
+
+pub const Record = struct {
+    kind: Kind,
+    payload: []const u8,
+};
+
+const head_len = 9;
+/// No record is longer, so a wrong length is not mistaken for a huge record.
+pub const max_payload = 64 * 1024 * 1024;
+
+/// Reads the records of a log's bytes, in order, up to the first that is not whole and right.
+pub const Reader = struct {
+    bytes: []const u8,
+    /// How much of `bytes` has been read as good records (and the header).
+    good: usize,
+
+    pub fn init(bytes: []const u8) error{CorruptLog}!Reader {
+        if (bytes.len < magic.len or !std.mem.eql(u8, bytes[0..magic.len], magic)) return error.CorruptLog;
+        return .{ .bytes = bytes, .good = magic.len };
+    }
+
+    pub fn next(self: *Reader) ?Record {
+        const rest = self.bytes[self.good..];
+        if (rest.len < head_len) return null;
+        const len = std.mem.readInt(u32, rest[0..4], .little);
+        if (len > max_payload or rest.len - head_len < len) return null;
+        const crc = std.mem.readInt(u32, rest[4..8], .little);
+        if (std.hash.Crc32.hash(rest[8 .. head_len + len]) != crc) return null;
+        const kind = std.enums.fromInt(Kind, rest[8]) orelse return null;
+        self.good += head_len + len;
+        return .{ .kind = kind, .payload = rest[head_len .. head_len + len] };
+    }
+};
+
+pub const Log = struct {
+    allocator: Allocator,
+    io: Io,
+    file: Io.File,
+    /// Bytes of the file that are whole records.
+    written: u64,
+    /// Records added since the last `commit`.
+    pending: std.ArrayList(u8) = .empty,
+
+    /// A new, empty log. It is on disk when this returns.
+    pub fn create(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8) !Log {
+        const file = try dir.createFile(io, name, .{ .read = true });
+        errdefer file.close(io);
+        try file.writePositionalAll(io, magic, 0);
+        try file.sync(io);
+        return .{ .allocator = allocator, .io = io, .file = file, .written = magic.len };
+    }
+
+    /// Opens a log to add to, after its good records have been read: `good` is how far they
+    /// go (`Reader.good`). Whatever follows is cut off.
+    pub fn openAt(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, good: u64) !Log {
+        const file = try dir.openFile(io, name, .{ .mode = .read_write });
+        errdefer file.close(io);
+        if (try file.length(io) != good) {
+            try file.setLength(io, good);
+            try file.sync(io);
+        }
+        return .{ .allocator = allocator, .io = io, .file = file, .written = good };
+    }
+
+    pub fn close(self: *Log) void {
+        self.pending.deinit(self.allocator);
+        self.file.close(self.io);
+        self.* = undefined;
+    }
+
+    /// Adds a record. It is not done until `commit`.
+    pub fn append(self: *Log, kind: Kind, payload: []const u8) !void {
+        if (payload.len > max_payload) return error.RecordTooLong;
+        var head: [head_len]u8 = undefined;
+        std.mem.writeInt(u32, head[0..4], @intCast(payload.len), .little);
+        head[8] = @backingInt(kind);
+        var crc = std.hash.Crc32.init();
+        crc.update(head[8..9]);
+        crc.update(payload);
+        std.mem.writeInt(u32, head[4..8], crc.final(), .little);
+        try self.pending.ensureUnusedCapacity(self.allocator, head_len + payload.len);
+        self.pending.appendSliceAssumeCapacity(&head);
+        self.pending.appendSliceAssumeCapacity(payload);
+    }
+
+    /// Whether there are records that `commit` has not written.
+    pub fn dirty(self: *const Log) bool {
+        return self.pending.items.len > 0;
+    }
+
+    /// Writes the records added since the last commit. With `sync`, they are on disk when
+    /// this returns; without, they are with the operating system, which is enough to outlive
+    /// this process but not a power cut.
+    pub fn commit(self: *Log, sync: bool) !void {
+        if (self.pending.items.len == 0) return;
+        try self.file.writePositionalAll(self.io, self.pending.items, self.written);
+        if (sync) try self.file.sync(self.io);
+        self.written += self.pending.items.len;
+        self.pending.clearRetainingCapacity();
+    }
+};
+
+test "records come back, and a cut or damaged end is left out" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var log = try Log.create(allocator, io, tmp.dir, "wal");
+    try log.append(.put, "{\"id\":1}");
+    try log.append(.delete, "1");
+    try log.commit(true);
+    try log.append(.put, "");
+    try log.commit(false);
+    try log.append(.put, "never committed");
+    log.close();
+
+    const bytes = try tmp.dir.readFileAlloc(io, "wal", allocator, .unlimited);
+    defer allocator.free(bytes);
+    var reader = try Reader.init(bytes);
+    try std.testing.expectEqualStrings("{\"id\":1}", reader.next().?.payload);
+    const second = reader.next().?;
+    try std.testing.expectEqual(Kind.delete, second.kind);
+    try std.testing.expectEqualStrings("1", second.payload);
+    try std.testing.expectEqualStrings("", reader.next().?.payload);
+    try std.testing.expect(reader.next() == null);
+    try std.testing.expectEqual(bytes.len, reader.good);
+
+    // Cut anywhere, the records that are whole are still read, and no other.
+    const ends = [_]usize{ magic.len, magic.len + 9 + 8, magic.len + 9 + 8 + 9 + 1, bytes.len };
+    for (magic.len..bytes.len + 1) |cut| {
+        var whole: usize = 0;
+        for (ends[1..]) |end| whole += @intFromBool(end <= cut);
+        var cut_reader = try Reader.init(bytes[0..cut]);
+        var read: usize = 0;
+        while (cut_reader.next()) |_| read += 1;
+        try std.testing.expectEqual(whole, read);
+        try std.testing.expectEqual(ends[whole], cut_reader.good);
+    }
+    // One wrong bit in a record stops the reading before it.
+    const damaged = try allocator.dupe(u8, bytes);
+    defer allocator.free(damaged);
+    damaged[ends[1] + 9] ^= 1;
+    var damaged_reader = try Reader.init(damaged);
+    _ = damaged_reader.next().?;
+    try std.testing.expect(damaged_reader.next() == null);
+    try std.testing.expectError(error.CorruptLog, Reader.init("ZWAL"));
+
+    // Opened again after the first record, the rest is gone and new records follow it.
+    var again = try Log.openAt(allocator, io, tmp.dir, "wal", ends[1]);
+    try again.append(.delete, "2");
+    try again.commit(true);
+    again.close();
+    const after = try tmp.dir.readFileAlloc(io, "wal", allocator, .unlimited);
+    defer allocator.free(after);
+    var after_reader = try Reader.init(after);
+    _ = after_reader.next().?;
+    try std.testing.expectEqualStrings("2", after_reader.next().?.payload);
+    try std.testing.expect(after_reader.next() == null);
+}

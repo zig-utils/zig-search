@@ -26,6 +26,9 @@ pub const segment = @import("segment.zig");
 pub const columns = @import("columns.zig");
 pub const filter = @import("filter.zig");
 pub const query = @import("query.zig");
+pub const document = @import("document.zig");
+pub const wal = @import("wal.zig");
+pub const collection = @import("collection.zig");
 
 test {
     std.testing.refAllDecls(@This());
