@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const columns = @import("columns.zig");
+const analysis = @import("analysis.zig");
 
 pub const Schema = struct {
     /// The member that identifies a document: a string or a whole number.
@@ -13,6 +14,8 @@ pub const Schema = struct {
     /// Searched text, most important first.
     fields: []const []const u8,
     columns: []const columns.Spec = &.{},
+    /// How text is split into words, for documents and for queries alike.
+    text: analysis.Config = .{},
 
     /// A copy that owns its names.
     pub fn dupe(self: Schema, arena: Allocator) !Schema {
@@ -20,7 +23,16 @@ pub const Schema = struct {
         for (fields, self.fields) |*slot, name| slot.* = try arena.dupe(u8, name);
         const specs = try arena.alloc(columns.Spec, self.columns.len);
         for (specs, self.columns) |*slot, spec| slot.* = .{ .name = try arena.dupe(u8, spec.name), .kind = spec.kind };
-        return .{ .id = try arena.dupe(u8, self.id), .fields = fields, .columns = specs };
+        return .{
+            .id = try arena.dupe(u8, self.id),
+            .fields = fields,
+            .columns = specs,
+            .text = .{
+                .split = self.text.split,
+                .separators = try arena.dupe(u8, self.text.separators),
+                .index_symbols = try arena.dupe(u8, self.text.index_symbols),
+            },
+        };
     }
 
     /// From lists as a person writes them: `name,locality` and `country:keyword,rank:int`.
@@ -494,6 +506,9 @@ test "the quick reader takes what the general parser takes" {
         ,
         \\{"id":"","name":{"deep":1},"rank":9007199254740993,"score":0.1}
         ,
+        "{\"id\":1,\"score\":-0}",
+        "{\"id\":1,\"other\":\"a\",\"more\":{\"x\":[1,{\"y\":null}]},\"other\":2}",
+        "{\"id\":1,\"more\":{\"x\":1,\"x\":2}}",
         "{\"id\":1,\"name\":\"bad \xff utf8\"}",
         "{\"id\":1,\"name\":\"tab\there\"}",
         "{\"id\":1} trailing",

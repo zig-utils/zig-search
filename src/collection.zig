@@ -95,7 +95,7 @@ pub const Stats = struct {
 
 const manifest_name = "MANIFEST";
 const manifest_tmp = "MANIFEST.tmp";
-const manifest_magic = "ZCOL0001";
+const manifest_magic = "ZCOL0002";
 const ids_magic = "ZIDS0002";
 const ids_head = 16;
 
@@ -545,7 +545,7 @@ pub const Collection = struct {
             const buffer = try allocator.alloc(u8, 256 * 1024);
             defer allocator.free(buffer);
             var writer = file.writer(io, buffer);
-            var builder = try segment_mod.Builder.initTo(allocator, self.schema.fields, .{}, &writer.interface);
+            var builder = try segment_mod.Builder.initTo(allocator, self.schema.fields, self.schema.text, &writer.interface);
             defer builder.deinit();
             try builder.setColumns(self.schema.columns);
             var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -778,6 +778,9 @@ pub const Collection = struct {
             try putText(allocator, &out, spec.name);
             try out.append(allocator, @backingInt(spec.kind));
         }
+        try out.append(allocator, @backingInt(self.schema.text.split));
+        try putText(allocator, &out, self.schema.text.separators);
+        try putText(allocator, &out, self.schema.text.index_symbols);
         try putInt(allocator, &out, u32, @intCast(disks.len));
         for (disks) |disk| {
             try putInt(allocator, &out, u64, disk.id);
@@ -820,7 +823,12 @@ pub const Collection = struct {
             pos += 1;
             slot.* = .{ .name = name, .kind = kind };
         }
-        self.schema = .{ .id = id, .fields = fields, .columns = specs };
+        if (pos >= bytes.len) return error.CorruptCollection;
+        const split = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "split"), bytes[pos]) orelse return error.CorruptCollection;
+        pos += 1;
+        const separators = try a.dupe(u8, try takeText(bytes, &pos));
+        const index_symbols = try a.dupe(u8, try takeText(bytes, &pos));
+        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols } };
         const count = try takeInt(bytes, &pos, u32);
         for (0..count) |_| {
             const disk_id = try takeInt(bytes, &pos, u64);
@@ -869,7 +877,7 @@ pub const Collection = struct {
 
     /// A segment of the fresh documents from `from` up to `to`.
     fn buildFrom(self: *Collection, from: usize, to: usize) ![]u8 {
-        var builder = try segment_mod.Builder.init(self.allocator, self.schema.fields, .{});
+        var builder = try segment_mod.Builder.init(self.allocator, self.schema.fields, self.schema.text);
         defer builder.deinit();
         try builder.setColumns(self.schema.columns);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
@@ -1315,6 +1323,39 @@ test "a collection opened again is as it was at its last commit" {
         try expectIds(&collection, "main", .{}, &.{ "b", "c", "e" });
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "c/99.zseg", .{}));
     }
+}
+
+test "how text is split is kept with the collection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var schema = test_schema;
+    schema.text = .{ .split = .whitespace, .separators = "/", .index_symbols = "+" };
+    {
+        var collection = try Collection.create(allocator, io, tmp.dir, "c", schema, .{});
+        defer collection.close();
+        try collection.put("{\"id\":\"a\",\"name\":\"c++ o'brien/road\"}");
+        try collection.flush();
+        try collection.put("{\"id\":\"b\",\"name\":\"c o brien\"}");
+        try collection.commit();
+    }
+    var collection = try Collection.open(allocator, io, tmp.dir, "c", .{});
+    defer collection.close();
+    try std.testing.expectEqual(search_split: {
+        break :search_split @as(@TypeOf(schema.text.split), .whitespace);
+    }, collection.schema.text.split);
+    try std.testing.expectEqualStrings("/", collection.schema.text.separators);
+    try std.testing.expectEqualStrings("+", collection.schema.text.index_symbols);
+    // The apostrophe is no break and the plus signs are kept, in the segment on disk and in
+    // the fresh documents alike.
+    try expectIds(&collection, "obrien", .{}, &.{"a"});
+    try expectIds(&collection, "c++", .{}, &.{"a"});
+    try expectIds(&collection, "road", .{}, &.{"a"});
+    try expectIds(&collection, "brien", .{}, &.{"b"});
+    try collection.optimize();
+    // A last word is also the start of a longer one.
+    try expectIds(&collection, "c", .{}, &.{ "b", "a" });
 }
 
 test "documents put after a search are found by the next, and counted once" {

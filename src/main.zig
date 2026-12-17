@@ -6,6 +6,7 @@
 //!     zig-search bench <segment> <queries.txt> [limit] [typos] [--filter <filter>]
 //!
 //!     zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
+//!         [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
 //!     zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
 //!     zig-search delete <collection> <id>...
 //!     zig-search get <collection> <id>
@@ -31,6 +32,7 @@ const usage =
     \\  zig-search bench <segment> <queries.txt> [limit] [typos] [--filter <filter>]
     \\
     \\  zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
+    \\      [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search delete <collection> <id>...
     \\  zig-search get <collection> <id>
@@ -63,6 +65,7 @@ const Args = struct {
     group_limit: usize = 1,
     offset: usize = 0,
     id: []const u8 = "id",
+    text: search.analysis.Config = .{},
     batch: usize = 1000,
     sync: bool = true,
     flush: usize = (search.collection.Options{}).flush_docs,
@@ -113,6 +116,12 @@ const Args = struct {
                 if (self.flush == 0) return error.InvalidArguments;
             } else if (std.mem.eql(u8, name, "--id")) {
                 self.id = value;
+            } else if (std.mem.eql(u8, name, "--split")) {
+                self.text.split = std.meta.stringToEnum(search.analysis.Split, value) orelse return error.InvalidArguments;
+            } else if (std.mem.eql(u8, name, "--separators")) {
+                self.text.separators = value;
+            } else if (std.mem.eql(u8, name, "--symbols")) {
+                self.text.index_symbols = value;
             } else return error.InvalidArguments;
         }
         return self;
@@ -172,7 +181,8 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
     } else if (std.mem.eql(u8, command, "bench") and args.count >= 2) {
         try bench(init, out, args);
     } else if (std.mem.eql(u8, command, "create") and (args.count == 2 or args.count == 3)) {
-        const schema = try search.document.Schema.parse(init.arena.allocator(), args.id, args.plain[1], if (args.count == 3) args.plain[2] else "");
+        var schema = try search.document.Schema.parse(init.arena.allocator(), args.id, args.plain[1], if (args.count == 3) args.plain[2] else "");
+        schema.text = args.text;
         var collection = try Collection.create(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], schema, .{});
         collection.close();
     } else if (std.mem.eql(u8, command, "put") and args.count == 2) {

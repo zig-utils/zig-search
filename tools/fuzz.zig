@@ -1389,7 +1389,9 @@ fn collectionDoc(arena: std.mem.Allocator, random: std.Random, id: []const u8) !
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{{\"id\":\"{s}\",\"name\":\"", .{id});
     for (0..1 + random.uintLessThan(usize, 3)) |i| {
-        if (i > 0) try out.append(arena, ' ');
+        // Mostly a space between words, and now and then something that is only a break
+        // between words under some ways of splitting text.
+        if (i > 0) try out.append(arena, ([_]u8{ ' ', ' ', ' ', ' ', '-', '+', '.', '#' })[random.uintLessThan(usize, 8)]);
         try out.appendSlice(arena, fuzz_vocabulary[random.uintLessThan(usize, fuzz_vocabulary.len)]);
     }
     try out.append(arena, '"');
@@ -1425,7 +1427,7 @@ fn collectionDoc(arena: std.mem.Allocator, random: std.Random, id: []const u8) !
 /// asked, the collection answers as one segment built from the model's documents does.
 fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterations: usize) !void {
     const Collection = search.collection.Collection;
-    const schema = search.document.Schema{
+    var schema = search.document.Schema{
         .fields = &fuzz_fields,
         .columns = &.{
             .{ .name = "country", .kind = .keyword },
@@ -1444,6 +1446,14 @@ fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, 
         _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         parent.deleteTree(io, "c") catch {};
+        // How text is split is the collection's own, and must outlast a reopening.
+        schema.text = ([_]search.analysis.Config{
+            .{},
+            .{},
+            .{ .split = .whitespace },
+            .{ .split = .whitespace, .separators = "-." },
+            .{ .index_symbols = "+#" },
+        })[random.uintLessThan(usize, 5)];
         const options = search.collection.Options{
             .sync = false,
             .flush_docs = 1 + random.uintLessThan(usize, 12),
@@ -1627,7 +1637,7 @@ fn fuzzCollectionQuery(
         return;
     }
     // One segment of the same documents in the same order.
-    var builder = try segment_mod.Builder.init(allocator, schema.fields, .{});
+    var builder = try segment_mod.Builder.init(allocator, schema.fields, schema.text);
     defer builder.deinit();
     try builder.setColumns(schema.columns);
     for (model.docs.items) |doc| {
