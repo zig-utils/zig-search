@@ -459,6 +459,25 @@ describe('beyond what the driver asks', () => {
     expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*&facet_by=genres&facet_query=author:x`)).status).toBe(400)
   })
 
+  test('a number is counted by ranges', async () => {
+    const SHELF = name('shelf')
+    expect((await raw('POST', '/collections', KEY, { name: SHELF, fields: [{ name: 'title', type: 'string' }, { name: 'year', type: 'int32', facet: true }, { name: 'pages', type: 'int32' }] })).status).toBe(201)
+    for (const book of books) await raw('POST', `/collections/${SHELF}/documents`, KEY, { id: book.id, title: book.title, year: book.year, pages: 100 })
+    const ranges = async (query: string) => (await raw('GET', `/collections/${SHELF}/documents/search?${query}`))
+    const facets = (await ranges(`q=*&facet_by=${encodeURIComponent('year(old:[1900,1960], new:[1960,2000], none:[2000,2100])')}`)).json.facet_counts
+    // Most first, and a range with nothing in it is not there.
+    expect(facets[0].counts).toEqual([{ count: 4, highlighted: '', value: 'new' }, { count: 2, highlighted: '', value: 'old' }])
+    expect(facets[0].field_name).toBe('year')
+    // The second bound is not in the range, and a bound may be left out.
+    const edge = (await ranges(`q=*&facet_by=${encodeURIComponent('year(a:[,1954], b:[1954,])')}`)).json.facet_counts[0]
+    expect(edge.counts.map((c: any) => [c.value, c.count])).toEqual([['b', 5], ['a', 1]])
+    const filtered = (await ranges(`q=*&filter_by=title:the&facet_by=${encodeURIComponent('year(old:[1900,1960], new:[1960,2000])')}`)).json.facet_counts[0]
+    expect(filtered.counts.map((c: any) => [c.value, c.count])).toEqual([['old', 2], ['new', 1]])
+    // Only a field that is a facet.
+    expect((await ranges(`q=*&facet_by=${encodeURIComponent('pages(a:[0,200])')}`)).status).toBe(404)
+    await raw('DELETE', `/collections/${SHELF}`)
+  })
+
   test('words a search is told to leave out', async () => {
     const SET = name('stops')
     const put = await raw('PUT', `/stopwords/${SET}`, KEY, { stopwords: ['the', 'of'] })

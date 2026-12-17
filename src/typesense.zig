@@ -2387,9 +2387,50 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         const words = try Extras.wordsOf(arena, given[colon + 1 ..]);
         if (words.len > 0) among = .{ .field = std.mem.trim(u8, given[0..colon], " "), .words = words };
     };
+    // `field(label:[from, to], ...)` counts a number by ranges, each from its first bound up
+    // to and not including its second.
+    const Range = struct { label: []const u8, low: []const u8, high: []const u8 };
+    const Ranged = struct { field: []const u8, ranges: []const Range };
+    var ranged: std.ArrayList(Ranged) = .empty;
     if (params.get("facet_by")) |list| {
-        var parts = std.mem.tokenizeAny(u8, list, ", ");
-        while (parts.next()) |name| {
+        var depth: usize = 0;
+        var start: usize = 0;
+        var at: usize = 0;
+        while (at <= list.len) : (at += 1) {
+            if (at < list.len) {
+                const byte = list[at];
+                if (byte == '(' or byte == '[') depth += 1;
+                if (byte == ')' or byte == ']') depth -|= 1;
+                if (byte != ',' or depth != 0) continue;
+            }
+            const part = std.mem.trim(u8, list[start..at], " ");
+            start = at + 1;
+            if (part.len == 0) continue;
+            var name = part;
+            if (std.mem.indexOfScalar(u8, part, '(')) |open| {
+                name = std.mem.trim(u8, part[0..open], " ");
+                const numeric = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
+                if (!numeric.facet or !numeric.index) return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
+                if (!numeric.isNumber() or !std.mem.endsWith(u8, part, ")")) return problem(trouble, arena, 400, "Range facet is restricted to only integer and float fields.", .{});
+                var ranges: std.ArrayList(Range) = .empty;
+                var rest = part[open + 1 .. part.len - 1];
+                while (std.mem.indexOfScalar(u8, rest, ':')) |colon| {
+                    const label = std.mem.trim(u8, rest[0..colon], " ,");
+                    const from = std.mem.indexOfScalarPos(u8, rest, colon, '[') orelse return problem(trouble, arena, 400, "Error splitting the facet range values.", .{});
+                    const to = std.mem.indexOfScalarPos(u8, rest, from, ']') orelse return problem(trouble, arena, 400, "Error splitting the facet range values.", .{});
+                    const comma = std.mem.indexOfScalarPos(u8, rest[0..to], from, ',') orelse return problem(trouble, arena, 400, "Error splitting the facet range values.", .{});
+                    const low = std.mem.trim(u8, rest[from + 1 .. comma], " ");
+                    const high = std.mem.trim(u8, rest[comma + 1 .. to], " ");
+                    for ([_][]const u8{ low, high }) |bound| {
+                        if (bound.len > 0) _ = std.fmt.parseFloat(f64, bound) catch return problem(trouble, arena, 400, "Facet range value is not valid.", .{});
+                    }
+                    try ranges.append(arena, .{ .label = label, .low = low, .high = high });
+                    rest = rest[to + 1 ..];
+                }
+                if (ranges.items.len == 0) return problem(trouble, arena, 400, "Error splitting the facet range values.", .{});
+                try ranged.append(arena, .{ .field = name, .ranges = ranges.items });
+                continue;
+            }
             const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             const searched = if (among) |it| eql(u8, it.field, name) else false;
@@ -2627,6 +2668,51 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         }
     };
 
+    // Each range is counted by asking again with the range as one more filter.
+    var range_counts: std.ArrayList(u8) = .empty;
+    for (ranged.items) |one| {
+        const Counted = struct { label: []const u8, count: usize };
+        var counted: std.ArrayList(Counted) = .empty;
+        for (one.ranges) |range| {
+            var within: std.ArrayList(u8) = .empty;
+            if (filter_text.len > 0) try within.print(arena, "({s}) AND ", .{filter_text});
+            try within.append(arena, '(');
+            if (range.low.len > 0) try within.print(arena, "{s} >= {s}", .{ one.field, range.low });
+            if (range.low.len > 0 and range.high.len > 0) try within.appendSlice(arena, " AND ");
+            if (range.high.len > 0) try within.print(arena, "{s} < {s}", .{ one.field, range.high });
+            if (range.low.len == 0 and range.high.len == 0) try within.print(arena, "{s} EXISTS", .{one.field});
+            try within.append(arena, ')');
+            var counting = options;
+            counting.filter = search.filter.parse(arena, within.items, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return problem(trouble, arena, 400, "Facet range value is not valid.", .{}),
+            };
+            counting.facets = &.{};
+            counting.sort = &.{};
+            counting.group_by = null;
+            counting.offset = 0;
+            counting.limit = 1;
+            counting.count = true;
+            const part = entry.collection.find(arena, q, counting) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
+            };
+            if (part.found > 0) try counted.append(arena, .{ .label = range.label, .count = part.found });
+        }
+        std.mem.sort(Counted, counted.items, {}, struct {
+            fn before(_: void, a: Counted, b: Counted) bool {
+                return a.count > b.count;
+            }
+        }.before);
+        if (range_counts.items.len > 0 or result.facets.len > 0) try range_counts.append(arena, ',');
+        try range_counts.appendSlice(arena, "{\"counts\":[");
+        for (counted.items, 0..) |it, i| {
+            if (i > 0) try range_counts.append(arena, ',');
+            try range_counts.print(arena, "{{\"count\":{d},\"highlighted\":\"\",\"value\":{s}}}", .{ it.count, try std.json.Stringify.valueAlloc(arena, it.label, .{}) });
+        }
+        try range_counts.print(arena, "],\"field_name\":{s},\"sampled\":false,\"stats\":{{\"total_values\":{d}}}}}", .{ try std.json.Stringify.valueAlloc(arena, one.field, .{}), counted.items.len });
+    }
+
     try buf.appendSlice(arena, "{\"facet_counts\":[");
     for (result.facets, 0..) |facet, at| {
         if (at > 0) try buf.append(arena, ',');
@@ -2669,6 +2755,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         };
         try buf.print(arena, "\"total_values\":{d}}}}}", .{facet.distinct});
     }
+    try buf.appendSlice(arena, range_counts.items);
     const documents = entry.collection.stats().documents;
     if (group_field) |name| {
         try buf.print(arena, "],\"found\":{d},\"found_docs\":{d},\"grouped_hits\":[", .{ result.found_groups, result.found });
@@ -3177,7 +3264,7 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     var t = Tester.init(node);
     defer t.deinit();
     try expectStatus(201, try t.call(.POST, "/collections", "root-key",
-        \\{"name":"films","fields":[{"name":"title","type":"string"},{"name":"maker","type":"string","facet":true},{"name":"tags","type":"string[]","facet":true},{"name":"year","type":"int32"}]}
+        \\{"name":"films","fields":[{"name":"title","type":"string"},{"name":"maker","type":"string","facet":true},{"name":"tags","type":"string[]","facet":true},{"name":"year","type":"int32","facet":true}]}
     ), &t);
     try expectStatus(200, try t.call(.POST, "/collections/films/documents/import", "root-key",
         \\{"id":"1","title":"The Sacrifice","maker":"Andrei Tarkovsky","tags":["slow cinema","drama"],"year":1986}
@@ -3226,6 +3313,13 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=tags&facet_query=tags:sci", "root-key", ""), &t);
     try testing.expect(t.has("\"counts\":[{\"count\":1,\"highlighted\":\"<mark>sci</mark>ence fiction\",\"value\":\"science fiction\"}]"));
     try expectStatus(400, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=tags&facet_query=maker:a", "root-key", ""), &t);
+    // A number counted by ranges, each up to and not including its second bound.
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=maker,year(fifties:%5B1950,1960%5D,later:%5B1960,%5D,never:%5B2000,2010%5D)", "root-key", ""), &t);
+    try testing.expect(t.has("{\"counts\":[{\"count\":2,\"highlighted\":\"\",\"value\":\"fifties\"},{\"count\":2,\"highlighted\":\"\",\"value\":\"later\"}],\"field_name\":\"year\",\"sampled\":false,\"stats\":{\"total_values\":2}}"));
+    try testing.expect(t.has("\"field_name\":\"maker\""));
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*&filter_by=maker:tarkovsky&facet_by=year(old:%5B,1980%5D)", "root-key", ""), &t);
+    try testing.expect(t.has("{\"count\":1,\"highlighted\":\"\",\"value\":\"old\"}"));
+    try expectStatus(400, try t.call(.GET, "/collections/films/documents/search?q=*&facet_by=maker(a:%5B1,2%5D)", "root-key", ""), &t);
 
     // Words a search is told to leave out.
     try expectStatus(200, try t.call(.PUT, "/stopwords/common", "root-key", "{\"stopwords\":[\"the\",\"of\"]}"), &t);

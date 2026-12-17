@@ -26,6 +26,7 @@
 //!   `geo_box(column, lat1, lng1, lat2, lng2)` passes points with a latitude between the two
 //!   and a longitude from `lng1` eastwards to `lng2`, so a box may cross the date line.
 const std = @import("std");
+const analysis = @import("analysis.zig");
 const columns = @import("columns.zig");
 const segment = @import("segment.zig");
 
@@ -306,7 +307,9 @@ pub const Filter = struct {
         geo_radius: struct { column: *const columns.Column, centre: [2]f64, metres: f64 },
         geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
         /// The documents that pass, smallest first: read once from the words' own lists.
-        docs: []const u32,
+        /// `groups` are those lists, one group for each word: a document that passes is in a
+        /// list of every group.
+        docs: struct { docs: []const u32, groups: []const []const []const u8 = &.{} },
     };
 
     pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
@@ -327,6 +330,7 @@ pub const Filter = struct {
     fn requiredOf(arena: Allocator, tests: []const Test, at: u32, most: usize) Allocator.Error!?[]const []const []const u8 {
         switch (tests[at]) {
             .none => return try arena.dupe([]const []const u8, &.{&.{}}),
+            .docs => |it| return if (it.groups.len == 0) null else it.groups,
             .keyword => |it| {
                 if (it.high > it.low and it.high - it.low > most) return null;
                 var lists: std.ArrayList([]const u8) = .empty;
@@ -431,7 +435,22 @@ pub const Filter = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidFilter,
                 };
-                return put(arena, tests, if (docs) |found| .{ .docs = found } else .none);
+                const found = docs orelse return put(arena, tests, .none);
+                // Each word's lists in the field, for a search with no words of its own to
+                // start from.
+                var groups: std.ArrayList([]const []const u8) = .empty;
+                const field = index.field(has.field).?;
+                var words = analysis.Tokenizer.init(has.text, index.config);
+                var buf: [analysis.max_token_len]u8 = undefined;
+                while (words.next(&buf)) |word| {
+                    const offset = field.dictionary.get(word.text) orelse continue;
+                    var lists: std.ArrayList([]const u8) = .empty;
+                    for (segment.entryLists(field.postings, offset)) |maybe| {
+                        if (maybe) |list| try lists.append(arena, list);
+                    }
+                    if (lists.items.len > 0 and groups.items.len < most_groups) try groups.append(arena, lists.items);
+                }
+                return put(arena, tests, .{ .docs = .{ .docs = found, .groups = groups.items } });
             },
             .compare => |compare| return comparison(arena, tests, try find(index, compare.column), compare.op, compare.value),
             .in => |in| {
@@ -509,7 +528,7 @@ pub const Filter = struct {
             },
             .not => |inner| return !self.check(inner, doc),
             .exists => |column| return column.has(doc),
-            .docs => |docs| return std.sort.binarySearch(u32, docs, doc, struct {
+            .docs => |it| return std.sort.binarySearch(u32, it.docs, doc, struct {
                 fn order(wanted: u32, have: u32) std.math.Order {
                     return std.math.order(wanted, have);
                 }

@@ -122,13 +122,14 @@ Where it is not Typesense:
 - Of a curation, the query (`exact` or `contains`), tags, the time it holds from and to, pins, hides, `filter_by`, `sort_by`, `replace_query` and `remove_matched_tokens` are read, of the first rule a search meets. `found` is not exact when a hidden document is further down than the page asked for. `{field}` placeholders and `filter_curated_hits` are not read.
 - `highlight` and `highlights` mark the words asked for, the start of a word for the last one, words with a typo and one-word synonyms, in the fields searched or named by `highlight_fields`, with `highlight_full_fields`, the two tags, `snippet_threshold` and `highlight_affix_num_tokens`. A word is marked wherever it could have matched, also where a closer match made a typo unnecessary. `text_match` orders hits as Typesense's does without being its number.
 - `facet_query` searches the 10,000 most frequent values of the facet, by the starts of their words.
+- A number that is a facet is counted by ranges (`facet_by=year(old:[1900,1960], new:[1960,])`), each range by asking again with it as one more filter. The ranges come after the other facets whatever the order asked for, and carry no `avg`, `min`, `max` or `sum`.
 - Stopword sets (`/stopwords`) are kept, and a search that names one with `stopwords=` leaves those words out.
-- Not there: a `union` of searches, infix search, stemming and `locale`, nested fields, facet ranges, grouping by more than one field, analytics, vector search, and the routes Typesense had for synonyms and overrides before version 30.
+- Not there: a `union` of searches, infix search, stemming and `locale`, nested fields, grouping by more than one field, analytics, vector search, and the routes Typesense had for synonyms and overrides before version 30.
 - An alias may name a collection that is not there yet, and finds nothing until it is. Dropping a collection drops the aliases that name it, which Typesense keeps.
 - A `PATCH` that changes what is indexed makes the collection again from its own documents and exchanges the two in one step. Searches go on meanwhile; writes to it wait.
 - Every string field is kept twice, as words and as whole values, because any field can be filtered by its whole value with `:=`.
 - With a `default_sorting_field` a search orders by text match and then by that number. The search is told that order, so it keeps the best page by both and does not read the other matches for it: "vej s" (75,849 matches) takes 18 ms with an exact count and 11 ms without, against 7.7 ms by text match alone. Over the mix that is 0.3 ms at the median, 3.8 ms at the 95th percentile, 14 ms at the 99th and 35 ms at most.
-- A filter by words with no query (`q=*&filter_by=name:vej`, 303,187 streets) asks about each document in turn: 23 ms.
+- A filter by words with no query (`q=*&filter_by=name:vej`) starts from the words' own lists and no longer asks about every document. It took 23 ms for 303,187 streets before that; it has not been timed since.
 - Keys made through this API are kept in `node.json` as they are, as Typesense keeps its own, because its scoped keys are signed with the key itself. Keys made through the node's own API are kept as hashes.
 
 ### The server under load

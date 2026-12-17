@@ -694,6 +694,36 @@ const TestIndex = struct {
     }
 };
 
+test "of documents that match equally, the page is the first by the rest of the order" {
+    const allocator = std.testing.allocator;
+    var builder = try segment.Builder.init(allocator, &.{ "name", "town" }, .{});
+    defer builder.deinit();
+    try builder.setColumns(&.{.{ .name = "rank", .kind = .int }});
+    // Forty that match equally, the later the higher the rank.
+    for (0..40) |i| {
+        var id: [8]u8 = undefined;
+        _ = try builder.addWith(try std.fmt.bufPrint(&id, "{d}", .{i}), &.{ "Main Street", "York" }, &.{.{ .int = @intCast(i) }});
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const by_rank = [_]SortBy{ .relevance, .{ .column = .{ .name = "rank", .descending = true } } };
+    for ([_][]const u8{ "main street york", "main street", "main" }) |text| {
+        for ([_]bool{ false, true }) |count| {
+            const got = try run(arena.allocator(), &index, text, .{ .sort = &by_rank, .limit = 3, .count = count, .search = .{ .prefix = false, .typos = 0 } });
+            std.testing.expectEqualSlices(u32, &.{ 39, 38, 37 }, got.docs) catch |err| {
+                std.debug.print("query: {s}, count {}\n", .{ text, count });
+                return err;
+            };
+            const next = try run(arena.allocator(), &index, text, .{ .sort = &by_rank, .offset = 3, .limit = 2, .count = count, .search = .{ .prefix = false, .typos = 0 } });
+            try std.testing.expectEqualSlices(u32, &.{ 36, 35 }, next.docs);
+        }
+    }
+}
+
 test "a filter, an order and a page" {
     var index = try TestIndex.init();
     defer index.deinit();
