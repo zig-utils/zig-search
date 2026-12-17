@@ -65,17 +65,31 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
     if (names.items.len == 0) return error.NoFields;
     const values = try arena.alloc([]const u8, names.items.len);
 
-    const input = try std.Io.Dir.cwd().readFileAlloc(io, input_path, gpa, .unlimited);
-    defer gpa.free(input);
+    // Documents are read a line at a time and the segment is written as it is built, so
+    // neither the input nor the output is ever in memory whole.
+    const input = try std.Io.Dir.cwd().openFile(io, input_path, .{});
+    defer input.close(io);
+    const line_buffer = try gpa.alloc(u8, max_line);
+    defer gpa.free(line_buffer);
+    var input_reader = input.reader(io, line_buffer);
+    const in = &input_reader.interface;
 
-    var builder = try search.segment.Builder.init(gpa, names.items, .{});
+    const output = try std.Io.Dir.cwd().createFile(io, segment_path, .{});
+    defer output.close(io);
+    const output_buffer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(output_buffer);
+    var output_writer = output.writer(io, output_buffer);
+    const segment = &output_writer.interface;
+
+    var builder = try search.segment.Builder.initTo(gpa, names.items, .{}, segment);
     defer builder.deinit();
 
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
     var skipped: usize = 0;
-    var lines = std.mem.splitScalar(u8, input, '\n');
-    while (lines.next()) |raw| {
+    var read: u64 = 0;
+    while (try in.takeDelimiter('\n')) |raw| {
+        read += raw.len + 1;
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
         _ = line_arena.reset(.retain_capacity);
@@ -93,14 +107,16 @@ fn index(init: std.process.Init, out: *std.Io.Writer, input_path: []const u8, se
     }
 
     const documents = builder.count();
-    const bytes = try builder.finish();
-    defer gpa.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = segment_path, .data = bytes });
+    const size = try builder.finishTo();
+    try segment.flush();
 
     try out.print("indexed {d} documents ({d} lines skipped) from {d} bytes into a {d}-byte segment in {d:.0} ms\n", .{
-        documents, skipped, input.len, bytes.len, milliseconds(start, io),
+        documents, skipped, read, size, milliseconds(start, io),
     });
 }
+
+/// The longest line of input that can be read: one document.
+const max_line = 16 * 1024 * 1024;
 
 /// The text to index for a JSON value: a string as it is, a number as written, the strings of
 /// an array one per line. Anything else has no text.

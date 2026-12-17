@@ -94,6 +94,10 @@ pub const Builder = struct {
     offsets: std.ArrayList(u64) = .empty,
     /// A term in at least this many documents of a field gets neighbour lists there.
     pair_min_docs: u32 = 4096,
+    /// Where the segment is written as it is built, when it is not kept in memory.
+    sink: ?*std.Io.Writer = null,
+    /// How many bytes of stored documents there are so far.
+    stored_len: u64 = 0,
 
     const Field = struct {
         name: []const u8,
@@ -108,22 +112,53 @@ pub const Builder = struct {
     const ends_word_value: u32 = 1 << 31;
     const end_of_doc: u32 = std.math.maxInt(u32);
 
-    /// Where a term appears: its documents, how often in each, and the positions in order.
-    /// While building, a position carries two flags in its low bits: whether the word starts
-    /// its value, and whether it ends it.
+    /// Where a term appears, packed small while the segment is being built: for each time the
+    /// term is in a document, how many documents on from the last time, and the position. A
+    /// position carries two flags in its low bits: whether the word starts its value, and
+    /// whether it ends it.
     const Term = struct {
         id: u32 = 0,
+        bytes: std.ArrayList(u8) = .empty,
+        last_doc: u32 = 0,
+        /// How many documents have the term.
+        docs: u32 = 0,
+
+        fn deinit(self: *Term, allocator: Allocator) void {
+            self.bytes.deinit(allocator);
+        }
+
+        /// Unpacks into `lists`.
+        fn expand(self: *const Term, allocator: Allocator, lists: *Lists) !void {
+            lists.clear();
+            var pos: usize = 0;
+            var doc: u32 = 0;
+            while (pos < self.bytes.items.len) {
+                const on: u32 = @intCast(takeVarint(self.bytes.items, &pos));
+                const position: u32 = @intCast(takeVarint(self.bytes.items, &pos));
+                if (lists.docs.items.len == 0 or on != 0) {
+                    doc += on;
+                    try lists.docs.append(allocator, doc);
+                    try lists.counts.append(allocator, 0);
+                }
+                lists.counts.items[lists.counts.items.len - 1] += 1;
+                try lists.positions.append(allocator, position);
+            }
+        }
+    };
+
+    /// Where a term appears: its documents, how often in each, and the positions in order.
+    const Lists = struct {
         docs: std.ArrayList(u32) = .empty,
         counts: std.ArrayList(u32) = .empty,
         positions: std.ArrayList(u32) = .empty,
 
-        fn deinit(self: *Term, allocator: Allocator) void {
+        fn deinit(self: *Lists, allocator: Allocator) void {
             self.docs.deinit(allocator);
             self.counts.deinit(allocator);
             self.positions.deinit(allocator);
         }
 
-        fn clear(self: *Term) void {
+        fn clear(self: *Lists) void {
             self.docs.clearRetainingCapacity();
             self.counts.clearRetainingCapacity();
             self.positions.clearRetainingCapacity();
@@ -147,6 +182,17 @@ pub const Builder = struct {
         };
         // The arena is copied into the result last, once nothing more is allocated through `a`.
         return .{ .allocator = allocator, .arena = arena, .config = kept, .fields = fields };
+    }
+
+    /// Like `init`, for a segment that is written to `sink` as it is built instead of being
+    /// kept in memory: stored documents go straight out, and `finishTo` writes the rest. The
+    /// caller flushes `sink` afterwards.
+    pub fn initTo(allocator: Allocator, field_names: []const []const u8, config: analysis.Config, sink: *std.Io.Writer) !Builder {
+        var self = try init(allocator, field_names, config);
+        errdefer self.deinit();
+        self.sink = sink;
+        try sink.writeAll(magic);
+        return self;
     }
 
     pub fn deinit(self: *Builder) void {
@@ -173,8 +219,9 @@ pub const Builder = struct {
         std.debug.assert(values.len == self.fields.len);
         if (self.offsets.items.len >= postings.no_more) return error.TooManyDocuments;
         const doc: u32 = @intCast(self.offsets.items.len);
-        try self.offsets.append(self.allocator, self.stored.items.len);
-        try self.stored.appendSlice(self.allocator, stored);
+        try self.offsets.append(self.allocator, self.stored_len);
+        if (self.sink) |sink| try sink.writeAll(stored) else try self.stored.appendSlice(self.allocator, stored);
+        self.stored_len += stored.len;
 
         var buf: [analysis.max_token_len]u8 = undefined;
         var held: [analysis.max_token_len]u8 = undefined;
@@ -214,19 +261,18 @@ pub const Builder = struct {
         }
         const term = entry.value_ptr;
         try field.forward.append(self.allocator, term.id | (if (position & ends_value != 0) ends_word_value else 0));
-        if (term.docs.items.len == 0 or term.docs.items[term.docs.items.len - 1] != doc) {
-            try term.docs.append(self.allocator, doc);
-            try term.counts.append(self.allocator, 0);
-        }
-        term.counts.items[term.counts.items.len - 1] += 1;
-        try term.positions.append(self.allocator, position);
+        const on = if (term.docs == 0) doc else doc - term.last_doc;
+        if (term.docs == 0 or on != 0) term.docs += 1;
+        term.last_doc = doc;
+        try putVarint(self.allocator, &term.bytes, on);
+        try putVarint(self.allocator, &term.bytes, position);
     }
 
     /// Writes a posting entry: the term's documents split in three by how the term sits in its
     /// value there (a whole value, at one end, in the middle), as the byte length of each of
     /// the three posting lists and then the lists. A length of 0 means no documents.
-    fn writeEntry(self: *Builder, term: *const Term, out: *std.ArrayList(u8)) !void {
-        var parts = [_]Term{ .{}, .{}, .{} };
+    fn writeEntry(self: *Builder, term: *const Lists, out: *std.ArrayList(u8)) !void {
+        var parts = [_]Lists{ .{}, .{}, .{} };
         defer for (&parts) |*piece| piece.deinit(self.allocator);
         var used: usize = 0;
         for (term.docs.items, term.counts.items) |doc, n| {
@@ -254,79 +300,87 @@ pub const Builder = struct {
     }
 
     /// Writes the segment and returns its bytes, which the caller owns. The builder can be
-    /// thrown away afterwards.
+    /// thrown away afterwards. Not for a builder made with `initTo`.
     pub fn finish(self: *Builder) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.allocator);
+        std.debug.assert(self.sink == null);
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        try out.writer.writeAll(magic);
+        try out.writer.writeAll(self.stored.items);
+        _ = try self.writeRest(&out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// Writes what is left of a segment begun with `initTo`, and returns its size in bytes.
+    pub fn finishTo(self: *Builder) !u64 {
+        return self.writeRest(self.sink.?);
+    }
+
+    /// Writes everything that comes after the stored documents.
+    fn writeRest(self: *Builder, out: *std.Io.Writer) !u64 {
         var footer: std.ArrayList(u8) = .empty;
         defer footer.deinit(self.allocator);
-
-        try out.appendSlice(self.allocator, magic);
+        var pos: u64 = magic.len + self.stored_len;
 
         try putInt(self.allocator, &footer, u8, @backingInt(self.config.split));
         try putBytes(self.allocator, &footer, self.config.separators);
         try putBytes(self.allocator, &footer, self.config.index_symbols);
         try putInt(self.allocator, &footer, u32, self.count());
 
-        try putInt(self.allocator, &footer, u64, out.items.len);
-        try putInt(self.allocator, &footer, u64, self.stored.items.len);
-        try out.appendSlice(self.allocator, self.stored.items);
+        try putInt(self.allocator, &footer, u64, magic.len);
+        try putInt(self.allocator, &footer, u64, self.stored_len);
 
-        try putInt(self.allocator, &footer, u64, out.items.len);
-        for (self.offsets.items) |offset| try putInt(self.allocator, &out, u64, offset);
-        try putInt(self.allocator, &out, u64, self.stored.items.len);
+        try putInt(self.allocator, &footer, u64, pos);
+        for (self.offsets.items) |offset| try out.writeInt(u64, offset, .little);
+        try out.writeInt(u64, self.stored_len, .little);
+        pos += (self.offsets.items.len + 1) * 8;
 
         try putInt(self.allocator, &footer, u32, @intCast(self.fields.len));
         var terms: std.ArrayList([]const u8) = .empty;
         defer terms.deinit(self.allocator);
         var term_offsets: std.ArrayList(u64) = .empty;
         defer term_offsets.deinit(self.allocator);
+        // One field's posting lists at a time are held in memory.
+        var area: std.ArrayList(u8) = .empty;
+        defer area.deinit(self.allocator);
+        var lists = Lists{};
+        defer lists.deinit(self.allocator);
         for (self.fields) |*field| {
             terms.clearRetainingCapacity();
             term_offsets.clearRetainingCapacity();
+            area.clearRetainingCapacity();
             var keys = field.terms.keyIterator();
             while (keys.next()) |key| try terms.append(self.allocator, key.*);
             std.mem.sort([]const u8, terms.items, {}, lessThan);
 
-            const postings_start = out.items.len;
             var dictionary = try fst.Builder.init(self.allocator, .{});
             defer dictionary.deinit();
             for (terms.items) |text| {
-                const offset = out.items.len - postings_start;
-                try term_offsets.append(self.allocator, offset);
-                try dictionary.insert(text, offset);
-                try self.writeEntry(field.terms.getPtr(text).?, &out);
+                try term_offsets.append(self.allocator, area.items.len);
+                try dictionary.insert(text, area.items.len);
+                try field.terms.getPtr(text).?.expand(self.allocator, &lists);
+                try self.writeEntry(&lists, &area);
             }
-
-            const prefixes_bytes = try self.writePrefixes(field, terms.items, term_offsets.items, postings_start, &out);
+            const prefixes_bytes = try self.writePrefixes(field, terms.items, term_offsets.items, 0, &area);
             defer self.allocator.free(prefixes_bytes);
-            const pairs_bytes = try self.writePairs(field, postings_start, &out);
+            const pairs_bytes = try self.writePairs(field, 0, &area);
             defer self.allocator.free(pairs_bytes);
-            const postings_len = out.items.len - postings_start;
-
             const dictionary_bytes = try dictionary.finish();
             defer self.allocator.free(dictionary_bytes);
-            const dictionary_start = out.items.len;
-            try out.appendSlice(self.allocator, dictionary_bytes);
-            const prefixes_start = out.items.len;
-            try out.appendSlice(self.allocator, prefixes_bytes);
 
             try putBytes(self.allocator, &footer, field.name);
-            try putInt(self.allocator, &footer, u64, postings_start);
-            try putInt(self.allocator, &footer, u64, postings_len);
-            try putInt(self.allocator, &footer, u64, dictionary_start);
-            try putInt(self.allocator, &footer, u64, dictionary_bytes.len);
-            try putInt(self.allocator, &footer, u64, prefixes_start);
-            try putInt(self.allocator, &footer, u64, prefixes_bytes.len);
-            try putInt(self.allocator, &footer, u64, out.items.len);
-            try putInt(self.allocator, &footer, u64, pairs_bytes.len);
-            try out.appendSlice(self.allocator, pairs_bytes);
+            for ([_][]const u8{ area.items, dictionary_bytes, prefixes_bytes, pairs_bytes }) |bytes| {
+                try putInt(self.allocator, &footer, u64, pos);
+                try putInt(self.allocator, &footer, u64, bytes.len);
+                try out.writeAll(bytes);
+                pos += bytes.len;
+            }
         }
 
-        try out.appendSlice(self.allocator, footer.items);
-        try putInt(self.allocator, &out, u32, @intCast(footer.items.len));
-        try out.appendSlice(self.allocator, magic);
-        return out.toOwnedSlice(self.allocator);
+        try out.writeAll(footer.items);
+        try out.writeInt(u32, @intCast(footer.items.len), .little);
+        try out.writeAll(magic);
+        return pos + footer.items.len + 4 + magic.len;
     }
 
     const PrefixGroup = struct {
@@ -372,8 +426,10 @@ pub const Builder = struct {
         // A (document, position) pair packed so that sorting the numbers sorts the pairs.
         var pairs: std.ArrayList(u64) = .empty;
         defer pairs.deinit(self.allocator);
-        var merged = Term{};
+        var merged = Lists{};
         defer merged.deinit(self.allocator);
+        var term = Lists{};
+        defer term.deinit(self.allocator);
         for (groups.items) |group| {
             if (group.end - group.first == 1) {
                 // One term under this start: its own list is the merged list.
@@ -382,7 +438,7 @@ pub const Builder = struct {
             }
             pairs.clearRetainingCapacity();
             for (terms[group.first..group.end]) |text| {
-                const term = field.terms.getPtr(text).?;
+                try field.terms.getPtr(text).?.expand(self.allocator, &term);
                 var used: usize = 0;
                 for (term.docs.items, term.counts.items) |doc, n| {
                     for (term.positions.items[used..][0..n]) |position| {
@@ -446,7 +502,7 @@ pub const Builder = struct {
         defer self.allocator.free(common);
         var any = false;
         for (common, field.texts.items) |*slot, text| {
-            slot.* = field.terms.getPtr(text).?.docs.items.len >= self.pair_min_docs;
+            slot.* = field.terms.getPtr(text).?.docs >= self.pair_min_docs;
             any = any or slot.*;
         }
         if (!any) return dictionary.finish();
@@ -550,15 +606,19 @@ pub const Builder = struct {
 /// The posting list that a neighbour key points at.
 fn pairList(area: []const u8, offset: u64) []const u8 {
     var pos: usize = @intCast(offset);
-    var len: usize = 0;
+    const len: usize = @intCast(takeVarint(area, &pos));
+    return area[pos..][0..len];
+}
+
+fn takeVarint(bytes: []const u8, pos: *usize) u64 {
+    var value: u64 = 0;
     var shift: u6 = 0;
     while (true) : (shift += 7) {
-        const byte = area[pos];
-        pos += 1;
-        len |= @as(usize, byte & 0x7F) << shift;
-        if (byte & 0x80 == 0) break;
+        const byte = bytes[pos.*];
+        pos.* += 1;
+        value |= @as(u64, byte & 0x7F) << shift;
+        if (byte & 0x80 == 0) return value;
     }
-    return area[pos..][0..len];
 }
 
 /// The first `chars` characters of `text`, or null when it has fewer.
