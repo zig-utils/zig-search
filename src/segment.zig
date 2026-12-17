@@ -27,8 +27,10 @@
 //! ## How results are ranked
 //!
 //! A document matches when every word of the query matches one of its terms in a searched
-//! field. When no document has every word, words are dropped from the end of the query until
-//! some do. A term matches a word exactly, as a longer term the word starts (last word only, when
+//! field. When no document has every word, the query is tried with any one word left out, and
+//! after that with more and more words dropped from its end, until some document matches. A word that is in the query several times needs as many places in the document:
+//! each one it lacks counts as a dropped word. The same goes for a last word that is the start
+//! of an earlier one ("kotimaki koti"). A term matches a word exactly, as a longer term the word starts (last word only, when
 //! prefix search is on), or within the typos allowed for the word's length (a term that starts
 //! with another character than the word is charged one typo more). For each word only
 //! the document's matches with the fewest typos count. Matching documents are then ordered by:
@@ -51,6 +53,9 @@
 //! break. Words in different values are never close to one another.
 //!
 //! Typos are only looked for when the query has too few matches without them: by default, none.
+//! A missing or extra space is looked for at the same time: two neighbouring words of the query
+//! written as one, or one word written as two. Either counts as one typo, and the words it
+//! makes are then matched as typed.
 const std = @import("std");
 const analysis = @import("analysis.zig");
 const fst = @import("fst.zig");
@@ -475,6 +480,9 @@ pub const SearchOptions = struct {
     typos_below: usize = 1,
     /// When no document matches every word, try again without the last word, and so on.
     drop_words: bool = true,
+    /// When too few documents match as typed, also try the query with a space taken out
+    /// between two words, or put into one.
+    split_join: bool = true,
 };
 
 /// Why a document is where it is in the results. Lower is better in every part.
@@ -618,27 +626,170 @@ pub const Segment = struct {
         if (words.items.len == 0) return none;
         if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
 
-        var kept = words.items;
-        while (true) {
-            var searcher = Searcher{
-                .arena = arena,
-                .fields = searched.items,
-                .words = kept,
-                .limit = options.limit,
-                .typos_below = options.typos_below,
-            };
-            const result = if (kept.len == 1) try searcher.oneWord() else try searcher.manyWords();
-            if (result.docs.len > 0 or kept.len == 1 or !options.drop_words) {
-                const missing: u8 = @intCast(words.items.len - kept.len);
-                for (result.scores) |*score| score.missing = missing;
-                return result;
+        const all = words.items;
+        const whole = try searchWords(arena, searched.items, all, options);
+        if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
+
+        // Nothing has every word. First try leaving out any one of them.
+        var found: std.ArrayList(Found) = .empty;
+        var complete = true;
+        for (0..all.len) |left_out| {
+            const rest = try arena.alloc(Word, all.len - 1);
+            @memcpy(rest[0..left_out], all[0..left_out]);
+            @memcpy(rest[left_out..], all[left_out + 1 ..]);
+            const result = try searchWords(arena, searched.items, rest, options);
+            for (result.docs, result.scores) |doc, score| {
+                var charged = score;
+                charged.missing += 1;
+                try found.append(arena, .{ .key = charged.key(), .doc = doc, .score = charged });
             }
-            // A word that has been dropped was typed in full: only the last word typed can
-            // still be the start of one.
-            kept = kept[0 .. kept.len - 1];
+            complete = complete and result.exhaustive;
         }
+        if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete);
+
+        // Then leave out more and more from the end. A word that was typed in full stays a
+        // whole word: only the last word typed can be the start of one.
+        var kept = all.len - 1;
+        while (kept > 1) {
+            kept -= 1;
+            const result = try searchWords(arena, searched.items, all[0..kept], options);
+            if (result.docs.len == 0 and kept > 1) continue;
+            for (result.scores) |*score| score.missing += @intCast(all.len - kept);
+            return result;
+        }
+        return none;
     }
 };
+
+/// The best `limit` of `found`, where a document found more than one way keeps its best score.
+fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool) !SearchResult {
+    std.mem.sort(Found, found, {}, Found.before);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var docs: std.ArrayList(u32) = .empty;
+    var scores: std.ArrayList(Score) = .empty;
+    var more = false;
+    for (found) |hit| {
+        if (seen.contains(hit.doc)) continue;
+        if (docs.items.len == limit) {
+            more = true;
+            break;
+        }
+        try seen.put(arena, hit.doc, {});
+        try docs.append(arena, hit.doc);
+        try scores.append(arena, hit.score);
+    }
+    return .{ .docs = docs.items, .scores = scores.items, .exhaustive = complete and !more };
+}
+
+/// The best documents for these words: as typed when enough match that way, and otherwise with
+/// typos, and with a space taken out or put in.
+fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions) !SearchResult {
+    var any_typos = false;
+    for (words) |word| any_typos = any_typos or word.typos > 0;
+    const more_ways = any_typos or options.split_join;
+
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit };
+    const typed = try searcher.run(.without_typos);
+    if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
+        return .{
+            .docs = typed.docs,
+            .scores = typed.scores,
+            .exhaustive = typed.finished and typed.matched <= options.limit and (!more_ways or typed.matched >= options.typos_below),
+        };
+    }
+
+    var found: std.ArrayList(Found) = .empty;
+    var complete = true;
+    const main = if (any_typos) try searcher.run(.all) else typed;
+    complete = try appendPass(arena, &found, main, 0, options.limit) and complete;
+
+    if (options.split_join) {
+        const n = words.len;
+        // Two neighbours written as one word.
+        for (0..n -| 1) |i| {
+            const text = try std.mem.concat(arena, u8, &.{ words[i].text, words[i + 1].text });
+            if (text.len > analysis.max_token_len) continue;
+            const joined = Word{ .text = text, .chars = words[i].chars + words[i + 1].chars, .typos = 0, .as_prefix = words[i + 1].as_prefix };
+            if (!known(fields, joined)) continue;
+            const other = try arena.alloc(Word, n - 1);
+            @memcpy(other[0..i], words[0..i]);
+            other[i] = joined;
+            @memcpy(other[i + 1 ..], words[i + 2 ..]);
+            complete = try otherWay(arena, fields, other, options.limit, &found) and complete;
+        }
+        // One word written as two.
+        if (n < max_query_words) for (words, 0..) |word, i| {
+            var at: usize = 0;
+            var chars: usize = 0;
+            while (true) {
+                at += std.unicode.utf8ByteSequenceLength(word.text[at]) catch 1;
+                chars += 1;
+                if (at >= word.text.len) break;
+                const left = Word{ .text = word.text[0..at], .chars = chars, .typos = 0 };
+                const right = Word{ .text = word.text[at..], .chars = word.chars -| chars, .typos = 0, .as_prefix = word.as_prefix };
+                if (!known(fields, left) or !known(fields, right)) continue;
+                const other = try arena.alloc(Word, n + 1);
+                @memcpy(other[0..i], words[0..i]);
+                other[i] = left;
+                other[i + 1] = right;
+                @memcpy(other[i + 2 ..], words[i + 1 ..]);
+                complete = try otherWay(arena, fields, other, options.limit, &found) and complete;
+            }
+        };
+    }
+
+    return bestOf(arena, found.items, options.limit, complete);
+}
+
+/// Whether `word` asks again for what `earlier` already asked for: the same word, or the start
+/// of it while it is still being typed.
+fn repeatsWord(word: Word, earlier: Word) bool {
+    return if (word.as_prefix) std.mem.startsWith(u8, earlier.text, word.text) else std.mem.eql(u8, earlier.text, word.text);
+}
+
+const Found = struct {
+    key: u64,
+    doc: u32,
+    score: Score,
+
+    fn before(_: void, a: Found, b: Found) bool {
+        return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+    }
+};
+
+/// Adds a pass's documents, each with `typos` more. Returns whether the pass held every
+/// document it matched.
+fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pass, typos: u8, limit: usize) !bool {
+    for (pass.docs, pass.scores) |doc, score| {
+        var charged = score;
+        charged.typos +|= typos;
+        try found.append(arena, .{ .key = charged.key(), .doc = doc, .score = charged });
+    }
+    return pass.finished and pass.matched <= limit;
+}
+
+/// Searches the query written another way, with every word as typed, and charges one typo.
+fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, limit: usize, found: *std.ArrayList(Found)) !bool {
+    for (words) |*word| word.typos = 0;
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = limit };
+    return appendPass(arena, found, try searcher.run(.without_typos), 1, limit);
+}
+
+/// Whether any searched field has a term this word can match as typed.
+fn known(fields: []const *const Segment.Field, word: Word) bool {
+    for (fields) |candidate| {
+        if (candidate.dictionary.get(word.text) != null) return true;
+        if (!word.as_prefix) continue;
+        if (word.chars <= 2) {
+            if (candidate.prefixes.get(word.text) != null) return true;
+        } else {
+            const automaton = fst.Prefix{ .prefix = word.text };
+            var stream = candidate.dictionary.search(&automaton);
+            if (stream.next() != null) return true;
+        }
+    }
+    return false;
+}
 
 const Word = struct {
     text: []const u8,
@@ -678,7 +829,6 @@ const Searcher = struct {
     fields: []const *const Segment.Field,
     words: []const Word,
     limit: usize,
-    typos_below: usize,
 
     const Which = enum { without_typos, only_typos, all };
 
@@ -729,27 +879,23 @@ const Searcher = struct {
         }
     }
 
+    /// The best `limit` documents that match every word, through the kinds of match `which`
+    /// names.
+    fn run(self: *Searcher, which: Which) !Pass {
+        return if (self.words.len == 1) self.oneWord(which) else self.scan(which);
+    }
+
     /// A query of one word has no proximity, so every document of a posting list scores the
     /// same. The lists are taken best kind first and each gives its documents in order, which
     /// yields the best `limit` without reading further into any list than that.
-    fn oneWord(self: *Searcher) !SearchResult {
-        const word = self.words[0];
+    fn oneWord(self: *Searcher, which: Which) !Pass {
         var docs: std.ArrayList(u32) = .empty;
         var scores: std.ArrayList(Score) = .empty;
         var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
-
-        const plain = try self.sources(word, .without_typos);
-        if (!try self.takeByClass(plain.items, &docs, &scores, &taken)) {
-            return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
-        }
-        if (word.typos == 0 or docs.items.len >= self.typos_below) {
-            return .{ .docs = docs.items, .scores = scores.items, .exhaustive = true };
-        }
-        if (docs.items.len == self.limit) return .{ .docs = docs.items, .scores = scores.items, .exhaustive = false };
-
-        const typos = try self.sources(word, .only_typos);
-        const finished = try self.takeByClass(typos.items, &docs, &scores, &taken);
-        return .{ .docs = docs.items, .scores = scores.items, .exhaustive = finished };
+        const found = try self.sources(self.words[0], which);
+        const finished = try self.takeByClass(found.items, &docs, &scores, &taken);
+        // One more than was taken says that there are others.
+        return .{ .docs = docs.items, .scores = scores.items, .matched = docs.items.len + @intFromBool(!finished), .finished = finished };
     }
 
     /// Appends documents from `found`, best class first, until the limit. Returns false when
@@ -785,24 +931,6 @@ const Searcher = struct {
             first = end;
         }
         return true;
-    }
-
-    fn manyWords(self: *Searcher) !SearchResult {
-        var any_typos = false;
-        for (self.words) |word| any_typos = any_typos or word.typos > 0;
-
-        var pass = try self.scan(.without_typos);
-        if (pass.matched >= self.typos_below) {
-            any_typos = false;
-        } else if (any_typos and pass.matched < self.limit) {
-            pass = try self.scan(.all);
-            any_typos = false;
-        }
-        return .{
-            .docs = pass.docs,
-            .scores = pass.scores,
-            .exhaustive = pass.finished and !any_typos and pass.matched <= self.limit,
-        };
     }
 
     const Pass = struct {
@@ -888,7 +1016,13 @@ const Searcher = struct {
         }
 
         var main = try Intersection.init(self.arena, found, null, false);
-        var scorer = try Scorer.init(self.arena, main.unions);
+        // How many earlier words of the query each word repeats.
+        const repeats = try self.arena.alloc(u8, n);
+        for (repeats, 0..) |*repeat, w| {
+            repeat.* = 0;
+            for (self.words[0..w]) |earlier| repeat.* += @intFromBool(repeatsWord(self.words[w], earlier));
+        }
+        var scorer = try Scorer.init(self.arena, main.unions, repeats);
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
         var candidate = main.advance(0);
@@ -1012,10 +1146,12 @@ const Scorer = struct {
     matches: []std.ArrayList(u32),
     /// For each word, the fields those lists are in, as bits.
     in_fields: []u64,
+    /// For each word, how many earlier words of the query are the same word.
+    repeats: []const u8,
     here: std.ArrayList(u32) = .empty,
     there: std.ArrayList(u32) = .empty,
 
-    fn init(arena: Allocator, unions: []Union) !Scorer {
+    fn init(arena: Allocator, unions: []Union, repeats: []const u8) !Scorer {
         const matches = try arena.alloc(std.ArrayList(u32), unions.len);
         for (matches) |*list| list.* = .empty;
         return .{
@@ -1023,6 +1159,7 @@ const Scorer = struct {
             .unions = unions,
             .matches = matches,
             .in_fields = try arena.alloc(u64, unions.len),
+            .repeats = repeats,
         };
     }
 
@@ -1053,6 +1190,18 @@ const Scorer = struct {
             result.attribute += @intCast(place & 0xFF);
         }
 
+        // A repeated word needs a place of its own for each time it is in the query.
+        for (self.repeats, 0..) |repeat, word| {
+            if (repeat == 0) continue;
+            var places: usize = 0;
+            var fields = self.in_fields[word];
+            while (fields != 0) : (fields &= fields - 1) {
+                try self.positionsOf(word, @intCast(@ctz(fields)), &self.here);
+                places += self.here.items.len;
+            }
+            if (places <= repeat) result.missing += 1;
+        }
+
         // Each word and the next: how close they are in the field that has them closest.
         for (1..self.unions.len) |word| {
             var closest: u16 = max_pair_distance;
@@ -1077,19 +1226,32 @@ const Scorer = struct {
             try self.unions[word].lists[index].positions(self.arena, out);
             lists += 1;
         }
-        if (lists > 1) std.sort.pdq(u32, out.items, {}, std.sort.asc(u32));
+        if (lists < 2) return;
+        // A word that is a term and also starts it is on two lists with the same position.
+        std.sort.pdq(u32, out.items, {}, std.sort.asc(u32));
+        var kept: usize = 1;
+        for (out.items[1..]) |position| {
+            if (position == out.items[kept - 1]) continue;
+            out.items[kept] = position;
+            kept += 1;
+        }
+        out.items.len = kept;
     }
 };
 
 /// How far apart two words are at their closest: 1 when the second directly follows the first,
-/// one more for each word between, and one more again when they are the wrong way round.
+/// one more for each word between, and one more again when they are the wrong way round. The
+/// same place for both does not count.
 fn pairDistance(first: []const u32, second: []const u32) u16 {
     var best: u32 = max_pair_distance;
     var j: usize = 0;
     for (first) |a| {
         while (j < second.len and second[j] <= a) j += 1;
         if (j < second.len) best = @min(best, second[j] - a);
-        if (j > 0) best = @min(best, a - second[j - 1] + 1);
+        // Two words of the query on one word of the document are not next to each other.
+        const before = if (j > 0 and second[j - 1] == a) j - 1 else j;
+        if (before > 0) best = @min(best, a - second[before - 1] + 1);
+        std.debug.assert(before == 0 or second[before - 1] < a);
     }
     return @intCast(best);
 }
@@ -1215,10 +1377,10 @@ const streets = [_][]const u8{
     "Mainzer Landstraße|Frankfurt am Main", // 6
 };
 
-const strict = SearchOptions{ .prefix = false, .typos = 0 };
+const strict = SearchOptions{ .prefix = false, .typos = 0, .split_join = false };
 /// Fill the results up with typo matches whenever there is room, not only when nothing matches.
 const fill = std.math.maxInt(usize);
-const no_typos = SearchOptions{ .typos = 0 };
+const no_typos = SearchOptions{ .typos = 0, .split_join = false };
 
 test "documents come back as stored" {
     var index = try TestIndex.init(&streets, .{});
@@ -1344,12 +1506,58 @@ test "a word that is a whole value comes before one that is part of a value" {
     try std.testing.expectEqual(@as(u8, 1), result.scores[0].edges);
 }
 
-test "words are dropped from the end when nothing has them all" {
+test "a word typed twice needs two places" {
+    var index = try TestIndex.init(&.{
+        "Kotimaki|Tornio", // 0
+        "Kotimaki|Kotimaki", // 1
+        "Kotimaki Kotimaki|Oulu", // 2
+    }, .{});
+    defer index.deinit();
+    try index.expect("kotimaki kotimaki", strict, &.{ 2, 1, 0 });
+    try index.expect("kotimaki koti", no_typos, &.{ 2, 1, 0 });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try index.segment.search(arena.allocator(), "kotimaki kotimaki", strict);
+    try std.testing.expectEqual(@as(u8, 0), result.scores[1].missing);
+    try std.testing.expectEqual(@as(u16, max_pair_distance), result.scores[1].proximity);
+    try std.testing.expectEqual(@as(u8, 1), result.scores[2].missing);
+}
+
+test "a missing or extra space is one typo" {
+    var index = try TestIndex.init(&.{
+        "Raudun Vej|Espoo", // 0
+        "Hauptstrasse|Berlin", // 1
+        "Haupt Allee|Bonn", // 2
+    }, .{});
+    defer index.deinit();
+    const spaces = SearchOptions{ .prefix = false, .typos = 0, .drop_words = false };
+    try index.expect("raudunvej espoo", spaces, &.{0});
+    try index.expect("haupt strasse", spaces, &.{1});
+    try index.expect("haupt strasse berlin", spaces, &.{1});
+    // The last word is still being typed.
+    try index.expect("raudunv", .{ .typos = 0, .drop_words = false }, &.{0});
+    try index.expect("haupt str", .{ .typos = 0, .drop_words = false }, &.{1});
+    try index.expect("raudunvej espoo", .{ .prefix = false, .typos = 0, .drop_words = false, .split_join = false }, &.{});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try index.segment.search(arena.allocator(), "raudunvej espoo", spaces);
+    try std.testing.expectEqual(@as(u8, 1), result.scores[0].typos);
+}
+
+test "words are left out when nothing has them all" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
     try index.expect("rue de rivoli zzzz", strict, &.{5});
-    try index.expect("rue berlin", strict, &.{ 1, 5 });
-    try index.expect("zzzz rue", strict, &.{});
+    // Either word may be the one left out.
+    try index.expect("rue berlin", strict, &.{ 2, 4, 1, 5 });
+    try index.expect("zzzz rue", strict, &.{ 1, 5 });
+    try index.expect("rue zzzz de rivoli", strict, &.{5});
+    try index.expect("zzzz yyyy", strict, &.{});
+    // With two words wrong, only what is left at the front is kept.
+    try index.expect("rue de zzzz yyyy", strict, &.{ 1, 5 });
+    try index.expect("zzzz rue de yyyy", strict, &.{});
     try index.expect("rue berlin", .{ .prefix = false, .typos = 0, .drop_words = false }, &.{});
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
