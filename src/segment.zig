@@ -10,7 +10,7 @@
 //!     stored documents, in packed blocks
 //!     for each block the id of its first document, and where each block starts
 //!     for each field: its posting entries, its term dictionary, its short-prefix dictionary,
-//!     its neighbour dictionary
+//!     its neighbour dictionary, and the starts of each document's words
 //!     footer: how text was split, the document count, and where each part above lives
 //!     footer length (u32), magic
 //!
@@ -33,6 +33,12 @@
 //! term and every one- and two-character start of a word near it, it has the documents where
 //! the two are next to each other, one word apart, and two words apart. A query like "vej s" is
 //! answered from those lists and never reads every document that has both.
+//!
+//! The starts of a document's words are kept so that segments can be merged without reading
+//! their documents again: a term that is in very many documents only once segments are put
+//! together needs neighbour lists that none of them had, and those are made from this. For
+//! each document it is the words of the field in order, each as its first two characters and
+//! whether it ends a value. See `merge.zig`.
 //!
 //! ## How results are ranked
 //!
@@ -78,7 +84,7 @@ const lz4 = @import("lz4.zig");
 
 const Allocator = std.mem.Allocator;
 
-const magic = "ZSEG0006";
+pub const magic = "ZSEG0007";
 
 pub const Error = error{InvalidSegment};
 
@@ -430,6 +436,8 @@ pub const Builder = struct {
         defer area.deinit(self.allocator);
         var lists = Lists{};
         defer lists.deinit(self.allocator);
+        var forward: std.ArrayList(u8) = .empty;
+        defer forward.deinit(self.allocator);
         for (self.fields) |*field| {
             terms.clearRetainingCapacity();
             term_offsets.clearRetainingCapacity();
@@ -448,13 +456,15 @@ pub const Builder = struct {
             }
             const prefixes_bytes = try self.writePrefixes(field, terms.items, term_offsets.items, 0, &area);
             defer self.allocator.free(prefixes_bytes);
-            const pairs_bytes = try self.writePairs(field, 0, &area);
+            const pairs_bytes = try self.writePairs(field, terms.items, 0, &area);
             defer self.allocator.free(pairs_bytes);
             const dictionary_bytes = try dictionary.finish();
             defer self.allocator.free(dictionary_bytes);
+            forward.clearRetainingCapacity();
+            try self.writeForward(field, &forward);
 
             try putBytes(self.allocator, &footer, field.name);
-            for ([_][]const u8{ area.items, dictionary_bytes, prefixes_bytes, pairs_bytes }) |bytes| {
+            for ([_][]const u8{ area.items, dictionary_bytes, prefixes_bytes, pairs_bytes, forward.items }) |bytes| {
                 try putInt(self.allocator, &footer, u64, pos);
                 try putInt(self.allocator, &footer, u64, bytes.len);
                 try out.writeAll(bytes);
@@ -592,9 +602,15 @@ pub const Builder = struct {
     /// them. A key is the term, a zero byte, the start of the other word and the distance; its
     /// value points at a length and a posting list of documents. The term and a zero byte alone
     /// is also a key, to say that the term has lists at all.
-    fn writePairs(self: *Builder, field: *Field, postings_start: usize, out: *std.ArrayList(u8)) ![]u8 {
+    fn writePairs(self: *Builder, field: *Field, sorted: []const []const u8, postings_start: usize, out: *std.ArrayList(u8)) ![]u8 {
         var dictionary = try fst.Builder.init(self.allocator, .{});
         defer dictionary.deinit();
+
+        // Where each term comes among the sorted ones: lists are written in that order, which
+        // is one that a merge of segments can keep to.
+        const rank = try self.allocator.alloc(u32, field.texts.items.len);
+        defer self.allocator.free(rank);
+        for (sorted, 0..) |text, place| rank[field.terms.getPtr(text).?.id] = @intCast(place);
 
         const common = try self.allocator.alloc(bool, field.texts.items.len);
         defer self.allocator.free(common);
@@ -638,7 +654,7 @@ pub const Builder = struct {
                         var packed_start: [8]u8 = @splat(0);
                         @memcpy(packed_start[0..start.len], start);
                         try here.append(self.allocator, .{
-                            .term = id,
+                            .term = rank[id],
                             .start = std.mem.readInt(u64, &packed_start, .big),
                             .distance = @intCast(distance),
                             .doc = doc,
@@ -682,7 +698,7 @@ pub const Builder = struct {
             std.mem.writeInt(u64, &packed_start, head.start, .big);
             const start = std.mem.sliceTo(&packed_start, 0);
             try keys.append(arena.allocator(), .{
-                .key = try std.mem.concat(arena.allocator(), u8, &.{ field.texts.items[head.term], "\x00", start, &.{head.distance} }),
+                .key = try std.mem.concat(arena.allocator(), u8, &.{ sorted[head.term], "\x00", start, &.{head.distance} }),
                 .offset = out.items.len - postings_start,
             });
             list.clearRetainingCapacity();
@@ -696,20 +712,112 @@ pub const Builder = struct {
         return dictionary.finish();
     }
 
+    /// Writes the starts of every document's words in a field: see `Forward`.
+    fn writeForward(self: *Builder, field: *Field, out: *std.ArrayList(u8)) !void {
+        const allocator = self.allocator;
+        var table: std.ArrayList(u64) = .empty;
+        defer table.deinit(allocator);
+        var words: std.ArrayList(u8) = .empty;
+        defer words.deinit(allocator);
+        var doc: u32 = 0;
+        for (field.forward.items) |entry| {
+            if (entry != end_of_doc) {
+                try Forward.putWord(allocator, &words, field.texts.items[entry & ~ends_word_value], entry & ends_word_value != 0);
+                continue;
+            }
+            if (doc % Forward.block == 0) try table.append(allocator, out.items.len);
+            try putVarint(allocator, out, words.items.len);
+            try out.appendSlice(allocator, words.items);
+            words.clearRetainingCapacity();
+            doc += 1;
+        }
+        for (table.items) |start| try putInt(allocator, out, u64, start);
+    }
+
     fn lessThan(_: void, a: []const u8, b: []const u8) bool {
         return std.mem.lessThan(u8, a, b);
     }
 };
 
+/// The starts of each document's words in a field. A document's record is its length in bytes
+/// and then its words in order: a byte that says how many bytes of the word's start follow
+/// (the low four bits), whether those are its first two characters or, the word being one
+/// character long, its only one (`two`), and whether the word ends its value; then the bytes.
+/// After the records comes where every `block`th document's record starts.
+pub const Forward = struct {
+    pub const block = 32;
+    const two: u8 = 0x10;
+    const ends: u8 = 0x20;
+
+    pub const Start = struct {
+        /// Where the word is in the field, as posting lists count it.
+        place: u32,
+        bytes: [8]u8 = @splat(0),
+        len: u8,
+        two: bool,
+
+        /// The first `chars` characters, for one or two; null when the word has fewer.
+        pub fn start(self: *const Start, chars: usize) ?[]const u8 {
+            if (chars == 2) return if (self.two) self.bytes[0..self.len] else null;
+            return firstChars(self.bytes[0..self.len], 1);
+        }
+    };
+
+    pub fn putWord(allocator: Allocator, out: *std.ArrayList(u8), text: []const u8, ends_value: bool) !void {
+        const both = firstChars(text, 2);
+        const kept = both orelse firstChars(text, 1) orelse "";
+        std.debug.assert(kept.len <= 8);
+        try out.append(allocator, @as(u8, @intCast(kept.len)) | (if (both != null) two else 0) | (if (ends_value) ends else 0));
+        try out.appendSlice(allocator, kept);
+    }
+
+    /// How many bytes the table at the end takes.
+    pub fn tableLen(docs: u32) u64 {
+        return (@as(u64, docs) + block - 1) / block * 8;
+    }
+
+    /// The record of `doc`, without its length.
+    pub fn record(whole: []const u8, docs: u32, doc: u32) Error![]const u8 {
+        const table_len: usize = @intCast(tableLen(docs));
+        if (doc >= docs or whole.len < table_len) return error.InvalidSegment;
+        const records = whole[0 .. whole.len - table_len];
+        var pos: usize = @intCast(std.mem.readInt(u64, whole[records.len + (doc / block) * 8 ..][0..8], .little));
+        var skip = doc % block;
+        while (true) : (skip -= 1) {
+            if (pos > records.len) return error.InvalidSegment;
+            const len = try takeVarintChecked(records, &pos);
+            if (len > records.len - pos) return error.InvalidSegment;
+            if (skip == 0) return records[pos..][0..@intCast(len)];
+            pos += @intCast(len);
+        }
+    }
+
+    /// Appends the words of a record to `words`.
+    pub fn read(allocator: Allocator, bytes: []const u8, words: *std.ArrayList(Start)) !void {
+        var pos: usize = 0;
+        var place: u32 = 0;
+        while (pos < bytes.len) {
+            const head = bytes[pos];
+            const len = head & 15;
+            if (len > 8 or len > bytes.len - pos - 1) return error.InvalidSegment;
+            var word = Start{ .place = place, .len = len, .two = head & two != 0 };
+            @memcpy(word.bytes[0..len], bytes[pos + 1 ..][0..len]);
+            try words.append(allocator, word);
+            pos += 1 + @as(usize, len);
+            place += if (head & ends != 0) 1 + max_pair_distance else 1;
+        }
+    }
+};
+
 /// The posting list that a neighbour key points at.
-fn pairList(area: []const u8, offset: u64) []const u8 {
+pub fn pairList(area: []const u8, offset: u64) []const u8 {
     var pos: usize = @intCast(offset);
     const len: usize = @intCast(takeVarint(area, &pos));
     return area[pos..][0..len];
 }
 
 /// A varint from bytes that are not trusted to hold one.
-fn takeVarintChecked(bytes: []const u8, pos: *usize) Error!u64 {
+pub fn takeVarintChecked(bytes: []const u8, pos: *usize) Error!u64 {
     var value: u64 = 0;
     var shift: u32 = 0;
     while (shift < 64) : (shift += 7) {
@@ -722,7 +830,7 @@ fn takeVarintChecked(bytes: []const u8, pos: *usize) Error!u64 {
     return error.InvalidSegment;
 }
 
-fn takeVarint(bytes: []const u8, pos: *usize) u64 {
+pub fn takeVarint(bytes: []const u8, pos: *usize) u64 {
     var value: u64 = 0;
     var shift: u6 = 0;
     while (true) : (shift += 7) {
@@ -734,7 +842,7 @@ fn takeVarint(bytes: []const u8, pos: *usize) u64 {
 }
 
 /// The first `chars` characters of `text`, or null when it has fewer.
-fn firstChars(text: []const u8, chars: usize) ?[]const u8 {
+pub fn firstChars(text: []const u8, chars: usize) ?[]const u8 {
     var len: usize = 0;
     for (0..chars) |_| {
         if (len >= text.len) return null;
@@ -747,14 +855,14 @@ fn charCount(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
-fn putVarint(allocator: Allocator, out: *std.ArrayList(u8), value: u64) !void {
+pub fn putVarint(allocator: Allocator, out: *std.ArrayList(u8), value: u64) !void {
     var rest = value;
     while (rest >= 0x80) : (rest >>= 7) try out.append(allocator, @as(u8, @truncate(rest)) | 0x80);
     try out.append(allocator, @truncate(rest));
 }
 
 /// The three posting lists of the entry at `offset`: null where there are no documents.
-fn entryLists(area: []const u8, offset: u64) [3]?[]const u8 {
+pub fn entryLists(area: []const u8, offset: u64) [3]?[]const u8 {
     var pos: usize = @intCast(offset);
     var lens: [3]usize = undefined;
     for (&lens) |*len| {
@@ -1030,6 +1138,8 @@ pub const Segment = struct {
         dictionary: fst.Fst,
         prefixes: fst.Fst,
         pairs: fst.Fst,
+        /// The starts of each document's words: see `Forward`.
+        forward: []const u8,
     };
 
     /// `data` must stay valid for as long as the segment is used.
@@ -1061,7 +1171,10 @@ pub const Segment = struct {
             const dictionary = try part(data, try footer.int(u64), try footer.int(u64));
             const prefixes = try part(data, try footer.int(u64), try footer.int(u64));
             const pairs = try part(data, try footer.int(u64), try footer.int(u64));
+            const forward = try part(data, try footer.int(u64), try footer.int(u64));
+            if (forward.len < Forward.tableLen(doc_count)) return error.InvalidSegment;
             slot.* = .{
+                .forward = forward,
                 .name = name,
                 .postings = field_postings,
                 .dictionary = fst.Fst.init(dictionary) catch return error.InvalidSegment,

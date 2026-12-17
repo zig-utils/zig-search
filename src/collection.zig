@@ -38,6 +38,7 @@ const columns = @import("columns.zig");
 const document = @import("document.zig");
 const query = @import("query.zig");
 const segment_mod = @import("segment.zig");
+const merge_mod = @import("merge.zig");
 const wal = @import("wal.zig");
 const Segment = segment_mod.Segment;
 const Score = segment_mod.Score;
@@ -95,7 +96,7 @@ pub const Stats = struct {
 const manifest_name = "MANIFEST";
 const manifest_tmp = "MANIFEST.tmp";
 const manifest_magic = "ZCOL0001";
-const ids_magic = "ZIDS0001";
+const ids_magic = "ZIDS0002";
 const ids_head = 16;
 
 fn bitSet(bits: []u64, doc: u32) void {
@@ -108,6 +109,15 @@ fn bitHas(bits: []const u64, doc: u32) bool {
 
 fn idHash(id: []const u8) u64 {
     return std.hash.Wyhash.hash(0x5ea5c4, id);
+}
+
+/// Notes in a table of ids that the document `doc` has an id whose hash ends in `tag`. A
+/// slot is the tag and the document's number plus one, and is looked for from the place the
+/// tag gives: the whole hash is not needed again, so tables can be merged as they are.
+fn idsPut(table: []u8, slots: u64, tag: u64, doc: u32) void {
+    var at = tag & (slots - 1);
+    while (std.mem.readInt(u64, table[ids_head + at * 8 ..][0..8], .little) != 0) at = (at + 1) & (slots - 1);
+    std.mem.writeInt(u64, table[ids_head + at * 8 ..][0..8], tag << 32 | (@as(u64, doc) + 1), .little);
 }
 
 /// A segment on disk, with the table that finds its documents by id.
@@ -166,8 +176,8 @@ const Disk = struct {
         const ids = self.ids_map.memory;
         const mask = std.mem.readInt(u64, ids[8..16], .little) - 1;
         const hash = idHash(id);
-        const tag: u64 = hash >> 32;
-        var at = hash & mask;
+        const tag: u64 = hash & 0xffff_ffff;
+        var at = tag & mask;
         while (true) : (at = (at + 1) & mask) {
             const slot = std.mem.readInt(u64, ids[ids_head + at * 8 ..][0..8], .little);
             if (slot == 0) return null;
@@ -563,9 +573,7 @@ pub const Collection = struct {
             @memcpy(table[0..ids_magic.len], ids_magic);
             std.mem.writeInt(u64, table[8..16], slots, .little);
             for (hashes.items, 0..) |hash, doc| {
-                var at = hash & (slots - 1);
-                while (std.mem.readInt(u64, table[ids_head + at * 8 ..][0..8], .little) != 0) at = (at + 1) & (slots - 1);
-                std.mem.writeInt(u64, table[ids_head + at * 8 ..][0..8], (hash >> 32) << 32 | (doc + 1), .little);
+                idsPut(table, slots, hash & 0xffff_ffff, @intCast(doc));
             }
             const file = try self.dir.createFile(io, ids_name, .{});
             defer file.close(io);
@@ -666,10 +674,71 @@ pub const Collection = struct {
         if (self.disks.items.len > 1 or removed) try self.mergeRun(0, self.disks.items.len);
     }
 
+    /// Writes one segment of the documents of `old` that are not removed, from what the
+    /// segments hold and not from their documents: see `merge.zig`.
+    fn mergeSegments(self: *Collection, old: []const *Disk) !?*Disk {
+        const allocator = self.allocator;
+        const io = self.io;
+        const sources = try allocator.alloc(merge_mod.Source, old.len);
+        defer allocator.free(sources);
+        for (sources, old) |*source, disk| source.* = .{ .segment = &disk.segment, .deleted = if (disk.deleted_count > 0) disk.deleted else null };
+        const maps = try merge_mod.remaps(allocator, sources);
+        defer merge_mod.freeRemaps(allocator, maps, maps);
+        var total: u64 = 0;
+        for (maps) |map| total += map.live;
+        if (total == 0) return null;
+
+        const id = self.next_segment;
+        self.next_segment += 1;
+        errdefer self.removeFiles(id);
+        var name_buf: [32]u8 = undefined;
+        {
+            const file = try self.dir.createFile(io, try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id}), .{});
+            defer file.close(io);
+            const buffer = try allocator.alloc(u8, 256 * 1024);
+            defer allocator.free(buffer);
+            var writer = file.writer(io, buffer);
+            _ = try merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false });
+            try writer.interface.flush();
+            try file.sync(io);
+        }
+        {
+            const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
+            const table = try allocator.alloc(u8, ids_head + slots * 8);
+            defer allocator.free(table);
+            @memset(table, 0);
+            @memcpy(table[0..ids_magic.len], ids_magic);
+            std.mem.writeInt(u64, table[8..16], slots, .little);
+            for (old, maps) |disk, map| {
+                const ids = disk.ids_map.memory;
+                var at: usize = ids_head;
+                while (at < ids.len) : (at += 8) {
+                    const slot = std.mem.readInt(u64, ids[at..][0..8], .little);
+                    if (slot == 0) continue;
+                    const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
+                    if (doc >= disk.segment.doc_count) return error.CorruptCollection;
+                    idsPut(table, slots, slot >> 32, map.of(doc) orelse continue);
+                }
+            }
+            const file = try self.dir.createFile(io, try std.fmt.bufPrint(&name_buf, "{d}.ids", .{id}), .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, table, 0);
+            try file.sync(io);
+        }
+        return try Disk.open(allocator, io, self.dir, id);
+    }
+
     fn mergeRun(self: *Collection, start: usize, len: usize) !void {
         const old = self.disks.items[start..][0..len];
-        var feed = Feed{ .disks = old };
-        const made = try self.writeSegment(&feed);
+        const made = self.mergeSegments(old) catch |err| switch (err) {
+            // A term with a byte in it that the order of neighbour lists does not allow for:
+            // the segment is built from the documents instead.
+            error.KeyOutOfOrder => again: {
+                var feed = Feed{ .disks = old };
+                break :again try self.writeSegment(&feed);
+            },
+            else => return err,
+        };
         errdefer if (made) |disk| {
             const id = disk.id;
             disk.close(self.allocator, self.io);

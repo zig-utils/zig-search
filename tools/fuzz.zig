@@ -16,6 +16,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzFst(init.gpa, random, iterations / 50 + 1);
     try fuzzLz4(init.gpa, random, iterations / 20 + 1);
     try fuzzSegment(init.gpa, random, iterations / 100 + 1);
+    try fuzzMerge(init.gpa, random, iterations / 100 + 1);
     try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
@@ -601,6 +602,117 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             }
         }
         for (0..40) |_| try fuzzQuery(arena, random, &segment, docs, cols);
+    }
+}
+
+/// One document as a builder is given it.
+const MergeDoc = struct {
+    stored: []const u8,
+    values: [fuzz_fields.len][]const u8,
+    cols: ?FuzzCols,
+};
+
+fn mergeBuilder(allocator: std.mem.Allocator, options: search.merge.Options, docs: []const MergeDoc) ![]u8 {
+    var builder = try segment_mod.Builder.init(allocator, &fuzz_fields, .{});
+    defer builder.deinit();
+    try builder.setColumns(&fuzz_specs);
+    builder.pair_min_docs = options.pair_min_docs;
+    builder.bucket_docs = options.bucket_docs;
+    builder.bucket_fan = options.bucket_fan;
+    builder.store_block = options.store_block;
+    for (docs) |*doc| {
+        var tags: [fuzz_tags.len][]const u8 = undefined;
+        if (doc.cols) |*cols| {
+            _ = try builder.addWith(doc.stored, &doc.values, &cols.values(&tags));
+        } else {
+            _ = try builder.add(doc.stored, &doc.values);
+        }
+    }
+    return builder.finish();
+}
+
+/// Segments merged, with some of their documents removed, must be byte for byte the segment
+/// built from the documents that are left.
+fn fuzzMerge(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const options = search.merge.Options{
+            .pair_min_docs = 1 + random.uintLessThan(u32, 40),
+            .bucket_docs = 1 + random.uintLessThan(u32, 12),
+            .bucket_fan = 1 + random.uintLessThan(u32, 5),
+            .store_block = 1 + random.uintLessThan(u32, 300),
+        };
+        const docs = try arena.alloc(MergeDoc, random.uintLessThan(usize, 250));
+        const most_tags = 1 + random.uintLessThan(u8, 3);
+        // A small vocabulary now and then, so that terms are common.
+        const vocabulary = if (random.boolean()) fuzz_vocabulary.len else 1 + random.uintLessThan(usize, 6);
+        var text: std.ArrayList(u8) = .empty;
+        for (docs) |*doc| {
+            for (&doc.values) |*value| {
+                text.clearRetainingCapacity();
+                for (0..random.uintLessThan(u8, fuzz_field_words + 1)) |_| {
+                    try text.appendSlice(arena, fuzz_vocabulary[random.uintLessThan(usize, vocabulary)]);
+                    try text.appendSlice(arena, if (random.uintLessThan(u8, 4) == 0) " \n" else " ");
+                }
+                value.* = try arena.dupe(u8, text.items);
+            }
+            const copies = random.uintLessThan(usize, 4);
+            const stored = try arena.alloc(u8, doc.values[0].len * copies);
+            for (0..copies) |copy| @memcpy(stored[copy * doc.values[0].len ..][0..doc.values[0].len], doc.values[0]);
+            doc.stored = stored;
+            doc.cols = if (random.uintLessThan(u8, 8) == 0) null else FuzzCols.random(random, most_tags);
+        }
+
+        // Cut into segments, some of them empty, with none, some or all of each removed.
+        const pieces = 1 + random.uintLessThan(usize, 6);
+        const sources = try arena.alloc(search.merge.Source, pieces);
+        var kept: std.ArrayList(MergeDoc) = .empty;
+        var from: usize = 0;
+        for (sources, 0..) |*source, piece| {
+            const to = if (piece + 1 == pieces) docs.len else from + random.uintAtMost(usize, docs.len - from);
+            const segment = try arena.create(segment_mod.Segment);
+            segment.* = try segment_mod.Segment.init(arena, try mergeBuilder(arena, options, docs[from..to]));
+            const bits = try arena.alloc(u64, (to - from + 63) / 64);
+            @memset(bits, 0);
+            const odds = ([_]u8{ 0, 0, 1, 4, 8 })[random.uintLessThan(usize, 5)];
+            for (from..to) |doc| {
+                if (random.uintLessThan(u8, 8) < odds) {
+                    bits[(doc - from) / 64] |= @as(u64, 1) << @intCast((doc - from) % 64);
+                } else try kept.append(arena, docs[doc]);
+            }
+            source.* = .{ .segment = segment, .deleted = if (odds == 0 and random.boolean()) null else bits };
+            from = to;
+        }
+
+        const maps = try search.merge.remaps(arena, sources);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const len = try search.merge.merge(arena, sources, maps, &out.writer, options);
+        const want = try mergeBuilder(arena, options, kept.items);
+        if (len != want.len or !std.mem.eql(u8, want, out.written())) return error.FuzzMergeDiffers;
+
+        // With blocks of stored documents copied where they can be, the documents and
+        // everything else still read the same.
+        var quick_options = options;
+        quick_options.repack = false;
+        var quick: std.Io.Writer.Allocating = .init(arena);
+        _ = try search.merge.merge(arena, sources, maps, &quick.writer, quick_options);
+        const built = try segment_mod.Segment.init(arena, want);
+        const copied = try segment_mod.Segment.init(arena, quick.written());
+        if (copied.doc_count != kept.items.len) return error.FuzzMergeCopied;
+        for (kept.items, 0..) |doc, id| {
+            if (!std.mem.eql(u8, doc.stored, try copied.document(arena, @intCast(id)))) return error.FuzzMergeCopied;
+        }
+        for (built.fields, copied.fields) |a, b| {
+            if (!std.mem.eql(u8, a.postings, b.postings) or !std.mem.eql(u8, a.forward, b.forward)) return error.FuzzMergeCopied;
+        }
+        // The rest of the two files is the same bytes: fields, columns and all.
+        const rest_built = want[built.stored.len + segment_mod.magic.len + built.blocks * 12 + 8 ..];
+        const rest_copied = quick.written()[copied.stored.len + segment_mod.magic.len + copied.blocks * 12 + 8 ..];
+        const fields_len = built.fields[built.fields.len - 1].forward.ptr + built.fields[built.fields.len - 1].forward.len - built.fields[0].postings.ptr;
+        if (!std.mem.eql(u8, rest_built[0..fields_len], rest_copied[0..fields_len])) return error.FuzzMergeCopied;
     }
 }
 
