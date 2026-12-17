@@ -7,12 +7,16 @@
 //! Layout:
 //!
 //!     magic
-//!     stored documents, back to back
-//!     one u64 offset per document, plus one for the end
+//!     stored documents, in packed blocks
+//!     for each block the id of its first document, and where each block starts
 //!     for each field: its posting entries, its term dictionary, its short-prefix dictionary,
 //!     its neighbour dictionary
 //!     footer: how text was split, the document count, and where each part above lives
 //!     footer length (u32), magic
+//!
+//! Stored documents are gathered into blocks of a few thousand bytes, and each block is packed
+//! with LZ4. A block starts with a byte that says whether it is packed, how many documents it
+//! has, and the length of each. Returning a hit unpacks the one block it is in.
 //!
 //! Document ids are positions: the first document added is 0. When two documents match a query
 //! equally well the lower id comes first, so documents should be added best first.
@@ -70,10 +74,11 @@ const fst = @import("fst.zig");
 const levenshtein = @import("levenshtein.zig");
 const postings = @import("postings.zig");
 const columns = @import("columns.zig");
+const lz4 = @import("lz4.zig");
 
 const Allocator = std.mem.Allocator;
 
-const magic = "ZSEG0005";
+const magic = "ZSEG0006";
 
 pub const Error = error{InvalidSegment};
 
@@ -94,9 +99,21 @@ pub const Builder = struct {
     config: analysis.Config,
     fields: []Field,
     stored: std.ArrayList(u8) = .empty,
-    offsets: std.ArrayList(u64) = .empty,
+    docs: u32 = 0,
+    /// The documents of the block that is still open, back to back, and the length of each.
+    pending: std.ArrayList(u8) = .empty,
+    pending_lens: std.ArrayList(u32) = .empty,
+    /// For each closed block: its first document, and where it starts among the stored bytes.
+    block_firsts: std.ArrayList(u32) = .empty,
+    block_starts: std.ArrayList(u64) = .empty,
+    /// A block is closed and packed once it holds this many bytes of documents.
+    store_block: u32 = 8192,
     /// A term in at least this many documents of a field gets neighbour lists there.
     pair_min_docs: u32 = 4096,
+    /// Documents in one bucket of a column of numbers or points, and buckets in a group: 0
+    /// leaves it to the column. See `columns`.
+    bucket_docs: u32 = 0,
+    bucket_fan: u32 = 0,
     /// Where the segment is written as it is built, when it is not kept in memory.
     sink: ?*std.Io.Writer = null,
     /// How many bytes of stored documents there are so far.
@@ -228,13 +245,41 @@ pub const Builder = struct {
             field.forward.deinit(self.allocator);
         }
         self.stored.deinit(self.allocator);
-        self.offsets.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.pending_lens.deinit(self.allocator);
+        self.block_firsts.deinit(self.allocator);
+        self.block_starts.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
 
     pub fn count(self: *const Builder) u32 {
-        return @intCast(self.offsets.items.len);
+        return self.docs;
+    }
+
+    /// Packs the open block of stored documents and writes it out.
+    fn closeBlock(self: *Builder) !void {
+        if (self.pending_lens.items.len == 0) return;
+        const allocator = self.allocator;
+        var block: std.ArrayList(u8) = .empty;
+        defer block.deinit(allocator);
+        try block.append(allocator, 1);
+        try putVarint(allocator, &block, self.pending_lens.items.len);
+        for (self.pending_lens.items) |len| try putVarint(allocator, &block, len);
+        const head = block.items.len;
+        try lz4.compress(allocator, self.pending.items, &block);
+        if (block.items.len - head >= self.pending.items.len) {
+            // Packing did not help: kept as it is, and read in place.
+            block.items.len = head;
+            block.items[0] = 0;
+            try block.appendSlice(allocator, self.pending.items);
+        }
+        try self.block_firsts.append(allocator, self.docs - @as(u32, @intCast(self.pending_lens.items.len)));
+        try self.block_starts.append(allocator, self.stored_len);
+        if (self.sink) |sink| try sink.writeAll(block.items) else try self.stored.appendSlice(allocator, block.items);
+        self.stored_len += block.items.len;
+        self.pending.clearRetainingCapacity();
+        self.pending_lens.clearRetainingCapacity();
     }
 
     /// Adds a document and returns its id. `stored` is kept as it is and handed back for a hit;
@@ -248,14 +293,16 @@ pub const Builder = struct {
     pub fn addWith(self: *Builder, stored: []const u8, values: []const []const u8, column_values: []const columns.Value) !u32 {
         std.debug.assert(values.len == self.fields.len);
         std.debug.assert(column_values.len == 0 or column_values.len == self.column_writers.len);
-        if (self.offsets.items.len >= postings.no_more) return error.TooManyDocuments;
+        if (self.docs >= postings.no_more) return error.TooManyDocuments;
+        if (stored.len > std.math.maxInt(u32)) return error.DocumentTooLong;
         // Checked before anything is added, so that a refused document leaves no trace.
         for (column_values, 0..) |value, i| try self.column_writers[i].check(value);
         for (self.column_writers, 0..) |*writer, i| try writer.add(if (column_values.len == 0) .none else column_values[i]);
-        const doc: u32 = @intCast(self.offsets.items.len);
-        try self.offsets.append(self.allocator, self.stored_len);
-        if (self.sink) |sink| try sink.writeAll(stored) else try self.stored.appendSlice(self.allocator, stored);
-        self.stored_len += stored.len;
+        const doc: u32 = self.docs;
+        try self.pending.appendSlice(self.allocator, stored);
+        try self.pending_lens.append(self.allocator, @intCast(stored.len));
+        self.docs += 1;
+        if (self.pending.items.len >= self.store_block) try self.closeBlock();
 
         var buf: [analysis.max_token_len]u8 = undefined;
         var held: [analysis.max_token_len]u8 = undefined;
@@ -337,6 +384,7 @@ pub const Builder = struct {
     /// thrown away afterwards. Not for a builder made with `initTo`.
     pub fn finish(self: *Builder) ![]u8 {
         std.debug.assert(self.sink == null);
+        try self.closeBlock();
         var out: std.Io.Writer.Allocating = .init(self.allocator);
         defer out.deinit();
         try out.writer.writeAll(magic);
@@ -347,6 +395,7 @@ pub const Builder = struct {
 
     /// Writes what is left of a segment begun with `initTo`, and returns its size in bytes.
     pub fn finishTo(self: *Builder) !u64 {
+        try self.closeBlock();
         return self.writeRest(self.sink.?);
     }
 
@@ -365,9 +414,11 @@ pub const Builder = struct {
         try putInt(self.allocator, &footer, u64, self.stored_len);
 
         try putInt(self.allocator, &footer, u64, pos);
-        for (self.offsets.items) |offset| try out.writeInt(u64, offset, .little);
+        try putInt(self.allocator, &footer, u32, @intCast(self.block_firsts.items.len));
+        for (self.block_firsts.items) |first| try out.writeInt(u32, first, .little);
+        for (self.block_starts.items) |start| try out.writeInt(u64, start, .little);
         try out.writeInt(u64, self.stored_len, .little);
-        pos += (self.offsets.items.len + 1) * 8;
+        pos += self.block_firsts.items.len * 4 + (self.block_starts.items.len + 1) * 8;
 
         try putInt(self.allocator, &footer, u32, @intCast(self.fields.len));
         var terms: std.ArrayList([]const u8) = .empty;
@@ -414,6 +465,8 @@ pub const Builder = struct {
         try putInt(self.allocator, &footer, u32, @intCast(self.column_writers.len));
         for (self.column_writers, self.column_names) |*writer, name| {
             area.clearRetainingCapacity();
+            if (self.bucket_docs > 0) writer.bucket_docs = self.bucket_docs;
+            if (self.bucket_fan > 0) writer.bucket_fan = self.bucket_fan;
             try writer.finish(&area);
             try putBytes(self.allocator, &footer, name);
             try putInt(self.allocator, &footer, u64, pos);
@@ -655,6 +708,20 @@ fn pairList(area: []const u8, offset: u64) []const u8 {
     return area[pos..][0..len];
 }
 
+/// A varint from bytes that are not trusted to hold one.
+fn takeVarintChecked(bytes: []const u8, pos: *usize) Error!u64 {
+    var value: u64 = 0;
+    var shift: u32 = 0;
+    while (shift < 64) : (shift += 7) {
+        if (pos.* >= bytes.len) return error.InvalidSegment;
+        const byte = bytes[pos.*];
+        pos.* += 1;
+        value |= @as(u64, byte & 0x7F) << @intCast(shift);
+        if (byte & 0x80 == 0) return value;
+    }
+    return error.InvalidSegment;
+}
+
 fn takeVarint(bytes: []const u8, pos: *usize) u64 {
     var value: u64 = 0;
     var shift: u6 = 0;
@@ -787,7 +854,12 @@ pub const Allow = struct {
 /// it passes. Stops after `limit`; `more` says whether there was another.
 pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usize) !struct { docs: []u32, more: bool } {
     var docs: std.ArrayList(u32) = .empty;
-    const required: []const []const []const u8 = if (allow) |it| it.required else &.{};
+    var required: []const []const []const u8 = if (allow) |it| it.required else &.{};
+    // One group of lists is read, the smallest, and only when it leaves most documents out:
+    // the filter is asked about each document it gives.
+    if (smallestGroup(required)) |group| {
+        required = if (group.docs < doc_count / 4) required[group.at..][0..1] else &.{};
+    }
     if (required.len == 0) {
         for (0..doc_count) |doc| {
             if (allow) |it| {
@@ -807,6 +879,22 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
         try docs.append(arena, doc);
     }
     return .{ .docs = docs.items, .more = false };
+}
+
+/// The group of required lists with the fewest documents, counting a document once for each
+/// list it is in.
+pub fn smallestGroup(required: []const []const []const u8) ?struct { at: usize, docs: u64 } {
+    var best: ?usize = null;
+    var fewest: u64 = std.math.maxInt(u64);
+    for (required, 0..) |group, at| {
+        var docs: u64 = 0;
+        for (group) |list| docs += postings.Iterator.init(list).len();
+        if (docs < fewest) {
+            fewest = docs;
+            best = at;
+        }
+    }
+    return if (best) |at| .{ .at = at, .docs = fewest } else null;
 }
 
 /// One union for each group of required lists, or null when a group is empty and so nothing
@@ -891,7 +979,9 @@ pub const Segment = struct {
     config: analysis.Config,
     doc_count: u32,
     stored: []const u8,
-    offsets: []const u8,
+    blocks: u32,
+    block_firsts: []const u8,
+    block_starts: []const u8,
     fields: []Field,
     columns: []NamedColumn = &.{},
 
@@ -923,7 +1013,11 @@ pub const Segment = struct {
         const index_symbols = try footer.bytes();
         const doc_count = try footer.int(u32);
         const stored = try part(data, try footer.int(u64), try footer.int(u64));
-        const offsets = try part(data, try footer.int(u64), (@as(u64, doc_count) + 1) * 8);
+        const table = try footer.int(u64);
+        const blocks = try footer.int(u32);
+        const block_firsts = try part(data, table, @as(u64, blocks) * 4);
+        const block_starts = try part(data, std.math.add(u64, table, @as(u64, blocks) * 4) catch return error.InvalidSegment, (@as(u64, blocks) + 1) * 8);
+        if (blocks == 0 and doc_count > 0) return error.InvalidSegment;
 
         const fields = try allocator.alloc(Field, try footer.int(u32));
         errdefer allocator.free(fields);
@@ -953,7 +1047,9 @@ pub const Segment = struct {
             .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols },
             .doc_count = doc_count,
             .stored = stored,
-            .offsets = offsets,
+            .blocks = blocks,
+            .block_firsts = block_firsts,
+            .block_starts = block_starts,
             .fields = fields,
             .columns = named,
         };
@@ -972,11 +1068,46 @@ pub const Segment = struct {
         return null;
     }
 
-    /// The bytes stored for a document.
-    pub fn document(self: *const Segment, doc: u32) []const u8 {
-        const start = std.mem.readInt(u64, self.offsets[@as(usize, doc) * 8 ..][0..8], .little);
-        const end = std.mem.readInt(u64, self.offsets[(@as(usize, doc) + 1) * 8 ..][0..8], .little);
-        return self.stored[@intCast(start)..@intCast(end)];
+    /// The bytes stored for a document. They are unpacked into memory from `arena`, or, when
+    /// the document's block was not worth packing, are the segment's own bytes.
+    pub fn document(self: *const Segment, arena: Allocator, doc: u32) ![]const u8 {
+        if (doc >= self.doc_count) return error.InvalidSegment;
+        // The last block that starts at or before the document.
+        var low: usize = 0;
+        var high: usize = self.blocks;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (std.mem.readInt(u32, self.block_firsts[middle * 4 ..][0..4], .little) <= doc) low = middle else high = middle;
+        }
+        const first = std.mem.readInt(u32, self.block_firsts[low * 4 ..][0..4], .little);
+        const start = std.mem.readInt(u64, self.block_starts[low * 8 ..][0..8], .little);
+        const end = std.mem.readInt(u64, self.block_starts[(low + 1) * 8 ..][0..8], .little);
+        if (first > doc or start >= end or end > self.stored.len) return error.InvalidSegment;
+        const block = self.stored[@intCast(start)..@intCast(end)];
+
+        var pos: usize = 1;
+        const count = try takeVarintChecked(block, &pos);
+        const index = doc - first;
+        if (index >= count) return error.InvalidSegment;
+        var before: u64 = 0;
+        var len: u64 = 0;
+        var total: u64 = 0;
+        for (0..@intCast(count)) |i| {
+            const one = try takeVarintChecked(block, &pos);
+            if (i < index) before += one;
+            if (i == index) len = one;
+            total = std.math.add(u64, total, one) catch return error.InvalidSegment;
+        }
+        const payload = block[pos..];
+        if (block[0] == 0) {
+            if (payload.len != total) return error.InvalidSegment;
+            return payload[@intCast(before)..][0..@intCast(len)];
+        }
+        // A packed block is at most 255 times smaller than what it holds.
+        if (total > @as(u64, payload.len) * 255 + 64) return error.InvalidSegment;
+        const whole = try arena.alloc(u8, @intCast(total));
+        lz4.decompress(payload, whole) catch return error.InvalidSegment;
+        return whole[@intCast(before)..][0..@intCast(len)];
     }
 
     pub fn field(self: *const Segment, name: []const u8) ?*const Field {
@@ -989,14 +1120,18 @@ pub const Segment = struct {
     /// The best documents for a query: see the top of this file for what matches and how it is
     /// ranked. Memory for the search and for the result comes from `arena`: free it all at once
     /// afterwards.
-    pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
-        const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
+    const Prepared = struct {
+        fields: []const *const Field,
+        words: []Word,
+    };
+
+    /// The fields to search and the words of the query: null when there is nothing to search.
+    fn prepare(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Prepared {
         var listed: [5]bool = @splat(false);
         for (options.rules) |rule| {
             if (listed[@backingInt(rule)]) return error.InvalidRules;
             listed[@backingInt(rule)] = true;
         }
-        if (options.limit == 0) return .{ .docs = &.{}, .scores = &.{}, .exhaustive = false };
 
         var searched: std.ArrayList(*const Field) = .empty;
         if (options.fields.len == 0) {
@@ -1006,7 +1141,7 @@ pub const Segment = struct {
                 if (self.field(name)) |found| try searched.append(arena, found);
             }
         }
-        if (searched.items.len == 0) return none;
+        if (searched.items.len == 0) return null;
         if (searched.items.len > max_search_fields) return error.TooManyFields;
 
         var words: std.ArrayList(Word) = .empty;
@@ -1025,12 +1160,99 @@ pub const Segment = struct {
                 0;
             try words.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars, .typos = typos });
         }
-        if (words.items.len == 0) return none;
+        if (words.items.len == 0) return null;
         if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
+        return .{ .fields = searched.items, .words = words.items };
+    }
 
-        const all = words.items;
+    /// Every document that matches the query as typed, by number: for a caller that puts them
+    /// in an order of its own and has no use for how well each matches. They are the
+    /// documents `search` would return with no limit.
+    ///
+    /// Null when that is not so, and `search` has to be asked: when so few match as typed
+    /// that it would also look for typos, or leave words out.
+    pub fn matching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?[]u32 {
+        const ready = (try self.prepare(arena, query, options)) orelse return null;
+        var more_ways = options.split_join;
+        for (ready.words) |word| more_ways = more_ways or word.typos > 0;
+        if (options.allow) |allow| {
+            for (allow.required) |group| {
+                if (group.len == 0) return null;
+            }
+        }
+
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
+        const found = try arena.alloc([]const Source, ready.words.len);
+        for (found, ready.words) |*slot, word| {
+            slot.* = try searcher.sources(word, .without_typos);
+            if (slot.len == 0) return null;
+        }
+        var main = try Intersection.init(arena, found, null, false);
+        var fewest: u64 = std.math.maxInt(u64);
+        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
+        const narrow = (try searcher.narrowing(arena, fewest)) orelse return null;
+        if (narrow.len > 0) {
+            const together = try arena.alloc(Union, main.unions.len + narrow.len);
+            @memcpy(together[0..main.unions.len], main.unions);
+            @memcpy(together[main.unions.len..], narrow);
+            main = try Intersection.of(arena, together);
+        }
+        main.allow = options.allow;
+        var docs: std.ArrayList(u32) = .empty;
+        var doc = main.advance(0);
+        while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
+            if (searcher.allows(doc)) try docs.append(arena, doc);
+        }
+        if (docs.items.len == 0) return null;
+        if (more_ways and docs.items.len < options.typos_below) return null;
+        return docs.items;
+    }
+
+    /// How well each of `docs` matches the query as typed: what `search` gives a document it
+    /// finds that way. Every one of them must match it so, as the documents of `matching` do.
+    pub fn scoresOf(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, docs: []const u32) ![]Score {
+        const scores = try arena.alloc(Score, docs.len);
+        if (docs.len == 0) return scores;
+        const ready = (try self.prepare(arena, query, options)).?;
+        const n = ready.words.len;
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = docs.len, .rules = options.rules, .tuning = options.tuning };
+        const found = try arena.alloc([]const Source, n);
+        for (found, ready.words) |*slot, word| slot.* = try searcher.sources(word, .without_typos);
+        const main = try Intersection.init(arena, found, null, false);
+        const repeats = try arena.alloc(u8, n);
+        for (repeats, 0..) |*repeat, w| {
+            repeat.* = 0;
+            for (ready.words[0..w]) |earlier| repeat.* += @intFromBool(repeatsWord(ready.words[w], earlier));
+        }
+        var scorer = try Scorer.init(arena, main.unions[0..n], repeats);
+        scorer.rules = options.rules;
+        // The lists only go forward.
+        const order = try arena.alloc(u32, docs.len);
+        for (order, 0..) |*slot, i| slot.* = @intCast(i);
+        std.mem.sort(u32, order, docs, struct {
+            fn lessThan(of: []const u32, a: u32, b: u32) bool {
+                return of[a] < of[b];
+            }
+        }.lessThan);
+        for (order) |place| {
+            for (main.unions[0..n]) |*word_union| {
+                const reached = word_union.advance(docs[place]);
+                std.debug.assert(reached == docs[place]);
+            }
+            scores[place] = try scorer.score(docs[place]);
+        }
+        return scores;
+    }
+
+    pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
+        const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
+        const prepared = try self.prepare(arena, query, options);
+        if (options.limit == 0) return .{ .docs = &.{}, .scores = &.{}, .exhaustive = false };
+        const ready = prepared orelse return none;
+        const searched = ready.fields;
+        const all = ready.words;
         var memo = Memo{};
-        const whole = try searchWords(arena, searched.items, all, options, &memo);
+        const whole = try searchWords(arena, searched, all, options, &memo);
         if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
 
         // Nothing has every word. First try leaving out any one of them.
@@ -1040,7 +1262,7 @@ pub const Segment = struct {
             const rest = try arena.alloc(Word, all.len - 1);
             @memcpy(rest[0..left_out], all[0..left_out]);
             @memcpy(rest[left_out..], all[left_out + 1 ..]);
-            const result = try searchWords(arena, searched.items, rest, options, &memo);
+            const result = try searchWords(arena, searched, rest, options, &memo);
             for (result.docs, result.scores) |doc, score| {
                 var charged = score;
                 charged.missing += 1;
@@ -1055,7 +1277,7 @@ pub const Segment = struct {
         var kept = all.len - 1;
         while (kept > 1) {
             kept -= 1;
-            const result = try searchWords(arena, searched.items, all[0..kept], options, &memo);
+            const result = try searchWords(arena, searched, all[0..kept], options, &memo);
             if (result.docs.len == 0 and kept > 1) continue;
             for (result.scores) |*score| score.missing += @intCast(all.len - kept);
             return result;
@@ -1257,11 +1479,16 @@ const Searcher = struct {
         return allow.passes(allow.context, doc);
     }
 
-    /// Fresh unions over the lists the filter needs a document to be in: none when it names
-    /// none. Null when nothing can pass.
-    fn narrowing(self: *const Searcher, arena: Allocator) !?[]Union {
+    /// A fresh union over the filter's smallest group of lists, when reading it beside lists
+    /// of `beside` documents saves work: that is when it is the smaller. Otherwise none, and
+    /// the filter is asked about each document instead, which it always is anyway. Null when
+    /// nothing can pass.
+    fn narrowing(self: *const Searcher, arena: Allocator, beside: u64) !?[]Union {
         const allow = self.allow orelse return &.{};
-        return requiredUnions(arena, allow.required[0..@min(allow.required.len, max_required)]);
+        const group = smallestGroup(allow.required) orelse return &.{};
+        if (group.docs == 0) return null;
+        if (group.docs >= beside) return &.{};
+        return requiredUnions(arena, allow.required[group.at..][0..1]);
     }
 
     const Which = enum { without_typos, only_typos, all };
@@ -1458,12 +1685,13 @@ const Searcher = struct {
             defer probe_state.deinit();
             const probe = probe_state.allocator();
             const words = try Intersection.init(probe, &.{ found_one, found_two }, null, false);
-            const narrow = (try self.narrowing(probe)).?;
+            const narrow = (try self.narrowing(probe, @min(words.unions[0].cost, words.unions[1].cost))).?;
             const together = try probe.alloc(Union, 2 + narrow.len);
             @memcpy(together[0..2], words.unions);
             @memcpy(together[2..], narrow);
             var both = try Intersection.of(probe, together);
             both.step_limit = self.tuning.probe_steps;
+            both.allow = self.allow;
             var seen: usize = 0;
             var doc = both.advance(0);
             while (doc != postings.no_more and seen < self.limit) : (doc = both.advance(doc + 1)) {
@@ -1610,7 +1838,9 @@ const Searcher = struct {
                     count = 4;
                 },
             }
-            for ((try self.narrowing(scratch)).?) |narrow| {
+            var smallest: u64 = std.math.maxInt(u64);
+            for (unions[0..count]) |opened| smallest = @min(smallest, opened.cost);
+            for ((try self.narrowing(scratch, smallest)).?) |narrow| {
                 unions[count] = narrow;
                 count += 1;
             }
@@ -1619,6 +1849,7 @@ const Searcher = struct {
             for (unions[0..count]) |opened| work += opened.lists.len * self.tuning.open_work;
             if (work > budget) return null;
             var both = try Intersection.of(scratch, unions[0..count]);
+            both.allow = self.allow;
             defer work += both.steps;
             var doc = both.advance(0);
             while (doc != postings.no_more) : (doc = both.advance(doc + 1)) {
@@ -1751,11 +1982,13 @@ const Searcher = struct {
                 .inexact = @intFromBool(!found[first].exact),
             };
             // With lists from the filter, only documents on those too.
-            const narrow = (try self.narrowing(self.arena)).?;
+            const class = try Union.init(self.arena, found[first..end]);
+            const narrow = (try self.narrowing(self.arena, class.cost)).?;
             const together = try self.arena.alloc(Union, 1 + narrow.len);
-            together[0] = try Union.init(self.arena, found[first..end]);
+            together[0] = class;
             @memcpy(together[1..], narrow);
             var lists = try Intersection.of(self.arena, together);
+            lists.allow = self.allow;
             var doc = lists.advance(0);
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                 if (taken.contains(doc) or !self.allows(doc)) continue;
@@ -1852,7 +2085,9 @@ const Searcher = struct {
         }
 
         var main = try Intersection.init(self.arena, found, null, false);
-        const narrow = (try self.narrowing(self.arena)).?;
+        var fewest: u64 = std.math.maxInt(u64);
+        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
+        const narrow = (try self.narrowing(self.arena, fewest)).?;
         if (narrow.len > 0) {
             // After the words, so that a word's union is still at the word's place.
             const together = try self.arena.alloc(Union, main.unions.len + narrow.len);
@@ -1862,6 +2097,7 @@ const Searcher = struct {
             main = try Intersection.of(self.arena, together);
             main.empty = was_empty;
         }
+        main.allow = self.allow;
         // How many earlier words of the query each word repeats.
         const repeats = try self.arena.alloc(u8, n);
         for (repeats, 0..) |*repeat, w| {
@@ -1908,8 +2144,8 @@ const Searcher = struct {
             }
             if (next == postings.no_more) break;
             candidate = main.advance(next);
-            // A filter's lists narrow `main` and not the streams, so it may land further on.
-            std.debug.assert(candidate == next or narrow.len > 0);
+            // A filter narrows `main` and not the streams, so it may land further on.
+            std.debug.assert(candidate == next or self.allow != null);
         }
 
         pass.docs = try self.arena.alloc(u32, hits.items.len);
@@ -1943,6 +2179,9 @@ const Intersection = struct {
     steps: u64 = 0,
     /// After this many steps there are no more documents.
     step_limit: u64 = std.math.maxInt(u64),
+    /// When set, a document it does not pass is not in the intersection. It is asked before
+    /// the other unions are moved, which costs more than asking.
+    allow: ?Allow = null,
 
     /// Without `field` and `exact`: one union per word of all its lists, in the order of the
     /// query. With `field`, every word must be in that field. With `exact`, every word that
@@ -1989,6 +2228,13 @@ const Intersection = struct {
         self.steps += 1;
         next_candidate: while (candidate != postings.no_more) {
             if (self.steps > self.step_limit) return postings.no_more;
+            if (self.allow) |allow| {
+                if (!allow.passes(allow.context, candidate)) {
+                    candidate = lead.advance(candidate + 1);
+                    self.steps += 1;
+                    continue;
+                }
+            }
             for (self.order[1..]) |other| {
                 const reached = self.unions[other].advance(candidate);
                 if (reached != candidate) {
@@ -2269,7 +2515,9 @@ test "documents come back as stored" {
     var index = try TestIndex.init(&streets, .{});
     defer index.deinit();
     try std.testing.expectEqual(@as(u32, streets.len), index.segment.doc_count);
-    for (streets, 0..) |doc, i| try std.testing.expectEqualStrings(doc, index.segment.document(@intCast(i)));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (streets, 0..) |doc, i| try std.testing.expectEqualStrings(doc, try index.segment.document(arena.allocator(), @intCast(i)));
 }
 
 test "every word of the query must match" {
@@ -2571,5 +2819,35 @@ test "bytes that are not a segment are refused" {
     var len: usize = 0;
     while (len < index.bytes.len) : (len += 7) {
         try std.testing.expectError(error.InvalidSegment, Segment.init(allocator, index.bytes[0..len]));
+    }
+}
+
+test "a repeated word is found where it has two places, in the better field first" {
+    const allocator = std.testing.allocator;
+    var builder = try Builder.init(allocator, &.{ "name", "alt" }, .{});
+    defer builder.deinit();
+    // "vej" is common in `name`, which gives it neighbour lists there, and rare in `alt`.
+    builder.pair_min_docs = 2;
+    _ = try builder.add("0", &.{ "", "vej vej" });
+    _ = try builder.add("1", &.{ "vej vej", "" });
+    _ = try builder.add("2", &.{ "vej nord", "" });
+    _ = try builder.add("3", &.{ "syd vej", "" });
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Both ways of reading a query of two words must agree: the streams, and every document.
+    for ([_]Tuning{ .{ .streams_from = 0, .probe_steps = 0, .streams_work = 1000, .open_work = 0 }, .{ .streams_from = std.math.maxInt(u64) } }) |tuning| {
+        const best = try index.search(arena.allocator(), "vej vej", .{ .limit = 1, .prefix = false, .tuning = tuning });
+        try std.testing.expectEqualSlices(u32, &.{1}, best.docs);
+        try std.testing.expect(!best.exhaustive);
+        const all = try index.search(arena.allocator(), "vej vej", .{ .prefix = false, .tuning = tuning });
+        // The two with a second place, by field, then the two without.
+        try std.testing.expectEqualSlices(u32, &.{ 1, 0, 2, 3 }, all.docs);
+        try std.testing.expectEqual(@as(u8, 0), all.scores[1].missing);
+        try std.testing.expectEqual(@as(u8, 1), all.scores[2].missing);
     }
 }

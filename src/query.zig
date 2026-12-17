@@ -16,6 +16,7 @@ const std = @import("std");
 const analysis = @import("analysis.zig");
 const columns = @import("columns.zig");
 const filter_mod = @import("filter.zig");
+const postings = @import("postings.zig");
 const segment = @import("segment.zig");
 
 const Allocator = std.mem.Allocator;
@@ -48,6 +49,9 @@ pub const Options = struct {
     limit: usize = 10,
     /// Count every match even when the page could be had for less.
     count: bool = false,
+    /// At most how many posting lists a filter reads for one of its tests: more values or
+    /// buckets than this, and that test is asked document by document.
+    filter_lists: usize = filter_mod.Filter.most_lists,
 };
 
 pub const Group = struct {
@@ -98,7 +102,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     var compiled: ?filter_mod.Filter = null;
     if (options.filter) |expr| {
         // A filter that passes everything is no filter.
-        if (expr.nodes[expr.root] != .all) compiled = try filter_mod.Filter.init(arena, expr, index);
+        if (expr.nodes[expr.root] != .all) compiled = try filter_mod.Filter.initWith(arena, expr, index, options.filter_lists);
     }
 
     // Checked before any work, so that a query that cannot be answered always says so.
@@ -137,42 +141,68 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     var buf: [analysis.max_token_len]u8 = undefined;
     const has_words = words.next(&buf) != null;
 
+    // Whether the order asked for looks at how well a document matches.
+    var by_score = options.sort.len == 0;
+    for (options.sort) |by| by_score = by_score or by == .relevance;
+    const allow: ?segment.Allow = if (compiled) |*made| made.allow() else null;
+
     var docs: []const u32 = &.{};
-    var scores: []const Score = &.{};
+    // Null while the documents have no scores yet: the page gets them at the end.
+    var scores: ?[]const Score = null;
+    // Every match, when `docs` is only the best of them.
+    var counted: ?[]const u32 = null;
     var exact = true;
     // How many match, when that is known without reading them all.
     var known: ?usize = null;
+    var search = options.search;
+    // Typos are decided by the page asked for, however many matches are read.
+    search.typos_below = @min(search.typos_below, @max(page_end, 1));
+    search.allow = allow;
     if (has_words) {
-        var search = options.search;
-        // Typos are decided by the page asked for, however many matches are read.
-        search.typos_below = @min(search.typos_below, @max(page_end, 1));
-        search.limit = if (everything) std.math.maxInt(usize) else page_end;
-        search.allow = if (compiled) |*made| made.allow() else null;
-        const result = try index.search(arena, text, search);
-        docs = result.docs;
-        scores = result.scores;
-        exact = result.exhaustive;
-    } else {
-        const all = try segment.everyDocument(
-            arena,
-            index.doc_count,
-            if (compiled) |*made| made.allow() else null,
-            if (everything) std.math.maxInt(usize) else page_end,
-        );
-        // With no filter every document matches, however few are read.
-        if (all.more) {
-            if (compiled == null) known = index.doc_count else exact = false;
+        search.limit = std.math.maxInt(usize);
+        // When enough match as typed, which documents match is known without working out
+        // how well each does.
+        const page_by_search = by_relevance and group_column == null;
+        const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
+        if (all != null and page_by_search) {
+            // The page is the best few, which a search finds without reading the rest.
+            search.limit = page_end;
+            const result = try index.search(arena, text, search);
+            docs = result.docs;
+            scores = result.scores;
+            counted = all;
+            known = all.?.len;
+        } else if (all != null and !by_score) {
+            docs = all.?;
+        } else {
+            search.limit = if (everything) std.math.maxInt(usize) else page_end;
+            const result = try index.search(arena, text, search);
+            docs = result.docs;
+            scores = result.scores;
+            exact = result.exhaustive;
         }
-        docs = all.docs;
-        const none = try arena.alloc(Score, docs.len);
-        @memset(none, .{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 });
-        scores = none;
+    } else {
+        var read: ?InOrder = null;
+        if (!by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0) {
+            read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end);
+        }
+        if (read) |in_order| {
+            docs = in_order.docs;
+            exact = in_order.all;
+        } else {
+            const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end);
+            // With no filter every document matches, however few are read.
+            if (all.more) {
+                if (compiled == null) known = index.doc_count else exact = false;
+            }
+            docs = all.docs;
+        }
     }
 
     var result = Result{ .docs = &.{}, .scores = &.{}, .found = known orelse docs.len, .found_exact = exact };
 
     const facets = try arena.alloc(Facet, options.facets.len);
-    for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, docs);
+    for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs);
     result.facets = facets;
 
     // The order to return them in, as places in `docs`.
@@ -180,7 +210,9 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     for (order, 0..) |*slot, i| slot.* = @intCast(i);
     if (!by_relevance) {
         const keys = try arena.alloc(u128, docs.len * options.sort.len);
-        for (docs, scores, 0..) |doc, score, i| {
+        const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+        for (docs, 0..) |doc, i| {
+            const score = if (scores) |known_scores| known_scores[i] else unscored;
             for (options.sort, sort_columns, 0..) |by, column, k| {
                 keys[i * options.sort.len + k] = sortKey(by, column, doc, score, options.search.rules);
             }
@@ -220,7 +252,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     }
 
     var out_docs: std.ArrayList(u32) = .empty;
-    var out_scores: std.ArrayList(Score) = .empty;
+    // The place in `docs` of each document of the page.
+    var out_places: std.ArrayList(u32) = .empty;
     if (group_column) |column| {
         const Members = struct { places: std.ArrayList(u32) = .empty };
         var groups: std.ArrayList(Members) = .empty;
@@ -251,7 +284,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             try page.append(arena, .{ .first = out_docs.items.len, .len = members.places.items.len });
             for (members.places.items) |place| {
                 try out_docs.append(arena, docs[place]);
-                try out_scores.append(arena, scores[place]);
+                try out_places.append(arena, place);
             }
         }
         result.groups = page.items;
@@ -260,12 +293,127 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         const end = @min(page_end, order.len);
         for (order[first..end]) |place| {
             try out_docs.append(arena, docs[place]);
-            try out_scores.append(arena, scores[place]);
+            try out_places.append(arena, place);
         }
     }
     result.docs = out_docs.items;
-    result.scores = out_scores.items;
+    if (scores) |known_scores| {
+        const out_scores = try arena.alloc(Score, out_docs.items.len);
+        for (out_scores, out_places.items) |*slot, place| slot.* = known_scores[place];
+        result.scores = out_scores;
+    } else if (has_words) {
+        // Only the page is worth scoring.
+        search.allow = null;
+        result.scores = try index.scoresOf(arena, text, search, out_docs.items);
+    } else {
+        const out_scores = try arena.alloc(Score, out_docs.items.len);
+        @memset(out_scores, .{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 });
+        result.scores = out_scores;
+    }
     return result;
+}
+
+const InOrder = struct {
+    docs: []const u32,
+    /// Whether these are all the documents that match.
+    all: bool,
+};
+
+/// With no text to search, the first `wanted` documents by a number or by distance can be read
+/// from the column's buckets, nearest bucket first, without touching the rest. Returns those
+/// and maybe more, in no order: every document that could be among the first `wanted` is
+/// there. Null when the column cannot say, and every document has to be read.
+fn readInOrder(arena: Allocator, index: *const Segment, by: SortBy, column: ?*const columns.Column, allow: ?segment.Allow, wanted: usize) !?InOrder {
+    const from = column orelse return null;
+    if (from.buckets == 0) return null;
+    switch (by) {
+        .relevance => return null,
+        .column => if (from.kind == .keyword) return null,
+        .distance => |it| if (it.descending) return null,
+    }
+    // A filter that names few documents is quicker from its own lists.
+    if (allow) |it| {
+        if (segment.smallestGroup(it.required)) |group| {
+            if (group.docs < index.doc_count / 64) return null;
+        }
+    }
+
+    // Each bucket with the least any of its documents can be in this order.
+    const Bucket = struct {
+        least: u64,
+        at: u32,
+
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return if (a.least != b.least) a.least < b.least else a.at < b.at;
+        }
+    };
+    const buckets = try arena.alloc(Bucket, from.buckets);
+    for (buckets, 0..) |*slot, at| {
+        const bucket: u32 = @intCast(at);
+        slot.* = .{ .at = bucket, .least = switch (by) {
+            .relevance => unreachable,
+            .column => |it| least: {
+                const ends: [2]u64 = if (from.kind == .int) ends: {
+                    const ints = from.bucketInts(bucket);
+                    break :ends .{ @bitCast(ints[0] -% from.least), @bitCast(ints[1] -% from.least) };
+                } else ends: {
+                    const numbers = from.bucketNumbers(bucket);
+                    break :ends .{ columns.floatKey(numbers[0]), columns.floatKey(numbers[1]) };
+                };
+                break :least if (it.descending) ~ends[1] else ends[0];
+            },
+            .distance => |it| columns.floatKey(columns.atLeast(it.from, from.bucketBox(bucket))),
+        } };
+    }
+    std.mem.sort(Bucket, buckets, {}, Bucket.before);
+
+    var docs: std.ArrayList(u32) = .empty;
+    // The `wanted` least keys read so far, with the greatest of them on top.
+    var heap: std.ArrayList(u64) = .empty;
+    var stopped = false;
+    for (buckets) |bucket| {
+        // A tie is still read: which of two equal documents comes first is not decided here.
+        if (heap.items.len == wanted and bucket.least > heap.items[0]) {
+            stopped = true;
+            break;
+        }
+        var list = postings.Iterator.init(from.bucketDocs(bucket.at));
+        var doc = list.next();
+        while (doc != postings.no_more) : (doc = list.next()) {
+            if (allow) |it| {
+                if (!it.passes(it.context, doc)) continue;
+            }
+            try docs.append(arena, doc);
+            const key: u64 = switch (by) {
+                .relevance => unreachable,
+                .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
+                .distance => |it| columns.floatKey(columns.distance(it.from, from.geo(doc).?)),
+            };
+            if (heap.items.len < wanted) {
+                try heap.append(arena, key);
+                var at = heap.items.len - 1;
+                while (at > 0 and heap.items[(at - 1) / 2] < heap.items[at]) : (at = (at - 1) / 2) {
+                    std.mem.swap(u64, &heap.items[at], &heap.items[(at - 1) / 2]);
+                }
+            } else if (key < heap.items[0]) {
+                heap.items[0] = key;
+                var at: usize = 0;
+                while (true) {
+                    var greatest = at;
+                    for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+                        if (child < heap.items.len and heap.items[child] > heap.items[greatest]) greatest = child;
+                    }
+                    if (greatest == at) break;
+                    std.mem.swap(u64, &heap.items[at], &heap.items[greatest]);
+                    at = greatest;
+                }
+            }
+        }
+    }
+    // Documents with no value, or with one that is in no bucket, come after all of these.
+    const others = from.present.len > 0 or from.outside > 0;
+    if (docs.items.len < wanted and others) return null;
+    return .{ .docs = docs.items, .all = !stopped and !others };
 }
 
 /// Restores a heap whose top is the entry that comes last, after the entry at `start` changed.

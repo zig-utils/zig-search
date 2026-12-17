@@ -51,11 +51,19 @@ The order of rules 2 to 6 is a setting.
 
 A query of two common words is read as streams, best score first: the lists of each word that score one way, crossed with how near the two are. It stops at the first stream that cannot beat the worst document kept. For a common word followed by one or two letters still being typed ("vej s"), how near they are comes from **neighbour lists**: a term in 4,096 documents or more of a field keeps, for each one- and two-character start of a nearby word, the documents where the two are next to each other, one word apart, and two words apart.
 
+The same lists answer a second word that repeats the first or starts it ("vej v", "rue rue"). The first word's own place is not a place for the second, and only the neighbour lists know where the second has one of its own, so the documents on them are read first and scored in full.
+
+Streams pay off when many documents have both words. With few, or few that a filter lets through, every stream would be read to its end for nothing. So a short read of the documents with both words comes first, and the streams are used only if it finds as many as were asked for.
+
+A query that matches nothing as typed is tried again with typos, with a space moved, and with words left out. Each word is looked up in the dictionary once for all of those.
+
 ## Columns and documents
 
 A column holds one typed value per document, read in constant time: an integer (booleans are 0 and 1), a float, any number of keywords, or a geo point. Integers are stored as the difference from the least value in as few whole bytes as that takes. Keywords are stored once each, sorted, and a document holds their numbers; each keyword also has a posting list of its documents. A document may have no value in any column.
 
-Stored documents are kept as they were given. Compressed blocks are still to come.
+A column of numbers or points also has **buckets**: its documents cut into runs of about equally many by value (points: by place, along a curve that keeps near points together). A bucket knows its least and greatest value, or the box around its points, and has a posting list of its documents; every 64 buckets are a group with one list of them all. There are at most 4,096 buckets, of at least 256 documents.
+
+Stored documents are gathered into blocks of about 8 KB, and each block is packed with LZ4. Returning a hit unpacks the one block it is in. A block that packing does not make smaller is kept as it is and read in place.
 
 ## Filters
 
@@ -72,7 +80,7 @@ geo_box(location, 55.6, 12.4, 55.8, 12.7)
 - A document with no value passes no comparison. `!=` is exactly the opposite of `=`, so it does pass a document with no value.
 - `geo_radius` takes metres. `geo_box` takes two corners, and its longitudes run eastwards from the first to the second, so a box may cross the date line.
 
-The filter is applied inside the text search: the search goes as if the other documents were not in the index, so typos are allowed and words are left out by what is left after filtering. Keyword tests that every passing document must meet give posting lists, and the search intersects with those instead of checking documents one at a time. The text is parsed into a small tree that the Typesense and Meilisearch layers will build from their own syntax.
+The filter is applied inside the text search: the search goes as if the other documents were not in the index, so typos are allowed and words are left out by what is left after filtering. A test that every passing document must meet gives posting lists: a keyword's own list, or the lists of the buckets that can hold a number in the range or a point in the area (the groups' lists when that is more than 64 buckets, and none when it is more than a quarter of them). The search reads the smallest such set of lists beside the words when it is smaller than they are, and otherwise asks the filter about each document the words give. The text is parsed into a small tree that the Typesense and Meilisearch layers will build from their own syntax.
 
 ## A whole query
 
@@ -80,6 +88,9 @@ The filter is applied inside the text search: the search goes as if the other do
 2. The text is searched. Text with no words matches every document.
 3. Facets are counted over every match: how many documents have each value, most common first, and for numbers also the least, the greatest and the sum.
 4. The matches are sorted by each sort in turn (relevance, a column either way, or distance from a point), then by document id. A document with no value comes last whichever way the sort goes. Only the page asked for is put in order.
+   - When the order does not look at relevance and enough documents match as typed, which documents match is read without working out how well each does; only the page is scored.
+   - Facets and a count with the default order take the page from a search that stops early, and the facets from that plain read of every match.
+   - With no text, the first documents by a number or by distance are read from the column's buckets, nearest bucket first, and the read stops when no later bucket can hold a document that belongs on the page.
 5. With grouping, documents with the same value gather behind the best of them.
 6. A page is taken, of groups or of documents, with the number of matches. When the page can be had without reading every match, the count is a lower bound and says so.
 

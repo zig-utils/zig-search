@@ -14,7 +14,8 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Ready lists for one- and two-letter prefixes | Working, tested and fuzzed |
 | Columns (integer, float, keyword, geo point) | Working, tested and fuzzed |
 | Filters, sorting, facets, grouping, geo radius and box, distance sort, paging | Working, tested and fuzzed against a brute-force check |
-| Compressed document store | Planned |
+| Buckets by value and by place, for range and area filters and for sorted reads | Working, tested and fuzzed |
+| Compressed document store (LZ4 blocks) | Working, tested and fuzzed |
 | Live writes, crash recovery | Planned |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
@@ -49,13 +50,13 @@ Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#r
 | | Typesense 30.2 | zig-search |
 |---|---|---|
 | Median | 1 ms | 0.008 ms |
-| 95th percentile | 260 ms | 0.85 ms |
-| 99th percentile | 620 ms | 1.7 ms |
-| Slowest query | 1,152 ms | 4.3 ms |
+| 95th percentile | 260 ms | 0.71 ms |
+| 99th percentile | 620 ms | 1.0 ms |
+| Slowest query | 1,152 ms | 2.0 ms |
 | One-letter queries, slowest | 127 ms | 0.001 ms |
-| Memory while serving | 516 MB | 58 MB (measured before columns were added) |
-| On disk | 609 MB | 322 MB, of which about 55 MB is the index and the rest the stored documents; 339 MB with six columns |
-| Indexing | 44 s, 528 MB peak | 4.0 s, 395 MB peak; 429 MB with six columns |
+| Memory while serving | 516 MB | 62 MB, with six columns |
+| On disk | 609 MB | 170 MB with six columns: the stored documents are packed to about a third |
+| Indexing | 44 s, 528 MB peak | 4.3 s, 438 MB peak, with six columns |
 
 The two engines return the same first result for 246 of the 250 full-address queries and 179 of the 200 with typos. They differ more often on short prefixes, where the ranking rules differ by design.
 
@@ -63,19 +64,26 @@ With columns on the same index (not compared with Typesense yet):
 
 | Query | Time |
 |---|---|
-| The 1,190 queries filtered to one country (a sixth of the index) | median 0.5 ms, 95th percentile 4.4 ms, slowest 21 ms |
-| The same filtered to one postcode | median 0.7 ms, 95th percentile 3.8 ms, slowest 12 ms |
+| The 1,190 queries filtered to one country (a sixth of the index) | median 0.3 ms, 95th percentile 1.2 ms, slowest 2.9 ms |
+| The same filtered to one postcode | median 0.3 ms, 95th percentile 1.0 ms, slowest 2.6 ms |
+| The same filtered to a range of a number (`n_addr > 200`) | median 0.3 ms, 95th percentile 1.1 ms, slowest 2.2 ms |
+| The same filtered to 5 km around a point | median 0.5 ms, 95th percentile 1.4 ms, slowest 4.6 ms |
 | Every street of one postcode, grouped by country | under 0.01 ms |
-| The 112,178 streets of one country, largest first | 1.7 ms |
-| "vej" (304,416 matches) sorted by a number, or with a facet over all of them | 15 ms |
-| All 665,385 streets, nearest to a point first | 18 ms |
+| The streets of one country, largest first | 0.03 ms |
+| All 665,385 streets, nearest to a point first | 0.2 ms |
+| "vej" (304,416 matches) with a facet over all of them | 3.4 ms |
+| "vej" sorted by a number | 4.5 ms |
+| "vej" sorted by distance from a point | 9.4 ms |
+| A common word and its own start ("vej v"), or the word twice ("vej vej") | 1.2 ms, 2.3 ms |
+
+The machine was busy with other work during these runs, so they are on the slow side.
 
 Not good enough yet:
 
-- A query that matches nothing under its filter is the slow end of the filtered rows: each fallback (typos, a missing space, leaving a word out) walks the dictionary again for the same words.
-- Sorting or faceting reads every match, so its time grows with the number of matches. Sorting by distance has no spatial index to start from.
-- A filter that is only numbers or geo (no keyword test) is checked one document at a time.
+- A facet, a count, or a sort by a column over a text query still reads every match, though no longer scores them: the time grows with the number of matches. Sorting matches by distance works out the distance of each.
+- A filter that says what a document must not be (`NOT`, `!=`) is asked about each document.
 - Indexing memory still grows with the index; a fixed bound comes with live writes.
+- None of this has been measured on the full 15.5 million streets yet, and the filtered rows have no Typesense numbers beside them.
 
 ## What it will be
 

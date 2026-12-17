@@ -282,7 +282,7 @@ pub const Filter = struct {
     required: []const []const []const u8 = &.{},
 
     /// A keyword test of more values than this is not turned into lists.
-    const most_lists = 64;
+    pub const most_lists = 64;
     const most_groups = 4;
 
     const Test = union(enum) {
@@ -301,20 +301,25 @@ pub const Filter = struct {
     };
 
     pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
+        return initWith(arena, expr, index, most_lists);
+    }
+
+    /// Like `init`, with another limit than `most_lists` on the lists of one group.
+    pub fn initWith(arena: Allocator, expr: Expr, index: *const segment.Segment, lists: usize) (Error || Allocator.Error)!Filter {
         var tests: std.ArrayList(Test) = .empty;
         const root = try build(arena, &tests, expr, expr.root, index);
-        var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root)) orelse &.{};
+        var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root, lists)) orelse &.{};
         if (required.len > most_groups) required = required[0..most_groups];
         return .{ .tests = tests.items, .root = root, .required = required };
     }
 
     /// The groups of lists that a test needs a document to be in, or null when it is not
     /// known to need any.
-    fn requiredOf(arena: Allocator, tests: []const Test, at: u32) Allocator.Error!?[]const []const []const u8 {
+    fn requiredOf(arena: Allocator, tests: []const Test, at: u32, most: usize) Allocator.Error!?[]const []const []const u8 {
         switch (tests[at]) {
             .none => return try arena.dupe([]const []const u8, &.{&.{}}),
             .keyword => |it| {
-                if (it.high > it.low and it.high - it.low > most_lists) return null;
+                if (it.high > it.low and it.high - it.low > most) return null;
                 var lists: std.ArrayList([]const u8) = .empty;
                 var number = it.low;
                 while (number < it.high) : (number += 1) try lists.append(arena, it.column.docsWith(number));
@@ -323,7 +328,7 @@ pub const Filter = struct {
             .all_of => |parts| {
                 var groups: std.ArrayList([]const []const u8) = .empty;
                 for (parts) |part| {
-                    if (try requiredOf(arena, tests, part)) |more| try groups.appendSlice(arena, more);
+                    if (try requiredOf(arena, tests, part, most)) |more| try groups.appendSlice(arena, more);
                 }
                 return if (groups.items.len == 0) null else groups.items;
             },
@@ -332,15 +337,57 @@ pub const Filter = struct {
                 // group, as long as each of them is.
                 var lists: std.ArrayList([]const u8) = .empty;
                 for (parts) |part| {
-                    const groups = (try requiredOf(arena, tests, part)) orelse return null;
+                    const groups = (try requiredOf(arena, tests, part, most)) orelse return null;
                     if (groups.len != 1) return null;
                     try lists.appendSlice(arena, groups[0]);
-                    if (lists.items.len > most_lists) return null;
+                    if (lists.items.len > most) return null;
                 }
                 return try arena.dupe([]const []const u8, &.{lists.items});
             },
+            .int, .number, .geo_radius, .geo_box => return bucketLists(arena, tests[at], most),
             else => return null,
         }
+    }
+
+    /// The lists of the buckets that can hold a document passing a test on numbers or
+    /// points, as one group. When too many buckets can, the lists of their groups; null when
+    /// even that is more than is worth reading.
+    fn bucketLists(arena: Allocator, made: Test, most: usize) Allocator.Error!?[]const []const []const u8 {
+        const column = switch (made) {
+            inline .int, .number, .geo_radius, .geo_box => |it| it.column,
+            else => unreachable,
+        };
+        const area: [2][2]f64 = switch (made) {
+            .geo_radius => |it| columns.boxAround(it.centre, it.metres),
+            .geo_box => |it| .{ .{ @min(it.from[0], it.to[0]), it.from[1] }, .{ @max(it.from[0], it.to[0]), it.to[1] } },
+            else => undefined,
+        };
+        var can: std.ArrayList(u32) = .empty;
+        for (0..column.buckets) |at| {
+            const bucket: u32 = @intCast(at);
+            const may = switch (made) {
+                .int => |it| reaches(i64, column.bucketInts(bucket), it.op, it.value),
+                .number => |it| reaches(f64, column.bucketNumbers(bucket), it.op, it.value),
+                .geo_radius, .geo_box => columns.boxesMeet(column.bucketBox(bucket), area),
+                else => unreachable,
+            };
+            if (may) try can.append(arena, bucket);
+        }
+        var lists: std.ArrayList([]const u8) = .empty;
+        if (can.items.len <= most) {
+            for (can.items) |bucket| try lists.append(arena, column.bucketDocs(bucket));
+        } else {
+            if (can.items.len * 4 > column.buckets) return null;
+            var last: ?u32 = null;
+            for (can.items) |bucket| {
+                const group = bucket / column.bucket_fan;
+                if (last == group) continue;
+                last = group;
+                try lists.append(arena, column.groupDocs(group));
+            }
+            if (lists.items.len > most) return null;
+        }
+        return try arena.dupe([]const []const u8, &.{lists.items});
     }
 
     fn put(arena: Allocator, tests: *std.ArrayList(Test), made: Test) !u32 {
@@ -469,6 +516,18 @@ pub const Filter = struct {
         return self.passes(doc);
     }
 };
+
+/// Whether a value from `bounds[0]` to `bounds[1]` can pass the comparison.
+fn reaches(comptime T: type, bounds: [2]T, op: Op, wanted: T) bool {
+    return switch (op) {
+        .eq => bounds[0] <= wanted and wanted <= bounds[1],
+        .ne => true,
+        .lt => bounds[0] < wanted,
+        .le => bounds[0] <= wanted,
+        .gt => bounds[1] > wanted,
+        .ge => bounds[1] >= wanted,
+    };
+}
 
 fn holds(comptime T: type, have: T, op: Op, wanted: T) bool {
     return switch (op) {
@@ -647,12 +706,17 @@ test "keyword tests give the lists a search can start from" {
     try std.testing.expectEqual(@as(usize, 1), nothing.len);
     try std.testing.expectEqual(@as(usize, 0), nothing[0].len);
     const either = try groups(a, "country IN [dk, no] AND tags = port AND rank > 0", &index.index);
-    try std.testing.expectEqual(@as(usize, 2), either.len);
+    try std.testing.expectEqual(@as(usize, 3), either.len);
     try std.testing.expectEqual(@as(usize, 2), either[0].len);
-    // Nothing is known from these: a document that passes need not be on any list.
+    // A number is in a bucket, and a point too.
+    try std.testing.expectEqual(@as(usize, 1), (try groups(a, "rank = 2", &index.index)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try groups(a, "country = dk OR rank = 2", &index.index)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try groups(a, "geo_radius(at, 55.6, 12.5, 1000)", &index.index)).len);
+    const beyond = try groups(a, "rank > 1000000", &index.index);
+    try std.testing.expectEqual(@as(usize, 1), beyond.len);
+    try std.testing.expectEqual(@as(usize, 0), beyond[0].len);
+    // Nothing is known from this: a document that passes need not be on any list.
     try std.testing.expectEqual(@as(usize, 0), (try groups(a, "country != dk", &index.index)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try groups(a, "country = dk OR rank = 2", &index.index)).len);
-    try std.testing.expectEqual(@as(usize, 0), (try groups(a, "rank = 2", &index.index)).len);
 }
 
 test "a filter narrows a search" {

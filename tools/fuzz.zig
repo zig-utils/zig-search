@@ -14,9 +14,54 @@ pub fn main(init: std.process.Init) !void {
     try fuzzTokenizer(random, iterations);
     try fuzzPostings(init.gpa, random, iterations / 20 + 1);
     try fuzzFst(init.gpa, random, iterations / 50 + 1);
+    try fuzzLz4(init.gpa, random, iterations / 20 + 1);
     try fuzzSegment(init.gpa, random, iterations / 100 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
+}
+
+/// Whatever is packed must come back, and bytes that are no packed block must be refused
+/// without a crash.
+fn fuzzLz4(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const lz4 = search.lz4;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(allocator);
+    var packed_bytes: std.ArrayList(u8) = .empty;
+    defer packed_bytes.deinit(allocator);
+    var back: std.ArrayList(u8) = .empty;
+    defer back.deinit(allocator);
+    for (0..iterations) |_| {
+        input.clearRetainingCapacity();
+        // Pieces of random bytes, of bytes from a few, and of what came before.
+        const pieces = random.uintLessThan(usize, 12);
+        const letters = 1 + random.uintLessThan(u8, 6);
+        for (0..pieces) |_| {
+            const len = random.uintLessThan(usize, 400);
+            switch (random.uintLessThan(u8, 3)) {
+                0 => for (0..len) |_| try input.append(allocator, random.int(u8)),
+                1 => for (0..len) |_| try input.append(allocator, 'a' + random.uintLessThan(u8, letters)),
+                else => if (input.items.len > 0) {
+                    const from = random.uintLessThan(usize, input.items.len);
+                    for (0..len) |i| try input.append(allocator, input.items[from + i % (input.items.len - from)]);
+                },
+            }
+        }
+        packed_bytes.clearRetainingCapacity();
+        try lz4.compress(allocator, input.items, &packed_bytes);
+        try back.resize(allocator, input.items.len);
+        try lz4.decompress(packed_bytes.items, back.items);
+        if (!std.mem.eql(u8, input.items, back.items)) return error.FuzzLz4RoundTrip;
+
+        // Damaged, or unpacked to the wrong length: an error or other bytes, never a crash.
+        if (packed_bytes.items.len > 0) {
+            for (0..1 + random.uintLessThan(usize, 3)) |_| {
+                packed_bytes.items[random.uintLessThan(usize, packed_bytes.items.len)] = random.int(u8);
+            }
+        }
+        lz4.decompress(packed_bytes.items, back.items) catch {};
+        try back.resize(allocator, random.uintLessThan(usize, 2 * input.items.len + 2));
+        lz4.decompress(packed_bytes.items, back.items) catch {};
+    }
 }
 
 /// Any bytes at all must tokenize without a crash, and every token must be valid UTF-8, inside
@@ -441,6 +486,12 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
         try builder.setColumns(&fuzz_specs);
         // Low enough that some terms count as common and get neighbour lists.
         builder.pair_min_docs = 1 + random.uintLessThan(u32, 60);
+        builder.bucket_docs = 1 + random.uintLessThan(u32, 12);
+        builder.bucket_fan = 1 + random.uintLessThan(u32, 5);
+        // Small blocks of stored documents, so that an index has many.
+        builder.store_block = 1 + random.uintLessThan(u32, 300);
+        const kept = try arena.alloc([]const u8, docs.len);
+        var next_kept: usize = 0;
         var text: std.ArrayList(u8) = .empty;
         for (docs, cols) |*doc, *col| {
             var values: [fuzz_fields.len][]const u8 = undefined;
@@ -465,14 +516,23 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             col.* = FuzzCols.random(random, most_tags);
             var tags: [fuzz_tags.len][]const u8 = undefined;
             // Now and then a document with no columns at all, added the short way.
+            // What is stored: nothing, or the text of a field some times over.
+            const copies = random.uintLessThan(usize, 4);
+            const stored = try arena.alloc(u8, values[0].len * copies);
+            for (0..copies) |copy| @memcpy(stored[copy * values[0].len ..][0..values[0].len], values[0]);
+            kept[next_kept] = stored;
+            next_kept += 1;
             if (col.isEmpty() and random.boolean()) {
-                _ = try builder.add("", &values);
+                _ = try builder.add(stored, &values);
             } else {
-                _ = try builder.addWith("", &values, &col.values(&tags));
+                _ = try builder.addWith(stored, &values, &col.values(&tags));
             }
         }
         const bytes = try builder.finish();
         var segment = try segment_mod.Segment.init(arena, bytes);
+        for (kept, 0..) |stored, id| {
+            if (!std.mem.eql(u8, stored, try segment.document(arena, @intCast(id)))) return error.FuzzSegmentStored;
+        }
 
         for (0..30) |_| {
             var query_words: [3][]const u8 = undefined;
@@ -482,7 +542,12 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 const pick = random.uintLessThan(usize, fuzz_vocabulary.len + fuzz_misspelt.len);
                 word.* = if (pick < fuzz_vocabulary.len) fuzz_vocabulary[pick] else fuzz_misspelt[pick - fuzz_vocabulary.len];
                 // Now and then the same word again.
-                if (w > 0 and random.uintLessThan(u8, 6) == 0) word.* = query_words[w - 1];
+                if (w > 0 and random.uintLessThan(u8, 4) == 0) word.* = query_words[w - 1];
+                // Or its start, as when the next word is only begun.
+                if (w > 0 and random.uintLessThan(u8, 8) == 0 and query_words[w - 1][0] < 0x80) {
+                    const len = @min(query_words[w - 1].len, 1 + random.uintLessThan(usize, 2));
+                    if (query_words[w - 1][len - 1] < 0x80) word.* = query_words[w - 1][0..len];
+                }
                 try text.appendSlice(arena, word.*);
                 try text.append(arena, ' ');
             }
@@ -872,9 +937,15 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     var text: std.ArrayList(u8) = .empty;
     var query_words: [3][]const u8 = undefined;
     const n = random.uintLessThan(usize, query_words.len + 1);
-    for (query_words[0..n]) |*word| {
+    for (query_words[0..n], 0..) |*word, w| {
         const pick = random.uintLessThan(usize, fuzz_vocabulary.len + fuzz_misspelt.len);
         word.* = if (pick < fuzz_vocabulary.len) fuzz_vocabulary[pick] else fuzz_misspelt[pick - fuzz_vocabulary.len];
+        // Now and then the word before again, or its start.
+        if (w > 0 and random.uintLessThan(u8, 5) == 0) word.* = query_words[w - 1];
+        if (w > 0 and random.uintLessThan(u8, 8) == 0 and query_words[w - 1][0] < 0x80) {
+            const len = @min(query_words[w - 1].len, 1 + random.uintLessThan(usize, 2));
+            if (query_words[w - 1][len - 1] < 0x80) word.* = query_words[w - 1][0..len];
+        }
         try text.appendSlice(arena, word.*);
         try text.append(arena, ' ');
     }
@@ -902,6 +973,8 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
             .fields = names[0..order.len],
         },
         .offset = random.uintLessThan(usize, 6),
+        // Few enough, now and then, that a range is read by groups of buckets or not at all.
+        .filter_lists = ([_]usize{ 64, 64, 2, 1 })[random.uintLessThan(usize, 4)],
         .limit = random.uintLessThan(usize, 20),
         .count = random.uintLessThan(u8, 4) == 0,
         .group_limit = 1 + random.uintLessThan(usize, 3),
@@ -972,7 +1045,9 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     }.because;
     if (result.found > all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
     if (result.found_exact and result.found != all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
-    if (everything and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
+    // An order alone does not ask for a count: the first few may be had without the rest.
+    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and everything);
+    if (counts and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
 
     // Facets, over every match.
     for (result.facets, facet_requests[0..facet_count]) |facet, request| {
@@ -1073,5 +1148,16 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     if (!std.mem.eql(u32, want_docs.items, result.docs)) {
         std.debug.print("want {any}\ngot  {any}\n", .{ want_docs.items, result.docs });
         return fail(error.FuzzQueryDocs, text.items, filter_gen.text.items, options);
+    }
+    // Each document of the page says how well it matches, in whatever order the page is.
+    if (result.scores.len != result.docs.len) return fail(error.FuzzQueryScores, text.items, filter_gen.text.items, options);
+    for (result.docs, result.scores) |doc, got| {
+        const want = for (all.items) |hit| {
+            if (hit.doc == doc) break hit.score;
+        } else return fail(error.FuzzQueryScores, text.items, filter_gen.text.items, options);
+        if (want.missing != got.missing or want.keyBy(options.search.rules) != got.keyBy(options.search.rules)) {
+            std.debug.print("doc {d}\n want {any}\n got  {any}\n", .{ doc, want, got });
+            return fail(error.FuzzQueryScores, text.items, filter_gen.text.items, options);
+        }
     }
 }

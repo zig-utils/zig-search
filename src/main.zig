@@ -393,7 +393,7 @@ fn query(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
             group += 1;
         }
         try out.print("{d}\ttypos {d} proximity {d} attribute {d} inexact {d}\t{s}\n", .{
-            doc, score.typos, score.proximity, score.attribute, score.inexact, segment.document(doc),
+            doc, score.typos, score.proximity, score.attribute, score.inexact, try segment.document(init.arena.allocator(), doc),
         });
     }
     for (result.facets) |facet| {
@@ -442,7 +442,7 @@ fn bench(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
             result = try search.query.run(scratch.allocator(), segment, text, options);
             best = @min(best, milliseconds(start, io));
         }
-        const top = if (result.docs.len > 0) segment.document(result.docs[0]) else "";
+        const top = if (result.docs.len > 0) try segment.document(scratch.allocator(), result.docs[0]) else "";
         try out.print("{d:.4}\t{d}\t{s}\t{s}\n", .{ best, result.docs.len, text, top });
     }
 }

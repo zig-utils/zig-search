@@ -21,6 +21,7 @@ pub const analysis = @import("analysis.zig");
 pub const fst = @import("fst.zig");
 pub const levenshtein = @import("levenshtein.zig");
 pub const postings = @import("postings.zig");
+pub const lz4 = @import("lz4.zig");
 pub const segment = @import("segment.zig");
 pub const columns = @import("columns.zig");
 pub const filter = @import("filter.zig");

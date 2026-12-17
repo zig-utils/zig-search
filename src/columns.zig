@@ -24,6 +24,18 @@
 //!                                  document's numbers start, the numbers
 //!               then, for each string, where its posting list starts, and the lists: the
 //!               documents that have the string
+//!
+//! Buckets. After an `int`, `float` or `geo` column come its buckets: the documents that have
+//! a value, cut into runs of about equally many by value (for points: by place, along a curve
+//! that keeps near points together). A bucket knows its least and greatest value (for points:
+//! the box around them) and has a posting list of its documents. Every `fan` buckets in a row
+//! are a group, which has one list of all their documents. A filter on a range or an area
+//! reads the buckets that can hold a match instead of every document, and a sort reads them
+//! in order and stops when it has enough.
+//!
+//!     buckets:  how many, the fan, how many documents with a value are in no bucket (floats
+//!               that are not numbers), the bounds of each bucket (16 bytes), where each list
+//!               starts (buckets, then groups), the lists
 const std = @import("std");
 const postings = @import("postings.zig");
 
@@ -72,6 +84,13 @@ pub const Writer = struct {
     /// Keyword: every document's strings one after another, and where each document starts.
     held: std.ArrayList(u32) = .empty,
     starts: std.ArrayList(u32) = .empty,
+    /// Documents in a bucket: 0 picks a size that makes at most `most_buckets` of them.
+    bucket_docs: u32 = 0,
+    /// Buckets in a group.
+    bucket_fan: u32 = 64,
+
+    const most_buckets = 4096;
+    const least_bucket_docs = 256;
 
     pub fn init(allocator: Allocator, kind: Kind) Writer {
         return .{ .allocator = allocator, .kind = kind, .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -197,11 +216,13 @@ pub const Writer = struct {
                     try putWidth(allocator, out, if (here) @bitCast(number -% least) else 0, width);
                 }
                 if (any_missing) try self.putPresent(out);
+                try self.putBuckets(out);
             },
             .float => {
                 try out.append(allocator, flags);
                 for (self.floats.items) |number| try putInt(allocator, out, u64, @bitCast(number));
                 if (any_missing) try self.putPresent(out);
+                try self.putBuckets(out);
             },
             .geo => {
                 try out.append(allocator, flags);
@@ -210,6 +231,7 @@ pub const Writer = struct {
                     try putInt(allocator, out, i32, point[1]);
                 }
                 if (any_missing) try self.putPresent(out);
+                try self.putBuckets(out);
             },
             .keyword => try self.finishKeyword(out),
         }
@@ -221,6 +243,95 @@ pub const Writer = struct {
         for (self.present.items, 0..) |here, doc| {
             if (here) bits[doc / 8] |= @as(u8, 1) << @intCast(doc % 8);
         }
+    }
+
+    /// A number that puts the documents of a bucketed column in the order the buckets are cut
+    /// in.
+    fn bucketKey(self: *const Writer, doc: usize) u64 {
+        return switch (self.kind) {
+            .int => @as(u64, @bitCast(self.ints.items[doc])) ^ (1 << 63),
+            .float => floatKey(self.floats.items[doc]),
+            .geo => curveKey(self.points.items[doc]),
+            .keyword => unreachable,
+        };
+    }
+
+    fn putBuckets(self: *Writer, out: *std.ArrayList(u8)) !void {
+        const allocator = self.allocator;
+        // The documents with a value, by value and then by number.
+        var order: std.ArrayList(u32) = .empty;
+        defer order.deinit(allocator);
+        var outside: u32 = 0;
+        for (self.present.items, 0..) |here, doc| {
+            if (!here) continue;
+            if (self.kind == .float and std.math.isNan(self.floats.items[doc])) {
+                outside += 1;
+                continue;
+            }
+            try order.append(allocator, @intCast(doc));
+        }
+        const keys = try allocator.alloc(u64, self.present.items.len);
+        defer allocator.free(keys);
+        for (order.items) |doc| keys[doc] = self.bucketKey(doc);
+        std.sort.pdq(u32, order.items, keys, struct {
+            fn lessThan(by: []const u64, a: u32, b: u32) bool {
+                return if (by[a] != by[b]) by[a] < by[b] else a < b;
+            }
+        }.lessThan);
+
+        const size: usize = if (self.bucket_docs > 0)
+            self.bucket_docs
+        else
+            @max(least_bucket_docs, (order.items.len + most_buckets - 1) / most_buckets);
+        const fan: usize = @max(self.bucket_fan, 1);
+        const count = (order.items.len + size - 1) / size;
+        const groups = (count + fan - 1) / fan;
+        try putInt(allocator, out, u32, @intCast(count));
+        try putInt(allocator, out, u32, @intCast(fan));
+        try putInt(allocator, out, u32, outside);
+
+        for (0..count) |bucket| {
+            const run = order.items[bucket * size .. @min((bucket + 1) * size, order.items.len)];
+            switch (self.kind) {
+                .int => {
+                    try putInt(allocator, out, i64, self.ints.items[run[0]]);
+                    try putInt(allocator, out, i64, self.ints.items[run[run.len - 1]]);
+                },
+                .float => {
+                    try putInt(allocator, out, u64, @bitCast(self.floats.items[run[0]]));
+                    try putInt(allocator, out, u64, @bitCast(self.floats.items[run[run.len - 1]]));
+                },
+                .geo => {
+                    var box = [4]i32{ std.math.maxInt(i32), std.math.minInt(i32), std.math.maxInt(i32), std.math.minInt(i32) };
+                    for (run) |doc| {
+                        const point = self.points.items[doc];
+                        box[0] = @min(box[0], point[0]);
+                        box[1] = @max(box[1], point[0]);
+                        box[2] = @min(box[2], point[1]);
+                        box[3] = @max(box[3], point[1]);
+                    }
+                    for (box) |edge| try putInt(allocator, out, i32, edge);
+                },
+                .keyword => unreachable,
+            }
+        }
+
+        var lists: std.ArrayList(u8) = .empty;
+        defer lists.deinit(allocator);
+        var docs: std.ArrayList(u32) = .empty;
+        defer docs.deinit(allocator);
+        // A bucket's list, then a group's: `per` buckets each.
+        for ([_]usize{ 1, fan }, [_]usize{ count, groups }) |per, lists_of| {
+            for (0..lists_of) |at| {
+                try putInt(allocator, out, u64, lists.items.len);
+                docs.clearRetainingCapacity();
+                try docs.appendSlice(allocator, order.items[at * per * size .. @min((at + 1) * per * size, order.items.len)]);
+                std.sort.pdq(u32, docs.items, {}, std.sort.asc(u32));
+                try postings.encode(allocator, docs.items, &lists);
+            }
+        }
+        try putInt(allocator, out, u64, lists.items.len);
+        try out.appendSlice(allocator, lists.items);
     }
 
     fn finishKeyword(self: *Writer, out: *std.ArrayList(u8)) !void {
@@ -320,6 +431,25 @@ fn bytesFor(most: u64) u8 {
     return width;
 }
 
+/// A number that keeps near points near: the bits of the latitude and the longitude, taken in
+/// turn.
+fn curveKey(point: [2]i32) u64 {
+    const lat: u32 = @intCast(@as(i64, point[0]) + 900_000_000);
+    const lng: u32 = @intCast(@as(i64, point[1]) + 1_800_000_000);
+    return spread(lat) << 1 | spread(lng);
+}
+
+/// The bits of a number with a zero bit between each.
+fn spread(value: u32) u64 {
+    var x: u64 = value;
+    x = (x | x << 16) & 0x0000ffff0000ffff;
+    x = (x | x << 8) & 0x00ff00ff00ff00ff;
+    x = (x | x << 4) & 0x0f0f0f0f0f0f0f0f;
+    x = (x | x << 2) & 0x3333333333333333;
+    x = (x | x << 1) & 0x5555555555555555;
+    return x;
+}
+
 fn putInt(allocator: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
     const bytes = try out.addManyAsSlice(allocator, @sizeOf(T));
     std.mem.writeInt(T, bytes[0..@sizeOf(T)], value, .little);
@@ -356,6 +486,14 @@ pub const Column = struct {
     offsets: []const u8 = &.{},
     list_starts: []const u8 = &.{},
     lists: []const u8 = &.{},
+    // Buckets: not for keywords.
+    buckets: u32 = 0,
+    bucket_fan: u32 = 1,
+    /// Documents that have a value and are in no bucket.
+    outside: u32 = 0,
+    bounds: []const u8 = &.{},
+    bucket_starts: []const u8 = &.{},
+    bucket_lists: []const u8 = &.{},
 
     /// `data` is one column as `Writer.finish` wrote it, for `docs` documents.
     pub fn init(data: []const u8, docs: u32) Error!Column {
@@ -399,7 +537,65 @@ pub const Column = struct {
             .keyword => unreachable,
         }
         if (flags & has_missing != 0) self.present = try take(&rest, (count + 7) / 8);
+        self.buckets = try takeInt(&rest, u32);
+        self.bucket_fan = try takeInt(&rest, u32);
+        if (self.bucket_fan == 0) return error.InvalidColumn;
+        self.outside = try takeInt(&rest, u32);
+        self.bounds = try take(&rest, @as(usize, self.buckets) * 16);
+        const lists_count = @as(usize, self.buckets) + self.groups();
+        self.bucket_starts = try take(&rest, (lists_count + 1) * 8);
+        const lists_len = std.mem.readInt(u64, self.bucket_starts[lists_count * 8 ..][0..8], .little);
+        self.bucket_lists = try take(&rest, std.math.cast(usize, lists_len) orelse return error.InvalidColumn);
         return self;
+    }
+
+    /// How many groups of buckets there are.
+    pub fn groups(self: *const Column) u32 {
+        return (self.buckets + self.bucket_fan - 1) / self.bucket_fan;
+    }
+
+    fn listAt(self: *const Column, at: usize) []const u8 {
+        const first = std.mem.readInt(u64, self.bucket_starts[at * 8 ..][0..8], .little);
+        const end = std.mem.readInt(u64, self.bucket_starts[(at + 1) * 8 ..][0..8], .little);
+        return self.bucket_lists[@intCast(first)..@intCast(end)];
+    }
+
+    /// The posting list of the documents in a bucket.
+    pub fn bucketDocs(self: *const Column, bucket: u32) []const u8 {
+        return self.listAt(bucket);
+    }
+
+    /// The posting list of the documents in a group of buckets.
+    pub fn groupDocs(self: *const Column, group: u32) []const u8 {
+        return self.listAt(@as(usize, self.buckets) + group);
+    }
+
+    /// The least and the greatest value in a bucket of an `int` column.
+    pub fn bucketInts(self: *const Column, bucket: u32) [2]i64 {
+        std.debug.assert(self.kind == .int);
+        const at = self.bounds[@as(usize, bucket) * 16 ..];
+        return .{ std.mem.readInt(i64, at[0..8], .little), std.mem.readInt(i64, at[8..16], .little) };
+    }
+
+    /// The least and the greatest value in a bucket of an `int` or a `float` column.
+    pub fn bucketNumbers(self: *const Column, bucket: u32) [2]f64 {
+        if (self.kind == .int) {
+            const ints = self.bucketInts(bucket);
+            return .{ @floatFromInt(ints[0]), @floatFromInt(ints[1]) };
+        }
+        std.debug.assert(self.kind == .float);
+        const at = self.bounds[@as(usize, bucket) * 16 ..];
+        return .{ @bitCast(std.mem.readInt(u64, at[0..8], .little)), @bitCast(std.mem.readInt(u64, at[8..16], .little)) };
+    }
+
+    /// The box around the points of a bucket of a `geo` column: its south-west corner, then
+    /// its north-east one. It never crosses the date line.
+    pub fn bucketBox(self: *const Column, bucket: u32) [2][2]f64 {
+        std.debug.assert(self.kind == .geo);
+        const at = self.bounds[@as(usize, bucket) * 16 ..];
+        var edges: [4]f64 = undefined;
+        for (&edges, 0..) |*edge, i| edge.* = @as(f64, @floatFromInt(std.mem.readInt(i32, at[i * 4 ..][0..4], .little))) / geo_scale;
+        return .{ .{ edges[0], edges[2] }, .{ edges[1], edges[3] } };
     }
 
     fn take(rest: *[]const u8, len: usize) Error![]const u8 {
@@ -546,7 +742,6 @@ pub fn floatKey(value: f64) u64 {
 
 /// Metres between two points, along the surface of a round Earth.
 pub fn distance(from: [2]f64, to: [2]f64) f64 {
-    const earth_radius = 6_371_008.8;
     const rad = std.math.rad_per_deg;
     const lat1 = from[0] * rad;
     const lat2 = to[0] * rad;
@@ -555,6 +750,56 @@ pub fn distance(from: [2]f64, to: [2]f64) f64 {
     const a = std.math.sin(half_lat) * std.math.sin(half_lat) +
         std.math.cos(lat1) * std.math.cos(lat2) * std.math.sin(half_lng) * std.math.sin(half_lng);
     return 2 * earth_radius * std.math.asin(@min(1.0, @sqrt(a)));
+}
+
+const earth_radius = 6_371_008.8;
+
+/// A box that holds every point within `metres` of `centre`, and more: its south-west corner,
+/// then its north-east one. When the east edge is west of the west edge, it crosses the date
+/// line.
+pub fn boxAround(centre: [2]f64, metres: f64) [2][2]f64 {
+    // A little more than the true angle, to stay on the safe side of rounding.
+    const angle = metres / earth_radius * (1 + 1e-9) + 1e-9;
+    const degrees = angle * std.math.deg_per_rad;
+    const south = centre[0] - degrees;
+    const north = centre[0] + degrees;
+    const around = [2][2]f64{ .{ @max(south, -90), -180 }, .{ @min(north, 90), 180 } };
+    // Over a pole, or nearly: every longitude.
+    if (!(angle < std.math.pi / 2.0) or south <= -90 or north >= 90) return around;
+    const ratio = std.math.sin(angle) / std.math.cos(centre[0] * std.math.rad_per_deg);
+    if (!(ratio < 1)) return around;
+    const reach = std.math.asin(ratio) * std.math.deg_per_rad * (1 + 1e-9) + 1e-7;
+    if (!(reach < 180)) return around;
+    var west = centre[1] - reach;
+    var east = centre[1] + reach;
+    if (west < -180) west += 360;
+    if (east > 180) east -= 360;
+    return .{ .{ south, west }, .{ north, east } };
+}
+
+/// Whether a box that does not cross the date line shares a point with an area that may.
+pub fn boxesMeet(box: [2][2]f64, area: [2][2]f64) bool {
+    if (box[0][0] > area[1][0] or box[1][0] < area[0][0]) return false;
+    if (area[0][1] <= area[1][1]) return box[0][1] <= area[1][1] and box[1][1] >= area[0][1];
+    return box[1][1] >= area[0][1] or box[0][1] <= area[1][1];
+}
+
+/// Metres that every point of a box is at least away from `from`. The box does not cross the
+/// date line.
+pub fn atLeast(from: [2]f64, box: [2][2]f64) f64 {
+    const rad = std.math.rad_per_deg;
+    const lat_gap = @max(0.0, @max(box[0][0] - from[0], from[0] - box[1][0]));
+    var lng_gap: f64 = 0;
+    if (from[1] < box[0][1] or from[1] > box[1][1]) {
+        // Going east to the box's west edge, or west to its east edge.
+        const east = @mod(box[0][1] - from[1], 360.0);
+        const west = @mod(from[1] - box[1][1], 360.0);
+        lng_gap = @min(@min(east, west), 90.0);
+    }
+    // To get that far round, a point must cross the meridian there.
+    const across = std.math.asin(@min(1.0, std.math.cos(from[0] * rad) * std.math.sin(lng_gap * rad)));
+    const angle = @max(lat_gap * rad, across);
+    return @max(0.0, earth_radius * angle * (1 - 1e-9) - 1e-3);
 }
 
 fn roundTrip(kind: Kind, values: []const Value, bytes: *std.ArrayList(u8)) !Column {
@@ -644,4 +889,81 @@ test "a cut-off column is refused" {
     for (0..bytes.items.len) |len| {
         try std.testing.expectError(error.InvalidColumn, Column.init(bytes.items[0..len], 2));
     }
+}
+
+test "buckets cut the documents by value, and groups gather buckets" {
+    const allocator = std.testing.allocator;
+    var writer = Writer.init(allocator, .int);
+    defer writer.deinit();
+    writer.bucket_docs = 2;
+    writer.bucket_fan = 2;
+    // Documents 0..6 with values 50, none, 10, 40, 10, 30, 20.
+    for ([_]Value{ .{ .int = 50 }, .none, .{ .int = 10 }, .{ .int = 40 }, .{ .int = 10 }, .{ .int = 30 }, .{ .int = 20 } }) |value| try writer.add(value);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try writer.finish(&bytes);
+    const column = try Column.init(bytes.items, 7);
+    try std.testing.expectEqual(@as(u32, 3), column.buckets);
+    try std.testing.expectEqual(@as(u32, 2), column.groups());
+    try std.testing.expectEqual(@as(u32, 0), column.outside);
+    try std.testing.expectEqual([2]i64{ 10, 10 }, column.bucketInts(0));
+    try std.testing.expectEqual([2]i64{ 20, 30 }, column.bucketInts(1));
+    try std.testing.expectEqual([2]i64{ 40, 50 }, column.bucketInts(2));
+
+    const expected = [_][]const u32{ &.{ 2, 4 }, &.{ 5, 6 }, &.{ 0, 3 } };
+    for (expected, 0..) |docs, bucket| {
+        var list = postings.Iterator.init(column.bucketDocs(@intCast(bucket)));
+        for (docs) |doc| try std.testing.expectEqual(doc, list.next());
+        try std.testing.expectEqual(postings.no_more, list.next());
+    }
+    var first = postings.Iterator.init(column.groupDocs(0));
+    for ([_]u32{ 2, 4, 5, 6 }) |doc| try std.testing.expectEqual(doc, first.next());
+    try std.testing.expectEqual(postings.no_more, first.next());
+    var second = postings.Iterator.init(column.groupDocs(1));
+    for ([_]u32{ 0, 3 }) |doc| try std.testing.expectEqual(doc, second.next());
+    try std.testing.expectEqual(postings.no_more, second.next());
+}
+
+test "a float that is not a number is in no bucket" {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    const column = try roundTrip(.float, &.{ .{ .float = 2.5 }, .{ .float = std.math.nan(f64) }, .{ .float = -1 } }, &bytes);
+    try std.testing.expectEqual(@as(u32, 1), column.buckets);
+    try std.testing.expectEqual(@as(u32, 1), column.outside);
+    try std.testing.expectEqual([2]f64{ -1, 2.5 }, column.bucketNumbers(0));
+}
+
+test "a bucket of points knows its box, and how far away it is" {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    const column = try roundTrip(.geo, &.{ .{ .geo = .{ 55.6, 12.5 } }, .{ .geo = .{ 59.9, 10.7 } }, .none }, &bytes);
+    try std.testing.expectEqual(@as(u32, 1), column.buckets);
+    const box = column.bucketBox(0);
+    try std.testing.expectEqual([2][2]f64{ .{ 55.6, 10.7 }, .{ 59.9, 12.5 } }, box);
+
+    // Inside the box nothing is known to be far.
+    try std.testing.expectEqual(@as(f64, 0), atLeast(.{ 57, 11 }, box));
+    // From outside, no corner is nearer than the bound says.
+    for ([_][2]f64{ .{ 40, 11 }, .{ 57, -30 }, .{ 70, 40 }, .{ -80, 179 }, .{ 57, -170 } }) |from| {
+        const bound = atLeast(from, box);
+        try std.testing.expect(bound > 0);
+        for ([_][2]f64{ box[0], box[1], .{ box[0][0], box[1][1] }, .{ box[1][0], box[0][1] } }) |corner| {
+            try std.testing.expect(distance(from, corner) >= bound);
+        }
+    }
+}
+
+test "the box around a point holds everything that near" {
+    const centre = [2]f64{ 60, 179.5 };
+    const area = boxAround(centre, 100_000);
+    // It crosses the date line.
+    try std.testing.expect(area[0][1] > area[1][1]);
+    try std.testing.expect(boxesMeet(.{ .{ 60, -179.9 }, .{ 60, -179.8 } }, area));
+    try std.testing.expect(boxesMeet(.{ .{ 60.5, 178 }, .{ 61, 179 } }, area));
+    try std.testing.expect(!boxesMeet(.{ .{ 60, 170 }, .{ 60, 171 } }, area));
+    try std.testing.expect(!boxesMeet(.{ .{ 62, 179 }, .{ 63, 180 } }, area));
+    // Near a pole it is every longitude.
+    const polar = boxAround(.{ 89.9, 0 }, 50_000);
+    try std.testing.expectEqual(@as(f64, -180), polar[0][1]);
+    try std.testing.expectEqual(@as(f64, 180), polar[1][1]);
 }
