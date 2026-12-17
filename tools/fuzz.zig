@@ -209,7 +209,7 @@ const fuzz_misspelt = [_][]const u8{ "mian", "stret", "berlni", "haupstrase", "Ð
 const FuzzDoc = struct {
     words: [fuzz_fields.len][fuzz_field_words]u8,
     counts: [fuzz_fields.len]u8,
-    /// Where each word is, counting 9 from the last word of one value to the first of the next.
+    /// Where each word is, with a gap between the last word of one value and the first of the next.
     positions: [fuzz_fields.len][fuzz_field_words]u32,
     /// 0 when the word is a whole value, 1 at one end of a value, 2 in the middle.
     edges: [fuzz_fields.len][fuzz_field_words]u8,
@@ -293,7 +293,7 @@ fn slowMatches(
             if (repeat > 0 and places <= repeat) score.missing += 1;
         }
         for (1..n) |w| {
-            var closest: u32 = 8;
+            var closest: u32 = segment_mod.max_pair_distance;
             for (0..order.len) |rank| {
                 for (positions[w - 1][rank][0..found[w - 1][rank]]) |a| {
                     for (positions[w][rank][0..found[w][rank]]) |b| {
@@ -421,6 +421,8 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
 
         const docs = try arena.alloc(FuzzDoc, random.uintLessThan(usize, 300));
         var builder = try segment_mod.Builder.init(arena, &fuzz_fields, .{});
+        // Low enough that some terms count as common and get neighbour lists.
+        builder.pair_min_docs = 1 + random.uintLessThan(u32, 60);
         var text: std.ArrayList(u8) = .empty;
         for (docs) |*doc| {
             var values: [fuzz_fields.len][]const u8 = undefined;
@@ -437,7 +439,7 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                     try text.appendSlice(arena, if (ends) " \n" else " ");
                     doc.positions[f][i] = position;
                     doc.edges[f][i] = 2 - @as(u8, @intFromBool(starts)) - @intFromBool(ends);
-                    position += if (ends) 9 else 1;
+                    position += if (ends) 1 + segment_mod.max_pair_distance else 1;
                     starts = ends;
                 }
                 value.* = try arena.dupe(u8, text.items);
@@ -471,6 +473,11 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 .typos_below = ([_]usize{ 1, 3, std.math.maxInt(usize) })[random.uintLessThan(usize, 3)],
                 .drop_words = random.uintLessThan(u8, 4) != 0,
                 .split_join = random.uintLessThan(u8, 4) != 0,
+                // Small enough that the streams are used, and given up, on indexes this size.
+                .tuning = .{
+                    .streams_from = ([_]u64{ 0, 4, 4096 })[random.uintLessThan(usize, 3)],
+                    .streams_work = ([_]u64{ 1, 2, 1000 })[random.uintLessThan(usize, 3)],
+                },
                 .fields = names[0..order.len],
             };
             const result = try segment.search(arena, text.items, options);
