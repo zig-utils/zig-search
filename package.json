@@ -1,6 +1,6 @@
 {
   "name": "zig-search",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A full-text and vector search engine in Zig, with a C ABI and a Bun binding",
   "license": "MIT",
   "repository": {
