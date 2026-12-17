@@ -244,9 +244,9 @@ fn slowMatches(
         var fewest: [fuzz_query_words]u8 = undefined;
         var positions: [fuzz_query_words][fuzz_fields.len][fuzz_field_words]u32 = undefined;
         var found: [fuzz_query_words][fuzz_fields.len]usize = undefined;
-        // For each word, its best match: whether it is exact, then how it sits in its value,
-        // then the field.
-        var place: [fuzz_query_words]u32 = undefined;
+        // For each word, its best match by the rules.
+        var place: [fuzz_query_words]u64 = undefined;
+        var placed: [fuzz_query_words]segment_mod.Score = undefined;
         var matches = true;
         for (words, 0..) |word, w| {
             const as_prefix = last_is_prefix and w == n - 1;
@@ -262,15 +262,24 @@ fn slowMatches(
                 matches = false;
                 break;
             }
-            place[w] = std.math.maxInt(u32);
+            place[w] = std.math.maxInt(u64);
             for (order, 0..) |f, rank| {
                 found[w][rank] = 0;
                 for (doc.words[f][0..doc.counts[f]], 0..) |have, i| {
                     if (slowDistance(word, fuzz_vocabulary[have], as_prefix) != fewest[w]) continue;
                     positions[w][rank][found[w][rank]] = doc.positions[f][i];
                     found[w][rank] += 1;
-                    const inexact = !std.mem.eql(u8, word, fuzz_vocabulary[have]);
-                    place[w] = @min(place[w], @as(u32, @intFromBool(inexact)) << 16 | @as(u32, doc.edges[f][i]) << 8 | @as(u32, @intCast(rank)));
+                    const alone = segment_mod.Score{
+                        .typos = 0,
+                        .proximity = 0,
+                        .inexact = @intFromBool(!std.mem.eql(u8, word, fuzz_vocabulary[have])),
+                        .edges = doc.edges[f][i],
+                        .attribute = @intCast(rank),
+                    };
+                    if (alone.keyBy(options.rules) < place[w]) {
+                        place[w] = alone.keyBy(options.rules);
+                        placed[w] = alone;
+                    }
                 }
             }
         }
@@ -279,9 +288,9 @@ fn slowMatches(
         var score = segment_mod.Score{ .typos = more_typos, .proximity = 0, .attribute = 0, .inexact = 0 };
         for (0..n) |w| {
             score.typos += fewest[w];
-            score.inexact += @intCast(place[w] >> 16);
-            score.edges += @intCast(place[w] >> 8 & 0xFF);
-            score.attribute += @intCast(place[w] & 0xFF);
+            score.inexact += placed[w].inexact;
+            score.edges += placed[w].edges;
+            score.attribute += placed[w].attribute;
             // A word that is in the query again needs another place in the document.
             var repeat: usize = 0;
             const still_typing = last_is_prefix and w == n - 1;
@@ -304,7 +313,7 @@ fn slowMatches(
             }
             score.proximity += @intCast(closest);
         }
-        try out.append(arena, .{ .key = score.key(), .doc = @intCast(id), .score = score });
+        try out.append(arena, .{ .key = score.keyBy(options.rules), .doc = @intCast(id), .score = score });
     }
 }
 
@@ -381,7 +390,7 @@ fn slowQuery(
         for (ranked.items) |hit| {
             var charged = hit;
             charged.score.missing += 1;
-            charged.key = charged.score.key();
+            charged.key = charged.score.keyBy(options.rules);
             try all.append(arena, charged);
         }
     }
@@ -404,7 +413,7 @@ fn slowQuery(
         if (ranked.items.len == 0 and kept > 1) continue;
         for (ranked.items) |*hit| {
             hit.score.missing += @intCast(n - kept);
-            hit.key = hit.score.key();
+            hit.key = hit.score.keyBy(options.rules);
         }
         return ranked;
     }
@@ -466,7 +475,10 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             const order = orders[random.uintLessThan(usize, orders.len)];
             var names: [fuzz_fields.len][]const u8 = undefined;
             for (order, 0..) |f, rank| names[rank] = fuzz_fields[f];
+            var rules = segment_mod.default_rules;
+            if (random.boolean()) random.shuffle(segment_mod.Rule, &rules);
             const options = segment_mod.SearchOptions{
+                .rules = rules,
                 .prefix = random.boolean(),
                 .typos = random.uintLessThan(u8, 3),
                 .limit = 1 + random.uintLessThan(usize, 50),
@@ -487,7 +499,7 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             if (result.docs.len != expected.len) return error.FuzzSegmentCount;
             for (expected, result.docs, result.scores) |want, doc, score| {
                 if (want.doc != doc) return error.FuzzSegmentOrder;
-                if (want.key != score.key()) {
+                if (want.key != score.keyBy(options.rules)) {
                     std.debug.print("query '{s}' prefix={} typos={} below={} drop={} sj={} fields={d} doc={d}\n want {any}\n got  {any}\n", .{ text.items, options.prefix, options.typos, options.typos_below, options.drop_words, options.split_join, order.len, doc, want.score, score });
                     for (order) |f| {
                         for (docs[doc].words[f][0..docs[doc].counts[f]], 0..) |wd, i| std.debug.print(" [{d}] {s}@{d}", .{ f, fuzz_vocabulary[wd], docs[doc].positions[f][i] });

@@ -55,6 +55,8 @@
 //! Exactness, edges and attribute are taken from one match per word: the one that is best by
 //! those three in that order.
 //!
+//! The order of rules 2 to 6 is a setting (`SearchOptions.rules`); the above is the default.
+//!
 //! A field can hold several values (the names of a street, say): separate them with a line
 //! break. Words in different values are never close to one another.
 //!
@@ -658,8 +660,16 @@ pub const SearchOptions = struct {
     /// When too few documents match as typed, also try the query with a space taken out
     /// between two words, or put into one.
     split_join: bool = true,
+    /// Which part of a score matters most, then next, and so on. Every rule must be in it
+    /// once. Dropped words always come before all of them.
+    rules: [5]Rule = default_rules,
     tuning: Tuning = .{},
 };
+
+/// The parts of a score that can be put in any order. See the top of this file for each.
+pub const Rule = enum { typos, proximity, exactness, position, attribute };
+
+pub const default_rules = [_]Rule{ .typos, .proximity, .exactness, .position, .attribute };
 
 /// Choices that change how fast a search is, never what it returns.
 pub const Tuning = struct {
@@ -684,10 +694,24 @@ pub const Score = struct {
     /// Words that did not match a term exactly.
     inexact: u8,
 
-    /// One number that orders scores: a smaller key is a better match.
+    /// One number that orders scores by the default rules: a smaller key is a better match.
     pub fn key(self: Score) u64 {
-        return @as(u64, self.missing) << 56 | @as(u64, self.typos) << 48 | @as(u64, self.proximity) << 32 |
-            @as(u64, self.inexact) << 24 | @as(u64, self.edges) << 16 | self.attribute;
+        return self.keyBy(default_rules);
+    }
+
+    /// One number that orders scores with the rules in the order given.
+    pub fn keyBy(self: Score, rules: [5]Rule) u64 {
+        var packed_key: u64 = self.missing;
+        for (rules) |rule| {
+            packed_key = switch (rule) {
+                .typos => packed_key << 8 | self.typos,
+                .proximity => packed_key << 16 | self.proximity,
+                .exactness => packed_key << 8 | self.inexact,
+                .position => packed_key << 8 | self.edges,
+                .attribute => packed_key << 16 | self.attribute,
+            };
+        }
+        return packed_key;
     }
 };
 
@@ -784,6 +808,11 @@ pub const Segment = struct {
     /// afterwards.
     pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
         const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
+        var listed: [5]bool = @splat(false);
+        for (options.rules) |rule| {
+            if (listed[@backingInt(rule)]) return error.InvalidRules;
+            listed[@backingInt(rule)] = true;
+        }
         if (options.limit == 0) return .{ .docs = &.{}, .scores = &.{}, .exhaustive = false };
 
         var searched: std.ArrayList(*const Field) = .empty;
@@ -831,7 +860,7 @@ pub const Segment = struct {
             for (result.docs, result.scores) |doc, score| {
                 var charged = score;
                 charged.missing += 1;
-                try found.append(arena, .{ .key = charged.key(), .doc = doc, .score = charged });
+                try found.append(arena, .{ .key = charged.keyBy(options.rules), .doc = doc, .score = charged });
             }
             complete = complete and result.exhaustive;
         }
@@ -878,7 +907,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .tuning = options.tuning };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .tuning = options.tuning };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -891,7 +920,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     var found: std.ArrayList(Found) = .empty;
     var complete = true;
     const main = if (any_typos) try searcher.run(.all) else typed;
-    complete = try appendPass(arena, &found, main, 0, options.limit) and complete;
+    complete = try appendPass(arena, &found, main, 0, options) and complete;
 
     if (options.split_join) {
         const n = words.len;
@@ -949,20 +978,20 @@ const Found = struct {
 
 /// Adds a pass's documents, each with `typos` more. Returns whether the pass held every
 /// document it matched.
-fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pass, typos: u8, limit: usize) !bool {
+fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pass, typos: u8, options: SearchOptions) !bool {
     for (pass.docs, pass.scores) |doc, score| {
         var charged = score;
         charged.typos +|= typos;
-        try found.append(arena, .{ .key = charged.key(), .doc = doc, .score = charged });
+        try found.append(arena, .{ .key = charged.keyBy(options.rules), .doc = doc, .score = charged });
     }
-    return pass.finished and pass.matched <= limit;
+    return pass.finished and pass.matched <= options.limit;
 }
 
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found)) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .tuning = options.tuning };
-    return appendPass(arena, found, try searcher.run(.without_typos), 1, options.limit);
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .tuning = options.tuning };
+    return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
 /// Whether any searched field has a term this word can match as typed.
@@ -999,18 +1028,19 @@ const Source = struct {
     /// How the term sits in its value in this list's documents: 0 whole, 1 at an end, 2 inside.
     edges: u8 = 0,
 
-    /// Orders sources of one word best first.
-    fn class(self: Source) u32 {
-        return @as(u32, self.typos) << 24 | self.place();
+    /// What a document scores for a word it has only through this list.
+    fn alone(self: Source) Score {
+        return .{ .typos = self.typos, .proximity = 0, .inexact = @intFromBool(!self.exact), .edges = self.edges, .attribute = self.rank };
     }
 
-    /// Orders the matches of one word in one document that have the same typos.
-    fn place(self: Source) u32 {
-        return @as(u32, @intFromBool(!self.exact)) << 16 | @as(u32, self.edges) << 8 | self.rank;
+    /// Orders the lists of one word best first, by the rules. Two lists of the same class
+    /// score the same.
+    fn class(self: Source, rules: [5]Rule) u64 {
+        return self.alone().keyBy(rules);
     }
 
-    fn better(_: void, a: Source, b: Source) bool {
-        return a.class() < b.class();
+    fn better(rules: [5]Rule, a: Source, b: Source) bool {
+        return a.class(rules) < b.class(rules);
     }
 };
 
@@ -1019,6 +1049,7 @@ const Searcher = struct {
     fields: []const *const Segment.Field,
     words: []const Word,
     limit: usize,
+    rules: [5]Rule = default_rules,
     tuning: Tuning = .{},
 
     const Which = enum { without_typos, only_typos, all };
@@ -1073,9 +1104,13 @@ const Searcher = struct {
     /// The best `limit` documents that match every word, through the kinds of match `which`
     /// names.
     fn run(self: *Searcher, which: Which) !Pass {
-        if (self.words.len == 1) return self.oneWord(which);
-        if (self.words.len == 2) {
-            if (try self.twoWords(which)) |pass| return pass;
+        // The quick ways take a word's best list as its match. That is only right when lists
+        // with fewer typos always come first, or when no list has typos.
+        if (self.rules[0] == .typos or which == .without_typos) {
+            if (self.words.len == 1) return self.oneWord(which);
+            if (self.words.len == 2) {
+                if (try self.twoWords(which)) |pass| return pass;
+            }
         }
         return self.scan(which);
     }
@@ -1091,12 +1126,12 @@ const Searcher = struct {
 
     /// Sorts a word's posting lists best first and groups the ones that score the same.
     fn classesOf(self: *Searcher, found: []Source) ![]Class {
-        std.mem.sort(Source, found, {}, Source.better);
+        std.mem.sort(Source, found, self.rules, Source.better);
         var classes: std.ArrayList(Class) = .empty;
         var first: usize = 0;
         while (first < found.len) {
             var end = first + 1;
-            while (end < found.len and found[end].class() == found[first].class()) end += 1;
+            while (end < found.len and found[end].class(self.rules) == found[first].class(self.rules)) end += 1;
             try classes.append(self.arena, .{
                 .typos = found[first].typos,
                 .inexact = @intFromBool(!found[first].exact),
@@ -1187,7 +1222,7 @@ const Searcher = struct {
                         const list = pairList(candidate.postings, offset);
                         for (firsts, 0..) |first, i| {
                             for (seconds, 0..) |second, j| {
-                                try streams.append(self.arena, streamOf(.near, first, second, i, j, @intCast(distance), rank, list));
+                                try streams.append(self.arena, self.streamOf(.near, first, second, i, j, @intCast(distance), rank, list));
                             }
                         }
                     }
@@ -1198,12 +1233,12 @@ const Searcher = struct {
             const in_field = @min(docsIn(found_one.items, rank), docsIn(found_two.items, rank));
             if (in_field == 0) continue;
             if (in_field < self.tuning.streams_from) {
-                var whole = streamOf(.field, firsts[0], seconds[0], 0, 0, 1, rank, &.{});
+                var whole = self.streamOf(.field, firsts[0], seconds[0], 0, 0, 1, rank, &.{});
                 // Nothing can score better than the best of each word: this is read first.
                 whole.floor.attribute = 0;
                 whole.floor.edges = 0;
                 whole.floor.inexact = 0;
-                whole.key = whole.floor.key();
+                whole.key = whole.floor.keyBy(self.rules);
                 try streams.append(self.arena, whole);
                 continue;
             }
@@ -1211,13 +1246,13 @@ const Searcher = struct {
                 if (!inField(found_one.items, rank, first.typos)) continue;
                 for (seconds, 0..) |second, j| {
                     if (!inField(found_two.items, rank, second.typos)) continue;
-                    try streams.append(self.arena, streamOf(.together, first, second, i, j, 1, rank, &.{}));
+                    try streams.append(self.arena, self.streamOf(.together, first, second, i, j, 1, rank, &.{}));
                 }
             }
         }
         for (firsts, 0..) |first, i| {
             for (seconds, 0..) |second, j| {
-                try streams.append(self.arena, streamOf(.apart, first, second, i, j, max_pair_distance, 0, &.{}));
+                try streams.append(self.arena, self.streamOf(.apart, first, second, i, j, max_pair_distance, 0, &.{}));
             }
         }
         std.mem.sort(Stream, streams.items, {}, Stream.before);
@@ -1253,6 +1288,7 @@ const Searcher = struct {
                     unions[3] = try Union.init(scratch, found_two.items);
                     count = 4;
                     scorer = try Scorer.init(scratch, unions[2..4], &.{ 0, 0 });
+                    scorer.rules = self.rules;
                 },
                 .near => {
                     const ready = try scratch.alloc(Source, 1);
@@ -1304,7 +1340,7 @@ const Searcher = struct {
         return pass;
     }
 
-    fn streamOf(kind: anytype, first: Class, second: Class, i: usize, j: usize, proximity: u16, rank: u8, list: []const u8) Stream {
+    fn streamOf(self: *const Searcher, kind: anytype, first: Class, second: Class, i: usize, j: usize, proximity: u16, rank: u8, list: []const u8) Stream {
         const floor = Score{
             .typos = first.typos + second.typos,
             .proximity = proximity,
@@ -1312,7 +1348,7 @@ const Searcher = struct {
             .edges = first.edges + second.edges,
             .attribute = @as(u16, first.rank) + second.rank,
         };
-        return .{ .key = floor.key(), .floor = floor, .kind = kind, .rank = rank, .first = @intCast(i), .second = @intCast(j), .list = list };
+        return .{ .key = floor.keyBy(self.rules), .floor = floor, .kind = kind, .rank = rank, .first = @intCast(i), .second = @intCast(j), .list = list };
     }
 
     fn inField(found: []const Source, rank: u8, typos: u8) bool {
@@ -1343,7 +1379,7 @@ const Searcher = struct {
     /// Offers a document with a score it is known to reach. It is kept if that is among the
     /// best `limit`, and a document offered twice keeps its better score.
     fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !void {
-        const key = score.key();
+        const key = score.keyBy(self.rules);
         if (kept.contains(doc)) {
             var at: usize = 0;
             while (hits.items[at].doc != doc) at += 1;
@@ -1385,11 +1421,11 @@ const Searcher = struct {
         scores: *std.ArrayList(Score),
         taken: *std.AutoHashMapUnmanaged(u32, void),
     ) !bool {
-        std.mem.sort(Source, found, {}, Source.better);
+        std.mem.sort(Source, found, self.rules, Source.better);
         var first: usize = 0;
         while (first < found.len) {
             var end = first + 1;
-            while (end < found.len and found[end].class() == found[first].class()) end += 1;
+            while (end < found.len and found[end].class(self.rules) == found[first].class(self.rules)) end += 1;
             const score = Score{
                 .typos = found[first].typos,
                 .proximity = 0,
@@ -1474,23 +1510,23 @@ const Searcher = struct {
         var shapes: std.ArrayList(Shape) = .empty;
         var loose = floor;
         if (mixed) loose.inexact += 1;
-        var everything_floor = loose.key();
+        var everything_floor = loose.keyBy(self.rules);
         const shared = if (n == 2) can_be_in[0] & can_be_in[1] else 0;
         if (shared != 0) {
             var apart = floor;
             apart.proximity = max_pair_distance;
-            if (mixed) try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.key() });
+            if (mixed) try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.keyBy(self.rules) });
             if (mixed) apart.inexact += 1;
-            everything_floor = apart.key();
+            everything_floor = apart.keyBy(self.rules);
             var left = shared;
             while (left != 0) : (left &= left - 1) {
                 const rank: u6 = @intCast(@ctz(left));
-                try shapes.append(self.arena, .{ .field = rank, .exact = false, .floor = loose.key() });
+                try shapes.append(self.arena, .{ .field = rank, .exact = false, .floor = loose.keyBy(self.rules) });
                 // Directly after the stream it narrows: the walk relies on that order.
-                if (mixed) try shapes.append(self.arena, .{ .field = rank, .exact = true, .floor = floor.key() });
+                if (mixed) try shapes.append(self.arena, .{ .field = rank, .exact = true, .floor = floor.keyBy(self.rules) });
             }
         } else if (mixed) {
-            try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = floor.key() });
+            try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = floor.keyBy(self.rules) });
         }
 
         var main = try Intersection.init(self.arena, found, null, false);
@@ -1501,13 +1537,14 @@ const Searcher = struct {
             for (self.words[0..w]) |earlier| repeat.* += @intFromBool(repeatsWord(self.words[w], earlier));
         }
         var scorer = try Scorer.init(self.arena, main.unions, repeats);
+        scorer.rules = self.rules;
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
             pass.matched += 1;
             const score = try scorer.score(candidate);
-            const key = score.key();
+            const key = score.keyBy(self.rules);
             if (hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key) {
                 if (hits.items.len == self.limit) hits.items.len -= 1;
                 // After every hit that is at least as good: those have lower ids.
@@ -1638,6 +1675,7 @@ const Scorer = struct {
     in_fields: []u64,
     /// For each word, how many earlier words of the query are the same word.
     repeats: []const u8,
+    rules: [5]Rule = default_rules,
     here: std.ArrayList(u32) = .empty,
     there: std.ArrayList(u32) = .empty,
 
@@ -1662,22 +1700,25 @@ const Scorer = struct {
             for (matches.items) |index| fewest = @min(fewest, word_union.sources[index].typos);
             var kept: usize = 0;
             in_fields.* = 0;
-            // Of the matches with the fewest typos, the one that sits best in its value, then
-            // in the earliest field, then exact.
-            var place: u32 = std.math.maxInt(u32);
+            // Of the matches with the fewest typos, the one that scores best by the rules.
+            var place: u64 = std.math.maxInt(u64);
+            var placed: Score = undefined;
             for (matches.items) |index| {
                 const source = word_union.sources[index];
                 if (source.typos != fewest) continue;
                 matches.items[kept] = index;
                 kept += 1;
                 in_fields.* |= @as(u64, 1) << @intCast(source.rank);
-                place = @min(place, source.place());
+                if (source.class(self.rules) < place) {
+                    place = source.class(self.rules);
+                    placed = source.alone();
+                }
             }
             matches.items.len = kept;
             result.typos += fewest;
-            result.inexact += @intCast(place >> 16);
-            result.edges += @intCast(place >> 8 & 0xFF);
-            result.attribute += @intCast(place & 0xFF);
+            result.inexact += placed.inexact;
+            result.edges += placed.edges;
+            result.attribute += placed.attribute;
         }
 
         // A repeated word needs a place of its own for each time it is in the query.
@@ -2008,6 +2049,25 @@ test "a word that is a whole value comes before one that is part of a value" {
     try std.testing.expectEqualSlices(u32, &.{5}, result.docs);
     try std.testing.expectEqual(@as(u16, max_pair_distance), result.scores[0].proximity);
     try std.testing.expectEqual(@as(u8, 1), result.scores[0].edges);
+}
+
+test "the order of the rules is a setting" {
+    var index = try TestIndex.init(&.{
+        "Dal Vej|Oslo", // 0
+        "Nordre Ring|Dal", // 1
+    }, .{});
+    defer index.deinit();
+    // By default a whole value beats an earlier field.
+    try index.expect("dal", strict, &.{ 1, 0 });
+    var fields_first = strict;
+    fields_first.rules = .{ .attribute, .typos, .proximity, .exactness, .position };
+    try index.expect("dal", fields_first, &.{ 0, 1 });
+
+    var twice = strict;
+    twice.rules = .{ .typos, .typos, .proximity, .exactness, .position };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidRules, index.segment.search(arena.allocator(), "dal", twice));
 }
 
 test "a word typed twice needs two places" {
