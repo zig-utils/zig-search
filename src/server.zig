@@ -47,8 +47,9 @@ const search = @import("search");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Collection = search.collection.Collection;
+const typesense = @import("typesense.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Counter = std.atomic.Value(u64);
+pub const Counter = std.atomic.Value(u64);
 
 pub const Options = struct {
     /// The key that may do anything. Only its hash is kept.
@@ -75,7 +76,7 @@ const state_tmp = "node.json.tmp";
 
 pub const Role = enum { search, write, admin };
 
-fn add(counter: *Counter, n: u64) void {
+pub fn add(counter: *Counter, n: u64) void {
     _ = counter.fetchAdd(n, .monotonic);
 }
 
@@ -103,7 +104,7 @@ const Bucket = struct {
     }
 };
 
-const Key = struct {
+pub const Key = struct {
     arena: std.heap.ArenaAllocator,
     id: []const u8,
     hash: [32]u8,
@@ -114,9 +115,24 @@ const Key = struct {
     searches_per_second: u32,
     description: []const u8,
     bucket: Bucket = .{},
+
+    /// Seconds since 1970 after which it is no key; 0 for never.
+    expires: i64 = 0,
+    /// For a key made through the Typesense API: the key itself, which that API's scoped
+    /// keys are signed with, and what it was said to be allowed, as it was said.
+    secret: []const u8 = "",
+    actions: []const u8 = "",
+
+    /// What a key made through the Typesense API has besides.
+    pub fn also(self: *Key, expires: i64, secret: []const u8, actions: []const u8) !void {
+        const a = self.arena.allocator();
+        self.expires = expires;
+        self.secret = try a.dupe(u8, secret);
+        self.actions = try a.dupe(u8, actions);
+    }
 };
 
-fn allows(collections: []const u8, name: []const u8) bool {
+pub fn allows(collections: []const u8, name: []const u8) bool {
     var parts = std.mem.tokenizeScalar(u8, collections, ',');
     while (parts.next()) |part| {
         if (std.mem.endsWith(u8, part, "*")) {
@@ -126,7 +142,7 @@ fn allows(collections: []const u8, name: []const u8) bool {
     return false;
 }
 
-const Namespace = struct {
+pub const Namespace = struct {
     name: []const u8,
     /// Zero is no limit.
     max_collections: u32 = 0,
@@ -140,14 +156,16 @@ const Namespace = struct {
     documents_deleted: Counter = .init(0),
     bytes_in: Counter = .init(0),
     limited: Counter = .init(0),
+    /// Synonym sets, curation sets and presets made through the Typesense API.
+    extras: ?*typesense.Extras = null,
 
-    fn resolve(self: *const Namespace, name: []const u8) ?*Entry {
+    pub fn resolve(self: *const Namespace, name: []const u8) ?*Entry {
         if (self.collections.get(name)) |entry| return entry;
         const target = self.aliases.get(name) orelse return null;
         return self.collections.get(target);
     }
 
-    fn documents(self: *const Namespace) u64 {
+    pub fn documents(self: *const Namespace) u64 {
         var total: u64 = 0;
         var entries = self.collections.valueIterator();
         while (entries.next()) |entry| total += entry.*.collection.stats().documents;
@@ -156,7 +174,7 @@ const Namespace = struct {
 };
 
 /// Answers kept to be given again while the collection has not changed.
-const Cache = struct {
+pub const Cache = struct {
     /// A question may be kept in any of the places of its row. A new one takes the place of
     /// the same question, else an empty place, else an answer from before the last change,
     /// else the one that was asked for longest ago.
@@ -174,7 +192,7 @@ const Cache = struct {
         return self.table[(hash % rows) * places ..][0..places];
     }
 
-    fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
+    pub fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.table.len == 0) return null;
@@ -187,7 +205,7 @@ const Cache = struct {
         return null;
     }
 
-    fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
+    pub fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
         if (key.len + body.len > largest or node.options.cache_bytes == 0) return;
         const gpa = node.gpa;
         self.mutex.lockUncancelable(node.io);
@@ -242,7 +260,7 @@ const Cache = struct {
 
 /// One collection of the node. Whoever uses it holds a count of it, so that it can be dropped
 /// while a search of it is still running.
-const Entry = struct {
+pub const Entry = struct {
     node: *Node,
     namespace: []const u8,
     name: []const u8,
@@ -254,25 +272,34 @@ const Entry = struct {
     /// Goes up with every change, so that answers kept from before are not given again.
     generation: Counter = .init(1),
     cache: Cache = .{},
+    /// What the Typesense API keeps of a collection made through it.
+    ts: std.atomic.Value(?*typesense.Meta) = .init(null),
+    /// Where the collection's files are when that is no longer under its name: one that
+    /// was put aside when another took its name.
+    aside: ?[]const u8 = null,
 
-    fn release(self: *Entry) void {
+    pub fn release(self: *Entry) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const node = self.node;
         self.cache.deinit(node);
+        if (self.ts.load(.acquire)) |meta| meta.destroy(node.gpa);
         self.collection.close();
         if (self.dropped.load(.acquire)) {
             var buf: [200]u8 = undefined;
-            if (std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.namespace, self.name })) |path| {
+            if (self.aside) |path| {
+                node.dir.deleteTree(node.io, path) catch {};
+            } else if (std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.namespace, self.name })) |path| {
                 node.dir.deleteTree(node.io, path) catch {};
             } else |_| {}
         }
+        if (self.aside) |path| node.gpa.free(path);
         node.gpa.free(self.namespace);
         node.gpa.free(self.name);
         node.gpa.destroy(self);
     }
 };
 
-const Metrics = struct {
+pub const Metrics = struct {
     requests: Counter = .init(0),
     searches: Counter = .init(0),
     cache_hits: Counter = .init(0),
@@ -288,7 +315,7 @@ const Metrics = struct {
 
     const bounds_us = [_]u64{ 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000 };
 
-    fn searched(self: *Metrics, ns: u64) void {
+    pub fn searched(self: *Metrics, ns: u64) void {
         add(&self.searches, 1);
         add(&self.search_ns, ns);
         const us = ns / 1000;
@@ -338,7 +365,7 @@ fn failureOf(err: anyerror) Failure {
     };
 }
 
-fn validName(name: []const u8) bool {
+pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
     for (name) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
@@ -348,15 +375,15 @@ fn validName(name: []const u8) bool {
 
 // ---- Writing JSON ----
 
-fn text(res: *http.Response, bytes: []const u8) !void {
+pub fn text(res: *http.Response, bytes: []const u8) !void {
     try res.body.appendSlice(res.gpa, bytes);
 }
 
-fn print(res: *http.Response, comptime fmt: []const u8, args: anytype) !void {
+pub fn print(res: *http.Response, comptime fmt: []const u8, args: anytype) !void {
     try res.body.print(res.gpa, fmt, args);
 }
 
-fn string(res: *http.Response, bytes: []const u8) !void {
+pub fn string(res: *http.Response, bytes: []const u8) !void {
     try res.body.ensureUnusedCapacity(res.gpa, bytes.len + 2);
     res.body.appendAssumeCapacity('"');
     for (bytes) |byte| {
@@ -373,7 +400,7 @@ fn string(res: *http.Response, bytes: []const u8) !void {
     try res.body.append(res.gpa, '"');
 }
 
-fn float(res: *http.Response, value: f64) !void {
+pub fn float(res: *http.Response, value: f64) !void {
     if (std.math.isFinite(value)) try print(res, "{d}", .{value}) else try text(res, "null");
 }
 
@@ -399,11 +426,14 @@ const Saved = struct {
         collections: []const u8 = "*",
         searches_per_second: u32 = 0,
         description: []const u8 = "",
+        expires: i64 = 0,
+        secret: []const u8 = "",
+        actions: []const u8 = "",
     };
 };
 
 /// Who is asking, as far as the rest of a request needs it. Nothing here points into the node.
-const Access = struct {
+pub const Access = struct {
     root: bool,
     role: Role,
     namespace: []const u8,
@@ -420,6 +450,8 @@ pub const Scope = struct {
     collections: []const u8 = "*",
     /// Seconds since 1970 after which it is no key; 0 for never.
     expires: i64 = 0,
+    /// From a scoped key of the Typesense API: the search parameters it fixes, as JSON.
+    embedded: []const u8 = "",
 };
 
 /// Makes a scoped key of `key`, which the node need not be asked for. `scope` is the JSON
@@ -528,7 +560,8 @@ pub const Node = struct {
                 var hash: [32]u8 = undefined;
                 _ = std.fmt.hexToBytes(&hash, from.hash) catch return error.CorruptNode;
                 const role = std.meta.stringToEnum(Role, from.role) orelse return error.CorruptNode;
-                _ = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
+                const key = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
+                try key.also(from.expires, from.secret, from.actions);
             }
         }
         if (!self.namespaces.contains(default_namespace)) {
@@ -580,7 +613,7 @@ pub const Node = struct {
         self.keys.deinit(gpa);
     }
 
-    fn freeKey(gpa: Allocator, key: *Key) void {
+    pub fn freeKey(gpa: Allocator, key: *Key) void {
         var arena = key.arena;
         arena.deinit();
         gpa.destroy(key);
@@ -600,6 +633,7 @@ pub const Node = struct {
             gpa.free(alias.value_ptr.*);
         }
         namespace.aliases.deinit(gpa);
+        if (namespace.extras) |extras| extras.release();
         gpa.free(namespace.name);
         gpa.destroy(namespace);
     }
@@ -619,6 +653,8 @@ pub const Node = struct {
     fn openCollections(self: *Node, namespace: *Namespace) !void {
         var dir = try self.dir.openDir(self.io, namespace.name, .{ .iterate = true });
         defer dir.close(self.io);
+        try typesense.tidy(self, dir);
+        namespace.extras = typesense.Extras.load(self, namespace.name) catch null;
         var entries = dir.iterate();
         while (try entries.next(self.io)) |found| {
             if (found.kind != .directory or !validName(found.name)) continue;
@@ -629,11 +665,12 @@ pub const Node = struct {
             };
             errdefer collection.close();
             try collection.refresh();
-            _ = try self.addEntry(namespace, found.name, collection);
+            const entry = try self.addEntry(namespace, found.name, collection);
+            typesense.load(self, entry);
         }
     }
 
-    fn addEntry(self: *Node, namespace: *Namespace, name: []const u8, collection: Collection) !*Entry {
+    pub fn addEntry(self: *Node, namespace: *Namespace, name: []const u8, collection: Collection) !*Entry {
         const gpa = self.gpa;
         try namespace.collections.ensureUnusedCapacity(gpa, 1);
         const entry = try gpa.create(Entry);
@@ -645,7 +682,7 @@ pub const Node = struct {
         return entry;
     }
 
-    fn setAlias(self: *Node, namespace: *Namespace, alias: []const u8, collection: []const u8) !void {
+    pub fn setAlias(self: *Node, namespace: *Namespace, alias: []const u8, collection: []const u8) !void {
         const gpa = self.gpa;
         const target = try gpa.dupe(u8, collection);
         errdefer gpa.free(target);
@@ -658,7 +695,7 @@ pub const Node = struct {
         namespace.aliases.putAssumeCapacity(try gpa.dupe(u8, alias), target);
     }
 
-    fn addKey(self: *Node, id: []const u8, hash: [32]u8, namespace: []const u8, role: Role, collections: []const u8, per_second: u32, description: []const u8) !*Key {
+    pub fn addKey(self: *Node, id: []const u8, hash: [32]u8, namespace: []const u8, role: Role, collections: []const u8, per_second: u32, description: []const u8) !*Key {
         const gpa = self.gpa;
         try self.keys.ensureUnusedCapacity(gpa, 1);
         const key = try gpa.create(Key);
@@ -683,7 +720,7 @@ pub const Node = struct {
 
     /// Writes down which namespaces, aliases and keys there are. The lock is held alone, or
     /// nothing else is running yet.
-    fn save(self: *Node) !void {
+    pub fn save(self: *Node) !void {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         var res: http.Response = .{ .gpa = scratch.allocator() };
@@ -725,6 +762,13 @@ pub const Node = struct {
             try string(&res, key.collections);
             try print(&res, ",\"searches_per_second\":{d},\"description\":", .{key.searches_per_second});
             try string(&res, key.description);
+            if (key.expires != 0) try print(&res, ",\"expires\":{d}", .{key.expires});
+            if (key.secret.len > 0) {
+                try text(&res, ",\"secret\":");
+                try string(&res, key.secret);
+                try text(&res, ",\"actions\":");
+                try string(&res, key.actions);
+            }
             try text(&res, "}");
         }
         try text(&res, "]}\n");
@@ -751,7 +795,7 @@ pub const Node = struct {
     fn changes(req: *const http.Request) bool {
         return switch (req.method) {
             .GET, .HEAD, .OPTIONS => false,
-            else => !std.mem.endsWith(u8, req.path, "/search"),
+            else => !std.mem.endsWith(u8, req.path, "/search") and !std.mem.endsWith(u8, req.path, "/multi_search"),
         };
     }
 
@@ -822,7 +866,7 @@ pub const Node = struct {
 };
 
 /// One request.
-const Call = struct {
+pub const Call = struct {
     node: *Node,
     ctx: *http.Ctx,
     req: *const http.Request,
@@ -832,9 +876,16 @@ const Call = struct {
     detail: ?[]const u8 = null,
     /// What a scoped key adds to the request.
     scope: ?Scope = null,
+    /// Whether the request came by the Typesense API, whose errors are written its way.
+    as_typesense: bool = false,
 
     fn writeFailure(self: *Call, failure: Failure) !void {
         const res = self.res;
+        if (self.as_typesense) {
+            try text(res, "{\"message\":");
+            try string(res, self.detail orelse failure.message);
+            return text(res, "}\n");
+        }
         try print(res, "{{\"error\":{{\"code\":\"{s}\",\"message\":", .{failure.code});
         try string(res, self.detail orelse failure.message);
         try text(res, "}}\n");
@@ -853,6 +904,10 @@ const Call = struct {
         const path = parts[0..count];
         if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true}\n");
         if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
+        if (path.len >= 1 and typesense.handles(path[0])) {
+            self.as_typesense = true;
+            return typesense.route(self, path);
+        }
         if (path.len < 2 or !std.mem.eql(u8, path[0], "v1")) return error.NotFound;
         const what = path[1];
         const rest = path[2..];
@@ -890,11 +945,11 @@ const Call = struct {
         if (self.req.header("Authorization")) |value| {
             if (value.len > 7 and std.ascii.eqlIgnoreCase(value[0..7], "Bearer ")) return std.mem.trim(u8, value[7..], " ");
         }
-        return self.req.header("X-API-Key");
+        return self.req.header("X-API-Key") orelse self.req.header("X-TYPESENSE-API-KEY");
     }
 
     /// Who the key says is asking. The node's lock is held, shared or alone.
-    fn accessLocked(self: *Call, key_out: ?*?*Key) !Access {
+    pub fn accessLocked(self: *Call, key_out: ?*?*Key) !Access {
         const given = self.bearer() orelse return error.Unauthorized;
         var hash: [32]u8 = undefined;
         Sha256.hash(given, &hash, .{});
@@ -903,7 +958,11 @@ const Call = struct {
             return .{ .root = true, .role = .admin, .namespace = try self.arena.dupe(u8, namespace), .collections = "*" };
         }
         if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
-        const key = self.node.keys.get(hash) orelse return error.Unauthorized;
+        const key = self.node.keys.get(hash) orelse {
+            if (self.as_typesense) return typesense.scoped(self, given, key_out);
+            return error.Unauthorized;
+        };
+        if (key.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= key.expires) return error.Unauthorized;
         if (key_out) |slot| slot.* = key;
         return .{ .root = false, .role = key.role, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
     }
@@ -944,11 +1003,11 @@ const Call = struct {
         if (!access.root) return error.Forbidden;
     }
 
-    const Use = enum { read, search, write };
+    pub const Use = enum { read, search, write };
 
     /// Finds a collection for a request that reads or writes it, and counts the request. The
     /// caller releases what it is given.
-    fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
+    pub fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
         const node = self.node;
         const io = node.io;
         node.lock.lockSharedUncancelable(io);
@@ -983,7 +1042,7 @@ const Call = struct {
     }
 
     /// Adds to a namespace's counters after the work is done.
-    fn counted(self: *Call, namespace_name: []const u8, put: u64, deleted: u64) void {
+    pub fn counted(self: *Call, namespace_name: []const u8, put: u64, deleted: u64) void {
         const node = self.node;
         add(&node.metrics.documents_put, put);
         add(&node.metrics.documents_deleted, deleted);
@@ -1143,7 +1202,7 @@ const Call = struct {
 
     // ---- Documents ----
 
-    fn lockWriter(self: *Call, entry: *Entry) !void {
+    pub fn lockWriter(self: *Call, entry: *Entry) !void {
         const deadline = http.io.Deadline.fromNowMs(self.node.options.write_wait_ms);
         while (!entry.writer.tryLock()) {
             if (deadline.expired() or entry.dropped.load(.acquire)) return error.Busy;
@@ -1326,7 +1385,7 @@ const Call = struct {
         return options;
     }
 
-    fn pastDeadline(context: *const anyopaque) bool {
+    pub fn pastDeadline(context: *const anyopaque) bool {
         const deadline: *const http.Deadline = @ptrCast(@alignCast(context));
         return deadline.expired();
     }
@@ -1753,14 +1812,18 @@ pub const Tester = struct {
         return res.status;
     }
 
-    fn has(self: *const Tester, needle: []const u8) bool {
+    pub fn has(self: *const Tester, needle: []const u8) bool {
         return std.mem.indexOf(u8, self.body, needle) != null;
     }
 };
 
 const streets = "{\"fields\":[\"name\"],\"columns\":[{\"name\":\"city\",\"type\":\"keyword\"},{\"name\":\"n\",\"type\":\"int\"}]}";
 
-fn expectStatus(want: u16, got: u16, tester: *const Tester) !void {
+test {
+    _ = typesense;
+}
+
+pub fn expectStatus(want: u16, got: u16, tester: *const Tester) !void {
     if (want == got) return;
     std.debug.print("answer {d}: {s}\n", .{ got, tester.body });
     return error.TestUnexpectedStatus;

@@ -139,6 +139,14 @@ An HNSW graph per segment with int8 (and optionally binary) quantization, memory
 - **Metrics.** Prometheus text at `/metrics`: requests, errors, rate limits, documents, cache, and a histogram of search times.
 - **Not yet:** TLS, replicas fed by segment shipping, limits shared between nodes. Multi-writer consensus is out of scope for now.
 
+### The Typesense API
+
+`src/typesense.zig` answers Typesense's paths on the same node. It keeps nothing of its own kind: a Typesense collection is a collection of the node made from the declared fields, and the declaration is written beside it in `typesense.json`. Every string field is searched text, in the order declared, and every field is a column. `filter_by` is rewritten into the node's filter language and parsed by the same parser; `sort_by`, `facet_by` and `group_by` become the same options the node's own search takes.
+
+- **Changing fields.** What is indexed cannot change in place, so a `PATCH` that changes it builds a second collection from the stored documents in `.rebuild-<name>`, renames the old one to `.aside-<name>` and the new one to the name, and lets the old one go when its last reader does. A node that stops between the two renames finds `.aside-<name>` with nothing under the name and puts it back; anything else with those prefixes is cleared away when the node opens.
+- **Keys.** `POST /keys` makes a key of the caller's namespace; its actions become a role (search, write or admin). A scoped key is base64 of an HMAC-SHA256 of its parameters under the parent key, the key's first four characters, and the parameters. The node finds the parent by those characters, checks the signature, and lays the parameters over every search: a `filter_by` is added to the search's own with `&&`, anything else replaces what the search says. Only a key that can do no more than search makes scoped keys, and a scoped key is no key on the node's own paths, where its parameters would not be read.
+- **Synonym sets, curation sets and presets** are kept per namespace in `typesense-extras.json` and held in memory as one value that never changes: a change builds another and exchanges them, and a search holds the one it started with. Synonyms reach the engine as a function from a word to the words that count as it (`SearchOptions.synonyms`), asked when a word's posting lists are looked up. Curation is done around the search: it is asked for enough from the start to fill the page without the hidden documents, and the pins are put in their places.
+
 ## Targets
 
 Measured against Typesense 30.2 on a 15.5 million document street index on 4 vCPUs:

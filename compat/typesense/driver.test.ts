@@ -1,0 +1,421 @@
+/**
+ * Stacks' own Typesense driver, unchanged, against a running server.
+ *
+ * The driver's tests in Stacks answer `fetch` themselves, so they say what the
+ * driver sends and not whether a server understands it. This runs the same
+ * driver against a real one: zig-search, or Typesense itself to check that the
+ * expectations here are Typesense's and not ours.
+ *
+ *   STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=... bun test compat/typesense
+ */
+import { afterAll, beforeAll, describe as describeAlways, expect, test } from 'bun:test'
+import { createHmac } from 'node:crypto'
+import { join } from 'node:path'
+
+const STACKS = process.env.STACKS_DIR ?? join(process.env.HOME ?? '', 'Code/stacks')
+const PACKAGE = join(STACKS, 'storage/framework/core/search-engine')
+const HOST = process.env.COMPAT_HOST ?? '127.0.0.1'
+// Without a server named, nothing here runs.
+const LIVE = process.env.COMPAT_PORT !== undefined
+const describe = LIVE ? describeAlways : describeAlways.skip
+const PORT = Number(process.env.COMPAT_PORT ?? 8108)
+const KEY = process.env.COMPAT_KEY ?? 'xyz'
+const BASE = `http://${HOST}:${PORT}`
+// Names of this run only, so that a run against a server with other things in it leaves them be.
+const RUN = `c${Date.now().toString(36)}`
+const name = (suffix: string) => `${RUN}_${suffix}`
+
+const { searchEngine } = LIVE ? await import(Bun.resolveSync('@stacksjs/config', PACKAGE)) : { searchEngine: {} as any }
+const { default: typesense } = LIVE ? await import(join(PACKAGE, 'src/drivers/typesense.ts')) : { default: undefined as any }
+
+async function raw(method: string, path: string, key = KEY, body?: unknown): Promise<{ status: number, json: any }> {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-TYPESENSE-API-KEY': key },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const text = await res.text()
+  let json: any
+  try { json = JSON.parse(text) }
+  catch { json = text }
+  return { status: res.status, json }
+}
+
+const ids = (response: { hits: Array<Record<string, unknown>> }) => response.hits.map(hit => String(hit.id))
+
+const BOOKS = name('books')
+const books = [
+  { id: '1', title: 'The Hobbit', author: 'Tolkien', year: 1937, rating: 4.7, genres: ['fantasy', 'classic'], in_print: true, shop: [55.6761, 12.5683] },
+  { id: '2', title: 'The Lord of the Rings', author: 'Tolkien', year: 1954, rating: 4.9, genres: ['fantasy'], in_print: true, shop: [55.70, 12.55] },
+  { id: '3', title: 'Dune', author: 'Herbert', year: 1965, rating: 4.5, genres: ['science fiction'], in_print: true, shop: [59.3293, 18.0686] },
+  { id: '4', title: 'Neuromancer', author: 'Gibson', year: 1984, rating: 4.1, genres: ['science fiction', 'cyberpunk'], in_print: false, shop: [59.91, 10.75] },
+  { id: '5', title: 'The Left Hand of Darkness', author: 'Le Guin', year: 1969, rating: 4.3, genres: ['science fiction', 'classic'], in_print: true, shop: [60.17, 24.94] },
+  { id: '6', title: 'A Wizard of Earthsea', author: 'Le Guin', year: 1968, rating: 4.2, genres: ['fantasy'], in_print: false, shop: [55.68, 12.57] },
+]
+const schema = {
+  fields: [
+    { name: 'title', type: 'string' },
+    { name: 'author', type: 'string', facet: true, sort: true },
+    { name: 'year', type: 'int32' },
+    { name: 'rating', type: 'float' },
+    { name: 'genres', type: 'string[]', facet: true },
+    { name: 'in_print', type: 'bool', facet: true },
+    { name: 'shop', type: 'geopoint' },
+  ],
+  defaultSortingField: 'year',
+}
+
+beforeAll(async () => {
+  if (!LIVE) return
+  searchEngine.typesense = { host: HOST, port: PORT, protocol: 'http', apiKey: KEY }
+  typesense.resetClient?.()
+})
+
+afterAll(async () => {
+  if (!LIVE) return
+  const all = await raw('GET', '/collections')
+  for (const collection of all.json as Array<{ name: string }>) {
+    if (collection.name.startsWith(RUN)) await raw('DELETE', `/collections/${collection.name}`)
+  }
+  for (const kind of ['synonym_sets', 'curation_sets']) {
+    const sets = await raw('GET', `/${kind}`)
+    for (const set of (Array.isArray(sets.json) ? sets.json : []) as Array<{ name: string }>) {
+      if (set.name.startsWith(RUN)) await raw('DELETE', `/${kind}/${set.name}`)
+    }
+  }
+})
+
+describe('a declared collection', () => {
+  test('the server is ready', async () => {
+    expect(await typesense.health()).toEqual({ ok: true })
+  })
+
+  test('is made from its schema, once', async () => {
+    await typesense.createIndex(BOOKS, { schema })
+    await typesense.createIndex(BOOKS, { schema })
+    const index = await typesense.getIndex(BOOKS) as any
+    expect(index.name).toBe(BOOKS)
+    expect(index.num_documents).toBe(0)
+    expect(index.default_sorting_field).toBe('year')
+    expect(index.fields.map((f: any) => [f.name, f.type, f.facet])).toEqual(schema.fields.map(f => [f.name, f.type, Boolean((f as any).facet)]))
+    const second = await raw('POST', '/collections', KEY, { name: BOOKS, fields: [{ name: 'title', type: 'string' }] })
+    expect(second.status).toBe(409)
+  })
+
+  test('takes documents and gives one back', async () => {
+    await typesense.addDocuments(BOOKS, books)
+    expect((await typesense.getIndex(BOOKS) as any).num_documents).toBe(6)
+    expect(await typesense.getDocument(BOOKS, '3')).toEqual(books[2])
+    await expect(typesense.getDocument(BOOKS, 'nope')).rejects.toThrow('404')
+  })
+
+  test('refuses a document that does not fit, and says which', async () => {
+    const result = await typesense.importDocuments(BOOKS, [
+      { id: '7', title: 'Solaris', author: 'Lem', year: 1961, rating: 4.0, genres: ['science fiction'], in_print: true, shop: [52.23, 21.01] },
+      { id: '8', title: 'Bad', author: 'Nobody', year: 'nineteen', rating: 1, genres: [], in_print: true, shop: [0, 0] },
+      { id: '9', author: 'No title', year: 1, rating: 1, genres: [], in_print: true, shop: [0, 0] },
+    ])
+    expect(result.imported).toBe(1)
+    expect(result.failed).toBe(2)
+    expect(result.failureSample.map((f: any) => f.error)).toEqual([
+      'Field `year` must be an int32.',
+      'Field `title` has been declared in the schema, but is not found in the document.',
+    ])
+    await typesense.deleteDocument(BOOKS, 7)
+    await expect(typesense.getDocument(BOOKS, '7')).rejects.toThrow('404')
+  })
+
+  test('create refuses an id that is there; upsert replaces it', async () => {
+    const again = await raw('POST', `/collections/${BOOKS}/documents`, KEY, books[0])
+    expect(again.status).toBe(409)
+    const changed = { ...books[0], rating: 4.8 }
+    const upsert = await raw('POST', `/collections/${BOOKS}/documents?action=upsert`, KEY, changed)
+    expect(upsert.status).toBe(201)
+    expect(await typesense.getDocument(BOOKS, '1')).toEqual(changed)
+    const partial = await raw('PATCH', `/collections/${BOOKS}/documents/1`, KEY, { rating: 4.7 })
+    expect(partial.status).toBe(200)
+    expect(await typesense.getDocument(BOOKS, '1')).toEqual(books[0])
+  })
+})
+
+describe('searching', () => {
+  test('by text, in the fields named', async () => {
+    const found = await typesense.search(BOOKS, { q: 'hobbit', query_by: 'title' })
+    expect(ids(found)).toEqual(['1'])
+    expect(found.estimatedTotalHits).toBe(1)
+    expect((found.hits[0] as any)._meta.textMatch).toBeGreaterThan(0)
+    expect(ids(await typesense.search(BOOKS, { q: 'tolkien', query_by: 'title' }))).toEqual([])
+    expect(ids(await typesense.search(BOOKS, { q: 'tolkien', query_by: 'title,author' })).sort()).toEqual(['1', '2'])
+  })
+
+  test('as it is typed, and with a typo', async () => {
+    expect(ids(await typesense.search(BOOKS, { q: 'neur', query_by: 'title' }))).toEqual(['4'])
+    expect(ids(await typesense.search(BOOKS, { q: 'neuromancr', query_by: 'title' }))).toEqual(['4'])
+    expect(ids(await typesense.search(BOOKS, { q: 'neuromancr', query_by: 'title', num_typos: 0 }))).toEqual([])
+    expect(ids(await typesense.search(BOOKS, { q: 'neur', query_by: 'title', prefix: false, num_typos: 0 }))).toEqual([])
+  })
+
+  test('everything, newest first by the default sorting field', async () => {
+    const found = await typesense.search(BOOKS, { q: '*', query_by: 'title' })
+    expect(found.estimatedTotalHits).toBe(6)
+    expect(ids(found)).toEqual(['4', '5', '6', '3', '2', '1'])
+  })
+
+  test('with filters', async () => {
+    const by = async (filter_by: string) => ids(await typesense.search(BOOKS, { q: '*', query_by: 'title', filter_by, sort_by: 'year:asc' }))
+    expect(await by('author:=Tolkien')).toEqual(['1', '2'])
+    expect(await by('author:=`Le Guin`')).toEqual(['6', '5'])
+    expect(await by('author:=[Tolkien, Herbert]')).toEqual(['1', '2', '3'])
+    expect(await by('author:!=Tolkien')).toEqual(['3', '6', '5', '4'])
+    expect(await by('year:>1965')).toEqual(['6', '5', '4'])
+    expect(await by('year:[1950..1970]')).toEqual(['2', '3', '6', '5'])
+    expect(await by('rating:>=4.5 && in_print:true')).toEqual(['1', '2', '3'])
+    expect(await by('genres:=classic || year:<1940')).toEqual(['1', '5'])
+    expect(await by('(genres:=fantasy && in_print:false) || author:=Gibson')).toEqual(['6', '4'])
+    expect(ids(await typesense.search(BOOKS, { q: '*', query_by: 'title', filter: { author: 'Tolkien', genres: 'classic' }, sort_by: 'year:asc' }))).toEqual(['1'])
+    await expect(typesense.search(BOOKS, { q: '*', query_by: 'title', filter_by: 'nowhere:=1' })).rejects.toThrow('nowhere')
+  })
+
+  test('in an order, a page at a time', async () => {
+    expect(ids(await typesense.search(BOOKS, { q: '*', query_by: 'title', sort: { rating: 'desc' }, limit: 2 }))).toEqual(['2', '1'])
+    expect(ids(await typesense.search(BOOKS, { q: '*', query_by: 'title', sort: { rating: 'desc' }, limit: 2, offset: 2 }))).toEqual(['3', '5'])
+    expect(ids(await typesense.search(BOOKS, { q: '*', query_by: 'title', sort_by: 'author:asc,year:desc', limit: 3 }))).toEqual(['4', '3', '5'])
+    const third = await typesense.search(BOOKS, { q: '*', query_by: 'title', sort_by: 'year:asc', limit: 4, offset: 4 })
+    expect(ids(third)).toEqual(['5', '4'])
+    expect(third.estimatedTotalHits).toBe(6)
+  })
+
+  test('with facets', async () => {
+    const found = await typesense.search(BOOKS, { q: '*', query_by: 'title', facet_by: 'author,genres,in_print', limit: 0 })
+    const facets = Object.fromEntries(found.facetCounts!.map((f: any) => [f.field, Object.fromEntries(f.counts.map((c: any) => [c.value, c.count]))]))
+    expect(facets.author).toEqual({ 'Tolkien': 2, 'Le Guin': 2, 'Herbert': 1, 'Gibson': 1 })
+    expect(facets.genres).toEqual({ 'fantasy': 3, 'science fiction': 3, 'classic': 2, 'cyberpunk': 1 })
+    expect(facets.in_print).toEqual({ true: 4, false: 2 })
+    const filtered = await typesense.search(BOOKS, { q: '*', query_by: 'title', facet_by: 'author', filter_by: 'genres:=fantasy' })
+    expect(Object.fromEntries(filtered.facetCounts![0]!.counts.map((c: any) => [c.value, c.count]))).toEqual({ 'Tolkien': 2, 'Le Guin': 1 })
+  })
+
+  test('in groups', async () => {
+    const found = await typesense.search(BOOKS, { q: '*', query_by: 'title', group_by: 'author', group_limit: 1, sort_by: 'year:asc' })
+    expect(found.groups!.map((g: any) => [g.groupKey, g.hits.map((h: any) => h.id)])).toEqual([
+      [['Tolkien'], ['1']],
+      [['Herbert'], ['3']],
+      [['Le Guin'], ['6']],
+      [['Gibson'], ['4']],
+    ])
+  })
+
+  test('near a point', async () => {
+    const copenhagen = { lat: 55.6761, lng: 12.5683 }
+    const near = await typesense.search(BOOKS, { q: '*', query_by: 'title', geo: { field: 'shop', near: copenhagen, radiusKm: 10 } })
+    expect(ids(near)).toEqual(['1', '6', '2'])
+    expect((near.hits[0] as any)._meta.geoDistanceMeters.shop).toBe(0)
+    const metres = (near.hits[2] as any)._meta.geoDistanceMeters.shop
+    expect(metres).toBeGreaterThan(2500)
+    expect(metres).toBeLessThan(3200)
+    const box = await typesense.search(BOOKS, { q: '*', query_by: 'title', geo: { field: 'shop', box: [59, 10, 61, 25], sort: false }, sort_by: 'year:asc' })
+    expect(ids(box)).toEqual(['3', '5', '4'])
+    const far = await typesense.search(BOOKS, { q: '*', query_by: 'title', geo: { field: 'shop', near: copenhagen, sort: 'desc' }, limit: 1 })
+    expect(ids(far)).toEqual(['5'])
+  })
+
+  test('only some members of a document', async () => {
+    const found = await typesense.search(BOOKS, { q: 'dune', query_by: 'title', include_fields: 'title,year' })
+    expect(found.hits.map(({ _meta, ...document }: any) => document)).toEqual([{ title: 'Dune', year: 1965 }])
+  })
+
+  test('several at once, each with its own outcome', async () => {
+    const { results } = await typesense.multiSearch([
+      { index: BOOKS, q: 'dune', query_by: 'title' },
+      { index: name('missing'), q: 'x', query_by: 'title' },
+      { index: BOOKS, q: '*', query_by: 'title', filter_by: 'year:<1940' },
+    ])
+    expect(ids(results[0] as any)).toEqual(['3'])
+    expect((results[1] as any).error.status).toBe(404)
+    expect(ids(results[2] as any)).toEqual(['1'])
+  })
+
+  test('a search too long for an address goes as a multi-search', async () => {
+    const many = Array.from({ length: 900 }, (_, i) => 1000 + i).join(',')
+    const found = await typesense.search(BOOKS, { q: '*', query_by: 'title', filter_by: `year:[${many},1937]` })
+    expect(ids(found)).toEqual(['1'])
+  })
+})
+
+describe('a collection made from its documents', () => {
+  const SHOP = name('shop')
+
+  test('gets its fields from the first documents', async () => {
+    await typesense.addDocuments(SHOP, [
+      { id: 1, name: 'Red shoe', price: 40, tags: ['shoe'] },
+      { id: 2, name: 'Blue shoe', price: 55, tags: ['shoe', 'sale'] },
+    ])
+    const index = await typesense.getIndex(SHOP) as any
+    expect(Object.fromEntries(index.fields.map((f: any) => [f.name, f.type]))).toEqual({ name: 'string', price: 'int64', tags: 'string[]' })
+    expect(ids(await typesense.search(SHOP, { q: 'shoe', query_by: 'name', sort_by: 'price:desc' }))).toEqual(['2', '1'])
+  })
+
+  test('gets a new field when a document brings one, and keeps what it had', async () => {
+    await typesense.addDocuments(SHOP, [{ id: 3, name: 'Green boot', price: 90, tags: [], brand: 'Acme' }])
+    const index = await typesense.getIndex(SHOP) as any
+    expect(index.fields.map((f: any) => f.name)).toContain('brand')
+    expect(index.num_documents).toBe(3)
+    expect(ids(await typesense.search(SHOP, { q: 'acme', query_by: 'brand' }))).toEqual(['3'])
+    expect(ids(await typesense.search(SHOP, { q: 'shoe', query_by: 'name', sort_by: 'price:asc' }))).toEqual(['1', '2'])
+  })
+
+  test('can be filtered by a field once it is said to be filterable', async () => {
+    // Any field can be filtered by; saying so makes it one that can be counted by value.
+    expect(ids(await typesense.search(SHOP, { q: '*', query_by: 'name', filter_by: 'brand:=Acme' }))).toEqual(['3'])
+    await expect(typesense.search(SHOP, { q: '*', query_by: 'name', facet_by: 'brand' })).rejects.toThrow('brand')
+    await typesense.updateSettings(SHOP, { filterableAttributes: ['brand', 'tags'] })
+    expect(ids(await typesense.search(SHOP, { q: '*', query_by: 'name', filter_by: 'brand:=Acme' }))).toEqual(['3'])
+    expect(ids(await typesense.search(SHOP, { q: '*', query_by: 'name', filter_by: 'tags:=sale' }))).toEqual(['2'])
+    const counted = await typesense.search(SHOP, { q: '*', query_by: 'name', facet_by: 'brand' })
+    expect(counted.facetCounts![0]!.counts).toMatchObject([{ value: 'Acme', count: 1 }])
+    expect((await typesense.getIndex(SHOP) as any).num_documents).toBe(3)
+  })
+
+  test('loses documents by id, by filter and all at once', async () => {
+    await typesense.deleteDocuments(SHOP, 'price:>80')
+    expect(ids(await typesense.search(SHOP, { q: '*', query_by: 'name', sort_by: 'price:asc' }))).toEqual(['1', '2'])
+    await typesense.deleteDocument(SHOP, 1)
+    expect(ids(await typesense.search(SHOP, { q: '*', query_by: 'name' }))).toEqual(['2'])
+    await typesense.deleteAllDocuments(SHOP)
+    expect((await typesense.search(SHOP, { q: '*', query_by: 'name' })).estimatedTotalHits).toBe(0)
+    expect((await typesense.getIndex(SHOP) as any).num_documents).toBe(0)
+  })
+
+  test('takes a stream of documents', async () => {
+    function* many() {
+      for (let i = 0; i < 2500; i++) yield { id: i, name: `Item ${i}`, price: i % 100, tags: [i % 2 ? 'odd' : 'even'] }
+    }
+    const result = await typesense.importDocuments(SHOP, many(), { batchSize: 400, concurrency: 2 })
+    expect(result).toMatchObject({ imported: 2500, failed: 0 })
+    const found = await typesense.search(SHOP, { q: '*', query_by: 'name', filter_by: 'tags:=odd', limit: 1 })
+    expect(found.estimatedTotalHits).toBe(1250)
+    const exported = await fetch(`${BASE}/collections/${SHOP}/documents/export`, { headers: { 'X-TYPESENSE-API-KEY': KEY } })
+    expect((await exported.text()).trim().split('\n').length).toBe(2500)
+  })
+
+  test('is listed, counted and dropped', async () => {
+    const all = await typesense.listAllIndexes()
+    expect(all.results.map((i: any) => i.name)).toEqual(expect.arrayContaining([BOOKS, SHOP]))
+    const metrics = await typesense.metrics()
+    expect(metrics.indexes.find((i: any) => i.name === SHOP)?.documents).toBe(2500)
+    expect(metrics.memoryBytes).toBeGreaterThan(0)
+    await typesense.deleteIndex(SHOP)
+    await typesense.deleteIndex(SHOP)
+    await expect(typesense.getIndex(SHOP)).rejects.toThrow('404')
+  })
+})
+
+describe('aliases', () => {
+  const V1 = name('v1')
+  const V2 = name('v2')
+  const LIVE = name('live')
+
+  test('a name moves from one collection to another in one step', async () => {
+    const fields = { fields: [{ name: 'title', type: 'string' }] }
+    await typesense.createIndex(V1, { schema: fields })
+    await typesense.createIndex(V2, { schema: fields })
+    await typesense.addDocuments(V1, [{ id: 'a', title: 'old' }])
+    await typesense.addDocuments(V2, [{ id: 'b', title: 'new' }])
+    expect(await typesense.upsertAlias(LIVE, V1)).toEqual({ alias: LIVE, index: V1 })
+    expect(ids(await typesense.search(LIVE, { q: '*', query_by: 'title' }))).toEqual(['a'])
+    await typesense.upsertAlias(LIVE, V2)
+    expect(ids(await typesense.search(LIVE, { q: '*', query_by: 'title' }))).toEqual(['b'])
+    expect(await typesense.getAlias(LIVE)).toEqual({ alias: LIVE, index: V2 })
+    expect((await typesense.listAliases()).filter((a: any) => a.alias === LIVE)).toEqual([{ alias: LIVE, index: V2 }])
+    await typesense.deleteAlias(LIVE)
+    expect(await typesense.getAlias(LIVE)).toBeNull()
+    await expect(typesense.search(LIVE, { q: '*', query_by: 'title' })).rejects.toThrow('404')
+  })
+})
+
+describe('keys', () => {
+  test('a search key searches its collections and does nothing else', async () => {
+    const key = await typesense.createSearchKey({ indexes: [BOOKS], description: `${RUN} search` })
+    expect(key.value.length).toBeGreaterThan(8)
+    expect(key.actions).toEqual(['documents:search'])
+    expect(key.indexes).toEqual([BOOKS])
+    const search = await raw('GET', `/collections/${BOOKS}/documents/search?q=dune&query_by=title`, key.value)
+    expect(search.status).toBe(200)
+    expect(search.json.hits.map((h: any) => h.document.id)).toEqual(['3'])
+    expect((await raw('POST', `/collections/${BOOKS}/documents`, key.value, { id: 'x', title: 'x' })).status).toBeOneOf([401, 403])
+    expect((await raw('DELETE', `/collections/${BOOKS}`, key.value)).status).toBeOneOf([401, 403])
+    expect((await raw('GET', `/collections/${name('v1')}/documents/search?q=*`, key.value)).status).toBeOneOf([401, 403, 404])
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*`, 'not-a-key')).status).toBe(401)
+
+    const listed = (await typesense.listSearchKeys()).find((k: any) => k.id === key.id)
+    expect(listed).toMatchObject({ id: key.id, actions: ['documents:search'], indexes: [BOOKS], prefix: key.value.slice(0, 4) })
+
+    // A scoped key is made from the search key with no word to the server.
+    const scoped = await typesense.createScopedSearchKey(key.value, { filter: { author: 'Tolkien' } })
+    const narrowed = await raw('GET', `/collections/${BOOKS}/documents/search?q=*&sort_by=year:asc`, scoped)
+    expect(narrowed.status).toBe(200)
+    expect(narrowed.json.hits.map((h: any) => h.document.id)).toEqual(['1', '2'])
+    const both = await raw('GET', `/collections/${BOOKS}/documents/search?q=*&filter_by=year:>1940`, scoped)
+    expect(both.json.hits.map((h: any) => h.document.id)).toEqual(['2'])
+    const multi = await raw('POST', '/multi_search', scoped, { searches: [{ collection: BOOKS, q: '*', query_by: 'title', filter_by: 'author:=Herbert' }] })
+    expect(multi.json.results[0].hits).toEqual([])
+    // One that was tampered with, and one that is past its time, are no keys.
+    const params = JSON.stringify({ filter_by: 'author:=`Herbert`' })
+    const digest = createHmac('sha256', 'some-other-key').update(params).digest('base64')
+    const forged = Buffer.from(`${digest}${key.value.slice(0, 4)}${params}`).toString('base64')
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*`, forged)).status).toBe(401)
+    const expired = await typesense.createScopedSearchKey(key.value, { expiresAt: new Date(Date.now() - 60_000) })
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*`, expired)).status).toBe(401)
+
+    await typesense.revokeSearchKey(key.id)
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*`, key.value)).status).toBe(401)
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*`, scoped)).status).toBe(401)
+    expect((await typesense.listSearchKeys()).find((k: any) => k.id === key.id)).toBeUndefined()
+  })
+})
+
+describe('synonyms, curation and presets', () => {
+  test('a word that means the same finds the same', async () => {
+    expect(ids(await typesense.search(BOOKS, { q: 'sorcerer', query_by: 'title' }))).toEqual([])
+    await typesense.updateSynonyms(BOOKS, { sorcerer: ['wizard'] } as any)
+    expect(await typesense.getSynonyms(BOOKS)).toEqual({ sorcerer: ['wizard'] } as any)
+    expect(ids(await typesense.search(BOOKS, { q: 'sorcerer', query_by: 'title' }))).toEqual(['6'])
+    // One way only: the other word does not find the first.
+    expect(ids(await typesense.search(BOOKS, { q: 'wizard', query_by: 'title' }))).toEqual(['6'])
+    await typesense.resetSynonyms(BOOKS)
+    expect(await typesense.getSynonyms(BOOKS)).toEqual({} as any)
+    expect(ids(await typesense.search(BOOKS, { q: 'sorcerer', query_by: 'title' }))).toEqual([])
+  })
+
+  test('a curation pins and hides for its query', async () => {
+    const before = ids(await typesense.search(BOOKS, { q: 'the', query_by: 'title', sort_by: 'year:asc' }))
+    expect(before).toEqual(['1', '2', '5'])
+    const saved = await typesense.upsertCuration(BOOKS, { id: 'the', query: 'the', match: 'exact', pin: [{ id: '3', position: 1 }], hide: ['2'] })
+    expect(saved).toMatchObject({ id: 'the', query: 'the', pin: [{ id: '3', position: 1 }], hide: ['2'] })
+    expect(await typesense.listCurations(BOOKS)).toEqual([{ ...saved, filterCuratedHits: false, removeMatchedTokens: false, stopProcessing: true }])
+    const found = await typesense.search(BOOKS, { q: 'the', query_by: 'title', sort_by: 'year:asc' })
+    expect(ids(found)).toEqual(['3', '1', '5'])
+    expect((found.hits[0] as any)._meta.raw.curated).toBe(true)
+    // Another query is as it was.
+    expect(ids(await typesense.search(BOOKS, { q: 'the lord', query_by: 'title' }))).toEqual(['2'])
+    await typesense.deleteCuration(BOOKS, 'the')
+    await typesense.deleteCuration(BOOKS, 'the')
+    expect(await typesense.listCurations(BOOKS)).toEqual([])
+    expect(ids(await typesense.search(BOOKS, { q: 'the', query_by: 'title', sort_by: 'year:asc' }))).toEqual(before)
+  })
+
+  test('a preset is a search kept under a name', async () => {
+    const PRESET = name('newest')
+    const saved = await typesense.upsertPreset(PRESET, { query_by: 'title', sort_by: 'year:desc', limit: 2 })
+    expect(saved).toEqual({ name: PRESET, params: { query_by: 'title', sort_by: 'year:desc', per_page: '2' } })
+    expect(await typesense.getPreset(PRESET)).toEqual(saved)
+    expect((await typesense.listPresets()).find((p: any) => p.name === PRESET)).toEqual(saved)
+    const found = await raw('GET', `/collections/${BOOKS}/documents/search?q=the&preset=${PRESET}`)
+    expect(found.json.hits.map((h: any) => h.document.id)).toEqual(['5', '2'])
+    // What the search says itself goes before the preset.
+    const own = await raw('GET', `/collections/${BOOKS}/documents/search?q=the&preset=${PRESET}&sort_by=year:asc&per_page=1`)
+    expect(own.json.hits.map((h: any) => h.document.id)).toEqual(['1'])
+    await typesense.deletePreset(PRESET)
+    expect(await typesense.getPreset(PRESET)).toBeNull()
+  })
+})

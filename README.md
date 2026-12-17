@@ -20,7 +20,8 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Search over several segments that returns what one segment would | Working, tested and fuzzed |
 | Searches from many threads beside the one that writes, each seeing every document as it was or as it is | Working, tested from several threads |
 | HTTP server with a native API: namespaces for tenants, hashed keys with roles, scoped keys, limits, aliases, a cache of answers, deadlines, metrics, every document read back in pages | Working, tested against a model and from several threads, on macOS and Linux; held 1,000 searches a second on a laptop and in a Linux VM |
-| Typesense- and Meilisearch-compatible APIs | Planned |
+| Typesense-compatible API: collections, documents, import and export, search and multi-search, aliases, keys and scoped keys, synonym sets, curation sets, presets | Working: Stacks' Typesense driver, unchanged, passes the same 27 live tests against zig-search as against Typesense 30.2 |
+| Meilisearch-compatible API | Planned |
 | Vector and hybrid search | Planned |
 
 ## Try it
@@ -81,6 +82,41 @@ curl -X POST -H "$K" localhost:8108/v1/collections/streets/search -d '{"q":"main
 - **`GET /metrics`** gives Prometheus numbers, and `GET /v1/namespaces/acme` what a tenant has used.
 
 The whole list of paths is at the top of [src/server.zig](src/server.zig). The server is [zig-http](https://github.com/zig-utils/zig-http): a thread per core, each answering searches itself with no hand-off.
+
+### As Typesense
+
+The node also speaks Typesense's API, at the same paths and with the same `X-TYPESENSE-API-KEY` header, so a client made for Typesense is pointed at it and goes on working:
+
+```sh
+K="X-TYPESENSE-API-KEY: <the admin secret, or a key of a namespace>"
+curl -X POST -H "$K" localhost:8108/collections -d '{"name":"books","default_sorting_field":"year",
+  "fields":[{"name":"title","type":"string"},{"name":"author","type":"string","facet":true},{"name":"year","type":"int32"}]}'
+curl -X POST -H "$K" 'localhost:8108/collections/books/documents/import?action=upsert' --data-binary @books.jsonl
+curl -H "$K" 'localhost:8108/collections/books/documents/search?q=hobit&query_by=title&filter_by=year:>1930&facet_by=author'
+```
+
+What is there: collections (made, listed, changed with `PATCH`, dropped), documents (`create`, `upsert`, `update`, `emplace`, by id, by filter, `truncate`, import and export), `search` and `multi_search` with `query_by` and weights, `filter_by`, `sort_by` (text match, numbers, strings declared `sort`, distance from a point), `facet_by`, `group_by`, paging, `num_typos`, `prefix`, `include_fields` and `exclude_fields`, aliases, keys with actions and collections, scoped keys made by the client with no word to the node, synonym sets, curation sets and presets, `/debug`, `/health`, `/metrics.json` and `/stats.json`. A collection made this way is a collection of the node like any other, in the key's namespace, and the node's own API reads it too.
+
+It is checked by [compat/typesense](compat/typesense/driver.test.ts): Stacks' Typesense driver, as it is in Stacks, run against a live server. The same 27 tests pass against Typesense 30.2 and against zig-search, which is how the expectations in them are known to be Typesense's.
+
+```sh
+STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/typesense
+```
+
+The 665,385 streets through this API, on the same busy laptop, times as a client sees them over HTTP: loading took 16 s; the 1,190 queries of the mix over four fields took 0.2 ms at the median, 4.8 ms at the 95th percentile, 15 ms at the 99th and 92 ms at most; filtered to one country 3.0, 14, 22 and 87 ms. Typesense's own search time for this mix, measured earlier on this laptop and not in the same run, had a 99th percentile of 620 ms and a slowest query of 1,152 ms.
+
+Where it is not Typesense:
+
+- `field:value` on a string is the whole value, as `field:=value` is. Typesense reads it as "has these words".
+- Only one-word synonyms are read. An item with more than one word in a synonym or in its root is kept and shown, and does nothing.
+- Of a curation, the query (`exact` or `contains`), pins, hides, `filter_by`, `sort_by`, `replace_query` and `remove_matched_tokens` are read, of the first rule a search meets. `found` is not exact when a hidden document is further down than the page asked for. Tags, time windows, `{field}` placeholders and `filter_curated_hits` are not read.
+- `highlight` and `highlights` are empty, and `text_match` orders hits as Typesense's does without being its number.
+- Not there: a `union` of searches, infix search, stemming and `locale`, nested fields, `facet_query` and facet ranges, grouping by more than one field, stopword sets, analytics, vector search, and the routes Typesense had for synonyms and overrides before version 30.
+- An alias cannot name a collection that is not there yet.
+- A `PATCH` that changes what is indexed makes the collection again from its own documents and exchanges the two in one step. Searches go on meanwhile; writes to it wait.
+- Every string field is kept twice, as words and as whole values, because any field can be filtered by: the streets take 453 MB on disk this way against 170 MB with the six columns the node's own API was given, and 326 MB of memory were in use after loading.
+- With a `default_sorting_field` a search orders by text match and then by that number, and counts every match, which reads every match: "vej s" takes 87 ms this way and 8 ms ordered by text match alone.
+- Keys made through this API are kept in `node.json` as they are, as Typesense keeps its own, because its scoped keys are signed with the key itself. Keys made through the node's own API are kept as hashes.
 
 ### The server under load
 

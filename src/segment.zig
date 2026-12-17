@@ -944,6 +944,13 @@ pub const Stop = struct {
     }
 };
 
+/// Which words mean the same as a word of the query. The words are as the analyzer leaves
+/// them, and what `of` returns lives as long as the search.
+pub const Synonyms = struct {
+    context: *const anyopaque,
+    of: *const fn (context: *const anyopaque, word: []const u8) []const []const u8,
+};
+
 pub const SearchOptions = struct {
     /// Fields to search, most important first. Empty means every indexed field, in the order
     /// the segment was built with.
@@ -971,6 +978,8 @@ pub const SearchOptions = struct {
     allow: ?Allow = null,
     /// When set, the search ends early once this says so: see `Stop`.
     stop: ?*Stop = null,
+    /// Words that count as another word.
+    synonyms: ?Synonyms = null,
     /// When set, one step of the search is done and no other: see `Stage`.
     stage: ?Stage = null,
     tuning: Tuning = .{},
@@ -1568,7 +1577,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -1582,7 +1591,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -1665,7 +1674,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -1772,6 +1781,8 @@ const Searcher = struct {
     tuning: Tuning = .{},
     memo: ?*Memo = null,
     stop: ?*Stop = null,
+    /// Words that count as another word.
+    synonyms: ?Synonyms = null,
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -1820,6 +1831,12 @@ const Searcher = struct {
                 if (candidate.dictionary.get(word.text)) |offset| {
                     try self.addEntry(&found, candidate, offset, .{ .list = undefined, .rank = rank, .typos = 0, .exact = true });
                 }
+                // A word that means the same counts as the word itself.
+                if (self.synonyms) |synonyms| for (synonyms.of(synonyms.context, word.text)) |other| {
+                    if (candidate.dictionary.get(other)) |offset| {
+                        try self.addEntry(&found, candidate, offset, .{ .list = undefined, .rank = rank, .typos = 0, .exact = true });
+                    }
+                };
                 if (word.as_prefix and word.chars <= 2) {
                     // One ready entry covers every term that starts with these characters.
                     if (candidate.prefixes.get(word.text)) |offset| {
