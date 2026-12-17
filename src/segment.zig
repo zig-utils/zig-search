@@ -982,6 +982,9 @@ pub const SearchOptions = struct {
     synonyms: ?Synonyms = null,
     /// When set, one step of the search is done and no other: see `Stage`.
     stage: ?Stage = null,
+    /// Which of two documents that match equally well comes first. Without it, the one
+    /// that was added first.
+    tie: ?Tie = null,
     tuning: Tuning = .{},
 };
 
@@ -1018,6 +1021,18 @@ pub const Outline = struct {
 };
 
 /// Says which documents a search may return.
+/// An order among documents that match equally well: for a caller that sorts by relevance
+/// and then by something of its own, so that the best `limit` are the right ones.
+pub const Tie = struct {
+    context: *const anyopaque,
+    /// Whether `a` comes before `b`. A strict order: one of two different documents is first.
+    before: *const fn (context: *const anyopaque, a: u32, b: u32) bool,
+
+    fn first(tie: ?Tie, a: u32, b: u32) bool {
+        return if (tie) |it| it.before(it.context, a, b) else a < b;
+    }
+};
+
 pub const Allow = struct {
     context: *const anyopaque,
     passes: *const fn (context: *const anyopaque, doc: u32) bool,
@@ -1509,7 +1524,7 @@ pub const Segment = struct {
                     complete = complete and result.exhaustive;
                 }
                 if (found.items.len == 0) return none;
-                return bestOf(arena, found.items, options.limit, complete);
+                return bestOf(arena, found.items, options.limit, complete, options.tie);
             },
         };
         const whole = try searchWords(arena, searched, all, options, &memo);
@@ -1530,7 +1545,7 @@ pub const Segment = struct {
             }
             complete = complete and result.exhaustive;
         }
-        if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete);
+        if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete, options.tie);
 
         // Then leave out more and more from the end. A word that was typed in full stays a
         // whole word: only the last word typed can be the start of one.
@@ -1547,8 +1562,8 @@ pub const Segment = struct {
 };
 
 /// The best `limit` of `found`, where a document found more than one way keeps its best score.
-fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool) !SearchResult {
-    std.mem.sort(Found, found, {}, Found.before);
+fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, tie: ?Tie) !SearchResult {
+    std.mem.sort(Found, found, tie, Found.before);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var docs: std.ArrayList(u32) = .empty;
     var scores: std.ArrayList(Score) = .empty;
@@ -1577,7 +1592,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -1591,7 +1606,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -1641,7 +1656,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
         };
     }
 
-    return bestOf(arena, found.items, options.limit, complete);
+    return bestOf(arena, found.items, options.limit, complete, options.tie);
 }
 
 /// Whether `word` asks again for what `earlier` already asked for: the same word, or the start
@@ -1655,8 +1670,9 @@ const Found = struct {
     doc: u32,
     score: Score,
 
-    fn before(_: void, a: Found, b: Found) bool {
-        return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+    fn before(tie: ?Tie, a: Found, b: Found) bool {
+        if (a.key != b.key) return a.key < b.key;
+        return a.doc != b.doc and Tie.first(tie, a.doc, b.doc);
     }
 };
 
@@ -1674,7 +1690,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -1783,6 +1799,7 @@ const Searcher = struct {
     stop: ?*Stop = null,
     /// Words that count as another word.
     synonyms: ?Synonyms = null,
+    tie: ?Tie = null,
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -1887,7 +1904,8 @@ const Searcher = struct {
         // with fewer typos always come first, or when no list has typos.
         if (self.rules[0] == .typos or which == .without_typos) {
             if (self.words.len == 1) return self.oneWord(which);
-            if (self.words.len == 2) {
+            // The two-word way stops by the order documents were added in.
+            if (self.words.len == 2 and self.tie == null) {
                 if (try self.twoWords(which)) |pass| return pass;
             }
         }
@@ -2308,6 +2326,28 @@ const Searcher = struct {
             lists.allow = self.allow;
             lists.stop = self.stop;
             var doc = lists.advance(0);
+            if (self.tie) |tie| {
+                // The whole class is read, and the first of it by the caller's order taken.
+                var members: std.ArrayList(u32) = .empty;
+                while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                    if (taken.contains(doc) or !self.allows(doc)) continue;
+                    try members.append(self.arena, doc);
+                }
+                std.mem.sort(u32, members.items, tie, struct {
+                    fn before(by: Tie, a: u32, b: u32) bool {
+                        return a != b and by.before(by.context, a, b);
+                    }
+                }.before);
+                const room = self.limit - docs.items.len;
+                for (members.items[0..@min(room, members.items.len)]) |member| {
+                    try taken.put(self.arena, member, {});
+                    try docs.append(self.arena, member);
+                    try scores.append(self.arena, score);
+                }
+                if (members.items.len > room) return false;
+                first = end;
+                continue;
+            }
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                 if (taken.contains(doc) or !self.allows(doc)) continue;
                 if (docs.items.len == self.limit) return false;
@@ -2434,16 +2474,21 @@ const Searcher = struct {
                 pass.matched += 1;
                 const score = try scorer.score(candidate);
                 const key = score.keyBy(self.rules);
-                if (hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key) {
+                const beats_worst = hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key or
+                    (self.tie != null and key == hits.items[hits.items.len - 1].key and Tie.first(self.tie, candidate, hits.items[hits.items.len - 1].doc));
+                if (beats_worst) {
                     if (hits.items.len == self.limit) hits.items.len -= 1;
-                    // After every hit that is at least as good: those have lower ids.
+                    // After every hit that is at least as good: without an order of the
+                    // caller's those have lower ids.
                     var at = hits.items.len;
-                    while (at > 0 and hits.items[at - 1].key > key) at -= 1;
+                    while (at > 0 and (hits.items[at - 1].key > key or (self.tie != null and hits.items[at - 1].key == key and Tie.first(self.tie, candidate, hits.items[at - 1].doc)))) at -= 1;
                     try hits.insert(self.arena, at, .{ .key = key, .doc = candidate, .score = score });
                 }
             }
 
-            const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key else std.math.maxInt(u64);
+            // With an order of the caller's a later document that matches as well as the worst
+            // may still come before it, so a stream is left only when it cannot even do that.
+            const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key +| @intFromBool(self.tie != null) else std.math.maxInt(u64);
             if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;

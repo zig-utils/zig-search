@@ -1238,7 +1238,11 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     if (result.found_exact and result.found != all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
     // An order alone does not ask for a count: the first few may be had without the rest.
     // Text in an order of its own is counted too, unless the read in order may answer it.
-    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and !by_relevance and options.read_ahead == 0);
+    // By relevance and then by something else is had like relevance alone: the best page,
+    // without the rest.
+    var then_other = sort_count > 1 and sorts[0].kind == .relevance;
+    for (sorts[@min(1, sort_count)..sort_count]) |sort| then_other = then_other and sort.kind != .relevance;
+    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and !by_relevance and !then_other and options.read_ahead == 0);
     if (counts and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
 
     // Facets, over every match.

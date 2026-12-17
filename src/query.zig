@@ -183,7 +183,17 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     }
 
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
-    const everything = !by_relevance or options.facets.len > 0 or group_column != null or options.count;
+    // By how well they match and then by something else: the search is told the rest of the
+    // order, finds the best page by all of it, and the others are not read for it.
+    var then_other = options.sort.len > 1 and options.sort[0] == .relevance and group_column == null;
+    for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance;
+    // With no words every document matches equally and they are read in the order asked for.
+    if (then_other) {
+        var asked = analysis.Tokenizer.init(text, index.config);
+        var asked_buf: [analysis.max_token_len]u8 = undefined;
+        then_other = asked.next(&asked_buf) != null;
+    }
+    const everything = (!by_relevance and !then_other) or options.facets.len > 0 or group_column != null or options.count;
     const page_end = options.offset +| options.limit;
 
     var words = analysis.Tokenizer.init(text, index.config);
@@ -216,6 +226,27 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     // Typos are decided by the page asked for, however many matches are read.
     search.typos_below = @min(search.typos_below, @max(page_end, 1));
     search.allow = allow;
+    const Rest = struct {
+        sort: []const SortBy,
+        columns: []const ?*const columns.Column,
+        rules: [5]segment.Rule,
+
+        fn before(context: *const anyopaque, a: u32, b: u32) bool {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+            for (self.sort, self.columns) |by, column| {
+                const x = sortKey(by, column, a, unscored, self.rules);
+                const y = sortKey(by, column, b, unscored, self.rules);
+                if (x != y) return x < y;
+            }
+            return a < b;
+        }
+    };
+    var rest: Rest = undefined;
+    if (then_other) {
+        rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules };
+        search.tie = .{ .context = &rest, .before = Rest.before };
+    }
     const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0;
     var read: ?InOrder = null;
     if (has_words and order_only and !by_score and options.read_ahead > 0) {
@@ -234,7 +265,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         search.limit = std.math.maxInt(usize);
         // When enough match as typed, which documents match is known without working out
         // how well each does.
-        const page_by_search = by_relevance and group_column == null;
+        const page_by_search = (by_relevance or then_other) and group_column == null;
         const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
         // Out of time while those were read: the ones read are the answer, as they come.
         const cut = if (search.stop) |stop| stop.hit else false;
