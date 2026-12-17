@@ -9,6 +9,7 @@
 //!         [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
 //!     zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
 //!     zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>]
+//!     zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
 //!     zig-search delete <collection> <id>...
 //!     zig-search get <collection> <id>
 //!     zig-search optimize <collection>
@@ -43,6 +44,8 @@ const usage =
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
     \\      [--timeout-ms 1000] [--no-sync]      with ZIG_SEARCH_ADMIN_KEY set to the node's key
+    \\  zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
+    \\      a scoped key of the search key in ZIG_SEARCH_KEY, made without asking the node
     \\  zig-search delete <collection> <id>...
     \\  zig-search get <collection> <id>
     \\  zig-search optimize <collection>
@@ -188,6 +191,7 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         return;
     }
     if (std.mem.eql(u8, command, "serve")) return serve(init, out, rest);
+    if (std.mem.eql(u8, command, "scope")) return scope(init, out, rest);
     const args = try Args.parse(rest);
     if (std.mem.eql(u8, command, "index") and (args.count == 3 or args.count == 4)) {
         try index(init, out, args.plain[0], args.plain[1], args.plain[2], if (args.count == 4) args.plain[3] else "");
@@ -245,6 +249,32 @@ fn usageExit(out: *std.Io.Writer) noreturn {
 }
 
 /// Serves the collections kept under a directory over HTTP until it is told to stop.
+fn scope(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) !void {
+    const arena = init.arena.allocator();
+    const key = init.environ_map.get("ZIG_SEARCH_KEY") orelse "";
+    if (key.len == 0) {
+        std.debug.print("zig-search: set ZIG_SEARCH_KEY to the search key the scoped key is made of\n", .{});
+        return usageExit(out);
+    }
+    var narrowed = server.Scope{};
+    var at: usize = 0;
+    while (at + 1 < rest.len) : (at += 2) {
+        const arg = rest[at];
+        const value = rest[at + 1];
+        if (std.mem.eql(u8, arg, "--filter")) {
+            narrowed.filter = value;
+        } else if (std.mem.eql(u8, arg, "--collections")) {
+            narrowed.collections = value;
+        } else if (std.mem.eql(u8, arg, "--expires-in")) {
+            const seconds = std.fmt.parseInt(i64, value, 10) catch return usageExit(out);
+            narrowed.expires = std.Io.Timestamp.now(init.io, .real).toSeconds() + seconds;
+        } else return usageExit(out);
+    }
+    if (at != rest.len) return usageExit(out);
+    const json = try std.json.Stringify.valueAlloc(arena, narrowed, .{});
+    try out.print("{s}\n", .{try server.scopedKey(arena, key, json)});
+}
+
 fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) !void {
     var data: ?[]const u8 = null;
     var port: u16 = 8108;

@@ -26,6 +26,8 @@
 //!     GET    /v1/collections/{name}
 //!     DELETE /v1/collections/{name}                    (admin)
 //!     POST   /v1/collections/{name}/documents          (write) one JSON document a line
+//!     GET    /v1/collections/{name}/documents          every document, a page at a time:
+//!                                                      ?limit=1000&after=<the X-Next of the page before>
 //!     GET    /v1/collections/{name}/documents/{id}
 //!     DELETE /v1/collections/{name}/documents/{id}     (write)
 //!     GET    /v1/collections/{name}/search?q=...
@@ -33,6 +35,12 @@
 //!     GET    /v1/aliases
 //!     PUT    /v1/aliases/{alias}                       (admin)
 //!     DELETE /v1/aliases/{alias}                       (admin)
+//!
+//! A scoped key is a search key made narrower by whoever holds it, without asking the node:
+//! `zss_<key id>.<scope>.<mac>`, where the scope is base64url of a JSON object with any of
+//! `filter` (added to every search), `collections` (as for a key) and `expires` (seconds
+//! since 1970), and the mac is HMAC-SHA256 of that base64url text under the SHA-256 of the
+//! key. It searches, and nothing else. `zig-search scope` makes one.
 const std = @import("std");
 const http = @import("http");
 const search = @import("search");
@@ -303,6 +311,7 @@ const ApiError = error{
     RateLimited,
     Busy,
     NotEmpty,
+    Moved,
 };
 
 const Failure = struct { status: u16, code: []const u8, message: []const u8 };
@@ -320,6 +329,7 @@ fn failureOf(err: anyerror) Failure {
         error.InvalidParameter => .{ .status = 400, .code = "invalid_parameter", .message = "A parameter makes no sense." },
         error.QuotaExceeded => .{ .status = 403, .code = "quota_exceeded", .message = "The namespace is at its limit." },
         error.RateLimited => .{ .status = 429, .code = "rate_limited", .message = "Too many searches a second." },
+        error.Moved => .{ .status = 410, .code = "moved", .message = "The collection's segments have changed since that page: start again without `after`." },
         error.Busy => .{ .status = 503, .code = "busy", .message = "Another write to this collection is still going on." },
         error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
         error.InvalidSegment, error.CorruptCollection, error.CorruptLog => .{ .status = 500, .code = "corrupt", .message = "The collection cannot be read." },
@@ -399,6 +409,32 @@ const Access = struct {
     namespace: []const u8,
     collections: []const u8,
 };
+
+const scoped_prefix = "zss_";
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const base64 = std.base64.url_safe_no_pad;
+
+/// What a scoped key narrows its key to.
+pub const Scope = struct {
+    filter: []const u8 = "",
+    collections: []const u8 = "*",
+    /// Seconds since 1970 after which it is no key; 0 for never.
+    expires: i64 = 0,
+};
+
+/// Makes a scoped key of `key`, which the node need not be asked for. `scope` is the JSON
+/// object described at the top of this file.
+pub fn scopedKey(arena: Allocator, key: []const u8, scope: []const u8) ![]u8 {
+    _ = std.json.parseFromSliceLeaky(Scope, arena, scope, .{}) catch return error.InvalidBody;
+    var hash: [32]u8 = undefined;
+    Sha256.hash(key, &hash, .{});
+    const id = std.fmt.bytesToHex(hash[0..6].*, .lower);
+    const encoded = try arena.alloc(u8, base64.Encoder.calcSize(scope.len));
+    _ = base64.Encoder.encode(encoded, scope);
+    var mac: [32]u8 = undefined;
+    HmacSha256.create(&mac, encoded, &hash);
+    return std.fmt.allocPrint(arena, "{s}{s}.{s}.{s}", .{ scoped_prefix, id, encoded, std.fmt.bytesToHex(mac, .lower) });
+}
 
 /// A request that changes something, waiting for one of the threads that do those.
 const Job = struct {
@@ -794,6 +830,8 @@ const Call = struct {
     arena: Allocator,
     /// More about what went wrong than the kind of failure says.
     detail: ?[]const u8 = null,
+    /// What a scoped key adds to the request.
+    scope: ?Scope = null,
 
     fn writeFailure(self: *Call, failure: Failure) !void {
         const res = self.res;
@@ -837,6 +875,7 @@ const Call = struct {
         if (!std.mem.eql(u8, rest[1], "documents")) return error.NotFound;
         if (rest.len == 2) return switch (req.method) {
             .POST => self.putDocuments(name),
+            .GET => self.readDocuments(name),
             else => error.MethodNotAllowed,
         };
         if (rest.len == 3) return switch (req.method) {
@@ -863,9 +902,41 @@ const Call = struct {
             const namespace = self.req.header("X-Namespace") orelse default_namespace;
             return .{ .root = true, .role = .admin, .namespace = try self.arena.dupe(u8, namespace), .collections = "*" };
         }
+        if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
         const key = self.node.keys.get(hash) orelse return error.Unauthorized;
         if (key_out) |slot| slot.* = key;
         return .{ .root = false, .role = key.role, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
+    }
+
+    /// A scoped key: its key's namespace, collections and rate, for searches only, with what
+    /// the scope adds kept for the search.
+    fn scopedLocked(self: *Call, token: []const u8, key_out: ?*?*Key) !Access {
+        var parts = std.mem.splitScalar(u8, token, '.');
+        const id = parts.next() orelse return error.Unauthorized;
+        const encoded = parts.next() orelse return error.Unauthorized;
+        const mac_hex = parts.next() orelse return error.Unauthorized;
+        if (parts.next() != null or mac_hex.len != 64) return error.Unauthorized;
+        var given: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&given, mac_hex) catch return error.Unauthorized;
+        var every = self.node.keys.valueIterator();
+        const key = while (every.next()) |slot| {
+            if (std.mem.eql(u8, slot.*.id, id)) break slot.*;
+        } else return error.Unauthorized;
+        var mac: [32]u8 = undefined;
+        HmacSha256.create(&mac, encoded, &key.hash);
+        if (!std.crypto.timing_safe.eql([32]u8, mac, given)) return error.Unauthorized;
+        const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.Unauthorized;
+        const json = try self.arena.alloc(u8, size);
+        base64.Decoder.decode(json, encoded) catch return error.Unauthorized;
+        const scope = std.json.parseFromSliceLeaky(Scope, self.arena, json, .{}) catch return error.Unauthorized;
+        if (scope.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= scope.expires) {
+            self.detail = "This scoped key has expired.";
+            return error.Unauthorized;
+        }
+        if (!std.mem.endsWith(u8, self.req.path, "/search")) return error.Forbidden;
+        self.scope = scope;
+        if (key_out) |slot| slot.* = key;
+        return .{ .root = false, .role = .search, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
     }
 
     fn rootOnly(self: *Call) !void {
@@ -887,6 +958,9 @@ const Call = struct {
         if (use == .write and access.role == .search) return error.Forbidden;
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
         if (!allows(access.collections, name)) return error.Forbidden;
+        if (self.scope) |scope| {
+            if (use != .search or !allows(scope.collections, name)) return error.Forbidden;
+        }
         if (use == .search) {
             const now = http.io.monotonicNs();
             const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
@@ -1119,6 +1193,34 @@ const Call = struct {
         try print(res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]}}\n", .{ put, failed, refused, notes.items });
     }
 
+    /// Every document, a page at a time, one a line. `X-Next` is what to ask for after it.
+    fn readDocuments(self: *Call, name: []const u8) !void {
+        const entry = try self.enter(name, .read, null);
+        defer entry.release();
+        var limit: usize = 1000;
+        var from: ?search.collection.Cursor = null;
+        for (self.req.query) |param| {
+            if (std.mem.eql(u8, param.key, "limit")) {
+                limit = std.fmt.parseInt(usize, param.value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "after")) {
+                from = search.collection.Cursor.parse(param.value) orelse return error.InvalidParameter;
+            }
+        }
+        if (limit == 0 or limit > 10_000) {
+            self.detail = "limit is 1 to 10000.";
+            return error.InvalidParameter;
+        }
+        const page = try entry.collection.page(self.arena, from, limit, 8 * 1024 * 1024);
+        const res = self.res;
+        res.content_type = "application/x-ndjson";
+        for (page.documents) |one| {
+            try text(res, one);
+            try text(res, "\n");
+        }
+        try res.addHeader(try std.fmt.allocPrint(self.arena, "X-Count: {d}", .{page.documents.len}));
+        if (page.next) |next| try res.addHeader(try std.fmt.allocPrint(self.arena, "X-Next: {f}", .{next}));
+    }
+
     fn getDocument(self: *Call, name: []const u8, id: []const u8) !void {
         const entry = try self.enter(name, .read, null);
         defer entry.release();
@@ -1238,7 +1340,10 @@ const Call = struct {
 
         // The same question of an unchanged collection has the same answer.
         const generation = entry.generation.load(.monotonic);
-        const question = if (self.req.method == .POST) self.req.body else self.req.target[self.req.path.len..];
+        const asked_for = if (self.req.method == .POST) self.req.body else self.req.target[self.req.path.len..];
+        // With a scoped key, the same words are another question.
+        const narrowed: []const u8 = if (self.scope) |scope| scope.filter else "";
+        const question = if (narrowed.len == 0) asked_for else try std.fmt.allocPrint(self.arena, "{s}\x00{s}", .{ narrowed, asked_for });
         const hash = std.hash.Wyhash.hash(@backingInt(self.req.method), question);
         if (entry.cache.get(node.io, self.arena, hash, question, generation)) |kept| {
             try text(res, kept);
@@ -1248,7 +1353,11 @@ const Call = struct {
             return;
         }
 
-        const from = try self.asked();
+        var from = try self.asked();
+        if (narrowed.len > 0) {
+            const also = from.filter orelse "";
+            from.filter = if (also.len == 0) narrowed else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ narrowed, also });
+        }
         var options = try self.optionsOf(from);
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
         const deadline = http.Deadline.fromNowMs(timeout);
@@ -1604,6 +1713,8 @@ pub const Tester = struct {
     status: u16 = 0,
     body: []const u8 = "",
     cached: bool = false,
+    /// The `X-Next` of the answer, when it has one.
+    next: ?[]const u8 = null,
 
     pub fn init(node: *Node) Tester {
         return .{ .node = node, .arena = http.Arena.init(node.gpa, .{}) };
@@ -1634,7 +1745,11 @@ pub const Tester = struct {
         self.status = res.status;
         self.body = res.body.items;
         self.cached = false;
-        for (res.extra_headers.items) |line| self.cached = self.cached or std.mem.eql(u8, line, "X-Cache: hit");
+        self.next = null;
+        for (res.extra_headers.items) |line| {
+            self.cached = self.cached or std.mem.eql(u8, line, "X-Cache: hit");
+            if (std.mem.startsWith(u8, line, "X-Next: ")) self.next = line[8..];
+        }
         return res.status;
     }
 
@@ -1899,6 +2014,118 @@ test "a write that waits does not keep the worker from its searches" {
     try testing.expect(std.mem.indexOf(u8, try readAnswer(writing, &buf), "\"put\":1") != null);
     try asking.writeAll("GET /v1/collections/streets/search?q=main HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n");
     try testing.expect(std.mem.indexOf(u8, try readAnswer(asking, &buf), "\"found\":2") != null);
+}
+
+test "a scoped key searches what its scope leaves of its key, and nothing else" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/secrets", "root-key", streets), &t);
+    const docs = "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"aarhus\",\"n\":3}\n{\"id\":\"2\",\"name\":\"Main Road\",\"city\":\"odense\",\"n\":9}\n{\"id\":\"3\",\"name\":\"Main Lane\",\"city\":\"aarhus\",\"n\":9}\n";
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", docs), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/secrets/documents", "root-key", docs), &t);
+    try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"default\",\"role\":\"search\"}"), &t);
+    const key = try keyOf(arena, t.body);
+    try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"default\",\"role\":\"search\"}"), &t);
+    const other_key = try keyOf(arena, t.body);
+
+    // The key itself sees all three, in both collections.
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", key, ""), &t);
+    try testing.expect(t.has("\"found\":3"));
+
+    const aarhus = try scopedKey(arena, key, "{\"filter\":\"city = aarhus\",\"collections\":\"streets\"}");
+    try testing.expect(std.mem.startsWith(u8, aarhus, "zss_"));
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", aarhus, ""), &t);
+    try testing.expect(t.has("\"found\":2"));
+    try testing.expect(!t.has("Main Road"));
+    // The answer kept for the key is not the answer for the scoped key, nor the other way.
+    try testing.expect(!t.cached);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", aarhus, ""), &t);
+    try testing.expect(t.cached and t.has("\"found\":2"));
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", key, ""), &t);
+    try testing.expect(t.has("\"found\":3"));
+    // Its filter is added to the one asked for, which cannot widen it.
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main&filter=n+%3D+9", aarhus, ""), &t);
+    try testing.expect(t.has("\"found\":1") and t.has("Main Lane"));
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main&filter=city+%3D+odense+OR+n+%3D+9", aarhus, ""), &t);
+    try testing.expect(t.has("\"found\":1") and t.has("Main Lane"));
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/search", aarhus, "{\"q\":\"main\",\"filter\":\"city = odense\"}"), &t);
+    try testing.expect(t.has("\"found\":0"));
+
+    // Only its collections, only searches.
+    try expectStatus(403, try t.call(.GET, "/v1/collections/secrets/search?q=main", aarhus, ""), &t);
+    try expectStatus(403, try t.call(.GET, "/v1/collections/streets/documents/2", aarhus, ""), &t);
+    try expectStatus(403, try t.call(.GET, "/v1/collections/streets/documents", aarhus, ""), &t);
+    try expectStatus(403, try t.call(.GET, "/v1/collections", aarhus, ""), &t);
+    try expectStatus(403, try t.call(.POST, "/v1/collections/streets/documents", aarhus, docs), &t);
+
+    // Made with another key, changed on the way, or past its time: no key at all.
+    const forged = try scopedKey(arena, other_key, "{\"filter\":\"city = aarhus\"}");
+    const id_end = std.mem.indexOfScalar(u8, aarhus, '.').?;
+    const swapped = try std.fmt.allocPrint(arena, "{s}{s}", .{ aarhus[0..id_end], forged[std.mem.indexOfScalar(u8, forged, '.').?..] });
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", swapped, ""), &t);
+    const wider = try scopedKey(arena, key, "{\"filter\":\"city = odense\"}");
+    const parts_end = std.mem.lastIndexOfScalar(u8, aarhus, '.').?;
+    const tampered = try std.fmt.allocPrint(arena, "{s}{s}", .{ wider[0..std.mem.lastIndexOfScalar(u8, wider, '.').?], aarhus[parts_end..] });
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", tampered, ""), &t);
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", "zss_nothing", ""), &t);
+    const past = try scopedKey(arena, key, "{\"expires\":1000}");
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", past, ""), &t);
+    try testing.expect(t.has("expired"));
+    const far = try scopedKey(arena, key, "{\"expires\":99999999999}");
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", far, ""), &t);
+    try testing.expect(t.has("\"found\":3"));
+    // A scoped key of the node's own key is not one: the node keeps no such key.
+    const of_root = try scopedKey(arena, "root-key", "{}");
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", of_root, ""), &t);
+    // When its key goes, it goes.
+    try expectStatus(200, try t.call(.GET, "/v1/keys", "root-key", ""), &t);
+    const id = aarhus[4..id_end];
+    try expectStatus(200, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/v1/keys/{s}", .{id}), "root-key", ""), &t);
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", aarhus, ""), &t);
+}
+
+test "every document is read back over the API, a page at a time" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    var body: std.ArrayList(u8) = .empty;
+    for (0..25) |i| try body.print(arena, "{{\"id\":\"{d}\",\"name\":\"Street {d}\",\"city\":\"x\",\"n\":{d}}}\n", .{ i, i, i });
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", body.items), &t);
+    try expectStatus(200, try t.call(.DELETE, "/v1/collections/streets/documents/4", "root-key", ""), &t);
+
+    var lines: usize = 0;
+    var calls: usize = 0;
+    var target: []const u8 = "/v1/collections/streets/documents?limit=10";
+    while (true) {
+        try expectStatus(200, try t.call(.GET, target, "root-key", ""), &t);
+        calls += 1;
+        try testing.expect(!t.has("\"id\":\"4\""));
+        lines += std.mem.count(u8, t.body, "\n");
+        const next = t.next orelse break;
+        target = try std.fmt.allocPrint(arena, "/v1/collections/streets/documents?limit=10&after={s}", .{next});
+    }
+    try testing.expectEqual(@as(usize, 24), lines);
+    try testing.expectEqual(@as(usize, 3), calls);
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/documents?limit=0", "root-key", ""), &t);
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/documents?after=nonsense", "root-key", ""), &t);
+    try expectStatus(410, try t.call(.GET, "/v1/collections/streets/documents?after=s999.0", "root-key", ""), &t);
+    try testing.expect(t.has("\"moved\""));
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/documents", "", ""), &t);
 }
 
 test "answers kept: questions of one row do not push each other out, and the oldest goes first" {

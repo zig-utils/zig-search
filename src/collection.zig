@@ -105,6 +105,42 @@ pub const Stats = struct {
     removed: u64,
 };
 
+/// Where a reading of every document has got to: see `Collection.page`.
+pub const Cursor = union(enum) {
+    /// The next document of the segment with this id.
+    disk: struct { id: u64, doc: u32 },
+    /// The next of the documents not yet in a segment on disk, which come after the segment
+    /// with the id `after` (`none` when there is no segment).
+    fresh: struct { after: u64, doc: u32 },
+
+    pub const none = std.math.maxInt(u64);
+
+    pub fn parse(text: []const u8) ?Cursor {
+        if (text.len < 4) return null;
+        const dot = std.mem.indexOfScalar(u8, text, '.') orelse return null;
+        const first = std.fmt.parseInt(u64, text[1..dot], 10) catch return null;
+        const doc = std.fmt.parseInt(u32, text[dot + 1 ..], 10) catch return null;
+        return switch (text[0]) {
+            's' => .{ .disk = .{ .id = first, .doc = doc } },
+            'f' => .{ .fresh = .{ .after = first, .doc = doc } },
+            else => null,
+        };
+    }
+
+    pub fn format(self: Cursor, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .disk => |it| try writer.print("s{d}.{d}", .{ it.id, it.doc }),
+            .fresh => |it| try writer.print("f{d}.{d}", .{ it.after, it.doc }),
+        }
+    }
+};
+
+pub const Page = struct {
+    documents: []const []const u8,
+    /// Where the next page starts, when there is one.
+    next: ?Cursor,
+};
+
 const manifest_name = "MANIFEST";
 const manifest_tmp = "MANIFEST.tmp";
 const manifest_magic = "ZCOL0002";
@@ -668,6 +704,64 @@ pub const Collection = struct {
             return try disk.segment.document(arena, doc);
         }
         return null;
+    }
+
+    /// Every document as searches see them, a page at a time: at most `limit` documents and,
+    /// after the first, `max_bytes`. A page starts where `from` says, which is the `next` of
+    /// the page before. Segments are read in their order, so a document written while the
+    /// pages are read is in them or not; when the segments themselves have changed since
+    /// (a flush or a merge), `error.Moved`: the reading starts again.
+    pub fn page(self: *Collection, arena: Allocator, from: ?Cursor, limit: usize, max_bytes: usize) !Page {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
+        const disks = self.disks.items;
+        const last: u64 = if (disks.len > 0) disks[disks.len - 1].id else Cursor.none;
+        var documents: std.ArrayList([]const u8) = .empty;
+        var bytes: usize = 0;
+        var at: usize = 0;
+        var doc: u32 = 0;
+        if (from) |cursor| switch (cursor) {
+            .disk => |it| {
+                at = for (disks, 0..) |disk, i| {
+                    if (disk.id == it.id) break i;
+                } else return error.Moved;
+                if (it.doc > disks[at].segment.doc_count) return error.Moved;
+                doc = it.doc;
+            },
+            .fresh => |it| {
+                if (it.after != last) return error.Moved;
+                at = disks.len;
+                doc = it.doc;
+            },
+        };
+        while (at < disks.len) : ({
+            at += 1;
+            doc = 0;
+        }) {
+            const disk = disks[at];
+            while (doc < disk.segment.doc_count) : (doc += 1) {
+                if (bitHas(disk.seen, doc)) continue;
+                if (documents.items.len >= limit or (documents.items.len > 0 and bytes >= max_bytes)) {
+                    return .{ .documents = documents.items, .next = .{ .disk = .{ .id = disk.id, .doc = doc } } };
+                }
+                const one = try disk.segment.document(arena, doc);
+                try documents.append(arena, one);
+                bytes += one.len;
+            }
+        }
+        const fresh = &self.fresh;
+        const shown = (if (fresh.built != null) fresh.built_docs else 0) + (if (fresh.tail != null) fresh.tail_docs else 0);
+        if (doc > shown) return error.Moved;
+        while (doc < shown) : (doc += 1) {
+            if (doc / 64 < fresh.seen.items.len and bitHas(fresh.seen.items, doc)) continue;
+            if (documents.items.len >= limit or (documents.items.len > 0 and bytes >= max_bytes)) {
+                return .{ .documents = documents.items, .next = .{ .fresh = .{ .after = last, .doc = doc } } };
+            }
+            const one = try arena.dupe(u8, fresh.docs.items[doc]);
+            try documents.append(arena, one);
+            bytes += one.len;
+        }
+        return .{ .documents = documents.items, .next = null };
     }
 
     // ---- Flushing and merging ----
@@ -1737,6 +1831,70 @@ test "a search out of time in the middle of a step returns what it had found" {
     const whole = try collection.search(arena, "main", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
     try std.testing.expectEqual(@as(usize, 3000), whole.found);
     try std.testing.expect(whole.found_exact and !whole.partial);
+}
+
+test "every document is read a page at a time, over segments and what is not in one yet" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+    var buf: [96]u8 = undefined;
+    for (0..50) |i| try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Street {d}\"}}", .{ i, i }));
+    try collection.commit();
+    try collection.flush();
+    for (50..90) |i| try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Street {d}\"}}", .{ i, i }));
+    try collection.commit();
+    try collection.flush();
+    for (90..120) |i| try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Street {d}\"}}", .{ i, i }));
+    // One in each segment is removed, one is replaced, and one of the fresh is removed.
+    _ = try collection.delete("7");
+    _ = try collection.delete("77");
+    _ = try collection.delete("100");
+    try collection.put("{\"id\":\"8\",\"name\":\"Street 8 again\"}");
+    try collection.commit();
+    try collection.refresh();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    var pages: usize = 0;
+    var cursor: ?Cursor = null;
+    while (true) {
+        // The cursor goes through text, as it does over HTTP.
+        const from = if (cursor) |it| Cursor.parse(try std.fmt.allocPrint(arena, "{f}", .{it})).? else null;
+        const page = try collection.page(arena, from, 7, 1 << 20);
+        pages += 1;
+        try std.testing.expect(page.documents.len <= 7);
+        for (page.documents) |one| {
+            const got = try seen.getOrPut(arena, one);
+            try std.testing.expect(!got.found_existing);
+        }
+        cursor = page.next orelse break;
+    }
+    try std.testing.expectEqual(@as(usize, 117), seen.count());
+    try std.testing.expect(pages >= 17);
+    try std.testing.expect(seen.contains("{\"id\":\"8\",\"name\":\"Street 8 again\"}"));
+    try std.testing.expect(!seen.contains("{\"id\":\"8\",\"name\":\"Street 8\"}"));
+    try std.testing.expect(!seen.contains("{\"id\":\"77\",\"name\":\"Street 77\"}"));
+    try std.testing.expect(!seen.contains("{\"id\":\"100\",\"name\":\"Street 100\"}"));
+
+    // A page of few bytes still has a document.
+    const small = try collection.page(arena, null, 100, 1);
+    try std.testing.expectEqual(@as(usize, 1), small.documents.len);
+
+    // Half way, the segments change: the reading has to start again.
+    const half = (try collection.page(arena, null, 60, 1 << 20)).next.?;
+    const in_fresh = (try collection.page(arena, null, 100, 1 << 20)).next.?;
+    try std.testing.expect(in_fresh == .fresh);
+    try collection.optimize();
+    try std.testing.expectError(error.Moved, collection.page(arena, half, 7, 1 << 20));
+    try std.testing.expectError(error.Moved, collection.page(arena, in_fresh, 7, 1 << 20));
+    const again = try collection.page(arena, null, 1000, 1 << 20);
+    try std.testing.expectEqual(@as(usize, 117), again.documents.len);
+    try std.testing.expect(again.next == null);
 }
 
 const Onlooker = struct {
