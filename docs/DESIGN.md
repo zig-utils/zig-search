@@ -99,7 +99,7 @@ The filter is applied inside the text search: the search goes as if the other do
 
 A segment never changes, so a collection (`src/collection.zig`) is several segments and the little that is not in one yet.
 
-- **The log.** Every change is first a record in a write-ahead log (`src/wal.zig`): the length of its payload, a CRC-32, a kind, and the payload, which is a whole document or the id of one to remove. Records gather in memory and `commit` writes them; a change is done when `commit` returns. With `sync` (the default) that is when they are on disk; without, when the operating system has them, which outlasts the process but not a power cut.
+- **The log.** Every change is first a record in a write-ahead log (`src/wal.zig`): the length of its payload, a 32-bit hash of the rest, a kind, and the payload, which is a whole document or the id of one to remove. Records gather in memory and `commit` writes them; a change is done when `commit` returns. With `sync` (the default) that is when they are on disk; without, when the operating system has them, which outlasts the process but not a power cut.
 - **A cut-off end.** A process killed part-way through a write leaves a record cut short. Reading a log stops at the first record that is not whole and right, and the file is cut there before anything is added.
 - **Fresh documents** are kept in memory. A search builds a segment of them when it needs one, and a second small one for the few that have come since, so that a write followed by a search does not build everything again.
 - **A flush** writes the fresh documents as a segment file, starts a new log, and then replaces the manifest: after 8,192 documents or 16 MB by default.

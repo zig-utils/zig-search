@@ -2,7 +2,7 @@
 //! else, so that a process that dies loses nothing it said was done.
 //!
 //! A log is a file of records after an eight-byte header. A record is the length of its
-//! payload (four bytes, little-endian), a CRC-32 of the kind and the payload, one byte for the
+//! payload (four bytes, little-endian), a 32-bit hash of the kind and the payload, one byte for the
 //! kind, and the payload. Records are gathered in memory and written by `commit`, which is
 //! when they count as done.
 //!
@@ -14,7 +14,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const magic = "ZWAL0001";
+pub const magic = "ZWAL0002";
+
+/// What tells a whole record from one cut short or damaged. It guards against accidents and
+/// not against anyone, so it is a hash that is quick to take.
+fn check(kind: u8, payload: []const u8) u32 {
+    return @truncate(std.hash.Wyhash.hash(0x5ea5_c4ec ^ @as(u64, kind), payload));
+}
 
 pub const Kind = enum(u8) {
     /// The payload is a document, which replaces any other with its id.
@@ -48,8 +54,8 @@ pub const Reader = struct {
         if (rest.len < head_len) return null;
         const len = std.mem.readInt(u32, rest[0..4], .little);
         if (len > max_payload or rest.len - head_len < len) return null;
-        const crc = std.mem.readInt(u32, rest[4..8], .little);
-        if (std.hash.Crc32.hash(rest[8 .. head_len + len]) != crc) return null;
+        const want = std.mem.readInt(u32, rest[4..8], .little);
+        if (check(rest[8], rest[head_len .. head_len + len]) != want) return null;
         const kind = std.enums.fromInt(Kind, rest[8]) orelse return null;
         self.good += head_len + len;
         return .{ .kind = kind, .payload = rest[head_len .. head_len + len] };
@@ -98,10 +104,7 @@ pub const Log = struct {
         var head: [head_len]u8 = undefined;
         std.mem.writeInt(u32, head[0..4], @intCast(payload.len), .little);
         head[8] = @backingInt(kind);
-        var crc = std.hash.Crc32.init();
-        crc.update(head[8..9]);
-        crc.update(payload);
-        std.mem.writeInt(u32, head[4..8], crc.final(), .little);
+        std.mem.writeInt(u32, head[4..8], check(head[8], payload), .little);
         try self.pending.ensureUnusedCapacity(self.allocator, head_len + payload.len);
         self.pending.appendSliceAssumeCapacity(&head);
         self.pending.appendSliceAssumeCapacity(payload);

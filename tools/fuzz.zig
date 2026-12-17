@@ -17,6 +17,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzLz4(init.gpa, random, iterations / 20 + 1);
     try fuzzSegment(init.gpa, random, iterations / 100 + 1);
     try fuzzMerge(init.gpa, random, iterations / 100 + 1);
+    try fuzzDocument(init.gpa, random, iterations);
     try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
@@ -602,6 +603,81 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
             }
         }
         for (0..40) |_| try fuzzQuery(arena, random, &segment, docs, cols);
+    }
+}
+
+/// The quick reader of documents and the general parser must agree: on documents made of the
+/// pieces below, and on the same with a few bytes changed.
+fn fuzzDocument(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const names = [_][]const u8{ "id", "name", "alt", "tags", "rank", "score", "at", "other", "more" };
+    const values = [_][]const u8{
+        "\"Main Street\"",                              "\"\"",
+        "\"Élysée 東京\"",
+        "\"a\\\"b\"",                                   "\"\\u00e9\"",
+        "\"x\ty\"",                                     "7",
+        "-3",                                           "0",
+        "-0",                                           "01",
+        "1.5",                                          "-0.25",
+        "1e3",                                          "1.",
+        "12345678901234567",                            "123456789012345678901234567890",
+        "0.1000000000000000055511151231257827",         "true",
+        "false",                                        "null",
+        "nul",                                          "[]",
+        "[1,2]",                                        "[\"a\",\"b\"]",
+        "[55.5, 12.5]",                                 "[\"a\",1,null]",
+        "[[1]]",                                        "{\"a\":1}",
+        "{}",                                           "[91,181]",
+        "{\"a\":{\"b\":[1,{\"c\":null}]},\"d\":\"e\"}", "{\"a\":1,\"a\":2}",
+        "[[],[{}]]",                                    "{\"a\":[1,2,}",
+        "[[[[[[[[1]]]]]]]]",                            "[1,]",
+        "\"open",                                       "-",
+        "",
+    };
+    const spaces = [_][]const u8{ "", "", "", " ", "\n", "\t ", "\r\n" };
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const schema = search.document.Schema{
+            .id = "id",
+            .fields = &.{ "name", "alt", "tags" },
+            .columns = &.{ .{ .name = "tags", .kind = .keyword }, .{ .name = "rank", .kind = .int }, .{ .name = "score", .kind = .float }, .{ .name = "at", .kind = .geo }, .{ .name = "name", .kind = .keyword } },
+        };
+        var json: std.ArrayList(u8) = .empty;
+        const space = struct {
+            fn put(a: std.mem.Allocator, r: std.Random, out: *std.ArrayList(u8), from: []const []const u8) !void {
+                try out.appendSlice(a, from[r.uintLessThan(usize, from.len)]);
+            }
+        }.put;
+        try space(arena, random, &json, &spaces);
+        try json.append(arena, '{');
+        const members = random.uintLessThan(usize, 9);
+        for (0..members) |i| {
+            if (i > 0) try json.append(arena, ',');
+            try space(arena, random, &json, &spaces);
+            try json.append(arena, '"');
+            try json.appendSlice(arena, names[random.uintLessThan(usize, names.len)]);
+            try json.append(arena, '"');
+            try space(arena, random, &json, &spaces);
+            try json.append(arena, ':');
+            try space(arena, random, &json, &spaces);
+            try space(arena, random, &json, &values);
+            try space(arena, random, &json, &spaces);
+        }
+        try json.append(arena, '}');
+        try space(arena, random, &json, &spaces);
+        // Now and then some damage.
+        if (json.items.len > 0) switch (random.uintLessThan(u8, 6)) {
+            0 => json.items[random.uintLessThan(usize, json.items.len)] = random.int(u8),
+            1 => json.items.len = random.uintLessThan(usize, json.items.len),
+            2 => _ = json.orderedRemove(random.uintLessThan(usize, json.items.len)),
+            else => {},
+        };
+        if (!try search.document.agree(arena, schema, json.items)) {
+            std.debug.print("the readers differ on: {s}\n", .{json.items});
+            return error.FuzzDocumentDiffers;
+        }
     }
 }
 

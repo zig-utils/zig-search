@@ -58,25 +58,49 @@ pub const Read = struct {
 
 pub const Error = error{NotAnObject} || Allocator.Error;
 
-/// What the schema takes from a document. Everything returned lives in `scratch`.
+/// What the schema takes from a document. Everything returned lives in `scratch`, or is part
+/// of `json`.
 pub fn read(scratch: Allocator, schema: Schema, json: []const u8) Error!Read {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.NotAnObject,
-    };
-    if (parsed != .object) return error.NotAnObject;
+    return readWith(scratch, schema, json, true);
+}
+
+/// As `read`, by the general parser alone: what `read` is checked against.
+pub fn readSlow(scratch: Allocator, schema: Schema, json: []const u8) Error!Read {
+    return readWith(scratch, schema, json, false);
+}
+
+fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) Error!Read {
+    // The id, then the fields, then the columns.
+    const members = try scratch.alloc(?std.json.Value, 1 + schema.fields.len + schema.columns.len);
+    @memset(members, null);
+    if (!quick or !try quickMembers(scratch, schema, json, members)) {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NotAnObject,
+        };
+        if (parsed != .object) return error.NotAnObject;
+        members[0] = parsed.object.get(schema.id);
+        for (schema.fields, members[1..][0..schema.fields.len]) |name, *member| member.* = parsed.object.get(name);
+        for (schema.columns, members[1 + schema.fields.len ..]) |spec, *member| member.* = parsed.object.get(spec.name);
+    }
     const values = try scratch.alloc([]const u8, schema.fields.len);
-    for (schema.fields, values) |name, *value| value.* = try textOf(scratch, parsed.object.get(name));
+    for (values, members[1..][0..schema.fields.len]) |*value, member| value.* = try textOf(scratch, member);
     const column_values = try scratch.alloc(columns.Value, schema.columns.len);
     var mistyped: usize = 0;
-    for (schema.columns, column_values) |spec, *value| {
-        value.* = try columnValue(scratch, spec.kind, parsed.object.get(spec.name), &mistyped);
+    for (schema.columns, column_values, members[1 + schema.fields.len ..]) |spec, *value, member| {
+        value.* = try columnValue(scratch, spec.kind, member, &mistyped);
     }
-    return .{ .id = try idText(scratch, parsed.object.get(schema.id)), .values = values, .column_values = column_values, .mistyped = mistyped };
+    return .{ .id = try idText(scratch, members[0]), .values = values, .column_values = column_values, .mistyped = mistyped };
 }
 
 /// Only the id of a document, or null when it has none.
 pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!?[]const u8 {
+    var members = [1]?std.json.Value{null};
+    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members)) return idText(scratch, members[0]);
+    return idOfSlow(scratch, schema, json);
+}
+
+pub fn idOfSlow(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!?[]const u8 {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -84,6 +108,225 @@ pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Erro
     if (parsed != .object) return null;
     return idText(scratch, parsed.object.get(schema.id));
 }
+
+/// Reads a document of the plain kind nearly all are: one object of strings without
+/// escapes, numbers, `true`, `false`, `null`, and lists of those. The members the schema
+/// names go to `members`. False for anything else, a document that is not JSON included:
+/// the general parser then reads it, and decides. When this returns true, it found what that
+/// parser would have.
+fn quickMembers(scratch: Allocator, schema: Schema, json: []const u8, members: []?std.json.Value) Allocator.Error!bool {
+    // What an earlier try left behind must not be taken for this document's.
+    @memset(members, null);
+    var quick = Quick{ .json = json };
+    quick.space();
+    if (!quick.take('{')) return false;
+    // Every name so far: one that comes twice makes the document no good.
+    var names: [48][]const u8 = undefined;
+    var marks: [48]u32 = undefined;
+    var count: usize = 0;
+    // A mark of each name the schema has, to tell most names apart without reading them.
+    var wanted_marks: [64]u32 = undefined;
+    const wanted_count = 1 + schema.fields.len + schema.columns.len;
+    if (wanted_count > wanted_marks.len) return false;
+    wanted_marks[0] = markOf(schema.id);
+    for (schema.fields, wanted_marks[1..][0..schema.fields.len]) |field, *slot| slot.* = markOf(field);
+    for (schema.columns, wanted_marks[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *slot| slot.* = markOf(spec.name);
+    quick.space();
+    if (!quick.take('}')) while (true) {
+        const name = quick.string() orelse return false;
+        if (count == names.len) return false;
+        const mark = markOf(name);
+        for (names[0..count], marks[0..count]) |earlier, earlier_mark| {
+            if (earlier_mark == mark and std.mem.eql(u8, earlier, name)) return false;
+        }
+        names[count] = name;
+        marks[count] = mark;
+        count += 1;
+        quick.space();
+        if (!quick.take(':')) return false;
+        quick.space();
+
+        var wanted = false;
+        for (wanted_marks[0..wanted_count]) |one| wanted = wanted or one == mark;
+        if (!wanted) {
+            if (!quick.skip(6)) return false;
+        } else {
+            const value = try quick.value(scratch) orelse return false;
+            if (std.mem.eql(u8, name, schema.id)) members[0] = value;
+            for (schema.fields, members[1..][0..schema.fields.len]) |field, *member| {
+                if (std.mem.eql(u8, name, field)) member.* = value;
+            }
+            for (schema.columns, members[1 + schema.fields.len ..]) |spec, *member| {
+                if (std.mem.eql(u8, name, spec.name)) member.* = value;
+            }
+        }
+        quick.space();
+        if (quick.take('}')) break;
+        if (!quick.take(',')) return false;
+        quick.space();
+    };
+    quick.space();
+    return quick.pos == json.len;
+}
+
+/// Different for most pairs of different names: the length and the bytes at both ends.
+fn markOf(name: []const u8) u32 {
+    if (name.len == 0) return 0;
+    return @as(u32, @truncate(name.len)) << 16 | @as(u32, name[0]) << 8 | name[name.len - 1];
+}
+
+const Quick = struct {
+    json: []const u8,
+    pos: usize = 0,
+
+    fn space(self: *Quick) void {
+        while (self.pos < self.json.len) : (self.pos += 1) {
+            switch (self.json[self.pos]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            }
+        }
+    }
+
+    fn take(self: *Quick, byte: u8) bool {
+        if (self.pos >= self.json.len or self.json[self.pos] != byte) return false;
+        self.pos += 1;
+        return true;
+    }
+
+    /// A string with no escapes in it: what is between the quotes.
+    fn string(self: *Quick) ?[]const u8 {
+        if (!self.take('"')) return null;
+        const start = self.pos;
+        var plain = true;
+        while (self.pos < self.json.len) : (self.pos += 1) {
+            const byte = self.json[self.pos];
+            if (byte == '"') {
+                const text = self.json[start..self.pos];
+                self.pos += 1;
+                if (!plain and !std.unicode.utf8ValidateSlice(text)) return null;
+                return text;
+            }
+            if (byte == '\\' or byte < 0x20) return null;
+            if (byte >= 0x80) plain = false;
+        }
+        return null;
+    }
+
+    /// A number written the usual way, short enough that it is surely read exactly as the
+    /// general parser reads it.
+    fn number(self: *Quick) ?std.json.Value {
+        const start = self.pos;
+        var pos = self.pos;
+        const json = self.json;
+        if (pos < json.len and json[pos] == '-') pos += 1;
+        const digits = pos;
+        while (pos < json.len and std.ascii.isDigit(json[pos])) pos += 1;
+        if (pos == digits or pos - digits > 15) return null;
+        if (json[digits] == '0' and pos - digits > 1) return null;
+        var whole = true;
+        if (pos < json.len and json[pos] == '.') {
+            whole = false;
+            pos += 1;
+            const fraction = pos;
+            while (pos < json.len and std.ascii.isDigit(json[pos])) pos += 1;
+            if (pos == fraction) return null;
+        }
+        // An exponent, or anything else that may yet be part of a number, is left to the
+        // general parser.
+        if (pos < json.len) switch (json[pos]) {
+            ',', '}', ']', ' ', '\t', '\n', '\r' => {},
+            else => return null,
+        };
+        const text = json[start..pos];
+        if (pos - start > 40 or std.mem.eql(u8, text, "-0")) return null;
+        self.pos = pos;
+        if (whole) return .{ .integer = std.fmt.parseInt(i64, text, 10) catch return null };
+        const float = std.fmt.parseFloat(f64, text) catch return null;
+        return .{ .float = float };
+    }
+
+    fn scalar(self: *Quick) ?std.json.Value {
+        if (self.pos >= self.json.len) return null;
+        switch (self.json[self.pos]) {
+            '"' => return .{ .string = self.string() orelse return null },
+            '-', '0'...'9' => return self.number(),
+            't', 'f', 'n' => {
+                const rest = self.json[self.pos..];
+                inline for (.{ "true", "false", "null" }, .{ std.json.Value{ .bool = true }, std.json.Value{ .bool = false }, std.json.Value.null }) |word, literal| {
+                    if (std.mem.startsWith(u8, rest, word)) {
+                        self.pos += word.len;
+                        return literal;
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Passes over a value that the schema does not name, which may have objects and lists
+    /// inside it some way down. False when it is not plainly a good one.
+    fn skip(self: *Quick, deeper: u8) bool {
+        if (self.pos >= self.json.len) return false;
+        switch (self.json[self.pos]) {
+            '{' => {
+                if (deeper == 0) return false;
+                self.pos += 1;
+                var names: [16][]const u8 = undefined;
+                var count: usize = 0;
+                self.space();
+                if (self.take('}')) return true;
+                while (true) {
+                    const name = self.string() orelse return false;
+                    if (count == names.len) return false;
+                    for (names[0..count]) |earlier| {
+                        if (std.mem.eql(u8, earlier, name)) return false;
+                    }
+                    names[count] = name;
+                    count += 1;
+                    self.space();
+                    if (!self.take(':')) return false;
+                    self.space();
+                    if (!self.skip(deeper - 1)) return false;
+                    self.space();
+                    if (self.take('}')) return true;
+                    if (!self.take(',')) return false;
+                    self.space();
+                }
+            },
+            '[' => {
+                if (deeper == 0) return false;
+                self.pos += 1;
+                self.space();
+                if (self.take(']')) return true;
+                while (true) {
+                    if (!self.skip(deeper - 1)) return false;
+                    self.space();
+                    if (self.take(']')) return true;
+                    if (!self.take(',')) return false;
+                    self.space();
+                }
+            },
+            else => return self.scalar() != null,
+        }
+    }
+
+    /// A value the schema names: one of the above, or a list of them.
+    fn value(self: *Quick, scratch: Allocator) Allocator.Error!?std.json.Value {
+        if (!self.take('[')) return self.scalar();
+        var items = std.json.Array.init(scratch);
+        self.space();
+        if (self.take(']')) return .{ .array = items };
+        while (true) {
+            try items.append(self.scalar() orelse return null);
+            self.space();
+            if (self.take(']')) return .{ .array = items };
+            if (!self.take(',')) return null;
+            self.space();
+        }
+    }
+};
 
 fn idText(scratch: Allocator, maybe_value: ?std.json.Value) Allocator.Error!?[]const u8 {
     const value = maybe_value orelse return null;
@@ -185,4 +428,92 @@ test "what a schema takes from a document" {
     try std.testing.expectError(error.NotAnObject, read(arena, schema, "not json"));
     try std.testing.expectError(error.InvalidColumns, Schema.parse(arena, "id", "name", "a:int,a:int"));
     try std.testing.expectError(error.NoFields, Schema.parse(arena, "id", "", ""));
+}
+
+fn sameRead(a: Read, b: Read) bool {
+    if ((a.id == null) != (b.id == null) or a.mistyped != b.mistyped) return false;
+    if (a.id != null and !std.mem.eql(u8, a.id.?, b.id.?)) return false;
+    for (a.values, b.values) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    for (a.column_values, b.column_values) |x, y| {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        switch (x) {
+            .none => {},
+            .int => |number| if (number != y.int) return false,
+            .float => |number| if (@as(u64, @bitCast(number)) != @as(u64, @bitCast(y.float))) return false,
+            .keyword => |text| if (!std.mem.eql(u8, text, y.keyword)) return false,
+            .keywords => |texts| {
+                if (texts.len != y.keywords.len) return false;
+                for (texts, y.keywords) |one, other| if (!std.mem.eql(u8, one, other)) return false;
+            },
+            .geo => |point| if (point[0] != y.geo[0] or point[1] != y.geo[1]) return false,
+        }
+    }
+    return true;
+}
+
+/// Whether the quick reader and the general parser agree on a document: both refuse it, or
+/// both take the same from it.
+pub fn agree(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!bool {
+    const quick = read(scratch, schema, json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAnObject => null,
+    };
+    const slow = readSlow(scratch, schema, json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAnObject => null,
+    };
+    if ((quick == null) != (slow == null)) return false;
+    if (quick != null and !sameRead(quick.?, slow.?)) return false;
+    const id = try idOf(scratch, schema, json);
+    const slow_id = try idOfSlow(scratch, schema, json);
+    if ((id == null) != (slow_id == null)) return false;
+    return id == null or std.mem.eql(u8, id.?, slow_id.?);
+}
+
+test "the quick reader takes what the general parser takes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schema = try Schema.parse(arena, "id", "name,alt,tags", "tags:keyword,rank:int,score:float,at:geo");
+    for ([_][]const u8{
+        \\{"id":7,"name":"Main Street","alt":["High St","Old Rd"],"tags":["a","b"],"rank":3,"score":1.5,"at":[55.5,12.5]}
+        ,
+        \\ { "id" : "x" , "name" : "Élysée 東京" , "alt" : [ ] , "rank" : -12 , "score" : 3 , "at" : [ -33 , 151.25 ] , "more" : null }
+        ,
+        \\{"id":"a\\u00e9","name":"esc\\"aped"}
+        ,
+        \\{"id":1,"name":"twice","name":"twice"}
+        ,
+        \\{"id":1,"other":"twice","other":"twice"}
+        ,
+        \\{"id":123456789012345678901234567890,"rank":1e3,"score":-0}
+        ,
+        \\{"id":0,"rank":01}
+        ,
+        \\{"id":true,"name":12.50,"alt":[1,"two",null,[3]],"tags":"one","rank":false,"score":"no","at":[91,0]}
+        ,
+        \\{"id":"","name":{"deep":1},"rank":9007199254740993,"score":0.1}
+        ,
+        "{\"id\":1,\"name\":\"bad \xff utf8\"}",
+        "{\"id\":1,\"name\":\"tab\there\"}",
+        "{\"id\":1} trailing",
+        "{\"id\":1,}",
+        "{}",
+        "",
+        "[]",
+        "{\"id\":-}",
+        "{\"id\":1.}",
+        "{\"id\":nul}",
+        "{\"id\":1,\"at\":[1,2",
+    }) |json| {
+        if (!try agree(arena, schema, json)) {
+            std.debug.print("differs on: {s}\n", .{json});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // And the quick reader is the one that read the ordinary ones.
+    var members = [1]?std.json.Value{null};
+    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":7,\"name\":[\"a\",2.5,null]}", &members));
+    try std.testing.expectEqual(@as(i64, 7), members[0].?.integer);
+    try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\nb\"}", &members));
 }
