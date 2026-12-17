@@ -505,6 +505,8 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 .tuning = .{
                     .streams_from = ([_]u64{ 0, 4, 4096 })[random.uintLessThan(usize, 3)],
                     .streams_work = ([_]u64{ 1, 2, 1000 })[random.uintLessThan(usize, 3)],
+                    .open_work = ([_]u64{ 0, 4, 1000 })[random.uintLessThan(usize, 3)],
+                    .probe_steps = ([_]u64{ 0, 0, 2, 4096 })[random.uintLessThan(usize, 4)],
                 },
                 .fields = names[0..order.len],
             };
@@ -894,6 +896,8 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
             .tuning = .{
                 .streams_from = ([_]u64{ 0, 4, 4096 })[random.uintLessThan(usize, 3)],
                 .streams_work = ([_]u64{ 1, 2, 1000 })[random.uintLessThan(usize, 3)],
+                .open_work = ([_]u64{ 0, 4, 1000 })[random.uintLessThan(usize, 3)],
+                .probe_steps = ([_]u64{ 0, 0, 2, 4096 })[random.uintLessThan(usize, 4)],
             },
             .fields = names[0..order.len],
         },

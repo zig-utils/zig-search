@@ -836,6 +836,11 @@ pub const Tuning = struct {
     /// The streams are given up for a plain read once they have cost this many times what the
     /// plain read would.
     streams_work: u64 = 2,
+    /// What opening one posting list counts as, in steps of a read.
+    open_work: u64 = 4,
+    /// Before the streams, the documents with both words are read for this many steps. The
+    /// streams are used only if that finds as many as were asked for. 0 is: always use them.
+    probe_steps: u64 = 4096,
 };
 
 /// Why a document is where it is in the results. Lower is better in every part.
@@ -1024,7 +1029,8 @@ pub const Segment = struct {
         if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
 
         const all = words.items;
-        const whole = try searchWords(arena, searched.items, all, options);
+        var memo = Memo{};
+        const whole = try searchWords(arena, searched.items, all, options, &memo);
         if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
 
         // Nothing has every word. First try leaving out any one of them.
@@ -1034,7 +1040,7 @@ pub const Segment = struct {
             const rest = try arena.alloc(Word, all.len - 1);
             @memcpy(rest[0..left_out], all[0..left_out]);
             @memcpy(rest[left_out..], all[left_out + 1 ..]);
-            const result = try searchWords(arena, searched.items, rest, options);
+            const result = try searchWords(arena, searched.items, rest, options, &memo);
             for (result.docs, result.scores) |doc, score| {
                 var charged = score;
                 charged.missing += 1;
@@ -1049,7 +1055,7 @@ pub const Segment = struct {
         var kept = all.len - 1;
         while (kept > 1) {
             kept -= 1;
-            const result = try searchWords(arena, searched.items, all[0..kept], options);
+            const result = try searchWords(arena, searched.items, all[0..kept], options, &memo);
             if (result.docs.len == 0 and kept > 1) continue;
             for (result.scores) |*score| score.missing += @intCast(all.len - kept);
             return result;
@@ -1080,12 +1086,12 @@ fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool) !Searc
 
 /// The best documents for these words: as typed when enough match that way, and otherwise with
 /// typos, and with a space taken out or put in.
-fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions) !SearchResult {
+fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo) !SearchResult {
     var any_typos = false;
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -1112,7 +1118,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
             @memcpy(other[0..i], words[0..i]);
             other[i] = joined;
             @memcpy(other[i + 1 ..], words[i + 2 ..]);
-            complete = try otherWay(arena, fields, other, options, &found) and complete;
+            complete = try otherWay(arena, fields, other, options, &found, memo) and complete;
         }
         // One word written as two.
         if (n < max_query_words) for (words, 0..) |word, i| {
@@ -1130,7 +1136,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
                 other[i] = left;
                 other[i + 1] = right;
                 @memcpy(other[i + 2 ..], words[i + 1 ..]);
-                complete = try otherWay(arena, fields, other, options, &found) and complete;
+                complete = try otherWay(arena, fields, other, options, &found, memo) and complete;
             }
         };
     }
@@ -1166,9 +1172,9 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 }
 
 /// Searches the query written another way, with every word as typed, and charges one typo.
-fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found)) !bool {
+fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -1187,6 +1193,20 @@ fn known(fields: []const *const Segment.Field, word: Word) bool {
     }
     return false;
 }
+
+/// The lists each word of one query was found to match through. A query that matches nothing
+/// is tried again in other ways, mostly with the same words: each is looked up once.
+const Memo = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        text: []const u8,
+        as_prefix: bool,
+        typos: u8,
+        which: Searcher.Which,
+        found: []const Source,
+    };
+};
 
 const Word = struct {
     text: []const u8,
@@ -1230,6 +1250,7 @@ const Searcher = struct {
     rules: [5]Rule = default_rules,
     allow: ?Allow = null,
     tuning: Tuning = .{},
+    memo: ?*Memo = null,
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -1246,7 +1267,26 @@ const Searcher = struct {
     const Which = enum { without_typos, only_typos, all };
 
     /// Every posting list `word` can match through.
-    fn sources(self: *Searcher, word: Word, which: Which) !std.ArrayList(Source) {
+    fn sources(self: *Searcher, word: Word, which: Which) ![]Source {
+        // Without typos allowed, a pass that asks for them finds what the pass without does.
+        const typos = if (which == .without_typos) 0 else word.typos;
+        const kind: Which = if (typos == 0 and which == .all) .without_typos else which;
+        if (self.memo) |memo| {
+            for (memo.entries.items) |entry| {
+                if (entry.as_prefix == word.as_prefix and entry.typos == typos and entry.which == kind and std.mem.eql(u8, entry.text, word.text)) {
+                    // A copy, because callers put theirs in order.
+                    return self.arena.dupe(Source, entry.found);
+                }
+            }
+        }
+        const found = try self.lookUp(word, which);
+        if (self.memo) |memo| {
+            try memo.entries.append(self.arena, .{ .text = word.text, .as_prefix = word.as_prefix, .typos = typos, .which = kind, .found = try self.arena.dupe(Source, found) });
+        }
+        return found;
+    }
+
+    fn lookUp(self: *Searcher, word: Word, which: Which) ![]Source {
         var found: std.ArrayList(Source) = .empty;
         for (self.fields, 0..) |candidate, i| {
             const rank: u8 = @intCast(i);
@@ -1278,7 +1318,7 @@ const Searcher = struct {
                 }
             }
         }
-        return found;
+        return found.items;
     }
 
     /// Appends one source for each posting list of the entry at `offset`.
@@ -1354,6 +1394,8 @@ const Searcher = struct {
             /// Both words in one field where one of them is rare: every such document is
             /// scored in full.
             field,
+            /// Every document with both words, or those of them on `list`, scored in full.
+            whole,
         },
         rank: u8 = 0,
         first: u16,
@@ -1380,17 +1422,20 @@ const Searcher = struct {
     fn twoWords(self: *Searcher, which: Which) !?Pass {
         const one = self.words[0];
         const two = self.words[1];
-        if (repeatsWord(two, one)) return null;
+        // The second word may be the first again, or its start. The first word's own place
+        // is then not a place for the second.
+        const repeat = repeatsWord(two, one);
+        const repeats = [2]u8{ 0, @intFromBool(repeat) };
         const found_one = try self.sources(one, which);
         const found_two = try self.sources(two, which);
-        if (found_one.items.len == 0 or found_two.items.len == 0) return Pass{};
-        const firsts = try self.classesOf(found_one.items);
-        const seconds = try self.classesOf(found_two.items);
+        if (found_one.len == 0 or found_two.len == 0) return Pass{};
+        const firsts = try self.classesOf(found_one);
+        const seconds = try self.classesOf(found_two);
         if (firsts.len * seconds.len > 2048) return null;
 
         // With a rare word there is little to read, and reading it all is quicker than this.
         var plain: u64 = std.math.maxInt(u64);
-        for ([_][]const Source{ found_one.items, found_two.items }) |found| {
+        for ([_][]const Source{ found_one, found_two }) |found| {
             var docs: u64 = 0;
             for (found) |source| docs += postings.Iterator.init(source.list).len();
             plain = @min(plain, docs);
@@ -1400,9 +1445,32 @@ const Searcher = struct {
         var work: u64 = 0;
 
         var as_typed = true;
-        for (found_one.items) |source| as_typed = as_typed and source.typos == 0;
-        for (found_two.items) |source| as_typed = as_typed and source.typos == 0;
+        for (found_one) |source| as_typed = as_typed and source.typos == 0;
+        for (found_two) |source| as_typed = as_typed and source.typos == 0;
         const short = as_typed and two.as_prefix and two.chars <= 2;
+        if (repeat and !as_typed) return null;
+
+        // Streams pay off when many documents have both words: the best are then found long
+        // before most are read. With few, or few that a filter lets through, every stream is
+        // read to its end for nothing. So first see how often the two meet.
+        if (self.tuning.probe_steps > 0) {
+            var probe_state = std.heap.ArenaAllocator.init(self.arena);
+            defer probe_state.deinit();
+            const probe = probe_state.allocator();
+            const words = try Intersection.init(probe, &.{ found_one, found_two }, null, false);
+            const narrow = (try self.narrowing(probe)).?;
+            const together = try probe.alloc(Union, 2 + narrow.len);
+            @memcpy(together[0..2], words.unions);
+            @memcpy(together[2..], narrow);
+            var both = try Intersection.of(probe, together);
+            both.step_limit = self.tuning.probe_steps;
+            var seen: usize = 0;
+            var doc = both.advance(0);
+            while (doc != postings.no_more and seen < self.limit) : (doc = both.advance(doc + 1)) {
+                seen += @intFromBool(self.allows(doc));
+            }
+            if (seen < self.limit) return null;
+        }
 
         var streams: std.ArrayList(Stream) = .empty;
         for (self.fields, 0..) |candidate, at| {
@@ -1424,11 +1492,31 @@ const Searcher = struct {
                     }
                 }
             }
+            if (repeat and !short) {
+                // The neighbour lists of the first word and the start of the second hold every
+                // document where the two are near in this field, and others: each is scored
+                // in full, and none is nearer than its list says.
+                const marker = try std.mem.concat(self.arena, u8, &.{ one.text, "\x00" });
+                const start = firstChars(two.text, 2) orelse two.text;
+                if (candidate.pairs.get(marker) != null) {
+                    listed = true;
+                    for (1..max_pair_distance) |distance| {
+                        const key = try std.mem.concat(self.arena, u8, &.{ marker, start, &.{@as(u8, @intCast(distance))} });
+                        const offset = candidate.pairs.get(key) orelse continue;
+                        var near = self.streamOf(.whole, firsts[0], seconds[0], 0, 0, @intCast(distance), rank, pairList(candidate.postings, offset));
+                        near.floor.attribute = 0;
+                        near.floor.edges = 0;
+                        near.floor.inexact = 0;
+                        near.key = near.floor.keyBy(self.rules);
+                        try streams.append(self.arena, near);
+                    }
+                }
+            }
             if (listed) continue;
             // Few documents have both words here: one stream of them all, scored in full.
-            const in_field = @min(docsIn(found_one.items, rank), docsIn(found_two.items, rank));
+            const in_field = @min(docsIn(found_one, rank), docsIn(found_two, rank));
             if (in_field == 0) continue;
-            if (in_field < self.tuning.streams_from) {
+            if (in_field < self.tuning.streams_from or repeat) {
                 var whole = self.streamOf(.field, firsts[0], seconds[0], 0, 0, 1, rank, &.{});
                 // Nothing can score better than the best of each word: this is read first.
                 whole.floor.attribute = 0;
@@ -1439,14 +1527,22 @@ const Searcher = struct {
                 continue;
             }
             for (firsts, 0..) |first, i| {
-                if (!inField(found_one.items, rank, first.typos)) continue;
+                if (!inField(found_one, rank, first.typos)) continue;
                 for (seconds, 0..) |second, j| {
-                    if (!inField(found_two.items, rank, second.typos)) continue;
+                    if (!inField(found_two, rank, second.typos)) continue;
                     try streams.append(self.arena, self.streamOf(.together, first, second, i, j, 1, rank, &.{}));
                 }
             }
         }
-        for (firsts, 0..) |first, i| {
+        if (repeat) {
+            // Whether the second word has a place of its own is only known by looking.
+            var rest = self.streamOf(.whole, firsts[0], seconds[0], 0, 0, max_pair_distance, 0, &.{});
+            rest.floor.attribute = 0;
+            rest.floor.edges = 0;
+            rest.floor.inexact = 0;
+            rest.key = rest.floor.keyBy(self.rules);
+            try streams.append(self.arena, rest);
+        } else for (firsts, 0..) |first, i| {
             for (seconds, 0..) |second, j| {
                 try streams.append(self.arena, self.streamOf(.apart, first, second, i, j, max_pair_distance, 0, &.{}));
             }
@@ -1470,20 +1566,32 @@ const Searcher = struct {
             const scratch = scratch_state.allocator();
             var unions: [4 + max_required]Union = undefined;
             var count: usize = 2;
-            if (next.kind != .field) {
+            if (next.kind != .field and next.kind != .whole) {
                 unions[0] = try Union.init(scratch, firsts[next.first].sources);
                 unions[1] = try Union.init(scratch, seconds[next.second].sources);
             }
             var scorer: Scorer = undefined;
             switch (next.kind) {
                 .apart => {},
+                .whole => {
+                    unions[0] = try Union.init(scratch, found_one);
+                    unions[1] = try Union.init(scratch, found_two);
+                    scorer = try Scorer.init(scratch, unions[0..2], &repeats);
+                    scorer.rules = self.rules;
+                    if (next.list.len > 0) {
+                        const ready = try scratch.alloc(Source, 1);
+                        ready[0] = .{ .list = next.list, .rank = next.rank, .typos = 0, .exact = true };
+                        unions[2] = try Union.init(scratch, ready);
+                        count = 3;
+                    }
+                },
                 .field => {
-                    unions[0] = try Union.init(scratch, try sourcesIn(scratch, found_one.items, next.rank, null));
-                    unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two.items, next.rank, null));
-                    unions[2] = try Union.init(scratch, found_one.items);
-                    unions[3] = try Union.init(scratch, found_two.items);
+                    unions[0] = try Union.init(scratch, try sourcesIn(scratch, found_one, next.rank, null));
+                    unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two, next.rank, null));
+                    unions[2] = try Union.init(scratch, found_one);
+                    unions[3] = try Union.init(scratch, found_two);
                     count = 4;
-                    scorer = try Scorer.init(scratch, unions[2..4], &.{ 0, 0 });
+                    scorer = try Scorer.init(scratch, unions[2..4], &repeats);
                     scorer.rules = self.rules;
                 },
                 .near => {
@@ -1497,8 +1605,8 @@ const Searcher = struct {
                     // the words score.
                     unions[2] = unions[0];
                     unions[3] = unions[1];
-                    unions[0] = try Union.init(scratch, try sourcesIn(scratch, found_one.items, next.rank, firsts[next.first].typos));
-                    unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two.items, next.rank, seconds[next.second].typos));
+                    unions[0] = try Union.init(scratch, try sourcesIn(scratch, found_one, next.rank, firsts[next.first].typos));
+                    unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two, next.rank, seconds[next.second].typos));
                     count = 4;
                 },
             }
@@ -1506,6 +1614,10 @@ const Searcher = struct {
                 unions[count] = narrow;
                 count += 1;
             }
+            // Opening a stream's lists is work too, and with a filter that lets little
+            // through it can be most of it.
+            for (unions[0..count]) |opened| work += opened.lists.len * self.tuning.open_work;
+            if (work > budget) return null;
             var both = try Intersection.of(scratch, unions[0..count]);
             defer work += both.steps;
             var doc = both.advance(0);
@@ -1519,14 +1631,14 @@ const Searcher = struct {
                     }
                 }
                 var score = next.floor;
-                if (next.kind == .field) {
+                if (next.kind == .field or next.kind == .whole) {
                     score = try scorer.score(doc);
                 } else if (next.kind == .together) {
                     try positionsOn(self.arena, &unions[0], doc, &on, &here);
                     try positionsOn(self.arena, &unions[1], doc, &on, &there);
                     score.proximity = pairDistance(here.items, there.items);
                 }
-                try self.offer(&hits, &kept, doc, score);
+                if (try self.offer(&hits, &kept, doc, score)) cut = true;
             }
         }
 
@@ -1577,27 +1689,31 @@ const Searcher = struct {
     }
 
     /// Offers a document with a score it is known to reach. It is kept if that is among the
-    /// best `limit`, and a document offered twice keeps its better score.
-    fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !void {
-        if (!self.allows(doc)) return;
+    /// best `limit`, and a document offered twice keeps its better score. Returns true when
+    /// a matching document was left out for it: this one, or the worst one kept.
+    fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !bool {
+        if (!self.allows(doc)) return false;
         const key = score.keyBy(self.rules);
+        var left_out = false;
         if (kept.contains(doc)) {
             var at: usize = 0;
             while (hits.items[at].doc != doc) at += 1;
-            if (hits.items[at].key <= key) return;
+            if (hits.items[at].key <= key) return false;
             _ = hits.orderedRemove(at);
         } else {
             if (hits.items.len == self.limit) {
                 const worst = hits.items[hits.items.len - 1];
-                if (key > worst.key or (key == worst.key and doc > worst.doc)) return;
+                if (key > worst.key or (key == worst.key and doc > worst.doc)) return true;
                 _ = kept.remove(worst.doc);
                 hits.items.len -= 1;
+                left_out = true;
             }
             try kept.put(self.arena, doc, {});
         }
         var at = hits.items.len;
         while (at > 0 and (hits.items[at - 1].key > key or (hits.items[at - 1].key == key and hits.items[at - 1].doc > doc))) at -= 1;
         try hits.insert(self.arena, at, .{ .key = key, .doc = doc, .score = score });
+        return left_out;
     }
 
     /// A query of one word has no proximity, so every document of a posting list scores the
@@ -1608,7 +1724,7 @@ const Searcher = struct {
         var scores: std.ArrayList(Score) = .empty;
         var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
         const found = try self.sources(self.words[0], which);
-        const finished = try self.takeByClass(found.items, &docs, &scores, &taken);
+        const finished = try self.takeByClass(found, &docs, &scores, &taken);
         // One more than was taken says that there are others.
         return .{ .docs = docs.items, .scores = scores.items, .matched = docs.items.len + @intFromBool(!finished), .finished = finished };
     }
@@ -1689,7 +1805,7 @@ const Searcher = struct {
         // exact words a narrower stream.
         var mixed = false;
         for (found, self.words, can_be_in, can_be_exact_in, 0..) |*word_sources, word, *in_fields, *exact_in, w| {
-            word_sources.* = (try self.sources(word, which)).items;
+            word_sources.* = try self.sources(word, which);
             if (word_sources.len == 0) return .{};
             var typos: u8 = 255;
             var edges: u8 = 255;
@@ -1825,6 +1941,8 @@ const Intersection = struct {
     empty: bool = false,
     /// How many times the leading union has been moved: a measure of the work done.
     steps: u64 = 0,
+    /// After this many steps there are no more documents.
+    step_limit: u64 = std.math.maxInt(u64),
 
     /// Without `field` and `exact`: one union per word of all its lists, in the order of the
     /// query. With `field`, every word must be in that field. With `exact`, every word that
@@ -1870,6 +1988,7 @@ const Intersection = struct {
         var candidate = lead.advance(target);
         self.steps += 1;
         next_candidate: while (candidate != postings.no_more) {
+            if (self.steps > self.step_limit) return postings.no_more;
             for (self.order[1..]) |other| {
                 const reached = self.unions[other].advance(candidate);
                 if (reached != candidate) {
