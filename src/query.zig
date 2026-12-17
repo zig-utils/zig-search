@@ -37,7 +37,20 @@ pub const FacetRequest = struct {
     limit: usize = 10,
 };
 
+/// A time after which a search should stop looking further, asked of whoever keeps the clock.
+pub const Deadline = struct {
+    context: *const anyopaque,
+    expired: *const fn (context: *const anyopaque) bool,
+
+    pub fn passed(self: Deadline) bool {
+        return self.expired(self.context);
+    }
+};
+
 pub const Options = struct {
+    /// Used by a search of a collection, between its steps: once passed, what has been found
+    /// is returned as it is and the result says so.
+    deadline: ?Deadline = null,
     /// How the text is searched. Its `limit` and `allow` are not used: see `limit` and `filter`.
     search: segment.SearchOptions = .{},
     filter: ?filter_mod.Expr = null,

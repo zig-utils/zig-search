@@ -1,0 +1,1706 @@
+//! The server: collections over HTTP, for many tenants at once.
+//!
+//! A node keeps its collections under one directory, a directory per namespace. A namespace is
+//! one tenant: its collections, its aliases, its limits and its counters. A request names its
+//! key, and the key says which namespace it is for and what it may do there; the key given
+//! when the node starts may do anything anywhere.
+//!
+//! Searches are answered on the worker thread that read them, with no hand-off: a shared lock
+//! to find the collection, the collection's own shared lock to read it. Writes to one
+//! collection take turns, and are on disk and can be searched for when their answer is sent.
+//!
+//!     GET    /health
+//!     GET    /metrics                                  (the node's key)
+//!     GET    /v1/namespaces                            (the node's key)
+//!     PUT    /v1/namespaces/{namespace}                (the node's key)
+//!     GET    /v1/namespaces/{namespace}                (the node's key)
+//!     DELETE /v1/namespaces/{namespace}                (the node's key)
+//!     GET    /v1/keys                                  (the node's key)
+//!     POST   /v1/keys                                  (the node's key)
+//!     DELETE /v1/keys/{id}                             (the node's key)
+//!     GET    /v1/collections
+//!     PUT    /v1/collections/{name}                    (admin)
+//!     GET    /v1/collections/{name}
+//!     DELETE /v1/collections/{name}                    (admin)
+//!     POST   /v1/collections/{name}/documents          (write) one JSON document a line
+//!     GET    /v1/collections/{name}/documents/{id}
+//!     DELETE /v1/collections/{name}/documents/{id}     (write)
+//!     GET    /v1/collections/{name}/search?q=...
+//!     POST   /v1/collections/{name}/search             the same, as a JSON object
+//!     GET    /v1/aliases
+//!     PUT    /v1/aliases/{alias}                       (admin)
+//!     DELETE /v1/aliases/{alias}                       (admin)
+const std = @import("std");
+const http = @import("http");
+const search = @import("search");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Collection = search.collection.Collection;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Counter = std.atomic.Value(u64);
+
+pub const Options = struct {
+    /// The key that may do anything. Only its hash is kept.
+    admin_key: []const u8,
+    /// Whether a write waits for the drive before it is answered.
+    sync: bool = true,
+    /// Memory for answers kept to be given again, over all collections.
+    cache_bytes: usize = 64 * 1024 * 1024,
+    /// How long a search may take when it does not say, and at most.
+    search_timeout_ms: u64 = 1000,
+    max_search_timeout_ms: u64 = 10_000,
+    /// The most documents one search may ask for, and how far in it may start.
+    max_limit: usize = 1000,
+    max_offset: usize = 10_000,
+    /// How long a write waits for another to the same collection before it gives up.
+    write_wait_ms: u64 = 5000,
+};
+
+pub const default_namespace = "default";
+const state_name = "node.json";
+const state_tmp = "node.json.tmp";
+
+pub const Role = enum { search, write, admin };
+
+fn add(counter: *Counter, n: u64) void {
+    _ = counter.fetchAdd(n, .monotonic);
+}
+
+/// So many a second, and at most a second's worth at once.
+const Bucket = struct {
+    mutex: Io.Mutex = .init,
+    tokens: f64 = 0,
+    last_ns: u64 = 0,
+
+    fn take(self: *Bucket, io: Io, per_second: u32, now_ns: u64) bool {
+        if (per_second == 0) return true;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const rate: f64 = @floatFromInt(per_second);
+        if (self.last_ns == 0) {
+            self.tokens = rate;
+        } else {
+            const since: f64 = @floatFromInt(now_ns -| self.last_ns);
+            self.tokens = @min(rate, self.tokens + since * rate / std.time.ns_per_s);
+        }
+        self.last_ns = @max(now_ns, 1);
+        if (self.tokens < 1) return false;
+        self.tokens -= 1;
+        return true;
+    }
+};
+
+const Key = struct {
+    arena: std.heap.ArenaAllocator,
+    id: []const u8,
+    hash: [32]u8,
+    namespace: []const u8,
+    role: Role,
+    /// `*`, or names with commas between them; a name ending in `*` is how names begin.
+    collections: []const u8,
+    searches_per_second: u32,
+    description: []const u8,
+    bucket: Bucket = .{},
+};
+
+fn allows(collections: []const u8, name: []const u8) bool {
+    var parts = std.mem.tokenizeScalar(u8, collections, ',');
+    while (parts.next()) |part| {
+        if (std.mem.endsWith(u8, part, "*")) {
+            if (std.mem.startsWith(u8, name, part[0 .. part.len - 1])) return true;
+        } else if (std.mem.eql(u8, part, name)) return true;
+    }
+    return false;
+}
+
+const Namespace = struct {
+    name: []const u8,
+    /// Zero is no limit.
+    max_collections: u32 = 0,
+    max_documents: u64 = 0,
+    searches_per_second: u32 = 0,
+    collections: std.StringHashMapUnmanaged(*Entry) = .empty,
+    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    bucket: Bucket = .{},
+    searches: Counter = .init(0),
+    documents_put: Counter = .init(0),
+    documents_deleted: Counter = .init(0),
+    bytes_in: Counter = .init(0),
+    limited: Counter = .init(0),
+
+    fn resolve(self: *const Namespace, name: []const u8) ?*Entry {
+        if (self.collections.get(name)) |entry| return entry;
+        const target = self.aliases.get(name) orelse return null;
+        return self.collections.get(target);
+    }
+
+    fn documents(self: *const Namespace) u64 {
+        var total: u64 = 0;
+        var entries = self.collections.valueIterator();
+        while (entries.next()) |entry| total += entry.*.collection.stats().documents;
+        return total;
+    }
+};
+
+/// Answers kept to be given again while the collection has not changed.
+const Cache = struct {
+    const slots = 1024;
+    const largest = 256 * 1024;
+
+    const Slot = struct { hash: u64 = 0, generation: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
+
+    mutex: Io.Mutex = .init,
+    table: []Slot = &.{},
+
+    fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.table.len == 0) return null;
+        const slot = &self.table[hash % slots];
+        if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) return null;
+        return arena.dupe(u8, slot.body) catch null;
+    }
+
+    fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
+        if (key.len + body.len > largest or node.options.cache_bytes == 0) return;
+        const gpa = node.gpa;
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        if (self.table.len == 0) {
+            self.table = gpa.alloc(Slot, slots) catch return;
+            @memset(self.table, .{});
+        }
+        const slot = &self.table[hash % slots];
+        const old = slot.key.len + slot.body.len;
+        const used = node.cache_used.load(.monotonic);
+        if (used - @min(used, old) + key.len + body.len > node.options.cache_bytes) return;
+        const new_key = gpa.dupe(u8, key) catch return;
+        const new_body = gpa.dupe(u8, body) catch {
+            gpa.free(new_key);
+            return;
+        };
+        gpa.free(slot.key);
+        gpa.free(slot.body);
+        _ = node.cache_used.fetchSub(old, .monotonic);
+        add(&node.cache_used, key.len + body.len);
+        slot.* = .{ .hash = hash, .generation = generation, .key = new_key, .body = new_body };
+    }
+
+    fn deinit(self: *Cache, node: *Node) void {
+        for (self.table) |slot| {
+            node.gpa.free(slot.key);
+            node.gpa.free(slot.body);
+            _ = node.cache_used.fetchSub(slot.key.len + slot.body.len, .monotonic);
+        }
+        node.gpa.free(self.table);
+        self.table = &.{};
+    }
+};
+
+/// One collection of the node. Whoever uses it holds a count of it, so that it can be dropped
+/// while a search of it is still running.
+const Entry = struct {
+    node: *Node,
+    namespace: []const u8,
+    name: []const u8,
+    collection: Collection,
+    /// Held by the one that writes.
+    writer: Io.Mutex = .init,
+    refs: std.atomic.Value(u32) = .init(1),
+    dropped: std.atomic.Value(bool) = .init(false),
+    /// Goes up with every change, so that answers kept from before are not given again.
+    generation: Counter = .init(1),
+    cache: Cache = .{},
+
+    fn release(self: *Entry) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const node = self.node;
+        self.cache.deinit(node);
+        self.collection.close();
+        if (self.dropped.load(.acquire)) {
+            var buf: [200]u8 = undefined;
+            if (std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.namespace, self.name })) |path| {
+                node.dir.deleteTree(node.io, path) catch {};
+            } else |_| {}
+        }
+        node.gpa.free(self.namespace);
+        node.gpa.free(self.name);
+        node.gpa.destroy(self);
+    }
+};
+
+const Metrics = struct {
+    requests: Counter = .init(0),
+    searches: Counter = .init(0),
+    cache_hits: Counter = .init(0),
+    partial: Counter = .init(0),
+    documents_put: Counter = .init(0),
+    documents_deleted: Counter = .init(0),
+    limited: Counter = .init(0),
+    client_errors: Counter = .init(0),
+    server_errors: Counter = .init(0),
+    search_ns: Counter = .init(0),
+    /// Searches that took no longer than each of `bounds_us`, and one for the rest.
+    search_buckets: [bounds_us.len + 1]Counter = @splat(.init(0)),
+
+    const bounds_us = [_]u64{ 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000 };
+
+    fn searched(self: *Metrics, ns: u64) void {
+        add(&self.searches, 1);
+        add(&self.search_ns, ns);
+        const us = ns / 1000;
+        var at: usize = 0;
+        while (at < bounds_us.len and us > bounds_us[at]) at += 1;
+        add(&self.search_buckets[at], 1);
+    }
+};
+
+const ApiError = error{
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    Exists,
+    InvalidName,
+    InvalidBody,
+    InvalidParameter,
+    QuotaExceeded,
+    RateLimited,
+    Busy,
+    NotEmpty,
+};
+
+const Failure = struct { status: u16, code: []const u8, message: []const u8 };
+
+fn failureOf(err: anyerror) Failure {
+    return switch (err) {
+        error.Unauthorized => .{ .status = 401, .code = "unauthorized", .message = "A key is needed: Authorization: Bearer <key>." },
+        error.Forbidden => .{ .status = 403, .code = "forbidden", .message = "This key may not do that." },
+        error.NotFound => .{ .status = 404, .code = "not_found", .message = "There is no such thing here." },
+        error.MethodNotAllowed => .{ .status = 405, .code = "method_not_allowed", .message = "Not with this method." },
+        error.Exists => .{ .status = 409, .code = "exists", .message = "There is one of that name already." },
+        error.NotEmpty => .{ .status = 409, .code = "not_empty", .message = "It still holds something." },
+        error.InvalidName => .{ .status = 400, .code = "invalid_name", .message = "A name is 1 to 64 of a-z, A-Z, 0-9, _ and -." },
+        error.InvalidBody => .{ .status = 400, .code = "invalid_body", .message = "The body is not the JSON that is asked for." },
+        error.InvalidParameter => .{ .status = 400, .code = "invalid_parameter", .message = "A parameter makes no sense." },
+        error.QuotaExceeded => .{ .status = 403, .code = "quota_exceeded", .message = "The namespace is at its limit." },
+        error.RateLimited => .{ .status = 429, .code = "rate_limited", .message = "Too many searches a second." },
+        error.Busy => .{ .status = 503, .code = "busy", .message = "Another write to this collection is still going on." },
+        error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
+        error.InvalidSegment, error.CorruptCollection, error.CorruptLog => .{ .status = 500, .code = "corrupt", .message = "The collection cannot be read." },
+        // What is left is what the engine says of a request it cannot make sense of.
+        else => .{ .status = 400, .code = "bad_request", .message = @errorName(err) },
+    };
+}
+
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    }
+    return true;
+}
+
+// ---- Writing JSON ----
+
+fn text(res: *http.Response, bytes: []const u8) !void {
+    try res.body.appendSlice(res.gpa, bytes);
+}
+
+fn print(res: *http.Response, comptime fmt: []const u8, args: anytype) !void {
+    try res.body.print(res.gpa, fmt, args);
+}
+
+fn string(res: *http.Response, bytes: []const u8) !void {
+    try res.body.ensureUnusedCapacity(res.gpa, bytes.len + 2);
+    res.body.appendAssumeCapacity('"');
+    for (bytes) |byte| {
+        switch (byte) {
+            '"' => try text(res, "\\\""),
+            '\\' => try text(res, "\\\\"),
+            '\n' => try text(res, "\\n"),
+            '\r' => try text(res, "\\r"),
+            '\t' => try text(res, "\\t"),
+            0...8, 11, 12, 14...0x1f => try print(res, "\\u{x:0>4}", .{byte}),
+            else => try res.body.append(res.gpa, byte),
+        }
+    }
+    try res.body.append(res.gpa, '"');
+}
+
+fn float(res: *http.Response, value: f64) !void {
+    if (std.math.isFinite(value)) try print(res, "{d}", .{value}) else try text(res, "null");
+}
+
+// ---- What a node keeps of itself between runs ----
+
+const Saved = struct {
+    namespaces: []const SavedNamespace = &.{},
+    keys: []const SavedKey = &.{},
+
+    const SavedAlias = struct { alias: []const u8, collection: []const u8 };
+    const SavedNamespace = struct {
+        name: []const u8,
+        max_collections: u32 = 0,
+        max_documents: u64 = 0,
+        searches_per_second: u32 = 0,
+        aliases: []const SavedAlias = &.{},
+    };
+    const SavedKey = struct {
+        id: []const u8,
+        hash: []const u8,
+        namespace: []const u8,
+        role: []const u8,
+        collections: []const u8 = "*",
+        searches_per_second: u32 = 0,
+        description: []const u8 = "",
+    };
+};
+
+/// Who is asking, as far as the rest of a request needs it. Nothing here points into the node.
+const Access = struct {
+    root: bool,
+    role: Role,
+    namespace: []const u8,
+    collections: []const u8,
+};
+
+pub const Node = struct {
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    options: Options,
+    admin_hash: [32]u8,
+    /// Held shared to find a namespace, a collection or a key, and alone to change which
+    /// there are.
+    lock: Io.RwLock = .init,
+    namespaces: std.StringHashMapUnmanaged(*Namespace) = .empty,
+    keys: std.AutoHashMapUnmanaged([32]u8, *Key) = .empty,
+    cache_used: Counter = .init(0),
+    metrics: Metrics = .{},
+    started_ns: u64,
+
+    /// Opens the node kept in `path` under `parent`, or makes one there.
+    pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
+        if (options.admin_key.len == 0) return error.NoAdminKey;
+        var dir = try parent.createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
+        errdefer dir.close(io);
+        const self = try gpa.create(Node);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .io = io, .dir = dir, .options = options, .admin_hash = undefined, .started_ns = http.io.monotonicNs() };
+        Sha256.hash(options.admin_key, &self.admin_hash, .{});
+        self.options.admin_key = "";
+        errdefer self.free();
+
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const bytes: ?[]u8 = dir.readFileAlloc(io, state_name, arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (bytes) |json| {
+            const saved = std.json.parseFromSliceLeaky(Saved, arena, json, .{ .ignore_unknown_fields = true }) catch return error.CorruptNode;
+            for (saved.namespaces) |from| {
+                if (!validName(from.name)) return error.CorruptNode;
+                const namespace = try self.addNamespace(from.name);
+                namespace.max_collections = from.max_collections;
+                namespace.max_documents = from.max_documents;
+                namespace.searches_per_second = from.searches_per_second;
+                try self.openCollections(namespace);
+                for (from.aliases) |alias| {
+                    if (!validName(alias.alias) or !namespace.collections.contains(alias.collection)) continue;
+                    try self.setAlias(namespace, alias.alias, alias.collection);
+                }
+            }
+            for (saved.keys) |from| {
+                var hash: [32]u8 = undefined;
+                _ = std.fmt.hexToBytes(&hash, from.hash) catch return error.CorruptNode;
+                const role = std.meta.stringToEnum(Role, from.role) orelse return error.CorruptNode;
+                _ = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
+            }
+        }
+        if (!self.namespaces.contains(default_namespace)) {
+            const namespace = try self.addNamespace(default_namespace);
+            try self.openCollections(namespace);
+            try self.save();
+        }
+        return self;
+    }
+
+    /// Closes every collection. No request may be running.
+    pub fn close(self: *Node) void {
+        self.free();
+        self.dir.close(self.io);
+        self.gpa.destroy(self);
+    }
+
+    fn free(self: *Node) void {
+        const gpa = self.gpa;
+        var namespaces = self.namespaces.valueIterator();
+        while (namespaces.next()) |slot| self.freeNamespace(slot.*, false);
+        self.namespaces.deinit(gpa);
+        var keys = self.keys.valueIterator();
+        while (keys.next()) |slot| freeKey(gpa, slot.*);
+        self.keys.deinit(gpa);
+    }
+
+    fn freeKey(gpa: Allocator, key: *Key) void {
+        var arena = key.arena;
+        arena.deinit();
+        gpa.destroy(key);
+    }
+
+    fn freeNamespace(self: *Node, namespace: *Namespace, drop: bool) void {
+        const gpa = self.gpa;
+        var entries = namespace.collections.valueIterator();
+        while (entries.next()) |slot| {
+            if (drop) slot.*.dropped.store(true, .release);
+            slot.*.release();
+        }
+        namespace.collections.deinit(gpa);
+        var aliases = namespace.aliases.iterator();
+        while (aliases.next()) |alias| {
+            gpa.free(alias.key_ptr.*);
+            gpa.free(alias.value_ptr.*);
+        }
+        namespace.aliases.deinit(gpa);
+        gpa.free(namespace.name);
+        gpa.destroy(namespace);
+    }
+
+    fn addNamespace(self: *Node, name: []const u8) !*Namespace {
+        const gpa = self.gpa;
+        try self.namespaces.ensureUnusedCapacity(gpa, 1);
+        try self.dir.createDirPath(self.io, name);
+        const namespace = try gpa.create(Namespace);
+        errdefer gpa.destroy(namespace);
+        namespace.* = .{ .name = try gpa.dupe(u8, name) };
+        self.namespaces.putAssumeCapacity(namespace.name, namespace);
+        return namespace;
+    }
+
+    /// Opens every collection in a namespace's directory.
+    fn openCollections(self: *Node, namespace: *Namespace) !void {
+        var dir = try self.dir.openDir(self.io, namespace.name, .{ .iterate = true });
+        defer dir.close(self.io);
+        var entries = dir.iterate();
+        while (try entries.next(self.io)) |found| {
+            if (found.kind != .directory or !validName(found.name)) continue;
+            var collection = Collection.open(self.gpa, self.io, dir, found.name, .{ .sync = self.options.sync }) catch |err| switch (err) {
+                // A directory with no collection in it: one that was being made or dropped.
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            errdefer collection.close();
+            try collection.refresh();
+            _ = try self.addEntry(namespace, found.name, collection);
+        }
+    }
+
+    fn addEntry(self: *Node, namespace: *Namespace, name: []const u8, collection: Collection) !*Entry {
+        const gpa = self.gpa;
+        try namespace.collections.ensureUnusedCapacity(gpa, 1);
+        const entry = try gpa.create(Entry);
+        errdefer gpa.destroy(entry);
+        const kept_namespace = try gpa.dupe(u8, namespace.name);
+        errdefer gpa.free(kept_namespace);
+        entry.* = .{ .node = self, .namespace = kept_namespace, .name = try gpa.dupe(u8, name), .collection = collection };
+        namespace.collections.putAssumeCapacity(entry.name, entry);
+        return entry;
+    }
+
+    fn setAlias(self: *Node, namespace: *Namespace, alias: []const u8, collection: []const u8) !void {
+        const gpa = self.gpa;
+        const target = try gpa.dupe(u8, collection);
+        errdefer gpa.free(target);
+        if (namespace.aliases.getPtr(alias)) |slot| {
+            gpa.free(slot.*);
+            slot.* = target;
+            return;
+        }
+        try namespace.aliases.ensureUnusedCapacity(gpa, 1);
+        namespace.aliases.putAssumeCapacity(try gpa.dupe(u8, alias), target);
+    }
+
+    fn addKey(self: *Node, id: []const u8, hash: [32]u8, namespace: []const u8, role: Role, collections: []const u8, per_second: u32, description: []const u8) !*Key {
+        const gpa = self.gpa;
+        try self.keys.ensureUnusedCapacity(gpa, 1);
+        const key = try gpa.create(Key);
+        errdefer gpa.destroy(key);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        key.* = .{
+            .arena = undefined,
+            .id = try a.dupe(u8, id),
+            .hash = hash,
+            .namespace = try a.dupe(u8, namespace),
+            .role = role,
+            .collections = try a.dupe(u8, collections),
+            .searches_per_second = per_second,
+            .description = try a.dupe(u8, description),
+        };
+        key.arena = arena;
+        self.keys.putAssumeCapacity(hash, key);
+        return key;
+    }
+
+    /// Writes down which namespaces, aliases and keys there are. The lock is held alone, or
+    /// nothing else is running yet.
+    fn save(self: *Node) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        var res: http.Response = .{ .gpa = scratch.allocator() };
+        try text(&res, "{\"namespaces\":[");
+        var first = true;
+        var namespaces = self.namespaces.valueIterator();
+        while (namespaces.next()) |slot| {
+            const namespace = slot.*;
+            if (!first) try text(&res, ",");
+            first = false;
+            try text(&res, "\n{\"name\":");
+            try string(&res, namespace.name);
+            try print(&res, ",\"max_collections\":{d},\"max_documents\":{d},\"searches_per_second\":{d},\"aliases\":[", .{ namespace.max_collections, namespace.max_documents, namespace.searches_per_second });
+            var first_alias = true;
+            var aliases = namespace.aliases.iterator();
+            while (aliases.next()) |alias| {
+                if (!first_alias) try text(&res, ",");
+                first_alias = false;
+                try text(&res, "{\"alias\":");
+                try string(&res, alias.key_ptr.*);
+                try text(&res, ",\"collection\":");
+                try string(&res, alias.value_ptr.*);
+                try text(&res, "}");
+            }
+            try text(&res, "]}");
+        }
+        try text(&res, "],\"keys\":[");
+        first = true;
+        var keys = self.keys.valueIterator();
+        while (keys.next()) |slot| {
+            const key = slot.*;
+            if (!first) try text(&res, ",");
+            first = false;
+            try text(&res, "\n{\"id\":");
+            try string(&res, key.id);
+            try print(&res, ",\"hash\":\"{s}\",\"namespace\":", .{std.fmt.bytesToHex(key.hash, .lower)});
+            try string(&res, key.namespace);
+            try print(&res, ",\"role\":\"{s}\",\"collections\":", .{@tagName(key.role)});
+            try string(&res, key.collections);
+            try print(&res, ",\"searches_per_second\":{d},\"description\":", .{key.searches_per_second});
+            try string(&res, key.description);
+            try text(&res, "}");
+        }
+        try text(&res, "]}\n");
+
+        const io = self.io;
+        {
+            const file = try self.dir.createFile(io, state_tmp, .{});
+            defer file.close(io);
+            try file.writePositionalAll(io, res.body.items, 0);
+            try search.power.syncFile(io, file);
+        }
+        try self.dir.rename(state_tmp, self.dir, state_name, io);
+        if (self.dir.openFile(io, ".", .{})) |file| {
+            defer file.close(io);
+            search.power.syncFile(io, file) catch {};
+        } else |_| {}
+    }
+
+    pub fn handler(self: *Node) http.Handler {
+        return .{ .context = self, .handle = handle };
+    }
+
+    fn handle(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
+        const self: *Node = @ptrCast(@alignCast(context));
+        add(&self.metrics.requests, 1);
+        var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa };
+        call.route() catch |err| {
+            const failure = failureOf(err);
+            res.body.clearRetainingCapacity();
+            res.extra_headers.clearRetainingCapacity();
+            res.content_type = "application/json;charset=utf-8";
+            res.status = failure.status;
+            if (failure.status == 429) res.addHeader("Retry-After: 1") catch {};
+            call.writeFailure(failure) catch {
+                res.body.clearRetainingCapacity();
+                res.status = 500;
+            };
+        };
+        if (res.status >= 500) add(&self.metrics.server_errors, 1) else if (res.status >= 400) add(&self.metrics.client_errors, 1);
+    }
+};
+
+/// One request.
+const Call = struct {
+    node: *Node,
+    ctx: *http.Ctx,
+    req: *const http.Request,
+    res: *http.Response,
+    arena: Allocator,
+    /// More about what went wrong than the kind of failure says.
+    detail: ?[]const u8 = null,
+
+    fn writeFailure(self: *Call, failure: Failure) !void {
+        const res = self.res;
+        try print(res, "{{\"error\":{{\"code\":\"{s}\",\"message\":", .{failure.code});
+        try string(res, self.detail orelse failure.message);
+        try text(res, "}}\n");
+    }
+
+    fn route(self: *Call) !void {
+        const req = self.req;
+        var parts: [6][]const u8 = undefined;
+        var count: usize = 0;
+        var split = std.mem.tokenizeScalar(u8, req.path, '/');
+        while (split.next()) |part| {
+            if (count == parts.len) return error.NotFound;
+            parts[count] = try http.server.urlDecode(self.arena, part);
+            count += 1;
+        }
+        const path = parts[0..count];
+        if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true}\n");
+        if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
+        if (path.len < 2 or !std.mem.eql(u8, path[0], "v1")) return error.NotFound;
+        const what = path[1];
+        const rest = path[2..];
+        if (std.mem.eql(u8, what, "namespaces")) return self.namespaces(rest);
+        if (std.mem.eql(u8, what, "keys")) return self.keys(rest);
+        if (std.mem.eql(u8, what, "aliases")) return self.aliases(rest);
+        if (!std.mem.eql(u8, what, "collections")) return error.NotFound;
+        if (rest.len == 0) return self.listCollections();
+        const name = rest[0];
+        if (rest.len == 1) return switch (req.method) {
+            .PUT => self.createCollection(name),
+            .GET => self.describeCollection(name),
+            .DELETE => self.dropCollection(name),
+            else => error.MethodNotAllowed,
+        };
+        if (std.mem.eql(u8, rest[1], "search") and rest.len == 2) return switch (req.method) {
+            .GET, .POST => self.searchCollection(name),
+            else => error.MethodNotAllowed,
+        };
+        if (!std.mem.eql(u8, rest[1], "documents")) return error.NotFound;
+        if (rest.len == 2) return switch (req.method) {
+            .POST => self.putDocuments(name),
+            else => error.MethodNotAllowed,
+        };
+        if (rest.len == 3) return switch (req.method) {
+            .GET => self.getDocument(name, rest[2]),
+            .DELETE => self.deleteDocument(name, rest[2]),
+            else => error.MethodNotAllowed,
+        };
+        return error.NotFound;
+    }
+
+    fn bearer(self: *const Call) ?[]const u8 {
+        if (self.req.header("Authorization")) |value| {
+            if (value.len > 7 and std.ascii.eqlIgnoreCase(value[0..7], "Bearer ")) return std.mem.trim(u8, value[7..], " ");
+        }
+        return self.req.header("X-API-Key");
+    }
+
+    /// Who the key says is asking. The node's lock is held, shared or alone.
+    fn accessLocked(self: *Call, key_out: ?*?*Key) !Access {
+        const given = self.bearer() orelse return error.Unauthorized;
+        var hash: [32]u8 = undefined;
+        Sha256.hash(given, &hash, .{});
+        if (std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
+            const namespace = self.req.header("X-Namespace") orelse default_namespace;
+            return .{ .root = true, .role = .admin, .namespace = try self.arena.dupe(u8, namespace), .collections = "*" };
+        }
+        const key = self.node.keys.get(hash) orelse return error.Unauthorized;
+        if (key_out) |slot| slot.* = key;
+        return .{ .root = false, .role = key.role, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
+    }
+
+    fn rootOnly(self: *Call) !void {
+        const access = try self.accessLocked(null);
+        if (!access.root) return error.Forbidden;
+    }
+
+    const Use = enum { read, search, write };
+
+    /// Finds a collection for a request that reads or writes it, and counts the request. The
+    /// caller releases what it is given.
+    fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
+        const node = self.node;
+        const io = node.io;
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        var key: ?*Key = null;
+        const access = try self.accessLocked(&key);
+        if (use == .write and access.role == .search) return error.Forbidden;
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        if (!allows(access.collections, name)) return error.Forbidden;
+        if (use == .search) {
+            const now = http.io.monotonicNs();
+            const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
+                namespace.bucket.take(io, namespace.searches_per_second, now);
+            if (!ok) {
+                add(&namespace.limited, 1);
+                add(&node.metrics.limited, 1);
+                return error.RateLimited;
+            }
+            add(&namespace.searches, 1);
+        }
+        const entry = namespace.resolve(name) orelse return error.NotFound;
+        if (room_for) |room| {
+            room.* = std.math.maxInt(u64);
+            if (namespace.max_documents != 0) room.* = namespace.max_documents -| namespace.documents();
+            add(&namespace.bytes_in, self.req.body.len);
+        }
+        _ = entry.refs.fetchAdd(1, .acq_rel);
+        return entry;
+    }
+
+    /// Adds to a namespace's counters after the work is done.
+    fn counted(self: *Call, namespace_name: []const u8, put: u64, deleted: u64) void {
+        const node = self.node;
+        add(&node.metrics.documents_put, put);
+        add(&node.metrics.documents_deleted, deleted);
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const namespace = node.namespaces.get(namespace_name) orelse return;
+        add(&namespace.documents_put, put);
+        add(&namespace.documents_deleted, deleted);
+    }
+
+    fn body(self: *Call, comptime T: type) !T {
+        if (self.req.body.len == 0) return error.InvalidBody;
+        return std.json.parseFromSliceLeaky(T, self.arena, self.req.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidBody,
+        };
+    }
+
+    // ---- Collections ----
+
+    const NewColumn = struct { name: []const u8, type: []const u8 };
+    const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "" };
+    const NewCollection = struct {
+        id: []const u8 = "id",
+        fields: []const []const u8,
+        columns: []const NewColumn = &.{},
+        text: NewText = .{},
+    };
+
+    fn createCollection(self: *Call, name: []const u8) !void {
+        if (!validName(name)) return error.InvalidName;
+        const new = try self.body(NewCollection);
+        if (new.fields.len == 0 or new.id.len == 0) return error.InvalidBody;
+        const specs = try self.arena.alloc(search.columns.Spec, new.columns.len);
+        for (specs, new.columns, 0..) |*spec, column, at| {
+            const kind = std.meta.stringToEnum(search.columns.Kind, column.type) orelse {
+                self.detail = "A column's type is one of int, float, keyword and geo.";
+                return error.InvalidBody;
+            };
+            for (new.columns[0..at]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, column.name)) return error.InvalidBody;
+            }
+            if (column.name.len == 0) return error.InvalidBody;
+            spec.* = .{ .name = column.name, .kind = kind };
+        }
+        const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return error.InvalidBody;
+        const schema = search.collection.Schema{
+            .id = new.id,
+            .fields = new.fields,
+            .columns = specs,
+            .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols },
+        };
+
+        const node = self.node;
+        const io = node.io;
+        node.lock.lockUncancelable(io);
+        defer node.lock.unlock(io);
+        const access = try self.accessLocked(null);
+        if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        if (namespace.collections.contains(name) or namespace.aliases.contains(name)) return error.Exists;
+        if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
+        var dir = try node.dir.openDir(io, namespace.name, .{});
+        defer dir.close(io);
+        // What a dropped collection of this name may have left, if it was still being read.
+        dir.deleteTree(io, name) catch {};
+        var collection = try Collection.create(node.gpa, io, dir, name, schema, .{ .sync = node.options.sync });
+        errdefer {
+            collection.close();
+            dir.deleteTree(io, name) catch {};
+        }
+        _ = try node.addEntry(namespace, name, collection);
+        self.res.status = 201;
+        try text(self.res, "{\"name\":");
+        try string(self.res, name);
+        try text(self.res, "}\n");
+    }
+
+    fn describe(self: *Call, entry: *Entry) !void {
+        const res = self.res;
+        const stats = entry.collection.stats();
+        const schema = entry.collection.schema;
+        try text(res, "{\"name\":");
+        try string(res, entry.name);
+        try print(res, ",\"documents\":{d},\"segments\":{d},\"fresh\":{d},\"removed\":{d},\"id\":", .{ stats.documents, stats.segments, stats.fresh, stats.removed });
+        try string(res, schema.id);
+        try text(res, ",\"fields\":[");
+        for (schema.fields, 0..) |field, at| {
+            if (at > 0) try text(res, ",");
+            try string(res, field);
+        }
+        try text(res, "],\"columns\":[");
+        for (schema.columns, 0..) |column, at| {
+            if (at > 0) try text(res, ",");
+            try text(res, "{\"name\":");
+            try string(res, column.name);
+            try print(res, ",\"type\":\"{s}\"}}", .{@tagName(column.kind)});
+        }
+        try print(res, "],\"text\":{{\"split\":\"{s}\",\"separators\":", .{@tagName(schema.text.split)});
+        try string(res, schema.text.separators);
+        try text(res, ",\"symbols\":");
+        try string(res, schema.text.index_symbols);
+        try text(res, "}}");
+    }
+
+    fn describeCollection(self: *Call, name: []const u8) !void {
+        const entry = try self.enter(name, .read, null);
+        defer entry.release();
+        try self.describe(entry);
+        try text(self.res, "\n");
+    }
+
+    fn listCollections(self: *Call) !void {
+        if (self.req.method != .GET) return error.MethodNotAllowed;
+        const node = self.node;
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const access = try self.accessLocked(null);
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        try text(self.res, "{\"collections\":[");
+        var first = true;
+        var entries = namespace.collections.valueIterator();
+        while (entries.next()) |slot| {
+            if (!allows(access.collections, slot.*.name)) continue;
+            if (!first) try text(self.res, ",");
+            first = false;
+            try self.describe(slot.*);
+        }
+        try text(self.res, "]}\n");
+    }
+
+    fn dropCollection(self: *Call, name: []const u8) !void {
+        const node = self.node;
+        node.lock.lockUncancelable(node.io);
+        defer node.lock.unlock(node.io);
+        const access = try self.accessLocked(null);
+        if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        const removed = namespace.collections.fetchRemove(name) orelse return error.NotFound;
+        const entry = removed.value;
+        // An alias for it goes with it.
+        var gone: std.ArrayList([]const u8) = .empty;
+        var all = namespace.aliases.iterator();
+        while (all.next()) |alias| {
+            if (std.mem.eql(u8, alias.value_ptr.*, name)) try gone.append(self.arena, alias.key_ptr.*);
+        }
+        for (gone.items) |alias| {
+            const pair = namespace.aliases.fetchRemove(alias).?;
+            node.gpa.free(pair.key);
+            node.gpa.free(pair.value);
+        }
+        if (gone.items.len > 0) node.save() catch {};
+        entry.dropped.store(true, .release);
+        entry.release();
+        try text(self.res, "{\"dropped\":true}\n");
+    }
+
+    // ---- Documents ----
+
+    fn lockWriter(self: *Call, entry: *Entry) !void {
+        const deadline = http.io.Deadline.fromNowMs(self.node.options.write_wait_ms);
+        while (!entry.writer.tryLock()) {
+            if (deadline.expired() or entry.dropped.load(.acquire)) return error.Busy;
+            http.io.sleepMs(1);
+        }
+    }
+
+    fn putDocuments(self: *Call, name: []const u8) !void {
+        var room: u64 = 0;
+        const entry = try self.enter(name, .write, &room);
+        defer entry.release();
+        const res = self.res;
+        var put: u64 = 0;
+        var failed: u64 = 0;
+        var refused: u64 = 0;
+        var notes: std.ArrayList(u8) = .empty;
+        {
+            try self.lockWriter(entry);
+            defer entry.writer.unlock(self.node.io);
+            var lines = std.mem.splitScalar(u8, self.req.body, '\n');
+            var number: usize = 0;
+            while (lines.next()) |raw| {
+                number += 1;
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (line.len == 0) continue;
+                if (put >= room) {
+                    refused += 1;
+                    continue;
+                }
+                if (entry.collection.put(line)) {
+                    put += 1;
+                } else |err| {
+                    if (err == error.OutOfMemory) return err;
+                    failed += 1;
+                    if (failed <= 20) {
+                        if (notes.items.len > 0) try notes.append(self.arena, ',');
+                        try notes.print(self.arena, "{{\"line\":{d},\"error\":\"{s}\"}}", .{ number, @errorName(err) });
+                    }
+                }
+            }
+            try entry.collection.commit();
+            try entry.collection.refresh();
+            add(&entry.generation, 1);
+        }
+        self.counted(entry.namespace, put, 0);
+        if (put == 0 and refused > 0) return error.QuotaExceeded;
+        try print(res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]}}\n", .{ put, failed, refused, notes.items });
+    }
+
+    fn getDocument(self: *Call, name: []const u8, id: []const u8) !void {
+        const entry = try self.enter(name, .read, null);
+        defer entry.release();
+        const found = try entry.collection.get(self.arena, id) orelse return error.NotFound;
+        try text(self.res, found);
+        try text(self.res, "\n");
+    }
+
+    fn deleteDocument(self: *Call, name: []const u8, id: []const u8) !void {
+        const entry = try self.enter(name, .write, null);
+        defer entry.release();
+        var deleted = false;
+        {
+            try self.lockWriter(entry);
+            defer entry.writer.unlock(self.node.io);
+            deleted = try entry.collection.delete(id);
+            try entry.collection.commit();
+            try entry.collection.refresh();
+            add(&entry.generation, 1);
+        }
+        if (!deleted) return error.NotFound;
+        self.counted(entry.namespace, 0, 1);
+        try text(self.res, "{\"deleted\":true}\n");
+    }
+
+    // ---- Searching ----
+
+    const Asked = struct {
+        q: []const u8 = "",
+        limit: usize = 10,
+        offset: usize = 0,
+        typos: u8 = 2,
+        filter: ?[]const u8 = null,
+        sort: ?[]const u8 = null,
+        facets: ?[]const u8 = null,
+        group_by: ?[]const u8 = null,
+        group_limit: usize = 1,
+        count: bool = false,
+        timeout_ms: ?u64 = null,
+    };
+
+    fn asked(self: *Call) !Asked {
+        if (self.req.method == .POST) return self.body(Asked);
+        var out = Asked{};
+        for (self.req.query) |param| {
+            const value = param.value;
+            if (std.mem.eql(u8, param.key, "q")) {
+                out.q = value;
+            } else if (std.mem.eql(u8, param.key, "limit")) {
+                out.limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "offset")) {
+                out.offset = std.fmt.parseInt(usize, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "typos")) {
+                out.typos = std.fmt.parseInt(u8, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "filter")) {
+                out.filter = value;
+            } else if (std.mem.eql(u8, param.key, "sort")) {
+                out.sort = value;
+            } else if (std.mem.eql(u8, param.key, "facets")) {
+                out.facets = value;
+            } else if (std.mem.eql(u8, param.key, "group_by")) {
+                out.group_by = value;
+            } else if (std.mem.eql(u8, param.key, "group_limit")) {
+                out.group_limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "count")) {
+                out.count = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "timeout_ms")) {
+                out.timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidParameter;
+            }
+        }
+        return out;
+    }
+
+    fn optionsOf(self: *Call, from: Asked) !search.query.Options {
+        const limits = self.node.options;
+        if (from.limit > limits.max_limit or from.offset > limits.max_offset or from.typos > 2) {
+            self.detail = "limit, offset or typos is larger than this node allows.";
+            return error.InvalidParameter;
+        }
+        var options = search.query.Options{
+            .search = .{ .typos = from.typos },
+            .limit = from.limit,
+            .offset = from.offset,
+            .group_by = if (from.group_by) |column| (if (column.len == 0) null else column) else null,
+            .group_limit = @max(from.group_limit, 1),
+            .count = from.count,
+        };
+        if (from.filter) |filter| if (filter.len > 0) {
+            var failed_at: usize = 0;
+            options.filter = search.filter.parse(self.arena, filter, &failed_at) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.detail = try std.fmt.allocPrint(self.arena, "The filter stops making sense at character {d}.", .{failed_at + 1});
+                return error.InvalidParameter;
+            };
+        };
+        if (from.sort) |list| options.sort = try sortsOf(self.arena, list);
+        if (from.facets) |list| {
+            var facets: std.ArrayList(search.query.FacetRequest) = .empty;
+            var parts = std.mem.tokenizeScalar(u8, list, ',');
+            while (parts.next()) |column| try facets.append(self.arena, .{ .column = column });
+            options.facets = facets.items;
+        }
+        return options;
+    }
+
+    fn pastDeadline(context: *const anyopaque) bool {
+        const deadline: *const http.Deadline = @ptrCast(@alignCast(context));
+        return deadline.expired();
+    }
+
+    fn searchCollection(self: *Call, name: []const u8) !void {
+        const node = self.node;
+        const res = self.res;
+        const started = http.io.monotonicNs();
+        const entry = try self.enter(name, .search, null);
+        defer entry.release();
+
+        // The same question of an unchanged collection has the same answer.
+        const generation = entry.generation.load(.monotonic);
+        const question = if (self.req.method == .POST) self.req.body else self.req.target[self.req.path.len..];
+        const hash = std.hash.Wyhash.hash(@backingInt(self.req.method), question);
+        if (entry.cache.get(node.io, self.arena, hash, question, generation)) |kept| {
+            try text(res, kept);
+            try res.addHeader("X-Cache: hit");
+            add(&node.metrics.cache_hits, 1);
+            node.metrics.searched(http.io.monotonicNs() - started);
+            return;
+        }
+
+        const from = try self.asked();
+        var options = try self.optionsOf(from);
+        const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
+        const deadline = http.Deadline.fromNowMs(timeout);
+        options.deadline = .{ .context = &deadline, .expired = pastDeadline };
+        const result = try entry.collection.find(self.arena, from.q, options);
+
+        try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ result.found, result.found_exact, result.partial });
+        for (result.hits, 0..) |hit, at| {
+            if (at > 0) try text(res, ",");
+            try text(res, "{\"document\":");
+            try text(res, hit.document);
+            try print(res, ",\"score\":{{\"missing\":{d},\"typos\":{d},\"proximity\":{d},\"attribute\":{d},\"inexact\":{d}}}}}", .{ hit.score.missing, hit.score.typos, hit.score.proximity, hit.score.attribute, hit.score.inexact });
+        }
+        try text(res, "]");
+        if (options.group_by != null) {
+            try print(res, ",\"found_groups\":{d},\"groups\":[", .{result.found_groups});
+            for (result.groups, 0..) |group, at| {
+                if (at > 0) try text(res, ",");
+                try print(res, "{{\"first\":{d},\"len\":{d}}}", .{ group.first, group.len });
+            }
+            try text(res, "]");
+        }
+        if (result.facets.len > 0) {
+            try text(res, ",\"facets\":[");
+            for (result.facets, 0..) |facet, at| {
+                if (at > 0) try text(res, ",");
+                try text(res, "{\"column\":");
+                try string(res, facet.column);
+                try print(res, ",\"distinct\":{d}", .{facet.distinct});
+                if (facet.stats) |stats| {
+                    try print(res, ",\"stats\":{{\"count\":{d}", .{stats.count});
+                    if (stats.count > 0) {
+                        try text(res, ",\"min\":");
+                        try float(res, stats.min);
+                        try text(res, ",\"max\":");
+                        try float(res, stats.max);
+                        try text(res, ",\"sum\":");
+                        try float(res, stats.sum);
+                    }
+                    try text(res, "}");
+                }
+                try text(res, ",\"values\":[");
+                for (facet.values, 0..) |value, place| {
+                    if (place > 0) try text(res, ",");
+                    try text(res, "{\"value\":");
+                    switch (value.value) {
+                        .keyword => |word| try string(res, word),
+                        .int => |number| try print(res, "{d}", .{number}),
+                        .float => |number| try float(res, number),
+                    }
+                    try print(res, ",\"count\":{d}}}", .{value.count});
+                }
+                try text(res, "]}");
+            }
+            try text(res, "]");
+        }
+        try text(res, "}\n");
+        if (result.partial) add(&node.metrics.partial, 1) else entry.cache.put(node, hash, question, generation, res.body.items);
+        const took = http.io.monotonicNs() - started;
+        node.metrics.searched(took);
+        try res.addHeader(try std.fmt.allocPrint(self.arena, "Server-Timing: search;dur={d:.3}", .{@as(f64, @floatFromInt(took)) / std.time.ns_per_ms}));
+    }
+
+    // ---- Aliases ----
+
+    const NewAlias = struct { collection: []const u8 };
+
+    fn aliases(self: *Call, rest: []const []const u8) !void {
+        const node = self.node;
+        const res = self.res;
+        if (rest.len == 0) {
+            if (self.req.method != .GET) return error.MethodNotAllowed;
+            node.lock.lockSharedUncancelable(node.io);
+            defer node.lock.unlockShared(node.io);
+            const access = try self.accessLocked(null);
+            const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+            try text(res, "{\"aliases\":[");
+            var first = true;
+            var all = namespace.aliases.iterator();
+            while (all.next()) |alias| {
+                if (!allows(access.collections, alias.key_ptr.*)) continue;
+                if (!first) try text(res, ",");
+                first = false;
+                try text(res, "{\"alias\":");
+                try string(res, alias.key_ptr.*);
+                try text(res, ",\"collection\":");
+                try string(res, alias.value_ptr.*);
+                try text(res, "}");
+            }
+            return text(res, "]}\n");
+        }
+        if (rest.len != 1) return error.NotFound;
+        const name = rest[0];
+        const new: ?NewAlias = switch (self.req.method) {
+            .PUT => try self.body(NewAlias),
+            .DELETE => null,
+            else => return error.MethodNotAllowed,
+        };
+        node.lock.lockUncancelable(node.io);
+        defer node.lock.unlock(node.io);
+        const access = try self.accessLocked(null);
+        if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        if (new) |it| {
+            if (!validName(name)) return error.InvalidName;
+            if (namespace.collections.contains(name)) return error.Exists;
+            if (!namespace.collections.contains(it.collection) or !allows(access.collections, it.collection)) return error.NotFound;
+            // From here on the name is answered by the other collection: one step, and no
+            // search sees neither.
+            try node.setAlias(namespace, name, it.collection);
+            try node.save();
+            try text(res, "{\"alias\":");
+            try string(res, name);
+            try text(res, ",\"collection\":");
+            try string(res, it.collection);
+            return text(res, "}\n");
+        }
+        const pair = namespace.aliases.fetchRemove(name) orelse return error.NotFound;
+        node.gpa.free(pair.key);
+        node.gpa.free(pair.value);
+        try node.save();
+        try text(res, "{\"dropped\":true}\n");
+    }
+
+    // ---- Namespaces and keys: the node's key only ----
+
+    const NewNamespace = struct { max_collections: u32 = 0, max_documents: u64 = 0, searches_per_second: u32 = 0 };
+
+    fn describeNamespace(self: *Call, namespace: *Namespace) !void {
+        const res = self.res;
+        try text(res, "{\"name\":");
+        try string(res, namespace.name);
+        try print(res, ",\"max_collections\":{d},\"max_documents\":{d},\"searches_per_second\":{d},\"collections\":{d},\"documents\":{d},\"usage\":{{\"searches\":{d},\"documents_put\":{d},\"documents_deleted\":{d},\"bytes_in\":{d},\"limited\":{d}}}}}", .{
+            namespace.max_collections,                namespace.max_documents,                      namespace.searches_per_second,
+            namespace.collections.count(),            namespace.documents(),                        namespace.searches.load(.monotonic),
+            namespace.documents_put.load(.monotonic), namespace.documents_deleted.load(.monotonic), namespace.bytes_in.load(.monotonic),
+            namespace.limited.load(.monotonic),
+        });
+    }
+
+    fn namespaces(self: *Call, rest: []const []const u8) !void {
+        const node = self.node;
+        const res = self.res;
+        const method = self.req.method;
+        if (rest.len == 0 or (rest.len == 1 and method == .GET)) {
+            if (method != .GET) return error.MethodNotAllowed;
+            node.lock.lockSharedUncancelable(node.io);
+            defer node.lock.unlockShared(node.io);
+            try self.rootOnly();
+            if (rest.len == 1) {
+                try self.describeNamespace(node.namespaces.get(rest[0]) orelse return error.NotFound);
+                return text(res, "\n");
+            }
+            try text(res, "{\"namespaces\":[");
+            var first = true;
+            var all = node.namespaces.valueIterator();
+            while (all.next()) |slot| {
+                if (!first) try text(res, ",");
+                first = false;
+                try self.describeNamespace(slot.*);
+            }
+            return text(res, "]}\n");
+        }
+        if (rest.len != 1) return error.NotFound;
+        const name = rest[0];
+        const new: ?NewNamespace = switch (method) {
+            .PUT => if (self.req.body.len == 0) NewNamespace{} else try self.body(NewNamespace),
+            .DELETE => null,
+            else => return error.MethodNotAllowed,
+        };
+        node.lock.lockUncancelable(node.io);
+        defer node.lock.unlock(node.io);
+        try self.rootOnly();
+        if (new) |it| {
+            if (!validName(name)) return error.InvalidName;
+            const made = !node.namespaces.contains(name);
+            const namespace = node.namespaces.get(name) orelse try node.addNamespace(name);
+            namespace.max_collections = it.max_collections;
+            namespace.max_documents = it.max_documents;
+            namespace.searches_per_second = it.searches_per_second;
+            try node.save();
+            if (made) res.status = 201;
+            try self.describeNamespace(namespace);
+            return text(res, "\n");
+        }
+        if (std.mem.eql(u8, name, default_namespace)) return error.Forbidden;
+        const removed = node.namespaces.fetchRemove(name) orelse return error.NotFound;
+        // Its keys go with it, and its collections.
+        var gone: std.ArrayList([32]u8) = .empty;
+        var all = node.keys.valueIterator();
+        while (all.next()) |slot| {
+            if (std.mem.eql(u8, slot.*.namespace, name)) try gone.append(self.arena, slot.*.hash);
+        }
+        for (gone.items) |hash| Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        node.freeNamespace(removed.value, true);
+        node.dir.deleteDir(node.io, name) catch {};
+        try node.save();
+        try text(res, "{\"dropped\":true}\n");
+    }
+
+    const NewKey = struct {
+        namespace: []const u8 = default_namespace,
+        role: []const u8 = "search",
+        collections: []const u8 = "*",
+        searches_per_second: u32 = 0,
+        description: []const u8 = "",
+    };
+
+    fn describeKey(self: *Call, key: *const Key) !void {
+        const res = self.res;
+        try text(res, "{\"id\":");
+        try string(res, key.id);
+        try text(res, ",\"namespace\":");
+        try string(res, key.namespace);
+        try print(res, ",\"role\":\"{s}\",\"collections\":", .{@tagName(key.role)});
+        try string(res, key.collections);
+        try print(res, ",\"searches_per_second\":{d},\"description\":", .{key.searches_per_second});
+        try string(res, key.description);
+    }
+
+    fn keys(self: *Call, rest: []const []const u8) !void {
+        const node = self.node;
+        const res = self.res;
+        const method = self.req.method;
+        if (rest.len == 0 and method == .GET) {
+            node.lock.lockSharedUncancelable(node.io);
+            defer node.lock.unlockShared(node.io);
+            try self.rootOnly();
+            try text(res, "{\"keys\":[");
+            var first = true;
+            var all = node.keys.valueIterator();
+            while (all.next()) |slot| {
+                if (!first) try text(res, ",");
+                first = false;
+                try self.describeKey(slot.*);
+                try text(res, "}");
+            }
+            return text(res, "]}\n");
+        }
+        if (rest.len == 0 and method == .POST) {
+            const new = try self.body(NewKey);
+            const role = std.meta.stringToEnum(Role, new.role) orelse return error.InvalidBody;
+            if (new.collections.len == 0) return error.InvalidBody;
+            // The key is random and given once: what is kept is its hash.
+            var random: [24]u8 = undefined;
+            try node.io.randomSecure(&random);
+            const secret = try std.fmt.allocPrint(self.arena, "zs_{s}", .{std.fmt.bytesToHex(random, .lower)});
+            var hash: [32]u8 = undefined;
+            Sha256.hash(secret, &hash, .{});
+            const id = std.fmt.bytesToHex(hash[0..6].*, .lower);
+
+            node.lock.lockUncancelable(node.io);
+            defer node.lock.unlock(node.io);
+            try self.rootOnly();
+            if (!node.namespaces.contains(new.namespace)) return error.NotFound;
+            const key = try node.addKey(&id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
+            node.save() catch |err| {
+                Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+                return err;
+            };
+            res.status = 201;
+            try self.describeKey(key);
+            try text(res, ",\"key\":");
+            try string(res, secret);
+            return text(res, "}\n");
+        }
+        if (rest.len == 1 and method == .DELETE) {
+            node.lock.lockUncancelable(node.io);
+            defer node.lock.unlock(node.io);
+            try self.rootOnly();
+            var found: ?[32]u8 = null;
+            var all = node.keys.valueIterator();
+            while (all.next()) |slot| {
+                if (std.mem.eql(u8, slot.*.id, rest[0])) found = slot.*.hash;
+            }
+            const hash = found orelse return error.NotFound;
+            Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+            try node.save();
+            return text(res, "{\"dropped\":true}\n");
+        }
+        return if (rest.len > 1) error.NotFound else error.MethodNotAllowed;
+    }
+
+    // ---- Numbers ----
+
+    fn metrics(self: *Call) !void {
+        const node = self.node;
+        const res = self.res;
+        if (self.req.method != .GET) return error.MethodNotAllowed;
+        var collections: usize = 0;
+        var documents: u64 = 0;
+        {
+            node.lock.lockSharedUncancelable(node.io);
+            defer node.lock.unlockShared(node.io);
+            try self.rootOnly();
+            var all = node.namespaces.valueIterator();
+            while (all.next()) |slot| {
+                collections += slot.*.collections.count();
+                documents += slot.*.documents();
+            }
+        }
+        const m = &node.metrics;
+        res.content_type = "text/plain; version=0.0.4";
+        try print(res, "zig_search_uptime_seconds {d}\n", .{(http.io.monotonicNs() - node.started_ns) / std.time.ns_per_s});
+        try print(res, "zig_search_collections {d}\nzig_search_documents {d}\n", .{ collections, documents });
+        try print(res, "zig_search_requests_total {d}\n", .{m.requests.load(.monotonic)});
+        try print(res, "zig_search_client_errors_total {d}\nzig_search_server_errors_total {d}\n", .{ m.client_errors.load(.monotonic), m.server_errors.load(.monotonic) });
+        try print(res, "zig_search_rate_limited_total {d}\n", .{m.limited.load(.monotonic)});
+        try print(res, "zig_search_documents_put_total {d}\nzig_search_documents_deleted_total {d}\n", .{ m.documents_put.load(.monotonic), m.documents_deleted.load(.monotonic) });
+        try print(res, "zig_search_cache_hits_total {d}\nzig_search_cache_bytes {d}\n", .{ m.cache_hits.load(.monotonic), node.cache_used.load(.monotonic) });
+        try print(res, "zig_search_partial_searches_total {d}\n", .{m.partial.load(.monotonic)});
+        var total: u64 = 0;
+        for (Metrics.bounds_us, 0..) |bound, at| {
+            total += m.search_buckets[at].load(.monotonic);
+            try print(res, "zig_search_search_seconds_bucket{{le=\"{d}\"}} {d}\n", .{ @as(f64, @floatFromInt(bound)) / std.time.us_per_s, total });
+        }
+        total += m.search_buckets[Metrics.bounds_us.len].load(.monotonic);
+        try print(res, "zig_search_search_seconds_bucket{{le=\"+Inf\"}} {d}\n", .{total});
+        try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.search_ns.load(.monotonic))) / std.time.ns_per_s, m.searches.load(.monotonic) });
+    }
+};
+
+/// `relevance`, a column, `-column` for largest first, `column@lat:lng` for nearest first.
+fn sortsOf(arena: Allocator, list: []const u8) ![]search.query.SortBy {
+    var sorts: std.ArrayList(search.query.SortBy) = .empty;
+    var parts = std.mem.tokenizeScalar(u8, list, ',');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "relevance")) {
+            try sorts.append(arena, .relevance);
+        } else if (std.mem.indexOfScalar(u8, part, '@')) |at| {
+            const colon = std.mem.indexOfScalarPos(u8, part, at, ':') orelse return error.InvalidParameter;
+            const lat = std.fmt.parseFloat(f64, part[at + 1 .. colon]) catch return error.InvalidParameter;
+            const lng = std.fmt.parseFloat(f64, part[colon + 1 ..]) catch return error.InvalidParameter;
+            const descending = part[0] == '-';
+            try sorts.append(arena, .{ .distance = .{ .column = part[@intFromBool(descending)..at], .from = .{ lat, lng }, .descending = descending } });
+        } else {
+            const descending = part[0] == '-';
+            if (part.len == @intFromBool(descending)) return error.InvalidParameter;
+            try sorts.append(arena, .{ .column = .{ .name = part[@intFromBool(descending)..], .descending = descending } });
+        }
+    }
+    return sorts.items;
+}
+
+// ---- Tests ----
+
+const testing = std.testing;
+
+/// A request made of the node straight, with no socket: what the server would hand it.
+pub const Tester = struct {
+    node: *Node,
+    arena: http.Arena,
+    status: u16 = 0,
+    body: []const u8 = "",
+    cached: bool = false,
+
+    pub fn init(node: *Node) Tester {
+        return .{ .node = node, .arena = http.Arena.init(node.gpa, .{}) };
+    }
+
+    pub fn deinit(self: *Tester) void {
+        self.arena.deinit();
+    }
+
+    /// The answer is kept until the next call.
+    pub fn call(self: *Tester, method: http.Method, target: []const u8, key: []const u8, body: []const u8) !u16 {
+        self.arena.reset();
+        const a = self.arena.allocator();
+        const q = std.mem.indexOfScalar(u8, target, '?');
+        const headers = [_]http.Header{.{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{key}) }};
+        const req: http.Request = .{
+            .method = method,
+            .target = target,
+            .path = if (q) |at| target[0..at] else target,
+            .query = try http.server.parseQuery(a, if (q) |at| target[at + 1 ..] else ""),
+            .headers = if (key.len == 0) &.{} else &headers,
+            .body = body,
+            .keep_alive = true,
+        };
+        var res: http.Response = .{ .gpa = a };
+        var ctx: http.Ctx = .{ .worker_id = 0, .arena = &self.arena, .deadline = .none };
+        Node.handle(self.node, &ctx, &req, &res);
+        self.status = res.status;
+        self.body = res.body.items;
+        self.cached = false;
+        for (res.extra_headers.items) |line| self.cached = self.cached or std.mem.eql(u8, line, "X-Cache: hit");
+        return res.status;
+    }
+
+    fn has(self: *const Tester, needle: []const u8) bool {
+        return std.mem.indexOf(u8, self.body, needle) != null;
+    }
+};
+
+const streets = "{\"fields\":[\"name\"],\"columns\":[{\"name\":\"city\",\"type\":\"keyword\"},{\"name\":\"n\",\"type\":\"int\"}]}";
+
+fn expectStatus(want: u16, got: u16, tester: *const Tester) !void {
+    if (want == got) return;
+    std.debug.print("answer {d}: {s}\n", .{ got, tester.body });
+    return error.TestUnexpectedStatus;
+}
+
+test "collections, documents and searches over the API" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(200, try t.call(.GET, "/health", "", ""), &t);
+    try expectStatus(401, try t.call(.GET, "/v1/collections", "", ""), &t);
+    try expectStatus(401, try t.call(.GET, "/v1/collections", "wrong", ""), &t);
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(409, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(400, try t.call(.PUT, "/v1/collections/bad name", "root-key", streets), &t);
+    try expectStatus(400, try t.call(.PUT, "/v1/collections/other", "root-key", "{\"fields\":[]}"), &t);
+
+    const docs =
+        \\{"id":"1","name":"Main Street","city":"Aarhus","n":3}
+        \\{"id":"2","name":"Main Road","city":"Odense","n":9}
+        \\not json
+        \\{"name":"No Id"}
+        \\{"id":"3","name":"Mill Lane","city":"Aarhus","n":5}
+        \\
+    ;
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", docs), &t);
+    try testing.expect(t.has("\"put\":3,\"failed\":2"));
+    try testing.expect(t.has("\"line\":3"));
+
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":2"));
+    try testing.expect(!t.cached);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":2") and t.cached);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=m&filter=city+%3D+Aarhus&sort=-n&facets=city", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":2"));
+    try testing.expect(std.mem.indexOf(u8, t.body, "Mill Lane").? < std.mem.indexOf(u8, t.body, "Main Street").?);
+    try testing.expect(t.has("\"facets\":[{\"column\":\"city\""));
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/search", "root-key", "{\"q\":\"maim\",\"limit\":1}"), &t);
+    // A page that is full is not counted past, unless the count is asked for.
+    try testing.expect(t.has("\"found\":1,\"found_exact\":false") and t.has("\"typos\":1"));
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/search", "root-key", "{\"q\":\"maim\",\"limit\":1,\"count\":true}"), &t);
+    try testing.expect(t.has("\"found\":2,\"found_exact\":true"));
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/search?q=main&filter=city+%3D", "root-key", ""), &t);
+    try testing.expect(t.has("The filter stops making sense"));
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/search?q=main&limit=100000", "root-key", ""), &t);
+    try expectStatus(404, try t.call(.GET, "/v1/collections/nowhere/search?q=main", "root-key", ""), &t);
+
+    // A change is seen by the next search, which is not answered from what was kept.
+    try expectStatus(200, try t.call(.DELETE, "/v1/collections/streets/documents/2", "root-key", ""), &t);
+    try expectStatus(404, try t.call(.DELETE, "/v1/collections/streets/documents/2", "root-key", ""), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1") and !t.cached);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/documents/3", "root-key", ""), &t);
+    try testing.expect(t.has("Mill Lane"));
+    try expectStatus(404, try t.call(.GET, "/v1/collections/streets/documents/2", "root-key", ""), &t);
+
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets", "root-key", ""), &t);
+    try testing.expect(t.has("\"documents\":2") and t.has("\"type\":\"keyword\""));
+    try expectStatus(200, try t.call(.GET, "/metrics", "root-key", ""), &t);
+    try testing.expect(t.has("zig_search_documents 2") and t.has("zig_search_cache_hits_total 1"));
+
+    try expectStatus(200, try t.call(.DELETE, "/v1/collections/streets", "root-key", ""), &t);
+    try expectStatus(404, try t.call(.GET, "/v1/collections/streets", "root-key", ""), &t);
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":0"));
+}
+
+fn keyOf(arena: Allocator, body: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, body, "\"key\":\"").? + 7;
+    return arena.dupe(u8, body[at .. at + 51]);
+}
+
+test "namespaces keep tenants apart, and keys and limits hold" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var search_key: []const u8 = "";
+    var write_key: []const u8 = "";
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+
+        try expectStatus(201, try t.call(.PUT, "/v1/namespaces/acme", "root-key", "{\"max_collections\":1,\"max_documents\":3,\"searches_per_second\":0}"), &t);
+        try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"acme\",\"role\":\"admin\"}"), &t);
+        const admin_key = try keyOf(arena, t.body);
+        try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"acme\",\"role\":\"write\",\"collections\":\"street*\"}"), &t);
+        write_key = try keyOf(arena, t.body);
+        try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"acme\",\"role\":\"search\",\"searches_per_second\":2}"), &t);
+        search_key = try keyOf(arena, t.body);
+        try expectStatus(404, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"nobody\"}"), &t);
+        try expectStatus(403, try t.call(.GET, "/v1/keys", admin_key, ""), &t);
+        try expectStatus(403, try t.call(.PUT, "/v1/namespaces/other", admin_key, ""), &t);
+
+        // What a key may do.
+        try expectStatus(403, try t.call(.PUT, "/v1/collections/streets", write_key, streets), &t);
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", admin_key, streets), &t);
+        try expectStatus(403, try t.call(.PUT, "/v1/collections/second", admin_key, streets), &t);
+        try testing.expect(t.has("quota_exceeded"));
+        try expectStatus(403, try t.call(.POST, "/v1/collections/streets/documents", search_key, "{\"id\":\"1\",\"name\":\"a\"}"), &t);
+        const four = "{\"id\":\"1\",\"name\":\"Main Street\"}\n{\"id\":\"2\",\"name\":\"Main Road\"}\n{\"id\":\"3\",\"name\":\"Main Lane\"}\n{\"id\":\"4\",\"name\":\"Main Way\"}\n";
+        try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", write_key, four), &t);
+        try testing.expect(t.has("\"put\":3,\"failed\":0,\"refused\":1"));
+        try expectStatus(403, try t.call(.POST, "/v1/collections/streets/documents", write_key, "{\"id\":\"5\",\"name\":\"More\"}"), &t);
+
+        // The same name in another namespace is another collection.
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+        try testing.expect(t.has("\"found\":0"));
+        try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", search_key, ""), &t);
+        try testing.expect(t.has("\"found\":3"));
+
+        // Two a second, and at most two at once.
+        try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=road", search_key, ""), &t);
+        try expectStatus(429, try t.call(.GET, "/v1/collections/streets/search?q=lane", search_key, ""), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/namespaces/acme", "root-key", ""), &t);
+        try testing.expect(t.has("\"documents\":3") and t.has("\"searches\":2") and t.has("\"limited\":1") and t.has("\"documents_put\":3"));
+
+        // An alias is answered by the collection it names, and moves in one step.
+        try expectStatus(200, try t.call(.PUT, "/v1/aliases/live", admin_key, "{\"collection\":\"streets\"}"), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/collections/live/search?q=main", admin_key, ""), &t);
+        try testing.expect(t.has("\"found\":3"));
+        try expectStatus(404, try t.call(.PUT, "/v1/aliases/other", admin_key, "{\"collection\":\"nowhere\"}"), &t);
+        // A key for names that begin `street` cannot reach it by another name.
+        try expectStatus(403, try t.call(.GET, "/v1/collections/live/search?q=main", write_key, ""), &t);
+    }
+    {
+        // All of it is there when the node is opened again; a wrong key for the node is not.
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", search_key, ""), &t);
+        try testing.expect(t.has("\"found\":3"));
+        try expectStatus(200, try t.call(.GET, "/v1/aliases", "root-key", ""), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/namespaces/acme", "root-key", ""), &t);
+        try testing.expect(t.has("\"max_documents\":3"));
+        try expectStatus(200, try t.call(.GET, "/v1/keys", "root-key", ""), &t);
+        try testing.expect(!t.has(search_key) and t.has("\"role\":\"write\""));
+
+        // A key that is dropped stops working; a namespace takes its keys and collections along.
+        const id_at = std.mem.indexOf(u8, t.body, "\"id\":\"").? + 6;
+        const first_id = try arena.dupe(u8, t.body[id_at .. id_at + 12]);
+        try expectStatus(200, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/v1/keys/{s}", .{first_id}), "root-key", ""), &t);
+        try expectStatus(200, try t.call(.DELETE, "/v1/namespaces/acme", "root-key", ""), &t);
+        try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", search_key, ""), &t);
+        try expectStatus(401, try t.call(.GET, "/v1/collections", write_key, ""), &t);
+        try expectStatus(403, try t.call(.DELETE, "/v1/namespaces/default", "root-key", ""), &t);
+    }
+}
+
+fn readAnswer(stream: http.io.Stream, buf: []u8) ![]const u8 {
+    var len: usize = 0;
+    while (true) {
+        const n = try stream.read(buf[len..]);
+        if (n == 0) return error.EndOfStream;
+        len += n;
+        const head_end = std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse continue;
+        const at = std.mem.indexOf(u8, buf[0..head_end], "Content-Length: ") orelse return error.NoLength;
+        const line_end = std.mem.indexOfScalarPos(u8, buf[0..len], at, '\r').?;
+        const length = try std.fmt.parseInt(usize, buf[at + 16 .. line_end], 10);
+        if (len >= head_end + 4 + length) return buf[0 .. head_end + 4 + length];
+    }
+}
+
+test "the server answers over a socket, with many connections at once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var server = http.Server.init(testing.allocator, .{ .threads = 3, .address = .loopback_any_port }, node.handler());
+    try server.start();
+    defer server.stop();
+
+    var buf: [8192]u8 = undefined;
+    const address = http.Address.loopback(server.port);
+    {
+        const stream = try http.io.Stream.connect(address);
+        defer stream.close();
+        const create = "PUT /v1/collections/streets HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{streets.len}) ++ "\r\n\r\n" ++ streets;
+        try stream.writeAll(create);
+        try testing.expect(std.mem.startsWith(u8, try readAnswer(stream, &buf), "HTTP/1.1 201"));
+        const doc = "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"Aarhus\",\"n\":3}";
+        const put = "POST /v1/collections/streets/documents HTTP/1.1\r\nHost: x\r\nX-API-Key: root-key\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{doc.len}) ++ "\r\n\r\n" ++ doc;
+        try stream.writeAll(put);
+        try testing.expect(std.mem.indexOf(u8, try readAnswer(stream, &buf), "\"put\":1") != null);
+    }
+    var streams: [12]http.io.Stream = undefined;
+    for (&streams) |*stream| stream.* = try http.io.Stream.connect(address);
+    defer for (streams) |stream| stream.close();
+    for (0..5) |round| {
+        for (streams) |stream| {
+            var request_buf: [256]u8 = undefined;
+            try stream.writeAll(try std.fmt.bufPrint(&request_buf, "GET /v1/collections/streets/search?q=main&offset={d} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n", .{round % 2}));
+        }
+        for (streams) |stream| {
+            const answer = try readAnswer(stream, &buf);
+            try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+            try testing.expect(std.mem.indexOf(u8, answer, "\"found\":1") != null);
+        }
+    }
+}

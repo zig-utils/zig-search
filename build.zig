@@ -20,6 +20,9 @@ pub fn build(b: *std.Build) void {
     });
     lib_mod.addOptions("build_options", options);
 
+    // The server's HTTP layer: only the executable uses it, the library does not.
+    const http_mod = b.dependency("http", .{ .target = target, .optimize = optimize }).module("http");
+
     // Executable.
     const exe = b.addExecutable(.{
         .name = name,
@@ -27,7 +30,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "search", .module = lib_mod }},
+            .imports = &.{ .{ .name = "search", .module = lib_mod }, .{ .name = "http", .module = http_mod } },
         }),
     });
     b.installArtifact(exe);
@@ -62,7 +65,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(path),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "search", .module = lib_mod }},
+            .imports = &.{ .{ .name = "search", .module = lib_mod }, .{ .name = "http", .module = http_mod } },
         });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }

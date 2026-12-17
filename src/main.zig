@@ -8,6 +8,7 @@
 //!     zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
 //!         [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
 //!     zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
+//!     zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>]
 //!     zig-search delete <collection> <id>...
 //!     zig-search get <collection> <id>
 //!     zig-search optimize <collection>
@@ -23,6 +24,12 @@
 const std = @import("std");
 const search = @import("search");
 const cpu = @import("cpu.zig");
+const http = @import("http");
+const server = @import("server.zig");
+
+test {
+    _ = server;
+}
 
 const usage =
     \\usage:
@@ -34,6 +41,8 @@ const usage =
     \\  zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
     \\      [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
+    \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
+    \\      [--timeout-ms 1000] [--no-sync]      with ZIG_SEARCH_ADMIN_KEY set to the node's key
     \\  zig-search delete <collection> <id>...
     \\  zig-search get <collection> <id>
     \\  zig-search optimize <collection>
@@ -178,6 +187,7 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         try out.print("zig-search {f}\ncpu: {s}\n", .{ search.version, @tagName(cpu.detect()) });
         return;
     }
+    if (std.mem.eql(u8, command, "serve")) return serve(init, out, rest);
     const args = try Args.parse(rest);
     if (std.mem.eql(u8, command, "index") and (args.count == 3 or args.count == 4)) {
         try index(init, out, args.plain[0], args.plain[1], args.plain[2], if (args.count == 4) args.plain[3] else "");
@@ -227,6 +237,68 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
 }
 
 const Collection = search.collection.Collection;
+
+fn usageExit(out: *std.Io.Writer) noreturn {
+    out.writeAll(usage) catch {};
+    out.flush() catch {};
+    std.process.exit(2);
+}
+
+/// Serves the collections kept under a directory over HTTP until it is told to stop.
+fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) !void {
+    var data: ?[]const u8 = null;
+    var port: u16 = 8108;
+    var ip: [4]u8 = .{ 127, 0, 0, 1 };
+    var threads: usize = 0;
+    var options = server.Options{ .admin_key = init.environ_map.get("ZIG_SEARCH_ADMIN_KEY") orelse "" };
+    var at: usize = 0;
+    while (at < rest.len) : (at += 1) {
+        const arg = rest[at];
+        if (std.mem.eql(u8, arg, "--no-sync")) {
+            options.sync = false;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) {
+            if (data != null) return usageExit(out);
+            data = arg;
+            continue;
+        }
+        at += 1;
+        if (at == rest.len) return usageExit(out);
+        const value = rest[at];
+        if (std.mem.eql(u8, arg, "--port")) {
+            port = std.fmt.parseInt(u16, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            var parts = std.mem.splitScalar(u8, value, '.');
+            for (&ip) |*octet| octet.* = std.fmt.parseInt(u8, parts.next() orelse return usageExit(out), 10) catch return usageExit(out);
+            if (parts.next() != null) return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            threads = std.fmt.parseInt(usize, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--cache-mb")) {
+            options.cache_bytes = (std.fmt.parseInt(usize, value, 10) catch return usageExit(out)) * 1024 * 1024;
+        } else if (std.mem.eql(u8, arg, "--timeout-ms")) {
+            options.search_timeout_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
+        } else return usageExit(out);
+    }
+    if (options.admin_key.len == 0) {
+        std.debug.print("zig-search: set ZIG_SEARCH_ADMIN_KEY to the key that may do anything on this node\n", .{});
+        return usageExit(out);
+    }
+    const node = try server.Node.open(init.gpa, init.io, std.Io.Dir.cwd(), data orelse return usageExit(out), options);
+    defer node.close();
+    var listening = http.Server.init(init.gpa, .{
+        .address = .{ .ip = ip, .port = port },
+        .threads = threads,
+        .max_body_bytes = 32 * 1024 * 1024,
+        .request_timeout_ms = null,
+    }, node.handler());
+    try listening.start();
+    defer listening.stop();
+    http.io.installTerminationHandler();
+    try out.print("zig-search {f} on {d}.{d}.{d}.{d}:{d}\n", .{ search.version, ip[0], ip[1], ip[2], ip[3], listening.port });
+    try out.flush();
+    while (!http.io.termination_requested.load(.acquire)) http.io.sleepMs(50);
+}
 
 fn isDirectory(io: std.Io, path: []const u8) bool {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;

@@ -89,6 +89,9 @@ pub const Result = struct {
     found_exact: bool,
     found_groups: usize = 0,
     facets: []const query.Facet = &.{},
+    /// The deadline passed before every step of the search was done: these are the best
+    /// found by then. With no deadline, never.
+    partial: bool = false,
 };
 
 pub const Stats = struct {
@@ -1215,8 +1218,11 @@ pub const Collection = struct {
         }
         if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
         const page_end = options.offset +| options.limit;
-        const results = try staged(arena, views.items, text, options, page_end);
-        return gather(arena, views.items, results, options, page_end);
+        var partial = false;
+        const results = try staged(arena, views.items, text, options, page_end, &partial);
+        var result = try gather(arena, views.items, results, options, page_end);
+        result.partial = partial;
+        return result;
     }
 };
 
@@ -1274,7 +1280,7 @@ fn any(flags: []const bool) bool {
 /// Does for all segments together what a search of one segment does for itself: the query as
 /// typed if enough match, else every way; and if nothing has every word, without one of them,
 /// and then with fewer and fewer from the start.
-fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize) ![]query.Result {
+fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
     const outline = try views[0].segment.outline(arena, text, options.search) orelse return runAll(arena, views, text, options, null, page_end);
     const typos = outline.typos;
     const n = typos.len;
@@ -1284,6 +1290,7 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
     one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
     var results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
     if (anyFound(results) or n == 1 or !options.search.drop_words) return results;
+    if (late(options, partial)) return results;
 
     const ways = try arena.alloc(segment_mod.Way, n);
     for (ways, 0..) |*slot, left_out| {
@@ -1296,6 +1303,7 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
 
     var kept = n - 1;
     while (kept > 1) {
+        if (late(options, partial)) return results;
         kept -= 1;
         const way = try arena.alloc(segment_mod.Way, 1);
         way[0] = try wayFor(arena, views, text, options, .{ .first = kept }, any(typos[0..kept]), enough);
@@ -1304,6 +1312,14 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
         return results;
     }
     return results;
+}
+
+/// Whether the search has run out of time, which it then says of its result.
+fn late(options: query.Options, partial: *bool) bool {
+    const deadline = options.deadline orelse return false;
+    if (!deadline.passed()) return false;
+    partial.* = true;
+    return true;
 }
 
 fn keyOf(by: query.SortBy, view: View, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
@@ -1630,6 +1646,37 @@ test "what is removed or replaced while a merge runs stays so in what the merge 
     try expectIds(&collection, "main", .{}, &.{ "a", "d", "c" });
     try std.testing.expect(try collection.get(arena, "b") == null);
     try std.testing.expectEqualStrings("{\"id\":\"c\",\"name\":\"Main Road\"}", (try collection.get(arena, "c")).?);
+}
+
+fn alwaysLate(_: *const anyopaque) bool {
+    return true;
+}
+
+test "a search out of time returns what it has and says so" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+    try collection.put("{\"id\":\"a\",\"name\":\"Main Street\"}");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nothing: u8 = 0;
+    const deadline = query.Deadline{ .context = &nothing, .expired = alwaysLate };
+
+    // Found at the first step: the deadline is never asked.
+    const whole = try collection.search(arena, "main street", .{ .deadline = deadline });
+    try std.testing.expectEqual(@as(usize, 1), whole.found);
+    try std.testing.expect(!whole.partial);
+    // Found only with a word left out, which is a later step.
+    const cut = try collection.search(arena, "main nowhere", .{ .deadline = deadline });
+    try std.testing.expectEqual(@as(usize, 0), cut.found);
+    try std.testing.expect(cut.partial);
+    const full = try collection.search(arena, "main nowhere", .{});
+    try std.testing.expectEqual(@as(usize, 1), full.found);
+    try std.testing.expect(!full.partial);
 }
 
 const Onlooker = struct {
