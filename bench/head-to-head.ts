@@ -1,31 +1,44 @@
 #!/usr/bin/env bun
 /**
- * Reproducible head-to-head benchmark for zig-search (and optionally Typesense
- * and Meilisearch when their URLs/keys are supplied via CLI flags).
+ * Reproducible head-to-head benchmark comparing zig-search against Typesense
+ * and Meilisearch on identical hardware, corpus, schema, and uncached HTTP queries.
  *
- * Generates a deterministic MapsHQ-style street corpus, measures bulk import
- * throughput, on-disk footprint, resident memory (RSS), and uncached query
- * latency across exact, prefix, one-letter-last-word, common-word ("rue"),
- * typo-tolerant, and filtered queries.
+ * Each engine is launched sequentially in its own process group with a clean
+ * temporary data directory, benchmarked in isolation, and terminated cleanly
+ * before the next engine starts.
  *
  * Usage:
- *   bun run bench/head-to-head.ts --docs 25000 --iters 40 --out bench/results.json
- *   bun run bench/head-to-head.ts --docs 100000 --typesense-url http://127.0.0.1:8108 --typesense-key xyz
+ *   bun run bench/head-to-head.ts --docs 100000 --iters 50 --markdown
+ *   bun run bench/head-to-head.ts --docs 100000 --engines zig-search,typesense,meilisearch --out bench/results.json
+ *   bun run bench/head-to-head.ts --docs 50000 --typesense-url http://127.0.0.1:8108 --typesense-key xyz
  */
 
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { cpus, hostname, platform, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { cpus, hostname, platform, tmpdir, totalmem } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 
 interface Args {
   docs: number
   iters: number
+  mixedCount: number
+  concurrency: number
+  concurrentRequests: number
+  threads: number
+  batchSize: number
+  engines: string[]
   bin: string
-  out: string
+  typesenseBin: string
+  meilisearchBin: string
   typesenseUrl: string
   typesenseKey: string
   meilisearchUrl: string
   meilisearchKey: string
+  noSync: boolean
+  exactCount: boolean
+  out: string
+  markdown: boolean
 }
 
 function parseArgs(argv: string[]): Args {
@@ -33,20 +46,113 @@ function parseArgs(argv: string[]): Args {
     const idx = argv.indexOf(flag)
     return idx >= 0 && argv[idx + 1] ? argv[idx + 1]! : fallback
   }
+  const has = (flag: string) => argv.includes(flag)
+
+  const defaultEngines = ['zig-search', 'typesense', 'meilisearch']
+  const rawEngines = get('--engines', defaultEngines.join(','))
+  const engines = rawEngines.split(',').map(s => s.trim()).filter(Boolean)
+
   return {
-    docs: Math.max(1000, Number(get('--docs', '25000')) || 25000),
-    iters: Math.max(5, Number(get('--iters', '40')) || 40),
+    docs: Math.max(1000, Number(get('--docs', '100000')) || 100000),
+    iters: Math.max(5, Number(get('--iters', '50')) || 50),
+    mixedCount: Math.max(20, Number(get('--mixed', '200')) || 200),
+    concurrency: Math.max(1, Number(get('--concurrency', '8')) || 8),
+    concurrentRequests: Math.max(50, Number(get('--concurrent-requests', '800')) || 800),
+    threads: Math.max(1, Number(get('--threads', '4')) || 4),
+    batchSize: Math.max(500, Number(get('--batch-size', '5000')) || 5000),
+    engines,
     bin: get('--bin', resolve(import.meta.dir, '../zig-out/bin/zig-search')),
-    out: get('--out', ''),
+    typesenseBin: get('--typesense-bin', Bun.which('typesense-server') ?? ''),
+    meilisearchBin: get('--meilisearch-bin', Bun.which('meilisearch') ?? ''),
     typesenseUrl: get('--typesense-url', ''),
     typesenseKey: get('--typesense-key', ''),
     meilisearchUrl: get('--meilisearch-url', ''),
     meilisearchKey: get('--meilisearch-key', ''),
+    noSync: has('--no-sync'),
+    exactCount: !has('--estimated-count'),
+    out: get('--out', ''),
+    markdown: has('--markdown'),
   }
 }
 
-const PREFIXES = ['Rue de', 'Avenue', 'Boulevard', 'Hopeman', 'High', 'Station', 'Church', 'Mill', 'Victoria', 'King', 'Queen', 'Park', 'Oak', 'Elm', 'Cedar', 'Maple']
-const SUFFIXES = ['Close', 'Street', 'Road', 'Lane', 'Way', 'Drive', 'Place', 'Gardens', 'Terrace', 'Court', 'Square', 'Avenue']
+// Track active child process groups so SIGINT/SIGTERM never leaves orphans behind.
+const activeChildren = new Set<number>()
+const activeTempDirs = new Set<string>()
+
+function killProcessGroup(pid: number | undefined) {
+  if (!pid) return
+  try {
+    process.kill(-pid, 'SIGKILL')
+  }
+  catch {}
+  try {
+    process.kill(pid, 'SIGKILL')
+  }
+  catch {}
+  activeChildren.delete(pid)
+}
+
+function cleanupAll() {
+  for (const pid of [...activeChildren]) killProcessGroup(pid)
+  for (const dir of [...activeTempDirs]) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    }
+    catch {}
+    activeTempDirs.delete(dir)
+  }
+}
+
+process.on('SIGINT', () => {
+  cleanupAll()
+  process.exit(130)
+})
+process.on('SIGTERM', () => {
+  cleanupAll()
+  process.exit(143)
+})
+
+// ---- Deterministic street corpus (MapsHQ / OpenAddresses style) ----
+
+const PREFIXES = [
+  'Rue de', 'Avenue', 'Boulevard', 'Hauptstrasse', 'High', 'Station', 'Church', 'Mill',
+  'Victoria', 'King', 'Queen', 'Park', 'Oak', 'Elm', 'Cedar', 'Maple',
+  'Bredgade', 'Strandvej', 'Via', 'Calle',
+]
+const MID_WORDS = [
+  'Rivoli', 'Republique', 'Liberte', 'Pasteur', 'Hugo', 'Voltaire', 'Jaures', 'Gambetta',
+  'Mozart', 'Goethe', 'Schiller', 'Linden', 'Birken', 'Buchen', 'Eichen', 'Tannen',
+  'Wellington', 'Windsor', 'Nelson', 'Cromwell', 'Regent', 'Oxford', 'Cambridge', 'York',
+  'Harbour', 'Bridge', 'Castle', 'Market', 'Meadow', 'Orchard', 'Forest', 'River',
+  'Kongens', 'Dronningens', 'Amager', 'Nordre', 'Sondre', 'Vester', 'Oster', 'Frederiks',
+  'Garibaldi', 'Mazzini', 'Dante', 'Verdi', 'Roma', 'Milano', 'Torino', 'Firenze',
+  'Mayor', 'Sol', 'Prado', 'Alcala', 'Serrano', 'Castellana', 'Gran', 'Valencia',
+  'Lincoln', 'Franklin', 'Madison', 'Jefferson', 'Washington', 'Monroe', 'Adams', 'Jackson',
+  'Chestnut', 'Walnut', 'Spruce', 'Willow', 'Poplar', 'Sycamore', 'Hickory', 'Ash',
+  'Northgate', 'Southgate', 'Eastgate', 'Westgate', 'Hillside', 'Lakeside', 'Parkside', 'Woodside',
+  'Silver', 'Golden', 'Copper', 'Iron', 'Stone', 'Granite', 'Marble', 'Quartz',
+  'Spring', 'Summer', 'Autumn', 'Winter', 'Sunset', 'Sunrise', 'Harbor', 'Beacon',
+  'Bellevue', 'Montmartre', 'Champs', 'Bastille', 'Nation', 'Opera', 'Louvre', 'Marais',
+  'Kensington', 'Chelsea', 'Mayfair', 'Soho', 'Camden', 'Greenwich', 'Richmond', 'Putney',
+  'Friedrich', 'Alexander', 'Potsdamer', 'Kurfursten', 'Charlotten', 'Kreuzberg', 'Neukolln', 'Mitte',
+  'Nyhavn', 'Tivoli', 'Christians', 'Rosenborg', 'Valby', 'Vanlose', 'Bronshoj', 'Hellerup',
+]
+const COMPOUND_ENDS = [
+  '', 'berg', 'lund', 'holm', 'gard', 'feld', 'dorf', 'stadt', 'heim', 'wood',
+  'field', 'brook', 'ridge', 'hurst', 'stone', 'vale', 'croft', 'ford', 'haven', 'port',
+  'ville', 'mont', 'clair', 'bourg', 'pont', 'dale', 'moor', 'wick', 'stead', 'ton',
+  'by', 'rup', 'lev', 'sted', 'skov', 'strand', 'bakke', 'dal', 'vang', 'mark',
+]
+const DISTRICTS = [
+  'Nord', 'Sud', 'Est', 'Ouest', 'Centre', 'Vieux', 'Nouveau', 'Grand', 'Petit', 'Haut',
+  'Bas', 'Saint', 'Sainte', 'Bel', 'Beau', 'Mont', 'Val', 'Font', 'Roche', 'Bois',
+  'North', 'South', 'East', 'West', 'Old', 'New', 'Upper', 'Lower', 'Little', 'Great',
+  'Alt', 'Neu', 'Ober', 'Unter', 'Gross', 'Klein', 'Mittel', 'Hohen', 'Tiefen', 'Kalten',
+]
+const SUFFIXES = [
+  'Close', 'Street', 'Road', 'Lane', 'Way', 'Drive', 'Place', 'Gardens',
+  'Terrace', 'Court', 'Square', 'Allee',
+]
 const CITIES = [
   { city: 'Paris', country: 'FR' },
   { city: 'Lyon', country: 'FR' },
@@ -60,48 +166,190 @@ const CITIES = [
   { city: 'Austin', country: 'US' },
 ]
 
-function buildCorpus(count: number): string[] {
-  const lines: string[] = new Array(count)
-  // Seed canonical MapsHQ-style records at deterministic IDs
-  lines[0] = JSON.stringify({ id: '1', name: 'Hopeman Close', city: 'Elgin', country: 'GB', importance: 98 })
-  lines[1] = JSON.stringify({ id: '2', name: 'Hopeman Crescent', city: 'Elgin', country: 'GB', importance: 82 })
-  lines[2] = JSON.stringify({ id: '3', name: 'Rue de Rivoli', city: 'Paris', country: 'FR', importance: 99 })
+interface StreetDoc {
+  id: string
+  name: string
+  city: string
+  country: string
+  importance: number
+}
+
+function buildCorpus(count: number): { docs: StreetDoc[], ndjson: string[] } {
+  const docs: StreetDoc[] = new Array(count)
+  const ndjson: string[] = new Array(count)
+
+  const seeded: StreetDoc[] = [
+    { id: '1', name: 'Hopeman Close', city: 'Elgin', country: 'GB', importance: 980 },
+    { id: '2', name: 'Hopeman Crescent', city: 'Elgin', country: 'GB', importance: 820 },
+    { id: '3', name: 'Rue de Rivoli', city: 'Paris', country: 'FR', importance: 990 },
+    { id: '4', name: 'Kongens Nytorv', city: 'Copenhagen', country: 'DK', importance: 970 },
+    { id: '5', name: 'Friedrichstrasse', city: 'Berlin', country: 'DE', importance: 960 },
+  ]
+  for (let i = 0; i < seeded.length && i < count; i++) {
+    docs[i] = seeded[i]!
+    ndjson[i] = JSON.stringify(seeded[i]!)
+  }
 
   let seed = 0x12345678
   const next = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
     return seed
   }
-  for (let i = 3; i < count; i++) {
+  for (let i = seeded.length; i < count; i++) {
     const r1 = next()
     const r2 = next()
     const r3 = next()
-    // Ensure ~12% of corpus contains "Rue" to stress common-word postings
+    const r4 = next()
+    // Ensure ~12.5% of corpus contains "Rue" to stress common-word posting lists
     const prefix = (i % 8 === 0) ? 'Rue de' : PREFIXES[r1 % PREFIXES.length]!
-    const mid = (r2 % 500).toString(36)
-    const suffix = SUFFIXES[r2 % SUFFIXES.length]!
+    const stem = MID_WORDS[r2 % MID_WORDS.length]!
+    const end = COMPOUND_ENDS[(r2 >>> 8) % COMPOUND_ENDS.length]!
+    const mid = end ? `${stem}${end}` : stem
+    const suffix = SUFFIXES[(r2 >>> 16) % SUFFIXES.length]!
     const loc = CITIES[r3 % CITIES.length]!
-    lines[i] = JSON.stringify({
+    const dist = DISTRICTS[r4 % DISTRICTS.length]!
+    const zone = ((r4 >>> 8) % 900) + 100
+    const doc: StreetDoc = {
       id: String(i + 1),
       name: `${prefix} ${mid} ${suffix}`,
-      city: loc.city,
+      city: `${loc.city} ${dist}${zone}`,
       country: loc.country,
-      importance: (r3 % 100) + 1,
-    })
+      importance: (r3 % 1000) + 1,
+    }
+    docs[i] = doc
+    ndjson[i] = JSON.stringify(doc)
   }
-  return lines
+  return { docs, ndjson }
+}
+
+// ---- Query definitions ----
+
+interface QuerySpec {
+  id: string
+  label: string
+  q: string
+  countryFilter?: string
+  minImportance?: number
+  sortImportanceDesc?: boolean
+  facetCountry?: boolean
+  expectedId?: string
+}
+
+const TARGETED_QUERIES: QuerySpec[] = [
+  { id: 'exact', label: 'Exact phrase ("hopeman close")', q: 'hopeman close', expectedId: '1' },
+  { id: 'prefix', label: 'Prefix ("hopeman")', q: 'hopeman', expectedId: '1' },
+  { id: 'one_letter_last', label: 'Instant-search trailing letter ("hopeman c")', q: 'hopeman c', expectedId: '1' },
+  { id: 'common_word', label: 'Common word (~12.5% of corpus: "rue")', q: 'rue' },
+  { id: 'typo', label: 'Typo tolerance ("hopman clse")', q: 'hopman clse', expectedId: '1' },
+  { id: 'filtered', label: 'Filtered ("rue", country = FR)', q: 'rue', countryFilter: 'FR' },
+  { id: 'sorted', label: 'Sorted ("rue", importance desc)', q: 'rue', sortImportanceDesc: true },
+  { id: 'faceted', label: 'Faceted ("rue", facet on country)', q: 'rue', facetCountry: true },
+]
+
+function buildMixedQueries(count: number, docs: StreetDoc[]): QuerySpec[] {
+  const queries: QuerySpec[] = []
+  let seed = 0x51a7beef
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed
+  }
+  for (let i = 0; i < count; i++) {
+    const r1 = next()
+    const r2 = next()
+    const doc = docs[5 + (r1 % (docs.length - 5))]!
+    const parts = doc.name.toLowerCase().split(/\s+/)
+    // Typical shape: [prefix..., compoundMid, suffix]
+    const suf = parts[parts.length - 1]!
+    const mid = parts[parts.length - 2] ?? parts[0]!
+    const cityWord = doc.city.toLowerCase().split(/\s+/)[0]!
+    const kind = i % 8
+
+    if (kind === 0) {
+      // Exact two-word street name from corpus
+      queries.push({ id: `m${i}`, label: 'mixed-exact', q: `${mid} ${suf}` })
+    }
+    else if (kind === 1) {
+      // Prefix search (5-char prefix of real compound street term)
+      queries.push({ id: `m${i}`, label: 'mixed-prefix', q: mid.slice(0, Math.min(mid.length, 5)) })
+    }
+    else if (kind === 2) {
+      // Instant search: compound street word + single trailing letter of suffix
+      queries.push({ id: `m${i}`, label: 'mixed-instant', q: `${mid} ${suf[0]}` })
+    }
+    else if (kind === 3) {
+      // Single-char typo on real compound street term
+      const typo = mid.length >= 6 ? `${mid.slice(0, 2)}${mid.slice(3)}` : mid
+      queries.push({ id: `m${i}`, label: 'mixed-typo', q: typo })
+    }
+    else if (kind === 4) {
+      // Country filter + street term
+      queries.push({ id: `m${i}`, label: 'mixed-filter', q: mid, countryFilter: doc.country })
+    }
+    else if (kind === 5) {
+      // Numeric range filter + common word
+      queries.push({ id: `m${i}`, label: 'mixed-range', q: 'rue', minImportance: 500 + (r2 % 400) })
+    }
+    else if (kind === 6) {
+      // Prefix + sort by importance desc
+      queries.push({ id: `m${i}`, label: 'mixed-sort', q: mid.slice(0, Math.min(mid.length, 6)), sortImportanceDesc: true })
+    }
+    else {
+      // Street + city + country facet
+      queries.push({ id: `m${i}`, label: 'mixed-facet', q: `${mid} ${cityWord}`, facetCountry: true })
+    }
+  }
+  return queries
+}
+
+// ---- System helpers ----
+
+async function findFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close(() => resolvePort(port))
+    })
+  })
 }
 
 function dirSizeBytes(root: string): number {
+  if (!existsSync(root)) return 0
   let total = 0
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const full = join(root, entry.name)
-    if (entry.isDirectory())
-      total += dirSizeBytes(full)
-    else
-      total += statSync(full).size
+    if (entry.isDirectory()) total += dirSizeBytes(full)
+    else total += statSync(full).size
   }
   return total
+}
+
+function resolveRealBinary(binPath: string): string {
+  if (!binPath || !existsSync(binPath)) return binPath
+  const real = realpathSync(binPath)
+  const st = statSync(real)
+  // Pantry shims are tiny #!/bin/sh scripts that exec the real binary.
+  if (st.size < 4096) {
+    try {
+      const content = readFileSync(real, 'utf8')
+      const match = content.match(/exec\s+"\$d\/([^"]+)"/)
+      if (match?.[1]) {
+        const target = resolve(dirname(real), match[1])
+        if (existsSync(target)) return realpathSync(target)
+      }
+    }
+    catch {}
+  }
+  return real
+}
+
+function binarySizeBytes(binPath: string): number {
+  const real = resolveRealBinary(binPath)
+  if (!real || !existsSync(real)) return 0
+  return statSync(real).size
 }
 
 function processRssBytes(pid: number): number {
@@ -111,60 +359,227 @@ function processRssBytes(pid: number): number {
 }
 
 function percentile(sorted: number[], p: number): number {
-  if (!sorted.length)
-    return 0
+  if (!sorted.length) return 0
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
   return Number(sorted[idx]!.toFixed(3))
 }
 
-interface QueryCase {
-  id: string
-  label: string
-  q: string
-  filter?: string
-  typos?: number
+function spawnDetached(cmd: string, argv: string[], env?: Record<string, string | undefined>): ChildProcess {
+  const proc = spawn(cmd, argv, {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: env ?? process.env,
+  })
+  if (proc.pid) activeChildren.add(proc.pid)
+  return proc
 }
 
-const QUERIES: QueryCase[] = [
-  { id: 'exact', label: 'Exact phrase ("hopeman close")', q: 'hopeman close' },
-  { id: 'prefix', label: 'Prefix ("hopeman")', q: 'hopeman' },
-  { id: 'one_letter_last', label: 'One-letter last word ("hopeman c")', q: 'hopeman c' },
-  { id: 'common_word', label: 'Common word ("rue")', q: 'rue' },
-  { id: 'typo', label: 'Typo tolerance ("hopman clse")', q: 'hopman clse', typos: 1 },
-  { id: 'filtered', label: 'Filtered ("rue", country = FR)', q: 'rue', filter: 'country = FR' },
-]
+async function stopProcess(proc: ChildProcess | null, dir: string | null) {
+  if (proc?.pid) {
+    killProcessGroup(proc.pid)
+    await new Promise<void>((done) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return done()
+      const timer = setTimeout(done, 2000)
+      proc.once('exit', () => {
+        clearTimeout(timer)
+        done()
+      })
+    })
+  }
+  if (dir) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    }
+    catch {}
+    activeTempDirs.delete(dir)
+  }
+}
 
-async function benchZigSearch(args: Args, lines: string[]) {
-  if (!existsSync(args.bin))
-    throw new Error(`zig-search binary not found at ${args.bin}. Run zig build -j1 -Doptimize=ReleaseFast first.`)
+async function waitForHealth(url: string, timeoutMs = 30_000): Promise<number> {
+  const t0 = performance.now()
+  const deadline = t0 + timeoutMs
+  while (performance.now() < deadline) {
+    try {
+      const res = await fetch(url)
+      if (res.ok) return Number((performance.now() - t0).toFixed(1))
+    }
+    catch {}
+    await Bun.sleep(15)
+  }
+  throw new Error(`Server did not become healthy at ${url} within ${timeoutMs}ms`)
+}
 
-  const dir = mkdtempSync(join(tmpdir(), 'zig-search-h2h-'))
-  const port = 19_100 + Math.floor(Math.random() * 400)
-  const adminKey = 'h2h-bench-root-key'
-  const url = `http://127.0.0.1:${port}`
-  const proc = Bun.spawn([args.bin, 'serve', dir, '--host', '127.0.0.1', '--port', String(port), '--threads', '2', '--cache-mb', '0', '--no-sync'], {
-    env: { ...process.env, ZIG_SEARCH_ADMIN_KEY: adminKey },
-    stdout: 'pipe',
-    stderr: 'pipe',
+// ---- Common benchmark runner ----
+
+interface QueryMetrics {
+  label: string
+  found: number
+  verified: boolean
+  p50Ms: number
+  p95Ms: number
+  p99Ms: number
+  maxMs: number
+  qps: number
+}
+
+interface ConcurrentMetrics {
+  concurrency: number
+  requests: number
+  qps: number
+  p50Ms: number
+  p95Ms: number
+  p99Ms: number
+}
+
+interface EngineResult {
+  engine: string
+  version: string
+  api: string
+  docs: number
+  binaryBytes: number
+  startupMs: number
+  importTimeMs: number
+  importDocsPerSec: number
+  rssAfterImportBytes: number
+  rssAfterQueriesBytes: number
+  diskBytes: number
+  queries: Record<string, QueryMetrics>
+  mixed: QueryMetrics
+  concurrent: ConcurrentMetrics
+}
+
+type SearchFn = (spec: QuerySpec) => Promise<{ found: number, hitIds: string[] }>
+
+async function runQueryBenchmarks(
+  args: Args,
+  mixedQueries: QuerySpec[],
+  search: SearchFn,
+): Promise<{ queries: Record<string, QueryMetrics>, mixed: QueryMetrics, concurrent: ConcurrentMetrics }> {
+  const queries: Record<string, QueryMetrics> = {}
+
+  for (const tc of TARGETED_QUERIES) {
+    let found = 0
+    let verified = true
+    // 5 warmup iterations
+    for (let w = 0; w < 5; w++) {
+      const res = await search(tc)
+      found = res.found
+      if (tc.expectedId && !res.hitIds.includes(tc.expectedId)) verified = false
+      if (res.found === 0 || res.hitIds.length === 0) verified = false
+    }
+    if (!verified) {
+      throw new Error(`Query verification failed for "${tc.id}" (q="${tc.q}", found=${found})`)
+    }
+
+    const samples: number[] = []
+    const wallStart = performance.now()
+    for (let i = 0; i < args.iters; i++) {
+      const t0 = performance.now()
+      await search(tc)
+      samples.push(performance.now() - t0)
+    }
+    const wallMs = performance.now() - wallStart
+    samples.sort((a, b) => a - b)
+
+    queries[tc.id] = {
+      label: tc.label,
+      found,
+      verified,
+      p50Ms: percentile(samples, 50),
+      p95Ms: percentile(samples, 95),
+      p99Ms: percentile(samples, 99),
+      maxMs: percentile(samples, 100),
+      qps: Math.round((args.iters / wallMs) * 1000),
+    }
+  }
+
+  // Diverse uncached mixed workload (sequential)
+  for (let w = 0; w < Math.min(20, mixedQueries.length); w++) {
+    await search(mixedQueries[w]!)
+  }
+  const mixedSamples: number[] = []
+  let mixedNonEmpty = 0
+  const mixedStart = performance.now()
+  for (const mq of mixedQueries) {
+    const t0 = performance.now()
+    const res = await search(mq)
+    mixedSamples.push(performance.now() - t0)
+    if (res.found > 0) mixedNonEmpty++
+  }
+  const mixedWallMs = performance.now() - mixedStart
+  mixedSamples.sort((a, b) => a - b)
+
+  const mixed: QueryMetrics = {
+    label: `Mixed workload (${mixedQueries.length} distinct queries)`,
+    found: mixedNonEmpty,
+    verified: mixedNonEmpty > mixedQueries.length * 0.8,
+    p50Ms: percentile(mixedSamples, 50),
+    p95Ms: percentile(mixedSamples, 95),
+    p99Ms: percentile(mixedSamples, 99),
+    maxMs: percentile(mixedSamples, 100),
+    qps: Math.round((mixedQueries.length / mixedWallMs) * 1000),
+  }
+
+  // Concurrent throughput workload
+  const concSamples: number[] = []
+  let nextIdx = 0
+  const concStart = performance.now()
+  const workers = Array.from({ length: args.concurrency }, async () => {
+    while (true) {
+      const idx = nextIdx++
+      if (idx >= args.concurrentRequests) break
+      const mq = mixedQueries[idx % mixedQueries.length]!
+      const t0 = performance.now()
+      await search(mq)
+      concSamples.push(performance.now() - t0)
+    }
   })
+  await Promise.all(workers)
+  const concWallMs = performance.now() - concStart
+  concSamples.sort((a, b) => a - b)
+
+  const concurrent: ConcurrentMetrics = {
+    concurrency: args.concurrency,
+    requests: args.concurrentRequests,
+    qps: Math.round((args.concurrentRequests / concWallMs) * 1000),
+    p50Ms: percentile(concSamples, 50),
+    p95Ms: percentile(concSamples, 95),
+    p99Ms: percentile(concSamples, 99),
+  }
+
+  return { queries, mixed, concurrent }
+}
+
+// ---- Engine 1: zig-search (native HTTP API) ----
+
+async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+  if (!existsSync(args.bin)) {
+    throw new Error(`zig-search binary not found at ${args.bin}. Run: zig build -j1 -Doptimize=fast`)
+  }
+  const verOut = Bun.spawnSync([args.bin, 'version']).stdout.toString().trim().split('\n')[0] ?? 'zig-search'
+  const version = verOut.replace(/^zig-search\s+/, '') || '0.1.1'
+
+  const dir = mkdtempSync(join(tmpdir(), 'bench-zig-search-'))
+  activeTempDirs.add(dir)
+  const port = await findFreePort()
+  const adminKey = 'h2h-bench-zig-search-root-key-01'
+  const url = `http://127.0.0.1:${port}`
+
+  const argv = [
+    'serve', dir,
+    '--host', '127.0.0.1',
+    '--port', String(port),
+    '--threads', String(args.threads),
+    '--cache-mb', '0',
+  ]
+  if (args.noSync) argv.push('--no-sync')
+
+  const proc = spawnDetached(args.bin, argv, { ...process.env, ZIG_SEARCH_ADMIN_KEY: adminKey })
 
   try {
-    let ready = false
-    for (let i = 0; i < 60; i++) {
-      try {
-        const res = await fetch(`${url}/health`)
-        if (res.ok) {
-          ready = true
-          break
-        }
-      }
-      catch {}
-      await Bun.sleep(50)
-    }
-    if (!ready)
-      throw new Error('zig-search did not start in time')
-
+    const startupMs = await waitForHealth(`${url}/health`)
     const headers = { Authorization: `Bearer ${adminKey}`, 'Content-Type': 'application/json' }
+
     const colRes = await fetch(`${url}/v1/collections/streets`, {
       method: 'PUT',
       headers,
@@ -172,86 +587,711 @@ async function benchZigSearch(args: Args, lines: string[]) {
         fields: ['name', 'city'],
         columns: [
           { name: 'country', type: 'keyword' },
+          { name: 'city', type: 'keyword' },
           { name: 'importance', type: 'int' },
         ],
       }),
     })
-    if (!colRes.ok)
-      throw new Error(`Create collection failed: ${await colRes.text()}`)
+    if (!colRes.ok) throw new Error(`zig-search create collection failed: ${await colRes.text()}`)
 
-    // Bulk import in 5,000-doc batches
     const importStart = performance.now()
-    const batchSize = 5000
-    for (let i = 0; i < lines.length; i += batchSize) {
-      const payload = `${lines.slice(i, i + batchSize).join('\n')}\n`
+    for (let i = 0; i < ndjson.length; i += args.batchSize) {
+      const payload = `${ndjson.slice(i, i + args.batchSize).join('\n')}\n`
       const r = await fetch(`${url}/v1/collections/streets/documents`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminKey}`, 'Content-Type': 'application/x-ndjson' },
         body: payload,
       })
-      if (!r.ok)
-        throw new Error(`Import batch failed: ${await r.text()}`)
+      if (!r.ok) throw new Error(`zig-search import batch failed: ${await r.text()}`)
+      await r.text()
     }
     const importTimeMs = Number((performance.now() - importStart).toFixed(2))
-    const importDocsPerSec = Math.round((lines.length / importTimeMs) * 1000)
+    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
 
-    const rssBytes = processRssBytes(proc.pid)
+    const statsRes = await fetch(`${url}/v1/collections/streets`, { headers })
+    const statsJson = statsRes.ok ? await statsRes.json() as any : {}
+    const indexedDocs = Number(statsJson.documents ?? 0)
+    if (indexedDocs !== ndjson.length) {
+      throw new Error(`zig-search indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    }
+
+    const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
 
-    const queries: Record<string, { label: string, found: number, p50Ms: number, p95Ms: number, p99Ms: number, qps: number }> = {}
-    for (const tc of QUERIES) {
-      // Warmup 3 iterations
-      const body = JSON.stringify({ q: tc.q, filter: tc.filter, typos: tc.typos ?? 1, limit: 10 })
-      let found = 0
-      for (let w = 0; w < 3; w++) {
-        const wr = await fetch(`${url}/v1/collections/streets/search`, { method: 'POST', headers, body })
-        const wj = await wr.json() as any
-        found = Number(wj.found ?? 0)
+    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
+      const filterParts: string[] = []
+      if (spec.countryFilter) filterParts.push(`country = ${spec.countryFilter}`)
+      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+
+      const body: Record<string, unknown> = {
+        q: spec.q,
+        limit: 10,
+        typos: 2,
+        count: args.exactCount,
       }
-      const samples: number[] = []
-      const wallStart = performance.now()
-      for (let i = 0; i < args.iters; i++) {
-        const t0 = performance.now()
-        const r = await fetch(`${url}/v1/collections/streets/search`, { method: 'POST', headers, body })
-        await r.text()
-        samples.push(performance.now() - t0)
+      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+      if (spec.sortImportanceDesc) body.sort = '-importance'
+      if (spec.facetCountry) body.facets = 'country'
+
+      const r = await fetch(`${url}/v1/collections/streets/search`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) throw new Error(`zig-search query failed (${r.status}): ${await r.text()}`)
+      const json = await r.json() as any
+      return {
+        found: Number(json.found ?? 0),
+        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
       }
-      const wallMs = performance.now() - wallStart
-      samples.sort((a, b) => a - b)
-      queries[tc.id] = {
-        label: tc.label,
-        found,
-        p50Ms: percentile(samples, 50),
-        p95Ms: percentile(samples, 95),
-        p99Ms: percentile(samples, 99),
-        qps: Math.round((args.iters / wallMs) * 1000),
-      }
-    }
+    })
+
+    const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
     return {
       engine: 'zig-search',
-      docs: lines.length,
+      version,
+      api: args.noSync ? 'native HTTP (--no-sync, uncached)' : 'native HTTP (durable sync, uncached)',
+      docs: ndjson.length,
+      binaryBytes: binarySizeBytes(args.bin),
+      startupMs,
       importTimeMs,
       importDocsPerSec,
-      rssBytes,
+      rssAfterImportBytes,
+      rssAfterQueriesBytes,
       diskBytes,
       queries,
+      mixed,
+      concurrent,
     }
   }
   finally {
-    try {
-      proc.kill('SIGKILL')
-    }
-    catch {}
-    await proc.exited.catch(() => {})
-    rmSync(dir, { recursive: true, force: true })
+    await stopProcess(proc, dir)
   }
+}
+
+// ---- Engine 2: Typesense ----
+
+async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+  const external = Boolean(args.typesenseUrl)
+  let proc: ChildProcess | null = null
+  let dir: string | null = null
+  let url = args.typesenseUrl
+  let apiKey = args.typesenseKey || 'h2h-bench-typesense-api-key-01'
+  let startupMs = 0
+  let binaryBytes = 0
+
+  if (!external) {
+    if (!args.typesenseBin || !existsSync(args.typesenseBin)) {
+      throw new Error('typesense-server binary not found. Pass --typesense-bin or --typesense-url.')
+    }
+    binaryBytes = binarySizeBytes(args.typesenseBin)
+    dir = mkdtempSync(join(tmpdir(), 'bench-typesense-'))
+    activeTempDirs.add(dir)
+    const port = await findFreePort()
+    const peeringPort = await findFreePort()
+    url = `http://127.0.0.1:${port}`
+
+    proc = spawnDetached(args.typesenseBin, [
+      '--data-dir', dir,
+      '--api-key', apiKey,
+      '--api-address', '127.0.0.1',
+      '--api-port', String(port),
+      '--peering-address', '127.0.0.1',
+      '--peering-port', String(peeringPort),
+      '--thread-pool-size', String(args.threads),
+      '--cache-num-entries', '0',
+      '--enable-search-analytics=false',
+    ])
+  }
+
+  const colName = `streets_${Date.now().toString(36)}`
+
+  try {
+    startupMs = await waitForHealth(`${url}/health`)
+    const headers = { 'X-TYPESENSE-API-KEY': apiKey, 'Content-Type': 'application/json' }
+
+    const debugRes = await fetch(`${url}/debug`, { headers })
+    const debugJson = debugRes.ok ? await debugRes.json() as any : {}
+    const version = String(debugJson.version ?? 'unknown')
+
+    const colRes = await fetch(`${url}/collections`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: colName,
+        fields: [
+          { name: 'name', type: 'string' },
+          { name: 'city', type: 'string', facet: true },
+          { name: 'country', type: 'string', facet: true },
+          { name: 'importance', type: 'int32', sort: true },
+        ],
+      }),
+    })
+    if (!colRes.ok) throw new Error(`Typesense create collection failed: ${await colRes.text()}`)
+
+    const importStart = performance.now()
+    for (let i = 0; i < ndjson.length; i += args.batchSize) {
+      const payload = `${ndjson.slice(i, i + args.batchSize).join('\n')}\n`
+      const r = await fetch(`${url}/collections/${colName}/documents/import?action=create`, {
+        method: 'POST',
+        headers: { 'X-TYPESENSE-API-KEY': apiKey, 'Content-Type': 'text/plain' },
+        body: payload,
+      })
+      if (!r.ok) throw new Error(`Typesense import failed: ${await r.text()}`)
+      const respText = await r.text()
+      if (respText.includes('"success":false')) {
+        throw new Error(`Typesense import had failed rows: ${respText.slice(0, 300)}`)
+      }
+    }
+    const importTimeMs = Number((performance.now() - importStart).toFixed(2))
+    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+
+    const colInfoRes = await fetch(`${url}/collections/${colName}`, { headers })
+    const colInfoJson = colInfoRes.ok ? await colInfoRes.json() as any : {}
+    const indexedDocs = Number(colInfoJson.num_documents ?? 0)
+    if (indexedDocs !== ndjson.length) {
+      throw new Error(`Typesense indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    }
+
+    const rssAfterImportBytes = proc?.pid ? processRssBytes(proc.pid) : 0
+    const diskBytes = dir ? dirSizeBytes(dir) : 0
+
+    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
+      const params = new URLSearchParams({
+        q: spec.q,
+        query_by: 'name,city',
+        per_page: '10',
+        num_typos: '2',
+        use_cache: 'false',
+      })
+      const filterParts: string[] = []
+      if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
+      if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
+      if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
+      if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
+      if (spec.facetCountry) params.set('facet_by', 'country')
+
+      const r = await fetch(`${url}/collections/${colName}/documents/search?${params.toString()}`, {
+        headers: { 'X-TYPESENSE-API-KEY': apiKey },
+      })
+      if (!r.ok) throw new Error(`Typesense query failed (${r.status}): ${await r.text()}`)
+      const json = await r.json() as any
+      return {
+        found: Number(json.found ?? 0),
+        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
+      }
+    })
+
+    const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
+
+    if (external) {
+      await fetch(`${url}/collections/${colName}`, { method: 'DELETE', headers }).catch(() => {})
+    }
+
+    return {
+      engine: 'Typesense',
+      version,
+      api: 'HTTP (use_cache=false)',
+      docs: ndjson.length,
+      binaryBytes,
+      startupMs,
+      importTimeMs,
+      importDocsPerSec,
+      rssAfterImportBytes,
+      rssAfterQueriesBytes,
+      diskBytes,
+      queries,
+      mixed,
+      concurrent,
+    }
+  }
+  finally {
+    await stopProcess(proc, dir)
+  }
+}
+
+// ---- Engine 3: Meilisearch ----
+
+async function waitForMeiliTask(url: string, headers: Record<string, string>, taskUid: number, timeoutMs = 300_000) {
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
+    const r = await fetch(`${url}/tasks/${taskUid}`, { headers })
+    if (!r.ok) throw new Error(`Meilisearch task poll failed: ${await r.text()}`)
+    const task = await r.json() as any
+    if (task.status === 'succeeded') return
+    if (task.status === 'failed' || task.status === 'canceled') {
+      throw new Error(`Meilisearch task ${taskUid} ${task.status}: ${JSON.stringify(task.error)}`)
+    }
+    await Bun.sleep(20)
+  }
+  throw new Error(`Meilisearch task ${taskUid} timed out after ${timeoutMs}ms`)
+}
+
+async function benchMeilisearch(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+  const external = Boolean(args.meilisearchUrl)
+  let proc: ChildProcess | null = null
+  let dir: string | null = null
+  let url = args.meilisearchUrl
+  let masterKey = args.meilisearchKey || 'h2h-bench-meilisearch-master-key-01'
+  let startupMs = 0
+  let binaryBytes = 0
+
+  if (!external) {
+    if (!args.meilisearchBin || !existsSync(args.meilisearchBin)) {
+      throw new Error('meilisearch binary not found. Pass --meilisearch-bin or --meilisearch-url.')
+    }
+    binaryBytes = binarySizeBytes(args.meilisearchBin)
+    dir = mkdtempSync(join(tmpdir(), 'bench-meilisearch-'))
+    activeTempDirs.add(dir)
+    const port = await findFreePort()
+    url = `http://127.0.0.1:${port}`
+
+    proc = spawnDetached(args.meilisearchBin, [
+      '--db-path', join(dir, 'data.ms'),
+      '--http-addr', `127.0.0.1:${port}`,
+      '--master-key', masterKey,
+      '--env', 'production',
+      '--no-analytics',
+      '--log-level', 'ERROR',
+      '--max-indexing-threads', String(args.threads),
+      '--max-indexing-memory', '2GiB',
+    ])
+  }
+
+  const indexUid = `streets_${Date.now().toString(36)}`
+
+  try {
+    startupMs = await waitForHealth(`${url}/health`)
+    const headers = { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/json' }
+
+    const verRes = await fetch(`${url}/version`, { headers })
+    const verJson = verRes.ok ? await verRes.json() as any : {}
+    const version = String(verJson.pkgVersion ?? 'unknown')
+
+    // Create index & configure settings BEFORE importing (Meilisearch best practice).
+    const createRes = await fetch(`${url}/indexes`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ uid: indexUid, primaryKey: 'id' }),
+    })
+    if (!createRes.ok) throw new Error(`Meilisearch create index failed: ${await createRes.text()}`)
+    const createTask = await createRes.json() as any
+    await waitForMeiliTask(url, headers, createTask.taskUid)
+
+    const settingsRes = await fetch(`${url}/indexes/${indexUid}/settings`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        searchableAttributes: ['name', 'city'],
+        filterableAttributes: ['country', 'city', 'importance'],
+        sortableAttributes: ['importance'],
+      }),
+    })
+    if (!settingsRes.ok) throw new Error(`Meilisearch settings failed: ${await settingsRes.text()}`)
+    const settingsTask = await settingsRes.json() as any
+    await waitForMeiliTask(url, headers, settingsTask.taskUid)
+
+    // Enqueue all NDJSON batches so Meilisearch's auto-batcher indexes optimally,
+    // then wait until the final indexing task finishes (when all docs are searchable).
+    const importStart = performance.now()
+    let lastTaskUid = -1
+    for (let i = 0; i < ndjson.length; i += args.batchSize) {
+      const payload = `${ndjson.slice(i, i + args.batchSize).join('\n')}\n`
+      const r = await fetch(`${url}/indexes/${indexUid}/documents?primaryKey=id`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/x-ndjson' },
+        body: payload,
+      })
+      if (!r.ok) throw new Error(`Meilisearch import batch failed: ${await r.text()}`)
+      const task = await r.json() as any
+      lastTaskUid = task.taskUid
+    }
+    if (lastTaskUid >= 0) {
+      await waitForMeiliTask(url, headers, lastTaskUid)
+    }
+    const importTimeMs = Number((performance.now() - importStart).toFixed(2))
+    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+
+    const statsRes = await fetch(`${url}/indexes/${indexUid}/stats`, { headers })
+    const statsJson = statsRes.ok ? await statsRes.json() as any : {}
+    const indexedDocs = Number(statsJson.numberOfDocuments ?? 0)
+    if (indexedDocs !== ndjson.length) {
+      throw new Error(`Meilisearch indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    }
+
+    const rssAfterImportBytes = proc?.pid ? processRssBytes(proc.pid) : 0
+    const diskBytes = dir ? dirSizeBytes(dir) : 0
+
+    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
+      const filterParts: string[] = []
+      if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
+      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+
+      const body: Record<string, unknown> = {
+        q: spec.q,
+        limit: 10,
+      }
+      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+      if (spec.sortImportanceDesc) body.sort = ['importance:desc']
+      if (spec.facetCountry) body.facets = ['country']
+
+      const r = await fetch(`${url}/indexes/${indexUid}/search`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) throw new Error(`Meilisearch query failed (${r.status}): ${await r.text()}`)
+      const json = await r.json() as any
+      return {
+        found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
+        hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
+      }
+    })
+
+    const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
+
+    if (external) {
+      await fetch(`${url}/indexes/${indexUid}`, { method: 'DELETE', headers }).catch(() => {})
+    }
+
+    return {
+      engine: 'Meilisearch',
+      version,
+      api: 'HTTP (auto-batched LMDB)',
+      docs: ndjson.length,
+      binaryBytes,
+      startupMs,
+      importTimeMs,
+      importDocsPerSec,
+      rssAfterImportBytes,
+      rssAfterQueriesBytes,
+      diskBytes,
+      queries,
+      mixed,
+      concurrent,
+    }
+  }
+  finally {
+    await stopProcess(proc, dir)
+  }
+}
+
+// ---- Optional: zig-search speaking Typesense API ----
+
+async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+  if (!existsSync(args.bin)) {
+    throw new Error(`zig-search binary not found at ${args.bin}. Run: zig build -j1 -Doptimize=fast`)
+  }
+  const verOut = Bun.spawnSync([args.bin, 'version']).stdout.toString().trim().split('\n')[0] ?? 'zig-search'
+  const version = verOut.replace(/^zig-search\s+/, '') || '0.1.1'
+
+  const dir = mkdtempSync(join(tmpdir(), 'bench-zig-ts-'))
+  activeTempDirs.add(dir)
+  const port = await findFreePort()
+  const adminKey = 'h2h-bench-zig-ts-root-key-01'
+  const url = `http://127.0.0.1:${port}`
+
+  const argv = [
+    'serve', dir,
+    '--host', '127.0.0.1',
+    '--port', String(port),
+    '--threads', String(args.threads),
+    '--cache-mb', '0',
+  ]
+  if (args.noSync) argv.push('--no-sync')
+
+  const proc = spawnDetached(args.bin, argv, { ...process.env, ZIG_SEARCH_ADMIN_KEY: adminKey })
+
+  try {
+    const startupMs = await waitForHealth(`${url}/health`)
+    const headers = { 'X-TYPESENSE-API-KEY': adminKey, 'Content-Type': 'application/json' }
+
+    const colRes = await fetch(`${url}/collections`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: 'streets',
+        fields: [
+          { name: 'name', type: 'string' },
+          { name: 'city', type: 'string', facet: true },
+          { name: 'country', type: 'string', facet: true },
+          { name: 'importance', type: 'int32', sort: true },
+        ],
+      }),
+    })
+    if (!colRes.ok) throw new Error(`zig-search (Typesense API) create failed: ${await colRes.text()}`)
+
+    const importStart = performance.now()
+    for (let i = 0; i < ndjson.length; i += args.batchSize) {
+      const payload = `${ndjson.slice(i, i + args.batchSize).join('\n')}\n`
+      const r = await fetch(`${url}/collections/streets/documents/import?action=create`, {
+        method: 'POST',
+        headers: { 'X-TYPESENSE-API-KEY': adminKey, 'Content-Type': 'text/plain' },
+        body: payload,
+      })
+      if (!r.ok) throw new Error(`zig-search (Typesense API) import failed: ${await r.text()}`)
+      await r.text()
+    }
+    const importTimeMs = Number((performance.now() - importStart).toFixed(2))
+    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+
+    const colInfoRes = await fetch(`${url}/collections/streets`, { headers })
+    const colInfoJson = colInfoRes.ok ? await colInfoRes.json() as any : {}
+    const indexedDocs = Number(colInfoJson.num_documents ?? 0)
+    if (indexedDocs !== ndjson.length) {
+      throw new Error(`zig-search (Typesense API) indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    }
+
+    const rssAfterImportBytes = processRssBytes(proc.pid!)
+    const diskBytes = dirSizeBytes(dir)
+
+    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
+      const params = new URLSearchParams({
+        q: spec.q,
+        query_by: 'name,city',
+        per_page: '10',
+        num_typos: '2',
+        use_cache: 'false',
+      })
+      const filterParts: string[] = []
+      if (spec.countryFilter) filterParts.push(`country:=${spec.countryFilter}`)
+      if (spec.minImportance !== undefined) filterParts.push(`importance:>=${spec.minImportance}`)
+      if (filterParts.length > 0) params.set('filter_by', filterParts.join(' && '))
+      if (spec.sortImportanceDesc) params.set('sort_by', 'importance:desc')
+      if (spec.facetCountry) params.set('facet_by', 'country')
+
+      const r = await fetch(`${url}/collections/streets/documents/search?${params.toString()}`, {
+        headers: { 'X-TYPESENSE-API-KEY': adminKey },
+      })
+      if (!r.ok) throw new Error(`zig-search (Typesense API) query failed (${r.status}): ${await r.text()}`)
+      const json = await r.json() as any
+      return {
+        found: Number(json.found ?? 0),
+        hitIds: (json.hits ?? []).map((h: any) => String(h.document?.id ?? '')),
+      }
+    })
+
+    const rssAfterQueriesBytes = processRssBytes(proc.pid!)
+
+    return {
+      engine: 'zig-search (Typesense API)',
+      version,
+      api: 'Typesense-compat HTTP (uncached)',
+      docs: ndjson.length,
+      binaryBytes: binarySizeBytes(args.bin),
+      startupMs,
+      importTimeMs,
+      importDocsPerSec,
+      rssAfterImportBytes,
+      rssAfterQueriesBytes,
+      diskBytes,
+      queries,
+      mixed,
+      concurrent,
+    }
+  }
+  finally {
+    await stopProcess(proc, dir)
+  }
+}
+
+// ---- Optional: zig-search speaking Meilisearch API ----
+
+async function benchZigSearchMeilisearchApi(args: Args, ndjson: string[], mixedQueries: QuerySpec[]): Promise<EngineResult> {
+  if (!existsSync(args.bin)) {
+    throw new Error(`zig-search binary not found at ${args.bin}. Run: zig build -j1 -Doptimize=fast`)
+  }
+  const verOut = Bun.spawnSync([args.bin, 'version']).stdout.toString().trim().split('\n')[0] ?? 'zig-search'
+  const version = verOut.replace(/^zig-search\s+/, '') || '0.1.1'
+
+  const dir = mkdtempSync(join(tmpdir(), 'bench-zig-ms-'))
+  activeTempDirs.add(dir)
+  const port = await findFreePort()
+  const masterKey = 'h2h-bench-zig-ms-master-key-01'
+  const url = `http://127.0.0.1:${port}`
+
+  const argv = [
+    'serve', dir,
+    '--host', '127.0.0.1',
+    '--port', String(port),
+    '--threads', String(args.threads),
+    '--cache-mb', '0',
+  ]
+  if (args.noSync) argv.push('--no-sync')
+
+  const proc = spawnDetached(args.bin, argv, { ...process.env, ZIG_SEARCH_ADMIN_KEY: masterKey })
+
+  try {
+    const startupMs = await waitForHealth(`${url}/health`)
+    const headers = { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/json' }
+
+    const createRes = await fetch(`${url}/indexes`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ uid: 'streets', primaryKey: 'id' }),
+    })
+    if (!createRes.ok) throw new Error(`zig-search (Meilisearch API) create failed: ${await createRes.text()}`)
+    const createTask = await createRes.json() as any
+    await waitForMeiliTask(url, headers, createTask.taskUid)
+
+    const settingsRes = await fetch(`${url}/indexes/streets/settings`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        searchableAttributes: ['name', 'city'],
+        filterableAttributes: ['country', 'city', 'importance'],
+        sortableAttributes: ['importance'],
+      }),
+    })
+    if (!settingsRes.ok) throw new Error(`zig-search (Meilisearch API) settings failed: ${await settingsRes.text()}`)
+    const settingsTask = await settingsRes.json() as any
+    await waitForMeiliTask(url, headers, settingsTask.taskUid)
+
+    const importStart = performance.now()
+    let lastTaskUid = -1
+    for (let i = 0; i < ndjson.length; i += args.batchSize) {
+      const payload = `[${ndjson.slice(i, i + args.batchSize).join(',')}]`
+      const r = await fetch(`${url}/indexes/streets/documents?primaryKey=id`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${masterKey}`, 'Content-Type': 'application/json' },
+        body: payload,
+      })
+      if (!r.ok) throw new Error(`zig-search (Meilisearch API) import failed: ${await r.text()}`)
+      const task = await r.json() as any
+      lastTaskUid = task.taskUid
+    }
+    if (lastTaskUid >= 0) await waitForMeiliTask(url, headers, lastTaskUid)
+    const importTimeMs = Number((performance.now() - importStart).toFixed(2))
+    const importDocsPerSec = Math.round((ndjson.length / importTimeMs) * 1000)
+
+    const statsRes = await fetch(`${url}/indexes/streets/stats`, { headers })
+    const statsJson = statsRes.ok ? await statsRes.json() as any : {}
+    const indexedDocs = Number(statsJson.numberOfDocuments ?? 0)
+    if (indexedDocs !== ndjson.length) {
+      throw new Error(`zig-search (Meilisearch API) indexed ${indexedDocs} docs, expected ${ndjson.length}`)
+    }
+
+    const rssAfterImportBytes = processRssBytes(proc.pid!)
+    const diskBytes = dirSizeBytes(dir)
+
+    const { queries, mixed, concurrent } = await runQueryBenchmarks(args, mixedQueries, async (spec) => {
+      const filterParts: string[] = []
+      if (spec.countryFilter) filterParts.push(`country = "${spec.countryFilter}"`)
+      if (spec.minImportance !== undefined) filterParts.push(`importance >= ${spec.minImportance}`)
+
+      const body: Record<string, unknown> = { q: spec.q, limit: 10 }
+      if (filterParts.length > 0) body.filter = filterParts.join(' AND ')
+      if (spec.sortImportanceDesc) body.sort = ['importance:desc']
+      if (spec.facetCountry) body.facets = ['country']
+
+      const r = await fetch(`${url}/indexes/streets/search`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) throw new Error(`zig-search (Meilisearch API) query failed (${r.status}): ${await r.text()}`)
+      const json = await r.json() as any
+      return {
+        found: Number(json.estimatedTotalHits ?? json.totalHits ?? (json.hits?.length ?? 0)),
+        hitIds: (json.hits ?? []).map((h: any) => String(h.id ?? '')),
+      }
+    })
+
+    const rssAfterQueriesBytes = processRssBytes(proc.pid!)
+
+    return {
+      engine: 'zig-search (Meilisearch API)',
+      version,
+      api: 'Meilisearch-compat HTTP (uncached)',
+      docs: ndjson.length,
+      binaryBytes: binarySizeBytes(args.bin),
+      startupMs,
+      importTimeMs,
+      importDocsPerSec,
+      rssAfterImportBytes,
+      rssAfterQueriesBytes,
+      diskBytes,
+      queries,
+      mixed,
+      concurrent,
+    }
+  }
+  finally {
+    await stopProcess(proc, dir)
+  }
+}
+
+// ---- Formatting ----
+
+function fmtMb(bytes: number): string {
+  if (bytes <= 0) return 'n/a'
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function fmtMs(ms: number): string {
+  return ms < 1 ? `${ms.toFixed(2)} ms` : `${ms.toFixed(1)} ms`
+}
+
+function renderMarkdown(engines: EngineResult[], args: Args): string {
+  const lines: string[] = []
+  const headers = engines.map(e => `${e.engine} ${e.version}`).join(' | ')
+  const sep = engines.map(() => '---:').join('|')
+
+  lines.push(`### Footprint, Startup & Indexing (${args.docs.toLocaleString()} documents)`)
+  lines.push('')
+  lines.push(`| Metric | ${headers} |`)
+  lines.push(`|---|${sep}|`)
+  lines.push(`| Binary size | ${engines.map(e => fmtMb(e.binaryBytes)).join(' | ')} |`)
+  lines.push(`| Cold start to \`/health\` | ${engines.map(e => fmtMs(e.startupMs)).join(' | ')} |`)
+  lines.push(`| Bulk index (${args.docs.toLocaleString()} docs) | ${engines.map(e => `${(e.importTimeMs / 1000).toFixed(2)} s (${e.importDocsPerSec.toLocaleString()} docs/s)`).join(' | ')} |`)
+  lines.push(`| RAM (RSS after indexing) | ${engines.map(e => fmtMb(e.rssAfterImportBytes)).join(' | ')} |`)
+  lines.push(`| RAM (RSS after queries) | ${engines.map(e => fmtMb(e.rssAfterQueriesBytes)).join(' | ')} |`)
+  lines.push(`| Index size on disk | ${engines.map(e => fmtMb(e.diskBytes)).join(' | ')} |`)
+  lines.push('')
+  lines.push(`### Uncached HTTP Search Latency (p50 / p95)`)
+  lines.push('')
+  lines.push(`| Query | ${headers} |`)
+  lines.push(`|---|${sep}|`)
+  for (const tc of TARGETED_QUERIES) {
+    const vals = engines.map(e => {
+      const q = e.queries[tc.id]
+      return q ? `${fmtMs(q.p50Ms)} / ${fmtMs(q.p95Ms)}` : 'n/a'
+    })
+    lines.push(`| ${tc.label} | ${vals.join(' | ')} |`)
+  }
+  lines.push(`| **Mixed (${args.mixedCount} distinct queries, p50 / p95 / p99)** | ${engines.map(e => `**${fmtMs(e.mixed.p50Ms)} / ${fmtMs(e.mixed.p95Ms)} / ${fmtMs(e.mixed.p99Ms)}**`).join(' | ')} |`)
+  lines.push(`| **Concurrent throughput (${args.concurrency} clients, QPS / p95)** | ${engines.map(e => `**${e.concurrent.qps.toLocaleString()} QPS** (${fmtMs(e.concurrent.p95Ms)})`).join(' | ')} |`)
+  return lines.join('\n')
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  const lines = buildCorpus(args.docs)
-  const zigResult = await benchZigSearch(args, lines)
+  const { docs, ndjson } = buildCorpus(args.docs)
+  const mixedQueries = buildMixedQueries(args.mixedCount, docs)
+
+  const results: EngineResult[] = []
+  for (const name of args.engines) {
+    console.error(`[bench] Running ${name} (${args.docs.toLocaleString()} docs, ${args.iters} iters/query, ${args.threads} threads)...`)
+    if (name === 'zig-search') {
+      results.push(await benchZigSearch(args, ndjson, mixedQueries))
+    }
+    else if (name === 'zig-search-typesense') {
+      results.push(await benchZigSearchTypesenseApi(args, ndjson, mixedQueries))
+    }
+    else if (name === 'zig-search-meilisearch') {
+      results.push(await benchZigSearchMeilisearchApi(args, ndjson, mixedQueries))
+    }
+    else if (name === 'typesense') {
+      results.push(await benchTypesense(args, ndjson, mixedQueries))
+    }
+    else if (name === 'meilisearch') {
+      results.push(await benchMeilisearch(args, ndjson, mixedQueries))
+    }
+    else {
+      throw new Error(`Unknown engine "${name}". Supported: zig-search, zig-search-typesense, zig-search-meilisearch, typesense, meilisearch`)
+    }
+  }
 
   const report = {
     generatedAt: new Date().toISOString(),
@@ -260,22 +1300,36 @@ async function main() {
       arch: process.arch,
       cpuCount: cpus().length,
       cpuModel: cpus()[0]?.model ?? 'unknown',
+      totalMemoryGb: Number((totalmem() / (1024 ** 3)).toFixed(1)),
       host: hostname(),
     },
-    dataset: {
-      name: 'synthetic-streets',
+    config: {
       documents: args.docs,
+      batchSize: args.batchSize,
       iterationsPerQuery: args.iters,
+      mixedQueries: args.mixedCount,
+      concurrency: args.concurrency,
+      concurrentRequests: args.concurrentRequests,
+      threads: args.threads,
       cacheEnabled: false,
+      durableSync: !args.noSync,
+      exactCount: args.exactCount,
     },
-    command: `bun run bench/head-to-head.ts --docs ${args.docs} --iters ${args.iters}`,
-    engines: [zigResult],
+    command: `bun run bench/head-to-head.ts --docs ${args.docs} --iters ${args.iters} --threads ${args.threads}`,
+    engines: results,
   }
 
   const json = JSON.stringify(report, null, 2)
-  if (args.out)
-    writeFileSync(args.out, `${json}\n`, 'utf8')
-  console.log(json)
+  if (args.out) writeFileSync(args.out, `${json}\n`, 'utf8')
+  if (args.markdown) {
+    console.log(renderMarkdown(results, args))
+    if (!args.out) {
+      console.error('\n(Pass --out <file.json> to also persist raw JSON results.)')
+    }
+  }
+  else {
+    console.log(json)
+  }
 }
 
 await main()

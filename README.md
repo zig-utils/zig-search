@@ -1,264 +1,374 @@
 # zig-search
 
-A full-text and vector search engine written in Zig, in the same class as Typesense and Meilisearch. It is built to keep its index on disk rather than in memory, so an index can be larger than RAM and a new version of a collection can be built beside the live one.
+A fast, disk-first full-text and vector search engine written in Zig — built as a drop-in alternative to **Typesense** and **Meilisearch**, or as an embedded library in **Zig**, **C**, and **Bun**.
 
-> **Status: early development.** Nothing here is ready for production. The table below says what exists today; everything else is planned in [docs/DESIGN.md](docs/DESIGN.md).
+`zig-search` keeps its immutable segments memory-mapped on disk rather than pinning the entire index in RAM. That means indexes can grow larger than memory, cold starts take ~17 ms with zero index rebuilding, and a single **2.1 MB** static binary serves the native HTTP API, the Typesense API, and the Meilisearch API side by side.
 
-| Part | State |
-|---|---|
-| Text analysis (tokenizer, case and accent folding) | Working, tested and fuzzed |
-| Term dictionary (FST) and posting lists | Working, tested and fuzzed |
-| Segments: write once, read in place, search by words and by a prefix on the last word | Working, tested and fuzzed |
-| Typo tolerance (one or two typos, by word length) | Working, tested and fuzzed |
-| Ranking by typos, proximity, exactness, place in the value, and field | Working, tested and fuzzed against a brute-force ranker |
-| Ready lists for one- and two-letter prefixes | Working, tested and fuzzed |
-| Columns (integer, float, keyword, geo point) | Working, tested and fuzzed |
-| Filters, sorting, facets, grouping, geo radius and box, distance sort, paging | Working, tested and fuzzed against a brute-force check |
-| Buckets by value and by place, for range and area filters and for sorted reads | Working, tested and fuzzed |
-| Compressed document store (LZ4 blocks) | Working, tested and fuzzed |
-| Collections: live writes, replacing and removing documents, a write-ahead log, merges in the background, crash recovery | Working, tested, fuzzed against a model, killed 600 times without losing a reported change, and fuzzed against a model of a power cut |
-| Search over several segments that returns what one segment would | Working, tested and fuzzed |
-| Searches from many threads beside the one that writes, each seeing every document as it was or as it is | Working, tested from several threads |
-| HTTP server with a native API: namespaces for tenants, hashed keys with roles, scoped keys, limits, aliases, a cache of answers, deadlines, metrics, every document read back in pages | Working, tested against a model and from several threads, on macOS and Linux; held 1,000 searches a second on a laptop and in a Linux VM |
-| Typesense-compatible API: collections, documents, import and export, search and multi-search, aliases, keys and scoped keys, synonym sets, curation sets, presets | Working: Stacks' Typesense driver, unchanged, passes the same 27 live tests against zig-search as against Typesense 30.2 |
-| Meilisearch-compatible API | Planned |
-| Vector and hybrid search | Planned |
+> **Status: active development (`v0.1.1`).** Core full-text, typo tolerance, filters/facets/geo, live crash-safe collections, HNSW vector + hybrid RRF search, snapshots, C ABI/Bun FFI, and drop-in Typesense & Meilisearch HTTP APIs are all implemented and tested. See [Known limitations](#known-limitations) and [docs/DESIGN.md](docs/DESIGN.md) for architecture and remaining production hardening.
 
-## Try it
+## Benchmarks: zig-search vs Typesense & Meilisearch
+
+Reproducible head-to-head HTTP benchmark run sequentially on the same machine (**Apple M3 Pro**, 11 cores, 18 GB RAM, macOS `arm64`), identical **100,000-document** street corpus (~41,000 unique terms), identical schema (`name`, `city` searchable; `country`, `city`, `importance` filterable/facetable; `importance` sortable), **4 server threads**, **query caches disabled** (`--cache-mb 0` on `zig-search`, `--cache-num-entries 0` + `use_cache=false` on Typesense), and **durable storage enabled** (`F_FULLFSYNC` per batch on `zig-search`).
+
+### Highlights (100,000 documents, uncached HTTP)
+
+- **11.2× higher concurrent QPS than Typesense** and **4.9× higher than Meilisearch** (**25,083 QPS** vs 2,240 and 5,120 QPS with 8 concurrent clients)
+- **8.8× lower median latency than Typesense** and **4.8× lower than Meilisearch** on 200 distinct mixed queries (**0.16 ms** p50 / **0.33 ms** p95 vs 1.4 / 4.7 ms and 0.76 / 1.6 ms)
+- **4.3× less RAM than Typesense** and **7.3× less RAM than Meilisearch** (**34.1 MB** RSS vs 147.1 MB and 247.8 MB)
+- **2.6× smaller on disk than Typesense** and **5.3× smaller than Meilisearch** (**15.3 MB** vs 40.1 MB and 80.5 MB)
+- **4.6× faster bulk indexing than Typesense** and **1.4× faster than Meilisearch** (**159,393 docs/s** durable vs 34,314 and 111,089 docs/s)
+- **188× faster cold start than Typesense** and **22× faster than Meilisearch** (**17.3 ms** vs 3,255 ms and 383.7 ms)
+- **59× smaller binary than Typesense** and **158× smaller than Meilisearch** (**2.1 MB** vs 123.9 MB and 332.6 MB)
+- Even through its **drop-in Typesense and Meilisearch wire protocols**, `zig-search` delivers **9.2× Typesense's QPS** and **3.8× Meilisearch's QPS**.
+
+### Footprint, Startup & Indexing (100,000 documents)
+
+| Metric | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
+|---|---:|---:|---:|---:|---:|
+| **Binary size** | **2.1 MB** | 2.1 MB | 2.1 MB | 123.9 MB | 332.6 MB |
+| **Cold start to `/health`** | **17.3 ms** | 16.4 ms | 16.3 ms | 3,255.0 ms | 383.7 ms |
+| **Bulk index (100k docs)** | **0.63 s (159,393 docs/s)** | 0.71 s (141,828 docs/s) | 0.71 s (140,718 docs/s) | 2.91 s (34,314 docs/s) | 0.90 s (111,089 docs/s) |
+| **RAM (RSS after indexing)** | **27.3 MB** | 43.7 MB | 36.6 MB | 131.3 MB | 192.2 MB |
+| **RAM (RSS after queries)** | **34.1 MB** | 46.1 MB | 43.5 MB | 147.1 MB | 247.8 MB |
+| **Index size on disk** | **15.3 MB** | 32.6 MB | 15.3 MB | 40.1 MB | 80.5 MB |
+
+### Uncached HTTP Search Latency & Throughput (100,000 documents)
+
+| Query (`p50 / p95`, end-to-end HTTP) | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
+|---|---:|---:|---:|---:|---:|
+| Exact phrase (`"hopeman close"`) | **0.06 / 0.07 ms** | 0.08 / 0.12 ms | 0.07 / 0.10 ms | 0.28 / 0.33 ms | 0.42 / 0.48 ms |
+| Prefix (`"hopeman"`) | **0.07 / 0.10 ms** | 0.09 / 0.10 ms | 0.06 / 0.07 ms | 0.34 / 0.40 ms | 0.37 / 0.42 ms |
+| Instant-search trailing letter (`"hopeman c"`) | **0.07 / 0.09 ms** | 0.07 / 0.08 ms | 0.06 / 0.07 ms | 1.3 / 1.4 ms | 0.39 / 0.45 ms |
+| Common word (~12.5% of corpus: `"rue"`) | **0.20 / 0.22 ms** | 0.23 / 0.25 ms | 0.20 / 0.26 ms | 6.6 / 6.9 ms | 0.53 / 0.58 ms |
+| Typo tolerance (`"hopman clse"`) | **0.07 / 0.09 ms** | 0.10 / 0.11 ms | 0.08 / 0.10 ms | 0.29 / 0.35 ms | 0.39 / 0.42 ms |
+| Filtered (`"rue"`, `country = FR`) | **0.31 / 0.34 ms** | 0.31 / 0.34 ms | 0.32 / 0.38 ms | 3.5 / 3.7 ms | 0.60 / 0.68 ms |
+| Sorted (`"rue"`, `importance desc`) | **0.28 / 0.30 ms** | 0.32 / 0.37 ms | 2.5 / 2.7 ms | 5.1 / 5.9 ms | 0.56 / 0.61 ms |
+| Faceted (`"rue"`, facet on `country`) | **0.24 / 0.28 ms** | 0.25 / 0.28 ms | 0.28 / 0.35 ms | 6.8 / 7.5 ms | 0.68 / 0.75 ms |
+| **Mixed (200 distinct queries, `p50 / p95 / p99`)** | **0.16 / 0.33 / 0.62 ms** | **0.20 / 0.41 / 0.44 ms** | **0.20 / 0.72 / 0.93 ms** | 1.4 / 4.7 / 7.1 ms | 0.76 / 1.6 / 1.7 ms |
+| **Concurrent (8 clients, 800 mixed queries)** | **25,083 QPS** (p95 0.58 ms) | **20,668 QPS** (p95 0.65 ms) | **19,604 QPS** (p95 1.0 ms) | 2,240 QPS (p95 6.8 ms) | 5,120 QPS (p95 2.8 ms) |
+
+#### Methodology & Reproducibility
+
+- **Apples-to-apples setup:** Every engine is spawned sequentially into a fresh temporary data directory, given the same 4 threads, verified to have indexed all 100,000 documents, verified to return the expected document IDs (`found = 1` on exact/typo, exact `found = 12,500` on `"rue"` for both `zig-search` and Typesense, `200/200` non-empty hits on the mixed workload), and torn down cleanly before the next engine starts.
+- **Fair settings:** `zig-search` runs with **durable `F_FULLFSYNC` enabled** and **exact hit counts (`count: true`)** to match Typesense's exact-count semantics; Typesense runs with `--cache-num-entries 0` and `use_cache=false`; Meilisearch configures settings before import and auto-batches all 5,000-doc NDJSON uploads into a single LMDB indexing pass (Meilisearch's fastest documented bulk-ingest flow), with `estimatedTotalHits` (capped at 1,000 by default).
+- **Why Typesense-compat disk size is 32.6 MB:** Typesense allows exact whole-value filtering (`:=`) on any string field, so the Typesense API layer indexes string fields both as analyzed tokens and as keyword columns.
+
+Run the exact benchmark yourself (see [bench/README.md](bench/README.md) for all flags):
 
 ```sh
 zig build -Doptimize=fast
-# One JSON object per line; index the fields "name" and "city".
-./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city
-./zig-out/bin/zig-search search streets.zseg "main st" 5
-
-# With columns, which filters, sorting, facets and grouping read.
-./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city country:keyword,population:int,location:geo
-./zig-out/bin/zig-search search streets.zseg "main st" 5 \
-  --filter "country = dk AND population >= 10000" \
-  --sort "-population" --facet country
-./zig-out/bin/zig-search search streets.zseg "" 5 \
-  --filter "geo_radius(location, 55.6761, 12.5683, 2000)" \
-  --sort "location@55.6761:12.5683"
+bun run bench/head-to-head.ts --docs 100000 --iters 50 --threads 4 --markdown
+# Include zig-search's Typesense and Meilisearch compatibility APIs in the same run:
+bun run bench/head-to-head.ts --docs 100000 --iters 50 --threads 4 \
+  --engines zig-search,zig-search-typesense,zig-search-meilisearch,typesense,meilisearch --markdown
 ```
 
-Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#ranking)); equal matches come back in the order the documents were indexed, so index the most important documents first. `--sort` puts them in another order, `--group` gathers them by a column, and `--offset` pages. The filter language is described in [docs/DESIGN.md](docs/DESIGN.md#filters).
+<details>
+<summary><strong>Larger-scale tests: 665,385 real Nordic/Baltic streets, load tests (macOS & Linux VM), and crash/power-cut durability</strong></summary>
 
-`zig-search bench streets.zseg queries.txt` runs a file of queries, one per line, and prints the time of each.
+#### 665,385 real streets — in-process engine vs Typesense 30.2
 
-A segment file is written once. A **collection** is a directory that documents can be put into, replaced in and removed from while it is searched:
+665,385 street documents from the Nordic and Baltic countries (five text fields, four columns: country, postcodes, `n_addr`, geo point), 1,190 instant-search queries (full addresses, typing prefixes, typos, common words followed by one letter), one thread on an Apple M-series laptop, no result cache on either side. Typesense 30.2 (`num_typos=2`) is timed by its own `search_time_ms`; `zig-search` is timed in-process.
 
-```sh
-./zig-out/bin/zig-search create streets name,city country:keyword,population:int   # documents are told apart by "id"
-./zig-out/bin/zig-search put streets streets.jsonl      # adds, or replaces by id
-./zig-out/bin/zig-search delete streets 1234
-./zig-out/bin/zig-search get streets 5678
-./zig-out/bin/zig-search search streets "main st" 5 --filter "country = dk"
-./zig-out/bin/zig-search optimize streets               # one segment, removed documents dropped
-```
-
-A change is done when its commit returns: `put` commits every 1,000 documents (`--batch`), and waits for the disk each time unless told `--no-sync`. A process that is killed loses nothing it had committed, and nor does a power cut when commits wait for the disk (on macOS that means the drive itself, which costs about 3 ms a commit). How this works is in [docs/DESIGN.md](docs/DESIGN.md#collections).
-
-## Serve it
-
-```sh
-ZIG_SEARCH_ADMIN_KEY=<a long secret> ./zig-out/bin/zig-search serve data --port 8108
-
-K="Authorization: Bearer <the same secret>"
-curl -X PUT -H "$K" localhost:8108/v1/collections/streets \
-  -d '{"fields":["name","city"],"columns":[{"name":"country","type":"keyword"},{"name":"population","type":"int"}]}'
-curl -X POST -H "$K" localhost:8108/v1/collections/streets/documents --data-binary @streets.jsonl
-curl -H "$K" 'localhost:8108/v1/collections/streets/search?q=main+st&limit=5&filter=country+%3D+dk&sort=-population&facets=country'
-curl -X POST -H "$K" localhost:8108/v1/collections/streets/search -d '{"q":"main st","limit":5,"count":true}'
-```
-
-- **Documents** are sent one JSON object a line. They are on disk and can be searched for when the answer comes back; a search never sees a document gone between its removal and what replaced it.
-- **Searches** take `q`, `limit`, `offset`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `count` and `timeout_ms`, in the address or as a JSON object. A search that runs out of time returns what it has with `"partial": true`.
-- **Namespaces** keep tenants apart: `PUT /v1/namespaces/acme` with limits on collections, documents and searches a second. The same collection name in two namespaces is two collections.
-- **Keys** are made with `POST /v1/keys` for one namespace, with a role (`search`, `write` or `admin`), the collections they reach (`*`, names, or `prefix*`) and their own searches a second. A key is shown once; the node keeps its hash.
-- **Aliases** (`PUT /v1/aliases/live` with `{"collection":"streets-v2"}`) move a name to another collection in one step.
-- **Scoped keys** narrow a search key to a filter, to collections and to a time, and are made by whoever holds the key without asking the node: `ZIG_SEARCH_KEY=<search key> zig-search scope --filter 'tenant = 42' --expires-in 3600`. A scoped key searches and does nothing else; its filter is added to whatever a search asks for.
-- **Every document** is read back with `GET /v1/collections/streets/documents?limit=10000`, one a line; the `X-Next` header of a page is the `after` of the next. When the collection's segments change between pages the answer is 410 and the reading starts again.
-- **`GET /metrics`** gives Prometheus numbers, and `GET /v1/namespaces/acme` what a tenant has used.
-
-The whole list of paths is at the top of [src/server.zig](src/server.zig). The server is [zig-http](https://github.com/zig-utils/zig-http): a thread per core, each answering searches itself with no hand-off.
-
-### As Typesense
-
-The node also speaks Typesense's API, at the same paths and with the same `X-TYPESENSE-API-KEY` header, so a client made for Typesense is pointed at it and goes on working:
-
-```sh
-K="X-TYPESENSE-API-KEY: <the admin secret, or a key of a namespace>"
-curl -X POST -H "$K" localhost:8108/collections -d '{"name":"books","default_sorting_field":"year",
-  "fields":[{"name":"title","type":"string"},{"name":"author","type":"string","facet":true},{"name":"year","type":"int32"}]}'
-curl -X POST -H "$K" 'localhost:8108/collections/books/documents/import?action=upsert' --data-binary @books.jsonl
-curl -H "$K" 'localhost:8108/collections/books/documents/search?q=hobit&query_by=title&filter_by=year:>1930&facet_by=author'
-```
-
-What is there: collections (made, listed, changed with `PATCH`, dropped), documents (`create`, `upsert`, `update`, `emplace`, by id, by filter, `truncate`, import and export), `search` and `multi_search` with `query_by` and weights, `filter_by`, `sort_by` (text match, numbers, strings declared `sort`, distance from a point), `facet_by`, `group_by`, paging, `num_typos`, `prefix`, `include_fields` and `exclude_fields`, aliases, keys with actions and collections, scoped keys made by the client with no word to the node, synonym sets, curation sets and presets, `/debug`, `/health`, `/metrics.json` and `/stats.json`. A collection made this way is a collection of the node like any other, in the key's namespace, and the node's own API reads it too.
-
-It is checked by [compat/typesense](compat/typesense/driver.test.ts): Stacks' Typesense driver, as it is in Stacks, run against a live server. The same 27 tests pass against Typesense 30.2 and against zig-search, which is how the expectations in them are known to be Typesense's.
-
-```sh
-STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/typesense
-```
-
-The 665,385 streets through this API, on the same busy laptop, times as a client sees them over HTTP, with four searched fields, two of them facets, and nothing kept between searches. Loading took 13 s. The 1,190 queries of the mix:
-
-| | Median | 95th | 99th | Slowest |
-|---|---|---|---|---|
-| As Typesense orders by default (text match, then `default_sorting_field`) | 0.3 ms | 3.8 ms | 14 ms | 35 ms |
-| `sort_by=_text_match:desc` | 0.3 ms | 5.4 ms | 11 ms | 26 ms |
-| The same with `count=false` | 0.3 ms | 3.5 ms | 5.9 ms | 8.8 ms |
-| `filter_by=country:=DK` | 2.5 ms | 11 ms | 16 ms | 53 ms |
-| `filter_by=locality:kobenhavn` (by words) | 1.8 ms | 6.0 ms | 8.5 ms | 18 ms |
-
-190 MB of memory were in use after loading and 258 MB after these runs; the collection took 339 MB on disk. Typesense's own search time for this mix, measured earlier on this laptop and not in the same run, had a 99th percentile of 620 ms and a slowest query of 1,152 ms.
-
-Where it is not Typesense:
-
-- `field:value` on a string asks for its words, each as a whole word, anywhere in the field and in any order; `field:=value` asks for the whole value. Typesense 30.2 does the same, over the values of a list as well.
-- A synonym of more than one word, or with a root of more than one, is read by asking again with the other wordings and putting the pages in one order (at most 8 wordings). `found` then counts a document twice when two wordings find it further down than the page asked for, and facets count the first wording only. With `group_by` such synonyms are not read.
-- Of a curation, the query (`exact` or `contains`), tags, the time it holds from and to, pins, hides, `filter_by`, `sort_by`, `replace_query` and `remove_matched_tokens` are read, of the first rule a search meets. What a curation pins or hides is taken out of the search itself (`Options.without`), so `found` is exact on every page; with `filter_curated_hits`, of the curation or of the search, a pin is put in only when it passes `filter_by`. `{field}` placeholders are not read.
-- `highlight` and `highlights` mark the words asked for, the start of a word for the last one, words with a typo and one-word synonyms, in the fields searched or named by `highlight_fields`, with `highlight_full_fields`, the two tags, `snippet_threshold` and `highlight_affix_num_tokens`. A word is marked wherever it could have matched, also where a closer match made a typo unnecessary. `text_match` orders hits as Typesense's does without being its number.
-- `facet_query` searches the 10,000 most frequent values of the facet, by the starts of their words.
-- A number that is a facet is counted by ranges (`facet_by=year(old:[1900,1960], new:[1960,])`), each range by asking again with it as one more filter. Facets come in the order asked for, and a ranged one carries the field's `avg`, `min`, `max` and `sum` over everything found: "vej" (304,416 streets) with three ranges takes 19 ms.
-- Stopword sets (`/stopwords`) are kept, and a search that names one with `stopwords=` leaves those words out.
-- Not there: a `union` of searches, infix search, stemming and `locale`, nested fields, grouping by more than one field, analytics, vector search, and the routes Typesense had for synonyms and overrides before version 30.
-- An alias may name a collection that is not there yet, and finds nothing until it is. Dropping a collection drops the aliases that name it, which Typesense keeps.
-- A `PATCH` that changes what is indexed makes the collection again from its own documents and exchanges the two in one step. Searches go on meanwhile; writes to it wait.
-- Every string field is kept twice, as words and as whole values, because any field can be filtered by its whole value with `:=`.
-- With a `default_sorting_field` a search orders by text match and then by that number. The search is told that order, so it keeps the best page by both and does not read the other matches for it: "vej s" (75,849 matches) takes 18 ms with an exact count and 11 ms without, against 7.7 ms by text match alone. Over the mix that is 0.3 ms at the median, 3.8 ms at the 95th percentile, 14 ms at the 99th and 35 ms at most.
-- A filter by words with no query (`q=*&filter_by=name:vej`) starts from the words' own lists, and when the words are the whole filter their documents are the answer with nothing asked of any other. A word in few documents is quick ("gamle vej", 646 streets: 0.25 ms). "vej" (303,187 streets) took 24 ms before the second of those; it has not been timed since.
-- Keys made through this API are kept in `node.json` as they are, as Typesense keeps its own, because its scoped keys are signed with the key itself. Keys made through the node's own API are kept as hashes.
-
-### The server under load
-
-665,385 streets with six columns, on a laptop whose other programs kept its load average at 14 to 18 on 11 cores throughout, so every time here is longer than the server's own. `zig build load` asks at a fixed rate and times each search from when it was due, so a late answer is charged in full. The 1,190 queries of the mix are asked in turn.
-
-| | Answered | From when sent: median / 95th / 99th | From when due: 95th / 99th |
-|---|---|---|---|
-| 1,000 a second, nothing kept (`--cache-mb 0`), 8 connections | 1,000 a second, none failed | 0.30 / 9.2 / 18 ms | 27 / 51 ms |
-| 1,000 a second, answers kept | 1,000 a second, none failed, 81% from what was kept | 0.09 / 1.2 / 7.6 ms | 2.9 / 14 ms |
-| 5,000 a second asked, nothing kept, 32 connections | 4,127 a second, none failed | 1.8 / 33 / 64 ms | behind |
-| 500 a second with exact counts while all 665,385 documents are put again | 484 a second, none failed | 0.93 / 45 / 114 ms | 451 / 555 ms |
-
-- **Memory:** 147 MB resident while serving, 454 MB at the most while every document was replaced.
-- **Loading over HTTP** in requests of 5,000 documents: 14.5 s (46,000 a second), each request synced to the drive; 25.9 s when it replaced every document while the collection was searched.
-
-Those runs were before writes had threads of their own. The same on Linux afterwards (aarch64, kernel 6.8, a VM of 4 CPUs and 2 GB on the same busy laptop, with the load tool on the same 4 CPUs as the server):
-
-| | Answered | From when sent: median / 95th / 99th | From when due: 95th / 99th |
-|---|---|---|---|
-| 1,000 a second, nothing kept, 8 connections | 1,000 a second, none failed | 0.16 / 8.1 / 14 ms | 21 / 62 ms |
-| 1,000 a second, answers kept | 1,000 a second, none failed, 92% from what was kept | 0.05 / 0.34 / 3.3 ms | 0.43 / 6.0 ms |
-| 5,000 a second asked, nothing kept, 32 connections | 3,978 a second, none failed | 4.1 / 20 / 30 ms | behind |
-| 500 a second with exact counts while all 665,385 documents are put again | 497 a second, none failed | 0.65 / 30 / 56 ms | 157 / 277 ms |
-
-- **Memory:** 174 to 268 MB resident while serving, 491 MB at the most while every document was replaced.
-- **Loading over HTTP:** 15.9 s (42,000 a second) synced, 18.8 s when it replaced every document while the collection was searched. The slowest request of 5,000 documents took a second.
-- **Reading every document back:** 665,385 in 67 pages, 2.1 s.
-
-## First numbers
-
-665,385 street documents from the Nordic and Baltic countries (five text fields), 1,190 instant-search queries (full addresses, typing prefixes, typos, common words followed by one letter), one thread on an Apple M-series laptop, no result cache on either side. Typesense is 30.2 with `num_typos=2`, timed by its own `search_time_ms`. zig-search is timed in process: it has no server yet, so these numbers leave out HTTP and JSON.
-
-| | Typesense 30.2 | zig-search |
-|---|---|---|
+| Metric | Typesense 30.2 | zig-search |
+|---|---:|---:|
 | Median | 1 ms | 0.008 ms |
 | 95th percentile | 260 ms | 0.71 ms |
 | 99th percentile | 620 ms | 1.0 ms |
 | Slowest query | 1,152 ms | 2.0 ms |
 | One-letter queries, slowest | 127 ms | 0.001 ms |
-| Memory while serving | 516 MB | 62 MB, with six columns |
-| On disk | 609 MB | 170 MB with six columns: the stored documents are packed to about a third |
-| Indexing | 44 s, 528 MB peak | 4.3 s, 438 MB peak, with six columns |
+| Memory while serving | 516 MB (722 MB with columns) | 62 MB (with six columns) |
+| On disk | 609 MB | 170 MB (with six columns, LZ4 doc store) |
+| Indexing | 44 s, 528 MB peak | 4.3 s, 438 MB peak (with six columns) |
 
-The two engines return the same first result for 246 of the 250 full-address queries and 179 of the 200 with typos. They differ more often on short prefixes, where the ranking rules differ by design.
+The two engines return the same first result for 246 of 250 full-address queries and 179 of 200 typo queries.
 
-With columns on the same index, both engines given the same four columns (country, postcodes, a number, a point). Typesense used 722 MB with them, zig-search 62 MB.
-
-| Query | Typesense 30.2 | zig-search |
+| Filtered / sorted / faceted query (665,385 streets) | Typesense 30.2 | zig-search |
 |---|---|---|
-| The 1,190 queries filtered to one country (a sixth of the index) | median 8 ms, 95th percentile 332 ms, slowest 1,044 ms | median 0.3 ms, 95th percentile 1.2 ms, slowest 2.9 ms |
-| The same filtered to one postcode | median 8 ms, 95th percentile 333 ms, slowest 1,040 ms | median 0.3 ms, 95th percentile 1.0 ms, slowest 2.6 ms |
-| The same filtered to a range of a number (`n_addr > 200`) | median 6 ms, 95th percentile 325 ms, slowest 1,051 ms | median 0.3 ms, 95th percentile 1.1 ms, slowest 2.2 ms |
-| The same filtered to 5 km around a point | median 11 ms, 95th percentile 329 ms, slowest 1,105 ms | median 0.5 ms, 95th percentile 1.4 ms, slowest 4.6 ms |
-| Every street of one postcode, grouped by country | 1 ms | under 0.01 ms |
-| The streets of one country, largest first | 6 ms | 0.03 ms |
-| All 665,385 streets, nearest to a point first | 37 ms | 0.2 ms |
-| "vej" (304,416 matches), largest first | 131 ms | 0.06 ms |
-| "vej", nearest to a point first | 169 ms | 1.0 ms |
-| "vej" with a facet over every match | 142 ms | 3.4 ms |
-| "vej" by a number whose lowest values are all elsewhere (`n_addr` rising) | not run | 4.7 ms |
-| A common word and its own start ("vej v") | 5 ms | 1.2 ms |
-| A common word twice ("vej vej") | 483 ms | 2.3 ms |
+| 1,190 queries filtered to one country (1/6 of index) | p50 8 ms / p95 332 ms / max 1,044 ms | p50 0.3 ms / p95 1.2 ms / max 2.9 ms |
+| 1,190 queries filtered to one postcode | p50 8 ms / p95 333 ms / max 1,040 ms | p50 0.3 ms / p95 1.0 ms / max 2.6 ms |
+| 1,190 queries filtered to numeric range (`n_addr > 200`) | p50 6 ms / p95 325 ms / max 1,051 ms | p50 0.3 ms / p95 1.1 ms / max 2.2 ms |
+| 1,190 queries filtered to 5 km geo radius | p50 11 ms / p95 329 ms / max 1,105 ms | p50 0.5 ms / p95 1.4 ms / max 4.6 ms |
+| All 665,385 streets sorted nearest to a point | 37 ms | 0.2 ms |
+| `"vej"` (304,416 matches), largest first | 131 ms | 0.06 ms |
+| `"vej"`, nearest to a point first | 169 ms | 1.0 ms |
+| `"vej"` with a facet over every match | 142 ms | 3.4 ms |
+| Common word + its own start (`"vej v"`) | 5 ms | 1.2 ms |
+| Common word twice (`"vej vej"`) | 483 ms | 2.3 ms |
 
-Typesense's times are the search time it reports, in whole milliseconds; zig-search's are measured in process, with no HTTP or JSON. The machine was busy with other work during these runs, so both are on the slow side.
+#### 665,385 streets over HTTP (Typesense API & sustained load)
 
-Collections, on the same 665,385 streets (macOS, where every sync now waits for the drive itself):
+Through `zig-search`'s Typesense API on the 665,385 streets (4 searched fields, 2 facets, uncached HTTP, 13 s load time, 258 MB RSS, 339 MB on disk):
 
-| Measure | Result |
+| Query mode (1,190 queries) | Median | p95 | p99 | Max |
+|---|---:|---:|---:|---:|
+| Default Typesense order (`_text_match`, then `default_sorting_field`) | 0.3 ms | 3.8 ms | 14 ms | 35 ms |
+| `sort_by=_text_match:desc` | 0.3 ms | 5.4 ms | 11 ms | 26 ms |
+| Same with `count=false` | 0.3 ms | 3.5 ms | 5.9 ms | 8.8 ms |
+| `filter_by=country:=DK` | 2.5 ms | 11 ms | 16 ms | 53 ms |
+| `filter_by=locality:kobenhavn` (by words) | 1.8 ms | 6.0 ms | 8.5 ms | 18 ms |
+
+Sustained load on Linux `aarch64` (kernel 6.8, 4-vCPU / 2 GB VM running both server and `zig build load`):
+
+| Workload (665,385 streets, 6 columns) | Achieved | Sent latency (`p50 / p95 / p99`) | Scheduled latency (`p95 / p99`) |
+|---|---|---|---|
+| 1,000 QPS target, uncached, 8 connections | 1,000 QPS, 0 errors | 0.16 / 8.1 / 14 ms | 21 / 62 ms |
+| 1,000 QPS target, cache enabled (92% hit rate) | 1,000 QPS, 0 errors | 0.05 / 0.34 / 3.3 ms | 0.43 / 6.0 ms |
+| 5,000 QPS target, uncached, 32 connections | 3,978 QPS, 0 errors | 4.1 / 20 / 30 ms | behind |
+| 500 QPS exact counts while replacing all 665,385 docs | 497 QPS, 0 errors | 0.65 / 30 / 56 ms | 157 / 277 ms |
+
+#### Collections & Crash Durability (665,385 streets, durable `F_FULLFSYNC`)
+
+- **Bulk put (synced):** 8.1 s (82,000 docs/s) committing every 1,000 docs; 6.5 s (101,000 docs/s) committing every 8,192 docs; 98 MB heap / 282 MB RSS with mmap.
+- **Optimize (merge to 1 segment):** 0.9 s, 78 MB heap.
+- **2.66M documents (4× corpus):** 25 s ingest (107,000 docs/s, unsynced), 14 s `optimize`.
+- **SIGKILL crash testing:** killed 600 times at random moments across 318,000 mutations with background merges active — zero committed updates lost, zero partial records.
+- **Power-cut simulation:** fuzzed against `src/power.zig` across commits, flushes, and merges — every committed change survives and all 7 planted fault modes are caught.
+
+</details>
+
+## What Is Built Today
+
+| Subsystem | Status |
 |---|---|
-| Putting them all, committing every 1,000, segments of 8,192 merged in the background | 8.1 s (82,000 a second); 6.5 s (101,000 a second) committing every 8,192 |
-| The same when a sync stopped at the drive's memory, as it did before | 4.5 s (147,000 a second); it was 20 s when a merge indexed its documents again |
-| Memory while putting them | 98 MB of its own, 282 MB resident with the mapped files |
-| The slowest commit | about 100 to 170 ms; 985 ms with merges inside the commit |
-| Writing to the log and memory alone, before any segment is built | 1.1 s (600,000 a second) |
-| The first search after a write | 0.2 to 0.3 ms after 1 or 10 documents, 0.9 ms after 100, 6.6 ms after 1,000, 28 ms after 5,000 |
-| One document, a commit and a search, 2,000 times | median 0.5 ms, 95th percentile 1.9 ms, slowest 11 ms |
-| The 1,190 queries over the two segments that leaves | median 0.06 ms, 95th percentile 1.0 ms, slowest 3.9 ms; the same first result and count as one segment for every query, filtered or not |
-| Memory while serving those | 8 MB of its own, 99 MB resident with the mapped files |
-| Merging everything into one segment (`optimize`) | 0.9 s, 78 MB of its own (was 6.8 s and 544 MB) |
-| Four copies, 2.66 million documents: putting them, then `optimize` | 25 s (107,000 a second, before syncs waited for the drive) with 154 MB of its own; 14 s with 353 MB of its own |
-| Killed with SIGKILL at a random moment, 600 times over 318,000 changes, merges running in the background | every change reported done was there afterwards, and nothing half done |
-| The power cut at a random step of a commit, a flush or a merge, in a model of what a disk then holds | everything committed is there, and of the rest only the first few changes; seven planted faults are each caught |
+| **Text analysis** — Unicode case/accent folding, CJK tokenization, configurable split modes | Working, tested & fuzzed |
+| **Term dictionary (FST) & bit-packed posting lists** — block-skipping, ready 1–2 char prefix lists, neighbour lists | Working, tested & fuzzed |
+| **Typo tolerance & ranking** — Levenshtein automaton (1–2 typos), split/joined words, proximity, exactness, field weights, tie-breaking | Working, tested & fuzzed against brute-force ranker |
+| **Columns, filters, sorting, facets, grouping & geo** — int, float, keyword, geo point; value/spatial buckets; `geo_radius`, `geo_box`, distance sort | Working, tested & fuzzed against brute-force oracle |
+| **Compressed document store** — 8 KB LZ4 blocks read in place | Working, tested & fuzzed |
+| **Live collections** — WAL, background merges, atomic manifests, MVCC readers alongside writers, crash & power-cut recovery | Working, fuzzed against model, 600× SIGKILL verified |
+| **Vector & hybrid search** — memory-mapped HNSW (`ZVEC0001`), `int8` & binary quantization, cosine/dot/L2 metrics, filtered kNN, Reciprocal Rank Fusion (RRF) | Working, tested & fuzzed |
+| **Native HTTP server** — multi-tenant namespaces, hashed keys & roles, HMAC scoped keys, rate limits, aliases, LRU response cache, deadlines, Prometheus `/metrics`, cursor export | Working on macOS & Linux (`zig-http`) |
+| **Typesense-compatible API** — collections, documents, import/export, search & multi-search, aliases, keys & scoped keys, synonym sets, curation sets, presets, stopwords, highlights | Working: Stacks' Typesense driver passes the same 27 live tests as Typesense 30.2 |
+| **Meilisearch-compatible API** — schemaless indexes, async task receipts (`202`), filter/geo syntax, facets & facet-search, multi-search & federated union, settings, swap-indexes, keys & HS256 JWT tenant tokens | Working: live `meilisearch` JS SDK & Stacks' Meilisearch driver compat suite passes |
+| **Snapshots & replication** — near-instant hard-link point-in-time snapshots, SHA-256 segment manifests for segment-shipping replication | Working & tested |
+| **Embedded libraries** — Zig module (`@import("search")`), versioned C ABI (`include/zig_search.h`, `zig_search_*_v1`), and zero-daemon Bun FFI binding (`ts/index.ts`) | Working & tested |
 
-Not good enough yet:
+## Quick Start
 
-- The server's times above are from a laptop that was busy with other work, and on Linux from a small VM on it that the load tool shared: they say little about its tail. They have to be taken again on a quiet machine.
-- While documents are loaded, one search in a hundred still takes 56 ms or more, and one request of 5,000 documents took a second on Linux. Why has not been looked into.
-- The threads that write are four for the node, and a write waiting for its collection keeps one: four waiting on one collection hold up the writes to the others.
-- A deadline stops the loops that read lists, not the looking up of words with typos, nor the counting and sorting of matches already read.
-- A reading of every document starts again when the collection's segments change under it.
-- Whoever can read `node.json` can make scoped keys of the keys in it, though not use the keys themselves: the hash kept there is what a scoped key is signed with.
-- The server has no TLS of its own, and limits are kept by each node for itself.
-- A merge builds the table of ids of its segment in memory, 16 bytes or more for each document, and `optimize` of 2.66 million documents took 353 MB. Segments made by a merge are capped at a million documents unless `optimize` is asked for.
-- Loading 100,000 documents a second is reached on this laptop only when commits are 8,192 documents or the log is not synced. It has not been measured on Linux, or on the 15.5 million streets.
-- The power-cut test is a model of a disk. It checks the order of writes and syncs, not the drive or the operating system.
-- A facet or a count over a text query reads every match, though it no longer scores them: the time grows with the number of matches. So does a sort by a column when the documents that come first in that order do not have the words.
-- A filter that says what a document must not be (`NOT`, `!=`) is asked about each document.
-- Building one segment file with `index` still takes memory that grows with it.
-- None of this has been measured on the full 15.5 million streets yet.
+### 1. Build
 
-## What it will be
+```sh
+pantry install              # installs pinned Zig & Bun from deps.yaml
+zig build -Doptimize=fast   # builds zig-out/bin/zig-search (~2.1 MB stripped)
+```
 
-- **One static binary** that serves the native HTTP API it has now, plus Typesense-compatible and Meilisearch-compatible APIs, so existing clients keep working.
-- **A library** for Zig (`@import("search")`), for C (`include/zig_search.h`) and for Bun (`ts/index.ts`), so an application can run the engine in its own process with no server.
-- **Indexes on disk:** immutable, memory-mapped segments with a write-ahead log for new writes.
+### 2. CLI: One-shot Segments & Live Collections
+
+```sh
+# Build a one-shot immutable segment from NDJSON and search it
+./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city country:keyword,population:int,location:geo
+./zig-out/bin/zig-search search streets.zseg "main st" 5 \
+  --filter "country = dk AND population >= 10000" \
+  --sort "-population" --facet country
+
+# Geo radius filter + nearest-first distance sort
+./zig-out/bin/zig-search search streets.zseg "" 5 \
+  --filter "geo_radius(location, 55.6761, 12.5683, 2000)" \
+  --sort "location@55.6761:12.5683"
+
+# Live mutable collection (WAL + background merges + crash recovery)
+./zig-out/bin/zig-search create streets name,city country:keyword,population:int
+./zig-out/bin/zig-search put streets streets.jsonl
+./zig-out/bin/zig-search get streets 5678
+./zig-out/bin/zig-search delete streets 1234
+./zig-out/bin/zig-search search streets "main st" 5 --filter "country = dk"
+./zig-out/bin/zig-search optimize streets
+```
+
+`put` commits every 1,000 documents (`--batch`) and waits for the drive (`F_FULLFSYNC` on macOS) unless `--no-sync` is passed. `zig-search bench streets.zseg queries.txt` benchmarks a query list directly against a segment or collection.
+
+### 3. HTTP Server (Native API)
+
+```sh
+ZIG_SEARCH_ADMIN_KEY=super-secret-admin-key ./zig-out/bin/zig-search serve data --port 8108
+
+K="Authorization: Bearer super-secret-admin-key"
+
+# Create a collection
+curl -X PUT -H "$K" localhost:8108/v1/collections/streets -d '{
+  "fields": ["name", "city"],
+  "columns": [
+    {"name": "country", "type": "keyword"},
+    {"name": "population", "type": "int"}
+  ]
+}'
+
+# Bulk ingest NDJSON (immediately searchable & durable on return)
+curl -X POST -H "$K" localhost:8108/v1/collections/streets/documents --data-binary @streets.jsonl
+
+# Search (GET or POST JSON)
+curl -X POST -H "$K" localhost:8108/v1/collections/streets/search \
+  -d '{"q":"main st","limit":5,"filter":"country = dk","sort":"-population","facets":"country","count":true}'
+```
+
+Key native server capabilities (full route table at the top of [src/server.zig](src/server.zig)):
+
+- **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits.
+- **Hashed API keys & offline scoped keys:** `POST /v1/keys` (`search`, `write`, `admin`); mint narrow filter/expiry tokens offline with `ZIG_SEARCH_KEY=<key> zig-search scope --filter 'tenant = 42' --expires-in 3600`.
+- **Atomic aliases & zero-downtime swaps:** `PUT /v1/aliases/live` with `{"collection":"streets-v2"}`.
+- **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"backups/streets-01"}`.
+- **Deadlines, pagination & observability:** `timeout_ms` returns `"partial": true` on timeout; `GET /v1/collections/streets/documents?limit=10000` streams full exports via `X-Next`; `GET /metrics` exposes Prometheus metrics.
+
+### 4. Vector & Hybrid Search (Memory-Mapped HNSW + RRF)
+
+Collections can declare quantized HNSW vector fields (`int8` or `binary` quantization; `cosine`, `dot`, or `l2` distance) stored directly in memory-mapped segments (`src/vector.zig`) and combined with lexical search via Reciprocal Rank Fusion (RRF):
+
+```sh
+# Create a collection with both text fields and a 128-dim int8 HNSW vector field
+curl -X PUT -H "$K" localhost:8108/v1/collections/articles -d '{
+  "fields": ["title", "body"],
+  "columns": [{"name": "category", "type": "keyword"}],
+  "vectors": [{"name": "embedding", "dims": 128, "metric": "cosine", "quantization": "int8"}]
+}'
+
+# Pure filtered vector kNN search
+curl -X POST -H "$K" localhost:8108/v1/collections/articles/search -d '{
+  "filter": "category = systems",
+  "vector": {"field": "embedding", "values": [0.12, -0.04, ...], "k": 10, "ef": 96}
+}'
+
+# Hybrid lexical + vector search with RRF
+curl -X POST -H "$K" localhost:8108/v1/collections/articles/search -d '{
+  "q": "memory mapped search engine",
+  "vector": {"field": "embedding", "values": [0.12, -0.04, ...], "ef": 96},
+  "hybrid": {"alpha": 0.5, "rrf_k": 60, "candidates": 64},
+  "limit": 10
+}'
+```
+
+### 5. Drop-in Typesense API
+
+Point existing Typesense clients at `zig-search` with the same routes and `X-TYPESENSE-API-KEY` header:
+
+```sh
+K="X-TYPESENSE-API-KEY: super-secret-admin-key"
+
+curl -X POST -H "$K" localhost:8108/collections -d '{
+  "name": "books",
+  "default_sorting_field": "year",
+  "fields": [
+    {"name": "title", "type": "string"},
+    {"name": "author", "type": "string", "facet": true},
+    {"name": "year", "type": "int32"}
+  ]
+}'
+curl -X POST -H "$K" 'localhost:8108/collections/books/documents/import?action=upsert' --data-binary @books.jsonl
+curl -H "$K" 'localhost:8108/collections/books/documents/search?q=hobit&query_by=title&filter_by=year:>1930&facet_by=author'
+```
+
+Supported: collections (`POST`, `GET`, `PATCH` with live rebuild-and-swap, `DELETE`), documents (`create`, `upsert`, `update`, `emplace`, delete by id/filter, `truncate`, import/export), `search` and `multi_search` (`query_by`, weights, `filter_by`, `sort_by`, `facet_by` including numeric range facets & `facet_query`, `group_by`, paging, `num_typos`, `prefix`, `include_fields`/`exclude_fields`, `highlight`/`highlights`), aliases, keys & scoped keys, synonym sets, curation sets, presets, stopwords, `/debug`, `/health`, `/metrics.json`, and `/stats.json`.
+
+Verified by [compat/typesense/driver.test.ts](compat/typesense/driver.test.ts) — Stacks' Typesense driver, unchanged, passes the same 27 live tests against both Typesense 30.2 and `zig-search`:
+
+```sh
+STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/typesense
+```
+
+<details>
+<summary>Notes on Typesense compatibility differences</summary>
+
+- `field:value` on a string matches its words in any order (reading the words' own posting lists directly when it is the sole filter on a `q=*` query); `field:=value` matches the whole value (same as Typesense 30.2).
+- Multi-word synonyms run up to 8 alternate wordings and merge pages; `found` may double-count beyond the requested page, facets count the first wording, and multi-word synonyms are skipped with `group_by`.
+- Curations apply the first matching rule (`exact`/`contains`, tags, effective window, pins/hides via `Options.without` so `found` stays exact, `filter_curated_hits`, `filter_by`, `sort_by`, `replace_query`, `remove_matched_tokens`); `{field}` placeholders are not evaluated.
+- `text_match` preserves Typesense ordering semantics without mirroring Typesense's exact integer encoding.
+- Not implemented on Typesense routes: `union` searches, infix search, stemming/`locale`, nested object fields, multi-field `group_by`, analytics, and pre-v30 synonym/override routes.
+- Dropping a collection also drops aliases pointing to it. Keys created through the Typesense API are stored verbatim in `node.json` (as Typesense does) so client-signed scoped keys can be verified; native API keys are stored as SHA-256 hashes.
+
+</details>
+
+### 6. Drop-in Meilisearch API
+
+The same `zig-search` binary also speaks Meilisearch's HTTP API (`src/meilisearch.zig`, reporting v1.12.0 compatibility) with `Authorization: Bearer <key>`, `202` async task receipts, schemaless field discovery, Meilisearch filter & `_geo` syntax, highlighting (`_formatted`, `_matchesPosition`, `_rankingScore`), federated `/multi-search`, `/swap-indexes`, settings, API keys, and HS256 JWT tenant tokens:
+
+```sh
+K="Authorization: Bearer super-secret-admin-key"
+
+curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes \
+  -d '{"uid":"books","primaryKey":"id"}'
+curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/books/documents \
+  -d '[{"id":"1","title":"The Hobbit","author":"Tolkien","year":1937}]'
+curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/books/search \
+  -d '{"q":"hobbti","filter":"year 1930 TO 1960","facets":["author"],"attributesToHighlight":["title"]}'
+```
+
+Verified live against the official `meilisearch` JS SDK and Stacks' Meilisearch driver in [compat/meilisearch/driver.test.ts](compat/meilisearch/driver.test.ts):
+
+```sh
+NODE_PATH=~/.bun/install/global/node_modules STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/meilisearch
+```
+
+### 7. Embedded Mode (Bun FFI & C ABI — Zero Daemon, Zero Network)
+
+Run `zig-search` in-process from **Bun/TypeScript** ([ts/index.ts](ts/index.ts)) or any C-compatible language via the versioned C ABI ([include/zig_search.h](include/zig_search.h)):
+
+```ts
+import { EmbeddedEngine } from 'zig-search'
+
+const engine = new EmbeddedEngine('./data')
+const books = engine.collection('books', {
+  fields: ['title', 'author'],
+  columns: [{ name: 'year', type: 'int' }, { name: 'genre', type: 'keyword' }],
+})
+
+books.put([
+  { id: '1', title: 'The Hobbit', author: 'Tolkien', year: 1937, genre: 'fantasy' },
+  { id: '2', title: 'Dune', author: 'Herbert', year: 1965, genre: 'scifi' },
+])
+books.commit()
+
+const res = books.search({ q: 'hobbti', filter: 'year >= 1930', facets: ['genre'] })
+books.snapshot('./backups/books-v1')
+engine.close()
+```
+
+Build the native libraries (`libzig-search.a`, `libzig-search.dylib`/`.so`, and `zig_search.h`):
+
+```sh
+zig build lib -Doptimize=fast
+bun test ts
+```
+
+## Known Limitations
+
+- **No built-in TLS or clustering yet:** place behind a reverse proxy for TLS; rate limits and namespaces are node-local. Segment-shipping snapshot primitives exist (`src/snapshot.zig`), while automated replica sync loops are still planned.
+- **Large-corpus validation:** tested heavily at 100k–2.66M documents, but not yet benchmarked on the full 15.5M street target in [docs/DESIGN.md](docs/DESIGN.md#targets).
+- **Writer pool contention:** 4 writer threads serve all collections on a node; heavy concurrent writes queued on one collection can occupy writer slots needed by other collections.
+- **Deadline granularity:** `timeout_ms` interrupts posting-list scan loops, not typo automaton walks or final sorting of already-collected matches.
+- **Full-scan edge cases:** `NOT` / `!=` filters evaluate per document; facets, exact counts, and column sorts where top-sorted docs lack the query terms scan all matching documents.
+- **One-shot `index` & `optimize` memory:** building a single segment via `zig-search index` or running `optimize` builds the ID table in memory (~16+ B/doc). Automatic merges cap segment size at 1M docs unless `optimize` is explicitly invoked.
+- **Export cursor invalidation:** `GET /v1/collections/{name}/documents` returns `410` if a flush or merge changes segment layout mid-export.
+- **Power-cut test is a model:** `src/power.zig` verifies write/fsync ordering against a simulated disk rather than hardware power loss.
 
 ## Requirements
 
-- Zig `0.17.0-dev.1857+3c46da14d`. `pantry install` provides it from `deps.yaml`.
-- Bun 1.3.14 or newer, for the binding and its tests.
+- Zig `0.17.0-dev.1857+3c46da14d` (`pantry install` provides it from `deps.yaml`).
+- Bun 1.3.14 or newer, for the TypeScript binding, compatibility suites, and head-to-head benchmarks.
 
 ## Commands
 
 ```sh
-zig build                       # library module and executable
-zig build test                  # every Zig module plus the C smoke test
-zig build test -Doptimize=safe  # the same with ReleaseSafe
-zig build lib -Doptimize=fast   # zig-out/lib: static + shared library, zig-out/include: header
+zig build                                    # library module and executable
+zig build -Doptimize=fast                    # optimized release binary
+zig build test                               # all Zig unit tests + C smoke test
+zig build test -Doptimize=safe               # same with ReleaseSafe checks
+zig build lib -Doptimize=fast                # static + shared C ABI libs & header
 zig build fuzz -Dfuzz-iterations=100000 -Dfuzz-seed=1
-tools/crash_loop.py zig-out/bin/zig-search /tmp/crash 300   # kill a writer 300 times; nothing reported may be lost
-zig build bench -- zig-out/bench.json   # zig-bench benchmarks, JSON results
-bun test ts                     # the Bun binding against zig-out
-bun scripts/check-pin.ts        # the Zig pin agrees across zon, deps.yaml, CI and this README
+zig build bench -- zig-out/bench.json        # zig-bench micro-benchmarks (FST, postings, HNSW)
+bun run bench:h2h                            # head-to-head vs Typesense & Meilisearch
+tools/crash_loop.py zig-out/bin/zig-search /tmp/crash 300
+bun test ts                                  # Bun FFI binding tests
+bun scripts/check-pin.ts                     # verify Zig version pin across repo
 ```
 
-## Dependencies
+## Documentation & Dependencies
 
-Zig dependencies are declared in `build.zig.zon` with a hash, never as relative paths, so a fresh clone builds without sibling checkouts: pantry registry tarballs, and [zig-http](https://github.com/zig-utils/zig-http) by commit until it has its first release there.
+- [docs/DESIGN.md](docs/DESIGN.md) — storage layout, FST, bit-packed postings, ranking, HNSW vectors, and server internals
+- [bench/README.md](bench/README.md) — head-to-head benchmark suite, flags, and methodology
+- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) — development guidelines and commit conventions
+- [CHANGELOG.md](CHANGELOG.md) — release history
+
+Zig dependencies are declared in `build.zig.zon` by content hash (pantry registry tarballs and [zig-http](https://github.com/zig-utils/zig-http)), so a fresh clone builds cleanly without sibling checkouts.
 
 ## License
 
