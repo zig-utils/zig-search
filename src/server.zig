@@ -6,8 +6,11 @@
 //! when the node starts may do anything anywhere.
 //!
 //! Searches are answered on the worker thread that read them, with no hand-off: a shared lock
-//! to find the collection, the collection's own shared lock to read it. Writes to one
-//! collection take turns, and are on disk and can be searched for when their answer is sent.
+//! to find the collection, the collection's own shared lock to read it. Everything that
+//! changes something is handed to a few threads kept for that, so that a worker is never held
+//! up by a drive: the worker goes on with its other connections and sends the answer when it
+//! is given. Writes to one collection take turns, and are on disk and can be searched for
+//! when their answer is sent.
 //!
 //!     GET    /health
 //!     GET    /metrics                                  (the node's key)
@@ -54,6 +57,8 @@ pub const Options = struct {
     max_offset: usize = 10_000,
     /// How long a write waits for another to the same collection before it gives up.
     write_wait_ms: u64 = 5000,
+    /// Threads that do what changes something. With none, the worker that read it does.
+    writers: usize = 4,
 };
 
 pub const default_namespace = "default";
@@ -367,6 +372,45 @@ const Access = struct {
     collections: []const u8,
 };
 
+/// A request that changes something, waiting for one of the threads that do those.
+const Job = struct {
+    later: *http.server.Later,
+    req: http.Request,
+    next: ?*Job = null,
+};
+
+const Writers = struct {
+    mutex: http.io.Mutex = .{},
+    ready: http.io.Condition = .{},
+    first: ?*Job = null,
+    last: ?*Job = null,
+    stopping: bool = false,
+    threads: []std.Thread = &.{},
+
+    fn give(self: *Writers, job: *Job) void {
+        self.mutex.lock();
+        if (self.last) |last| last.next = job else self.first = job;
+        self.last = job;
+        self.mutex.unlock();
+        self.ready.broadcast();
+    }
+
+    /// Null when there is nothing left to do and the node is closing.
+    fn take(self: *Writers) ?*Job {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (true) {
+            if (self.first) |job| {
+                self.first = job.next;
+                if (job.next == null) self.last = null;
+                return job;
+            }
+            if (self.stopping) return null;
+            self.ready.wait(&self.mutex);
+        }
+    }
+};
+
 pub const Node = struct {
     gpa: Allocator,
     io: Io,
@@ -381,6 +425,7 @@ pub const Node = struct {
     cache_used: Counter = .init(0),
     metrics: Metrics = .{},
     started_ns: u64,
+    writers: Writers = .{},
 
     /// Opens the node kept in `path` under `parent`, or makes one there.
     pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
@@ -427,11 +472,35 @@ pub const Node = struct {
             try self.openCollections(namespace);
             try self.save();
         }
+        if (options.writers > 0) {
+            const threads = try gpa.alloc(std.Thread, options.writers);
+            errdefer gpa.free(threads);
+            var started: usize = 0;
+            errdefer {
+                self.stopWriters(threads[0..started]);
+            }
+            for (threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{}, write, .{self});
+                started += 1;
+            }
+            self.writers.threads = threads;
+        }
         return self;
     }
 
-    /// Closes every collection. No request may be running.
+    fn stopWriters(self: *Node, threads: []std.Thread) void {
+        self.writers.mutex.lock();
+        self.writers.stopping = true;
+        self.writers.mutex.unlock();
+        self.writers.ready.broadcast();
+        for (threads) |thread| thread.join();
+    }
+
+    /// Closes every collection. No request may be running: the server is stopped first, and
+    /// that waits for what the writers still owe.
     pub fn close(self: *Node) void {
+        self.stopWriters(self.writers.threads);
+        self.gpa.free(self.writers.threads);
         self.free();
         self.dir.close(self.io);
         self.gpa.destroy(self);
@@ -614,9 +683,63 @@ pub const Node = struct {
         return .{ .context = self, .handle = handle };
     }
 
+    /// Whether a request changes something, and so may wait for a drive or for its turn.
+    fn changes(req: *const http.Request) bool {
+        return switch (req.method) {
+            .GET, .HEAD, .OPTIONS => false,
+            else => !std.mem.endsWith(u8, req.path, "/search"),
+        };
+    }
+
     fn handle(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         const self: *Node = @ptrCast(@alignCast(context));
         add(&self.metrics.requests, 1);
+        if (self.writers.threads.len > 0 and changes(req)) {
+            if (ctx.later()) |later| return self.handOver(later, req);
+        }
+        self.answer(ctx, req, res);
+    }
+
+    /// Leaves a request for the writers. Its body stays where the worker has it; the rest is
+    /// copied, since that is gone when this returns.
+    fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request) void {
+        const job = copy(later, req) catch {
+            later.res.status = 500;
+            return later.finish();
+        };
+        self.writers.give(job);
+    }
+
+    fn copy(later: *http.server.Later, req: *const http.Request) !*Job {
+        const a = later.allocator();
+        const job = try a.create(Job);
+        const target = try a.dupe(u8, req.target);
+        const query = try a.alloc(http.QueryParam, req.query.len);
+        for (query, req.query) |*to, from| to.* = .{ .key = try a.dupe(u8, from.key), .value = try a.dupe(u8, from.value) };
+        const headers = try a.alloc(http.Header, req.headers.len);
+        for (headers, req.headers) |*to, from| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
+        job.* = .{ .later = later, .req = .{
+            .method = req.method,
+            .target = target,
+            .path = target[0..req.path.len],
+            .query = query,
+            .headers = headers,
+            .body = req.body,
+            .keep_alive = req.keep_alive,
+        } };
+        return job;
+    }
+
+    fn write(self: *Node) void {
+        while (self.writers.take()) |job| {
+            const later = job.later;
+            var ctx: http.Ctx = .{ .worker_id = 0, .arena = &later.arena, .deadline = .none };
+            self.answer(&ctx, &job.req, &later.res);
+            later.finish();
+        }
+    }
+
+    fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa };
         call.route() catch |err| {
             const failure = failureOf(err);
@@ -1705,6 +1828,49 @@ test "the server answers over a socket, with many connections at once" {
             try testing.expect(std.mem.indexOf(u8, answer, "\"found\":1") != null);
         }
     }
+}
+
+test "a write that waits does not keep the worker from its searches" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var tester = Tester.init(node);
+    defer tester.deinit();
+    try expectStatus(201, try tester.call(.PUT, "/v1/collections/streets", "root-key", streets), &tester);
+    try expectStatus(200, try tester.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"Aarhus\",\"n\":3}"), &tester);
+    // One worker: were it to do the write itself, it would answer nothing else meanwhile.
+    var server = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.handler());
+    try server.start();
+    defer server.stop();
+    const address = http.Address.loopback(server.port);
+    const writing = try http.io.Stream.connect(address);
+    defer writing.close();
+    const asking = try http.io.Stream.connect(address);
+    defer asking.close();
+
+    // Another write has the collection, so this one has to wait for it.
+    const entry = node.namespaces.get(default_namespace).?.collections.get("streets").?;
+    entry.writer.lockUncancelable(testing.io);
+    var held = true;
+    defer if (held) entry.writer.unlock(testing.io);
+    const doc = "{\"id\":\"2\",\"name\":\"Main Road\",\"city\":\"Odense\",\"n\":4}";
+    try writing.writeAll("POST /v1/collections/streets/documents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{doc.len}) ++ "\r\n\r\n" ++ doc);
+    http.io.sleepMs(20);
+    var buf: [8192]u8 = undefined;
+    const began = http.io.monotonicNs();
+    for (0..5) |_| {
+        try asking.writeAll("GET /v1/collections/streets/search?q=main HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n");
+        const answer = try readAnswer(asking, &buf);
+        try testing.expect(std.mem.indexOf(u8, answer, "\"found\":1") != null);
+    }
+    try testing.expect(http.io.monotonicNs() - began < 1000 * std.time.ns_per_ms);
+
+    entry.writer.unlock(testing.io);
+    held = false;
+    try testing.expect(std.mem.indexOf(u8, try readAnswer(writing, &buf), "\"put\":1") != null);
+    try asking.writeAll("GET /v1/collections/streets/search?q=main HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n");
+    try testing.expect(std.mem.indexOf(u8, try readAnswer(asking, &buf), "\"found\":2") != null);
 }
 
 fn foundIn(body: []const u8) !u64 {
