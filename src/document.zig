@@ -369,6 +369,7 @@ fn columnValue(scratch: Allocator, kind: columns.Kind, maybe_value: ?std.json.Va
         .keyword => switch (value) {
             .string => |text| return .{ .keyword = text },
             .integer => |number| return .{ .keyword = try std.fmt.allocPrint(scratch, "{d}", .{number}) },
+            .bool => |yes| return .{ .keyword = if (yes) "true" else "false" },
             .array => |items| {
                 var texts: std.ArrayList([]const u8) = .empty;
                 for (items.items) |item| {
@@ -378,10 +379,18 @@ fn columnValue(scratch: Allocator, kind: columns.Kind, maybe_value: ?std.json.Va
             },
             else => {},
         },
-        .geo => if (value == .array and value.array.items.len == 2) {
-            const lat = numberOf(value.array.items[0]);
-            const lng = numberOf(value.array.items[1]);
-            if (lat != null and lng != null and @abs(lat.?) <= 90 and @abs(lng.?) <= 180) return .{ .geo = .{ lat.?, lng.? } };
+        .geo => switch (value) {
+            .array => |items| if (items.items.len == 2) {
+                const lat = numberOf(items.items[0]);
+                const lng = numberOf(items.items[1]);
+                if (lat != null and lng != null and @abs(lat.?) <= 90 and @abs(lng.?) <= 180) return .{ .geo = .{ lat.?, lng.? } };
+            },
+            .object => |obj| {
+                const lat = if (obj.get("lat")) |v| numberOf(v) else null;
+                const lng = if (obj.get("lng")) |v| numberOf(v) else null;
+                if (lat != null and lng != null and @abs(lat.?) <= 90 and @abs(lng.?) <= 180) return .{ .geo = .{ lat.?, lng.? } };
+            },
+            else => {},
         },
     }
     mistyped.* += 1;

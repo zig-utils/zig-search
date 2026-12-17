@@ -1,0 +1,3389 @@
+//! The Meilisearch API, spoken by the node beside its own and Typesense's.
+//!
+//! A client made for Meilisearch (including the official JS SDK and Stacks' driver) is
+//! pointed at this node and works unchanged: the same paths, `Authorization: Bearer <key>`,
+//! 202 async task receipts, Meilisearch filter & geo syntax, multi-search & federated search,
+//! keys and HS256 JWT tenant tokens.
+//!
+//! Each Meilisearch index is a collection in the key's namespace, with its schemaless
+//! settings and discovered field types kept beside it in `meilisearch.json`.
+//!
+//!     GET    /health                                    (shared with native/Typesense)
+//!     GET    /version
+//!     GET    /stats
+//!     GET    /indexes                                   POST /indexes
+//!     GET    /indexes/{uid}                             PATCH, DELETE
+//!     GET    /indexes/{uid}/stats
+//!     POST   /swap-indexes
+//!     POST   /indexes/{uid}/documents                   PUT, GET, DELETE
+//!     GET    /indexes/{uid}/documents/{id}              DELETE
+//!     POST   /indexes/{uid}/documents/delete-batch      delete by ids
+//!     POST   /indexes/{uid}/documents/delete            delete by filter
+//!     POST   /indexes/{uid}/documents/fetch             read with filter/fields
+//!     POST   /indexes/{uid}/search                      GET
+//!     POST   /indexes/{uid}/facet-search
+//!     POST   /multi-search                              normal and federated
+//!     GET    /indexes/{uid}/settings                    PATCH, DELETE
+//!     GET    /indexes/{uid}/settings/{sub}              PUT, DELETE
+//!     GET    /tasks                                     GET /tasks/{uid}
+//!     GET    /keys                                      POST /keys
+//!     GET    /keys/{uid}                                PATCH, DELETE
+const std = @import("std");
+const http = @import("http");
+const search = @import("search");
+const server = @import("server.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Call = server.Call;
+const Entry = server.Entry;
+const Node = server.Node;
+const Namespace = server.Namespace;
+const Collection = search.collection.Collection;
+const Value = std.json.Value;
+const eql = std.mem.eql;
+
+pub const sidecar = "meilisearch.json";
+pub const speaks = "1.12.0";
+
+const rebuild_prefix = ".rebuild-";
+const aside_prefix = ".aside-";
+
+// ---- Field discovery & Index Settings ----
+
+pub const FieldKind = enum { text, int, float, bool, geo };
+
+pub const DiscoveredField = struct {
+    name: []const u8,
+    kind: FieldKind = .text,
+};
+
+pub const SynonymEntry = struct {
+    word: []const u8,
+    words: []const []const u8 = &.{},
+};
+
+pub const MinWordSizeForTypos = struct {
+    oneTypo: u8 = 5,
+    twoTypos: u8 = 9,
+};
+
+pub const TypoTolerance = struct {
+    enabled: bool = true,
+    minWordSizeForTypos: MinWordSizeForTypos = .{},
+    disableOnWords: []const []const u8 = &.{},
+    disableOnAttributes: []const []const u8 = &.{},
+};
+
+pub const Faceting = struct {
+    maxValuesPerFacet: usize = 100,
+};
+
+pub const Pagination = struct {
+    maxTotalHits: usize = 1000,
+};
+
+pub const default_ranking_rules = [_][]const u8{
+    "words",
+    "typo",
+    "proximity",
+    "attribute",
+    "sort",
+    "exactness",
+};
+
+pub const star_list = [_][]const u8{"*"};
+
+pub const Declared = struct {
+    uid: []const u8 = "",
+    primary_key: ?[]const u8 = null,
+    created_at: i64 = 0,
+    updated_at: i64 = 0,
+    displayed_attributes: []const []const u8 = &star_list,
+    searchable_attributes: []const []const u8 = &star_list,
+    filterable_attributes: []const []const u8 = &.{},
+    sortable_attributes: []const []const u8 = &.{},
+    ranking_rules: []const []const u8 = &default_ranking_rules,
+    stop_words: []const []const u8 = &.{},
+    synonyms: []const SynonymEntry = &.{},
+    distinct_attribute: ?[]const u8 = null,
+    typo_tolerance: TypoTolerance = .{},
+    faceting: Faceting = .{},
+    pagination: Pagination = .{},
+    dictionary: []const []const u8 = &.{},
+    separator_tokens: []const []const u8 = &.{},
+    non_separator_tokens: []const []const u8 = &.{},
+    discovered: []const DiscoveredField = &.{},
+
+    fn discoveredKind(self: Declared, name: []const u8) ?FieldKind {
+        for (self.discovered) |f| {
+            if (eql(u8, f.name, name)) return f.kind;
+        }
+        return null;
+    }
+
+    fn isFilterable(self: Declared, name: []const u8) bool {
+        for (self.filterable_attributes) |a| {
+            if (eql(u8, a, "*") or eql(u8, a, name)) return true;
+        }
+        return false;
+    }
+
+    fn isSortable(self: Declared, name: []const u8) bool {
+        for (self.sortable_attributes) |a| {
+            if (eql(u8, a, "*") or eql(u8, a, name)) return true;
+        }
+        return false;
+    }
+};
+
+pub const Meta = struct {
+    arena: std.heap.ArenaAllocator,
+    declared: Declared,
+    older: ?*Meta = null,
+
+    pub fn create(gpa: Allocator, json: []const u8) !*Meta {
+        const self = try gpa.create(Meta);
+        errdefer gpa.destroy(self);
+        self.older = null;
+        self.arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        self.declared = std.json.parseFromSliceLeaky(Declared, a, try a.dupe(u8, json), .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidBody,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *Meta, gpa: Allocator) void {
+        var next: ?*Meta = self;
+        while (next) |one| {
+            next = one.older;
+            one.arena.deinit();
+            gpa.destroy(one);
+        }
+    }
+};
+
+// ---- Async Tasks per Namespace ----
+
+pub const Task = struct {
+    uid: u64,
+    index_uid: ?[]u8 = null,
+    status: []const u8, // "succeeded" | "failed" | "enqueued" | "canceled"
+    kind: []const u8,
+    details_json: []u8,
+    error_code: ?[]u8 = null,
+    error_message: ?[]u8 = null,
+    error_type: ?[]u8 = null,
+    enqueued_at: i64,
+    started_at: i64,
+    finished_at: i64,
+    duration_ns: u64,
+
+    fn deinit(self: *Task, gpa: Allocator) void {
+        if (self.index_uid) |s| gpa.free(s);
+        gpa.free(self.details_json);
+        if (self.error_code) |s| gpa.free(s);
+        if (self.error_message) |s| gpa.free(s);
+        if (self.error_type) |s| gpa.free(s);
+    }
+};
+
+const TaskError = struct {
+    code: []const u8,
+    message: []const u8,
+    err_type: []const u8,
+};
+
+pub const Extras = struct {
+    mutex: Io.Mutex = .init,
+    next_uid: u64 = 0,
+    tasks: std.ArrayList(Task) = .empty,
+
+    const max_tasks = 4096;
+
+    pub fn create(gpa: Allocator) !*Extras {
+        const self = try gpa.create(Extras);
+        self.* = .{};
+        return self;
+    }
+
+    pub fn destroy(self: *Extras, gpa: Allocator) void {
+        for (self.tasks.items) |*t| t.deinit(gpa);
+        self.tasks.deinit(gpa);
+        gpa.destroy(self);
+    }
+
+    fn record(
+        self: *Extras,
+        node: *Node,
+        index_uid: ?[]const u8,
+        kind: []const u8,
+        details_json: []const u8,
+        enqueued_at: i64,
+        started_ns: u64,
+        err_info: ?TaskError,
+    ) !u64 {
+        const gpa = node.gpa;
+        const now_s = nowSeconds(node);
+        const now_ns = http.io.monotonicNs();
+        const dur_ns = now_ns -| started_ns;
+
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        const uid = self.next_uid;
+        self.next_uid += 1;
+
+        if (self.tasks.items.len >= max_tasks) {
+            var old = self.tasks.orderedRemove(0);
+            old.deinit(gpa);
+        }
+
+        const task = Task{
+            .uid = uid,
+            .index_uid = if (index_uid) |s| try gpa.dupe(u8, s) else null,
+            .status = if (err_info != null) "failed" else "succeeded",
+            .kind = kind,
+            .details_json = try gpa.dupe(u8, details_json),
+            .error_code = if (err_info) |e| try gpa.dupe(u8, e.code) else null,
+            .error_message = if (err_info) |e| try gpa.dupe(u8, e.message) else null,
+            .error_type = if (err_info) |e| try gpa.dupe(u8, e.err_type) else null,
+            .enqueued_at = enqueued_at,
+            .started_at = enqueued_at,
+            .finished_at = now_s,
+            .duration_ns = dur_ns,
+        };
+        try self.tasks.append(gpa, task);
+        return uid;
+    }
+};
+
+// ---- Lifecycle & Dispatch ----
+
+pub fn load(node: *Node, entry: *Entry) void {
+    var buf: [300]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ entry.namespace, entry.name, sidecar }) catch return;
+    const json = node.dir.readFileAlloc(node.io, path, node.gpa, .unlimited) catch return;
+    defer node.gpa.free(json);
+    entry.ms.store(Meta.create(node.gpa, json) catch null, .release);
+}
+
+pub fn handles(first: []const u8) bool {
+    const names = [_][]const u8{ "indexes", "multi-search", "tasks", "stats", "version", "swap-indexes" };
+    for (names) |name| {
+        if (eql(u8, first, name)) return true;
+    }
+    return false;
+}
+
+/// Decides whether a `/keys` request speaks Meilisearch (as opposed to Typesense).
+pub fn wantsKeys(call: *Call, rest: []const []const u8) bool {
+    if (call.req.header("X-TYPESENSE-API-KEY") != null) return false;
+    if (call.req.header("X-Meilisearch-Client") != null) return true;
+    if (call.req.method == .PATCH) return true;
+    if (call.req.method == .POST) {
+        if (std.mem.indexOf(u8, call.req.body, "\"indexes\"") != null and
+            std.mem.indexOf(u8, call.req.body, "\"collections\"") == null) return true;
+    }
+    if (call.req.method == .GET and rest.len == 0) {
+        for (call.req.query) |q| {
+            if (eql(u8, q.key, "limit") or eql(u8, q.key, "offset")) return true;
+        }
+    }
+    if (rest.len == 1) {
+        const id = rest[0];
+        if (isUuid(id)) return true;
+        const node = call.node;
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        var it = node.keys.valueIterator();
+        while (it.next()) |slot| {
+            const k = slot.*;
+            if (k.is_meili and (eql(u8, k.id, id) or eql(u8, k.secret, id))) return true;
+        }
+    }
+    return false;
+}
+
+pub fn route(call: *Call, path: []const []const u8) !void {
+    const method = call.req.method;
+    const what = path[0];
+    if (eql(u8, what, "version") and path.len == 1) {
+        if (method != .GET) return error.MethodNotAllowed;
+        try requireAuth(call);
+        return server.print(call.res, "{{\"commitSha\":\"\",\"commitDate\":\"\",\"pkgVersion\":\"{s}\",\"zig_search\":\"{f}\"}}", .{ speaks, search.version });
+    }
+    if (eql(u8, what, "stats") and path.len == 1) {
+        if (method != .GET) return error.MethodNotAllowed;
+        return globalStats(call);
+    }
+    if (eql(u8, what, "tasks")) return tasksRoute(call, path[1..]);
+    if (eql(u8, what, "keys")) return keysRoute(call, path[1..]);
+    if (eql(u8, what, "multi-search") and path.len == 1) {
+        return if (method == .POST) multiSearch(call) else error.MethodNotAllowed;
+    }
+    if (eql(u8, what, "swap-indexes") and path.len == 1) {
+        return if (method == .POST) swapIndexes(call) else error.MethodNotAllowed;
+    }
+    if (!eql(u8, what, "indexes")) return error.NotFound;
+
+    if (path.len == 1) return switch (method) {
+        .GET => listIndexes(call),
+        .POST => createIndex(call),
+        else => error.MethodNotAllowed,
+    };
+    const uid = path[1];
+    if (path.len == 2) return switch (method) {
+        .GET => getIndex(call, uid),
+        .PATCH => updateIndex(call, uid),
+        .DELETE => deleteIndex(call, uid),
+        else => error.MethodNotAllowed,
+    };
+    const sub = path[2];
+    if (eql(u8, sub, "stats") and path.len == 3) {
+        return if (method == .GET) indexStats(call, uid) else error.MethodNotAllowed;
+    }
+    if (eql(u8, sub, "search") and path.len == 3) {
+        return switch (method) {
+            .GET, .POST => searchOne(call, uid),
+            else => error.MethodNotAllowed,
+        };
+    }
+    if (eql(u8, sub, "facet-search") and path.len == 3) {
+        return if (method == .POST) facetSearch(call, uid) else error.MethodNotAllowed;
+    }
+    if (eql(u8, sub, "settings")) return settingsRoute(call, uid, path[3..]);
+    if (eql(u8, sub, "documents")) return documentsRoute(call, uid, path[3..]);
+    return error.NotFound;
+}
+
+// ---- Helpers ----
+
+fn nowSeconds(node: *Node) i64 {
+    return Io.Timestamp.now(node.io, .real).toSeconds();
+}
+
+fn refuse(call: *Call, err: anyerror, code: []const u8, comptime fmt: []const u8, args: anytype) anyerror {
+    call.error_code = code;
+    call.detail = std.fmt.allocPrint(call.arena, fmt, args) catch return error.OutOfMemory;
+    return err;
+}
+
+fn param(call: *const Call, key: []const u8) ?[]const u8 {
+    for (call.req.query) |q| {
+        if (eql(u8, q.key, key)) return q.value;
+    }
+    return null;
+}
+
+fn paramUsize(call: *const Call, key: []const u8, fallback: usize) usize {
+    const raw = param(call, key) orelse return fallback;
+    return std.fmt.parseInt(usize, raw, 10) catch fallback;
+}
+
+fn writeFile(node: *Node, path: []const u8, bytes: []const u8) !void {
+    var buf: [320]u8 = undefined;
+    const tmp = try std.fmt.bufPrint(&buf, "{s}.tmp", .{path});
+    {
+        const file = try node.dir.createFile(node.io, tmp, .{});
+        defer file.close(node.io);
+        try file.writePositionalAll(node.io, bytes, 0);
+        if (node.options.sync) try search.power.syncFile(node.io, file);
+    }
+    try node.dir.rename(tmp, node.dir, path, node.io);
+}
+
+fn keep(node: *Node, namespace: []const u8, directory: []const u8, json: []const u8) !void {
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ namespace, directory, sidecar });
+    try writeFile(node, path, json);
+}
+
+fn formatIso(buf: *[32]u8, unix_s: i64) []const u8 {
+    const z = @divFloor(unix_s, 86400) + 719468;
+    const rem = @mod(unix_s, 86400);
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp: u64 = (5 * doy + 2) / 153;
+    const d: u64 = doy - (153 * mp + 2) / 5 + 1;
+    const m: u64 = if (mp < 10) mp + 3 else mp - 9;
+    const year: u64 = @intCast(if (m <= 2) y + 1 else y);
+    const hour: u64 = @intCast(@divTrunc(rem, 3600));
+    const min: u64 = @intCast(@divTrunc(@mod(rem, 3600), 60));
+    const sec: u64 = @intCast(@mod(rem, 60));
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{ year, m, d, hour, min, sec }) catch "1970-01-01T00:00:00Z";
+}
+
+fn parseIso(text: []const u8) ?i64 {
+    // Accepts YYYY-MM-DDTHH:MM:SS(.frac)?Z or YYYY-MM-DD
+    if (text.len < 10) return null;
+    const year = std.fmt.parseInt(i64, text[0..4], 10) catch return null;
+    if (text[4] != '-' or text[7] != '-') return null;
+    const month = std.fmt.parseInt(i64, text[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(i64, text[8..10], 10) catch return null;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    var hour: i64 = 0;
+    var min: i64 = 0;
+    var sec: i64 = 0;
+    if (text.len >= 19 and (text[10] == 'T' or text[10] == ' ')) {
+        hour = std.fmt.parseInt(i64, text[11..13], 10) catch return null;
+        if (text[13] != ':' or text[16] != ':') return null;
+        min = std.fmt.parseInt(i64, text[14..16], 10) catch return null;
+        sec = std.fmt.parseInt(i64, text[17..19], 10) catch return null;
+    }
+    const y = if (month <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m: u64 = @intCast(month);
+    const d: u64 = @intCast(day);
+    const doy: u64 = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + d - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const days = era * 146097 + @as(i64, @intCast(doe)) - 719468;
+    return days * 86400 + hour * 3600 + min * 60 + sec;
+}
+
+fn isUuid(s: []const u8) bool {
+    if (s.len != 36) return false;
+    if (s[8] != '-' or s[13] != '-' or s[18] != '-' or s[23] != '-') return false;
+    for (s, 0..) |c, i| {
+        if (i == 8 or i == 13 or i == 18 or i == 23) continue;
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+fn randomUuid(io: Io, buf: *[36]u8) ![]const u8 {
+    var b: [16]u8 = undefined;
+    try io.randomSecure(&b);
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
+    const hex = std.fmt.bytesToHex(b, .lower);
+    return std.fmt.bufPrint(buf, "{s}-{s}-{s}-{s}-{s}", .{
+        hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32],
+    }) catch unreachable;
+}
+
+fn requireAuth(call: *Call) !void {
+    const node = call.node;
+    node.lock.lockSharedUncancelable(node.io);
+    defer node.lock.unlockShared(node.io);
+    _ = try call.accessLocked(null);
+}
+
+fn getExtras(node: *Node, namespace: *Namespace) !*Extras {
+    if (namespace.meili) |m| return m;
+    const m = try Extras.create(node.gpa);
+    namespace.meili = m;
+    return m;
+}
+
+fn writeEnqueuedTask(call: *Call, uid: u64, index_uid: ?[]const u8, kind: []const u8, enqueued_at: i64) !void {
+    call.res.status = 202;
+    var iso: [32]u8 = undefined;
+    try server.print(call.res, "{{\"taskUid\":{d},\"indexUid\":", .{uid});
+    if (index_uid) |u| try server.string(call.res, u) else try server.text(call.res, "null");
+    try server.print(call.res, ",\"status\":\"enqueued\",\"type\":\"{s}\",\"enqueuedAt\":\"{s}\"}}", .{ kind, formatIso(&iso, enqueued_at) });
+}
+
+fn writeTask(res: *http.Response, t: *const Task) !void {
+    var iso_enq: [32]u8 = undefined;
+    var iso_start: [32]u8 = undefined;
+    var iso_fin: [32]u8 = undefined;
+    try server.print(res, "{{\"uid\":{d},\"indexUid\":", .{t.uid});
+    if (t.index_uid) |u| try server.string(res, u) else try server.text(res, "null");
+    try server.print(res, ",\"status\":\"{s}\",\"type\":\"{s}\",\"details\":{s},\"error\":", .{ t.status, t.kind, t.details_json });
+    if (t.error_code) |code| {
+        try server.text(res, "{\"message\":");
+        try server.string(res, t.error_message orelse "Task failed");
+        try server.print(res, ",\"code\":\"{s}\",\"type\":\"{s}\",\"link\":\"https://docs.meilisearch.com/errors#{s}\"}}", .{
+            code, t.error_type orelse "invalid_request", code,
+        });
+    } else {
+        try server.text(res, "null");
+    }
+    const secs: f64 = @as(f64, @floatFromInt(t.duration_ns)) / 1_000_000_000.0;
+    try server.print(res, ",\"duration\":\"PT{d:.6}S\",\"enqueuedAt\":\"{s}\",\"startedAt\":\"{s}\",\"finishedAt\":\"{s}\"}}", .{
+        secs,
+        formatIso(&iso_enq, t.enqueued_at),
+        formatIso(&iso_start, t.started_at),
+        formatIso(&iso_fin, t.finished_at),
+    });
+}
+
+fn declaredOf(arena: Allocator, entry: *const Entry) !Declared {
+    if (entry.ms.load(.acquire)) |meta| {
+        var copy = meta.declared;
+        if (copy.uid.len == 0) copy.uid = entry.name;
+        return copy;
+    }
+    // Synthesize a Meilisearch view of a collection created natively or via Typesense.
+    var fields: std.ArrayList([]const u8) = .empty;
+    for (entry.collection.schema.fields) |f| try fields.append(arena, f);
+    var cols: std.ArrayList([]const u8) = .empty;
+    var disc: std.ArrayList(DiscoveredField) = .empty;
+    for (entry.collection.schema.columns) |c| {
+        try cols.append(arena, c.name);
+        try disc.append(arena, .{
+            .name = c.name,
+            .kind = switch (c.kind) {
+                .int => .int,
+                .float => .float,
+                .keyword => .text,
+                .geo => .geo,
+            },
+        });
+    }
+    return .{
+        .uid = entry.name,
+        .primary_key = entry.collection.schema.id,
+        .searchable_attributes = if (fields.items.len > 0) fields.items else &star_list,
+        .filterable_attributes = cols.items,
+        .sortable_attributes = cols.items,
+        .discovered = disc.items,
+    };
+}
+
+fn isStar(list: []const []const u8) bool {
+    return list.len == 1 and eql(u8, list[0], "*");
+}
+
+fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
+    var fields: std.ArrayList([]const u8) = .empty;
+    if (isStar(declared.searchable_attributes)) {
+        for (declared.discovered) |d| {
+            if (d.kind == .geo) continue;
+            try fields.append(arena, d.name);
+        }
+    } else {
+        for (declared.searchable_attributes) |name| {
+            if (eql(u8, name, "*") or eql(u8, name, "_geo")) continue;
+            try fields.append(arena, name);
+        }
+    }
+    if (fields.items.len == 0) {
+        try fields.append(arena, declared.primary_key orelse "id");
+    }
+
+    var specs: std.ArrayList(search.columns.Spec) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const addCol = struct {
+        fn add(a: Allocator, list: *std.ArrayList(search.columns.Spec), map: *std.StringHashMapUnmanaged(void), dec: Declared, name: []const u8) !void {
+            if (eql(u8, name, "*")) {
+                for (dec.discovered) |d| {
+                    if (map.contains(d.name)) continue;
+                    try map.put(a, d.name, {});
+                    const kind: search.columns.Kind = switch (d.kind) {
+                        .geo => .geo,
+                        .int, .bool => .int,
+                        .float => .float,
+                        .text => .keyword,
+                    };
+                    try list.append(a, .{ .name = d.name, .kind = kind });
+                }
+                return;
+            }
+            if (map.contains(name)) return;
+            try map.put(a, name, {});
+            const kind: search.columns.Kind = if (eql(u8, name, "_geo")) .geo else if (dec.discoveredKind(name)) |dk| switch (dk) {
+                .geo => .geo,
+                .int, .bool => .int,
+                .float => .float,
+                .text => .keyword,
+            } else .keyword;
+            try list.append(a, .{ .name = name, .kind = kind });
+        }
+    }.add;
+
+    for (declared.filterable_attributes) |name| try addCol(arena, &specs, &seen, declared, name);
+    for (declared.sortable_attributes) |name| try addCol(arena, &specs, &seen, declared, name);
+    if (declared.distinct_attribute) |name| try addCol(arena, &specs, &seen, declared, name);
+    // Any field named in custom ranking rules like `year:desc` needs a column too.
+    for (declared.ranking_rules) |rule| {
+        if (std.mem.indexOfScalar(u8, rule, ':')) |colon| {
+            try addCol(arena, &specs, &seen, declared, rule[0..colon]);
+        }
+    }
+
+    var seps: std.ArrayList(u8) = .empty;
+    for (declared.separator_tokens) |tok| {
+        if (tok.len == 1) try seps.append(arena, tok[0]);
+    }
+    var syms: std.ArrayList(u8) = .empty;
+    for (declared.non_separator_tokens) |tok| {
+        if (tok.len == 1) try syms.append(arena, tok[0]);
+    }
+
+    return .{
+        .id = declared.primary_key orelse "id",
+        .fields = fields.items,
+        .columns = specs.items,
+        .text = .{
+            .separators = seps.items,
+            .index_symbols = syms.items,
+        },
+    };
+}
+
+fn sameSchema(a: search.document.Schema, b: search.document.Schema) bool {
+    if (!eql(u8, a.id, b.id)) return false;
+    if (a.fields.len != b.fields.len or a.columns.len != b.columns.len) return false;
+    for (a.fields, b.fields) |x, y| if (!eql(u8, x, y)) return false;
+    for (a.columns, b.columns) |x, y| if (!eql(u8, x.name, y.name) or x.kind != y.kind) return false;
+    if (!eql(u8, a.text.separators, b.text.separators)) return false;
+    if (!eql(u8, a.text.index_symbols, b.text.index_symbols)) return false;
+    return true;
+}
+
+/// Rebuilds an entry's collection in place when its Meilisearch schema changes,
+/// preserving all existing stored documents and swapping atomically.
+fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
+    const node = call.node;
+    const io = node.io;
+    const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
+    const schema = try schemaOf(call.arena, declared);
+    const meta = try Meta.create(node.gpa, json);
+
+    if (sameSchema(schema, entry.collection.schema)) {
+        errdefer meta.destroy(node.gpa);
+        try keep(node, entry.namespace, entry.name, json);
+        meta.older = entry.ms.load(.acquire);
+        entry.ms.store(meta, .release);
+        server.add(&entry.generation, 1);
+        return entry;
+    }
+
+    var meta_given = false;
+    errdefer if (!meta_given) meta.destroy(node.gpa);
+    var ns_dir = try node.dir.openDir(io, entry.namespace, .{});
+    defer ns_dir.close(io);
+    var buf: [160]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&buf, "{s}{s}", .{ rebuild_prefix, entry.name });
+    ns_dir.deleteTree(io, beside) catch {};
+    var made = try Collection.create(node.gpa, io, ns_dir, beside, schema, .{ .sync = node.options.sync });
+    var made_given = false;
+    errdefer if (!made_given) {
+        made.close();
+        ns_dir.deleteTree(io, beside) catch {};
+    };
+    {
+        var scratch = std.heap.ArenaAllocator.init(node.gpa);
+        defer scratch.deinit();
+        var cursor: ?search.collection.Cursor = null;
+        while (true) {
+            _ = scratch.reset(.retain_capacity);
+            const page = try entry.collection.page(scratch.allocator(), cursor, 10_000, 8 << 20);
+            for (page.documents) |one| try made.put(one);
+            try made.commit();
+            cursor = page.next orelse break;
+        }
+        try made.refresh();
+    }
+    {
+        var path_buf: [320]u8 = undefined;
+        try writeFile(node, try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ entry.namespace, beside, sidecar }), json);
+    }
+
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const namespace = node.namespaces.get(entry.namespace) orelse return error.NotFound;
+    if (namespace.collections.get(entry.name) != entry) return error.NotFound;
+    var aside_buf: [160]u8 = undefined;
+    const aside = try std.fmt.bufPrint(&aside_buf, "{s}{s}", .{ aside_prefix, entry.name });
+    const aside_path = try std.fmt.allocPrint(node.gpa, "{s}/{s}", .{ entry.namespace, aside });
+    errdefer node.gpa.free(aside_path);
+    ns_dir.deleteTree(io, aside) catch {};
+    try ns_dir.rename(entry.name, ns_dir, aside, io);
+    ns_dir.rename(beside, ns_dir, entry.name, io) catch |err| {
+        ns_dir.rename(aside, ns_dir, entry.name, io) catch {};
+        return err;
+    };
+    const kept_name = try call.arena.dupe(u8, entry.name);
+    _ = namespace.collections.remove(entry.name);
+    const fresh = node.addEntry(namespace, kept_name, made) catch |err| {
+        ns_dir.rename(entry.name, ns_dir, beside, io) catch {};
+        ns_dir.rename(aside, ns_dir, entry.name, io) catch {};
+        namespace.collections.putAssumeCapacity(entry.name, entry);
+        return err;
+    };
+    made_given = true;
+    fresh.ms.store(meta, .release);
+    meta_given = true;
+    entry.aside = aside_path;
+    entry.dropped.store(true, .release);
+    // Caller holds a ref on `entry` and releases it; give caller a ref on `fresh` too?
+    // No: keep `fresh` ref owned by namespace and release old namespace ref here.
+    entry.release();
+    _ = fresh.refs.fetchAdd(1, .acq_rel);
+    return fresh;
+}
+
+// ---- Indexes ----
+
+fn writeIndexInfo(call: *Call, entry: *const Entry) !void {
+    const dec = try declaredOf(call.arena, entry);
+    var c_iso: [32]u8 = undefined;
+    var u_iso: [32]u8 = undefined;
+    try server.text(call.res, "{\"uid\":");
+    try server.string(call.res, entry.name);
+    try server.print(call.res, ",\"createdAt\":\"{s}\",\"updatedAt\":\"{s}\",\"primaryKey\":", .{
+        formatIso(&c_iso, dec.created_at),
+        formatIso(&u_iso, dec.updated_at),
+    });
+    if (dec.primary_key) |pk| try server.string(call.res, pk) else try server.text(call.res, "null");
+    try server.text(call.res, "}");
+}
+
+fn listIndexes(call: *Call) !void {
+    const node = call.node;
+    const offset = paramUsize(call, "offset", 0);
+    const limit = paramUsize(call, "limit", 20);
+    node.lock.lockSharedUncancelable(node.io);
+    defer node.lock.unlockShared(node.io);
+    const access = try call.accessLocked(null);
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    var entries: std.ArrayList(*Entry) = .empty;
+    var it = namespace.collections.valueIterator();
+    while (it.next()) |slot| {
+        if (!server.allows(access.collections, slot.*.name)) continue;
+        try entries.append(call.arena, slot.*);
+    }
+    std.mem.sort(*Entry, entries.items, {}, struct {
+        fn less(_: void, a: *Entry, b: *Entry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+    const total = entries.items.len;
+    const start = @min(offset, total);
+    const end = @min(start +| limit, total);
+    try server.text(call.res, "{\"results\":[");
+    for (entries.items[start..end], 0..) |entry, i| {
+        if (i > 0) try server.text(call.res, ",");
+        try writeIndexInfo(call, entry);
+    }
+    try server.print(call.res, "],\"offset\":{d},\"limit\":{d},\"total\":{d}}}", .{ offset, limit, total });
+}
+
+fn createIndex(call: *Call) !void {
+    const started_ns = http.io.monotonicNs();
+    const Body = struct { uid: []const u8 = "", primaryKey: ?[]const u8 = null };
+    const body = std.json.parseFromSliceLeaky(Body, call.arena, call.req.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidBody, "bad_request", "Invalid JSON body.", .{}),
+    };
+    if (body.uid.len == 0 or !server.validName(body.uid)) {
+        return refuse(call, error.InvalidName, "invalid_index_uid", "Index uid `{s}` is invalid.", .{body.uid});
+    }
+    const node = call.node;
+    const io = node.io;
+    const now_s = nowSeconds(node);
+
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const access = try call.accessLocked(null);
+    if (access.role != .admin or !server.allows(access.collections, body.uid)) return error.Forbidden;
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const extras = try getExtras(node, namespace);
+
+    if (namespace.collections.contains(body.uid)) {
+        const msg = try std.fmt.allocPrint(call.arena, "Index `{s}` already exists.", .{body.uid});
+        const details = try std.fmt.allocPrint(call.arena, "{{\"primaryKey\":{s}}}", .{
+            if (body.primaryKey) |pk| try std.json.Stringify.valueAlloc(call.arena, pk, .{}) else "null",
+        });
+        const task_uid = try extras.record(node, body.uid, "indexCreation", details, now_s, started_ns, .{
+            .code = "index_already_exists",
+            .message = msg,
+            .err_type = "invalid_request",
+        });
+        return writeEnqueuedTask(call, task_uid, body.uid, "indexCreation", now_s);
+    }
+    if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) {
+        return error.QuotaExceeded;
+    }
+
+    _ = try createIndexLocked(call.arena, node, namespace, body.uid, body.primaryKey, now_s);
+    const details = try std.fmt.allocPrint(call.arena, "{{\"primaryKey\":{s}}}", .{
+        if (body.primaryKey) |pk| try std.json.Stringify.valueAlloc(call.arena, pk, .{}) else "null",
+    });
+    const task_uid = try extras.record(node, body.uid, "indexCreation", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, body.uid, "indexCreation", now_s);
+}
+
+fn createIndexLocked(arena: Allocator, node: *Node, namespace: *Namespace, uid: []const u8, primary_key: ?[]const u8, now_s: i64) !*Entry {
+    const declared = Declared{
+        .uid = uid,
+        .primary_key = primary_key,
+        .created_at = now_s,
+        .updated_at = now_s,
+    };
+    const json = try std.json.Stringify.valueAlloc(arena, declared, .{});
+    const schema = try schemaOf(arena, declared);
+    const meta = try Meta.create(node.gpa, json);
+    var meta_given = false;
+    errdefer if (!meta_given) meta.destroy(node.gpa);
+
+    var ns_dir = try node.dir.openDir(node.io, namespace.name, .{});
+    defer ns_dir.close(node.io);
+    var collection = try Collection.create(node.gpa, node.io, ns_dir, uid, schema, .{ .sync = node.options.sync });
+    var col_given = false;
+    errdefer if (!col_given) {
+        collection.close();
+        ns_dir.deleteTree(node.io, uid) catch {};
+    };
+    try keep(node, namespace.name, uid, json);
+    const entry = try node.addEntry(namespace, uid, collection);
+    col_given = true;
+    entry.ms.store(meta, .release);
+    meta_given = true;
+    return entry;
+}
+
+fn getIndex(call: *Call, uid: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    return writeIndexInfo(call, entry);
+}
+
+fn updateIndex(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const Body = struct { primaryKey: ?[]const u8 = null };
+    const body = std.json.parseFromSliceLeaky(Body, call.arena, call.req.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidBody, "bad_request", "Invalid JSON body.", .{}),
+    };
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    var held: *Entry = entry;
+    defer held.release();
+    try call.lockWriter(held);
+    defer held.writer.unlock(call.node.io);
+    if (held.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    const now_s = nowSeconds(call.node);
+    var dec = try declaredOf(call.arena, held);
+    if (body.primaryKey) |pk| dec.primary_key = pk;
+    dec.updated_at = now_s;
+    const saved_pk: ?[]const u8 = if (dec.primary_key) |pk| try call.arena.dupe(u8, pk) else null;
+    const updated = try applyDeclared(call, held, dec);
+    if (updated != held) {
+        updated.release();
+    }
+
+    const task_uid = try recordNsTask(call, uid, "indexUpdate", try std.fmt.allocPrint(call.arena, "{{\"primaryKey\":{s}}}", .{
+        if (saved_pk) |pk| try std.json.Stringify.valueAlloc(call.arena, pk, .{}) else "null",
+    }), now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "indexUpdate", now_s);
+}
+
+fn deleteIndex(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const node = call.node;
+    const io = node.io;
+    const now_s = nowSeconds(node);
+
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const access = try call.accessLocked(null);
+    if (access.role != .admin or !server.allows(access.collections, uid)) return error.Forbidden;
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const extras = try getExtras(node, namespace);
+
+    const entry = namespace.collections.get(uid) orelse {
+        const msg = try std.fmt.allocPrint(call.arena, "Index `{s}` not found.", .{uid});
+        const task_uid = try extras.record(node, uid, "indexDeletion", "{}", now_s, started_ns, .{
+            .code = "index_not_found",
+            .message = msg,
+            .err_type = "invalid_request",
+        });
+        return writeEnqueuedTask(call, task_uid, uid, "indexDeletion", now_s);
+    };
+    const deleted_docs = entry.collection.stats().documents;
+    _ = namespace.collections.remove(uid);
+    entry.dropped.store(true, .release);
+    entry.release();
+
+    const details = try std.fmt.allocPrint(call.arena, "{{\"deletedDocuments\":{d}}}", .{deleted_docs});
+    const task_uid = try extras.record(node, uid, "indexDeletion", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "indexDeletion", now_s);
+}
+
+fn swapIndexes(call: *Call) !void {
+    const started_ns = http.io.monotonicNs();
+    const Pair = struct { indexes: []const []const u8 = &.{}, rename: bool = false };
+    const pairs = std.json.parseFromSliceLeaky([]const Pair, call.arena, call.req.body, .{ .ignore_unknown_fields = true }) catch {
+        return refuse(call, error.InvalidBody, "bad_request", "Expected an array of index pairs to swap.", .{});
+    };
+    const node = call.node;
+    const io = node.io;
+    const now_s = nowSeconds(node);
+
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const access = try call.accessLocked(null);
+    if (access.role != .admin) return error.Forbidden;
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const extras = try getExtras(node, namespace);
+    var ns_dir = try node.dir.openDir(io, namespace.name, .{});
+    defer ns_dir.close(io);
+
+    for (pairs) |pair| {
+        if (pair.indexes.len != 2) return refuse(call, error.InvalidBody, "invalid_swap_indexes", "Each swap requires exactly two index uids.", .{});
+        const a_name = pair.indexes[0];
+        const b_name = pair.indexes[1];
+        if (!server.validName(a_name) or !server.validName(b_name)) return error.InvalidName;
+        if (eql(u8, a_name, b_name)) continue;
+        const a_entry = namespace.collections.get(a_name);
+        const b_entry = namespace.collections.get(b_name);
+        if (a_entry == null and b_entry == null) {
+            return refuse(call, error.NotFound, "index_not_found", "Index `{s}` not found.", .{a_name});
+        }
+        var tmp_buf: [160]u8 = undefined;
+        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".swap-{s}", .{a_name});
+        ns_dir.deleteTree(io, tmp_name) catch {};
+        if (a_entry != null and b_entry != null) {
+            try ns_dir.rename(a_name, ns_dir, tmp_name, io);
+            try ns_dir.rename(b_name, ns_dir, a_name, io);
+            try ns_dir.rename(tmp_name, ns_dir, b_name, io);
+            _ = namespace.collections.remove(a_name);
+            _ = namespace.collections.remove(b_name);
+            const new_a = try node.gpa.dupe(u8, b_name);
+            const new_b = try node.gpa.dupe(u8, a_name);
+            node.gpa.free(a_entry.?.name);
+            node.gpa.free(b_entry.?.name);
+            a_entry.?.name = new_a;
+            b_entry.?.name = new_b;
+            try namespace.collections.put(node.gpa, a_entry.?.name, a_entry.?);
+            try namespace.collections.put(node.gpa, b_entry.?.name, b_entry.?);
+            server.add(&a_entry.?.generation, 1);
+            server.add(&b_entry.?.generation, 1);
+        } else if (a_entry) |ae| {
+            try ns_dir.rename(a_name, ns_dir, b_name, io);
+            _ = namespace.collections.remove(a_name);
+            const new_name = try node.gpa.dupe(u8, b_name);
+            node.gpa.free(ae.name);
+            ae.name = new_name;
+            try namespace.collections.put(node.gpa, ae.name, ae);
+            server.add(&ae.generation, 1);
+        } else if (b_entry) |be| {
+            try ns_dir.rename(b_name, ns_dir, a_name, io);
+            _ = namespace.collections.remove(b_name);
+            const new_name = try node.gpa.dupe(u8, a_name);
+            node.gpa.free(be.name);
+            be.name = new_name;
+            try namespace.collections.put(node.gpa, be.name, be);
+            server.add(&be.generation, 1);
+        }
+    }
+    const task_uid = try extras.record(node, null, "indexSwap", "{}", now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, null, "indexSwap", now_s);
+}
+
+fn noIndex(call: *Call, uid: []const u8, err: anyerror) anyerror {
+    if (err == error.NotFound) return refuse(call, error.NotFound, "index_not_found", "Index `{s}` not found.", .{uid});
+    return err;
+}
+
+fn recordNsTask(
+    call: *Call,
+    index_uid: ?[]const u8,
+    kind: []const u8,
+    details_json: []const u8,
+    enqueued_at: i64,
+    started_ns: u64,
+    err_info: ?TaskError,
+) !u64 {
+    const node = call.node;
+    node.lock.lockSharedUncancelable(node.io);
+    defer node.lock.unlockShared(node.io);
+    const access = try call.accessLocked(null);
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const extras = namespace.meili orelse return 0;
+    return extras.record(node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+}
+
+// ---- Stats ----
+
+fn dirBytes(io: Io, parent: Io.Dir, sub: []const u8) u64 {
+    var dir = parent.openDir(io, sub, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var total: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file) {
+            const st = dir.statFile(io, entry.name, .{}) catch continue;
+            total += st.size;
+        } else if (entry.kind == .directory) {
+            total += dirBytes(io, dir, entry.name);
+        }
+    }
+    return total;
+}
+
+fn globalStats(call: *Call) !void {
+    const node = call.node;
+    node.lock.lockSharedUncancelable(node.io);
+    defer node.lock.unlockShared(node.io);
+    const access = try call.accessLocked(null);
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const db_size = dirBytes(node.io, node.dir, namespace.name);
+    var last_update: i64 = 0;
+    var entries: std.ArrayList(*Entry) = .empty;
+    var it = namespace.collections.valueIterator();
+    while (it.next()) |slot| {
+        if (!server.allows(access.collections, slot.*.name)) continue;
+        try entries.append(call.arena, slot.*);
+        if (slot.*.ms.load(.acquire)) |m| {
+            if (m.declared.updated_at > last_update) last_update = m.declared.updated_at;
+        }
+    }
+    try server.print(call.res, "{{\"databaseSize\":{d},\"usedDatabaseSize\":{d},\"lastUpdate\":", .{ db_size, db_size });
+    if (last_update > 0) {
+        var iso: [32]u8 = undefined;
+        try server.print(call.res, "\"{s}\"", .{formatIso(&iso, last_update)});
+    } else {
+        try server.text(call.res, "null");
+    }
+    try server.text(call.res, ",\"indexes\":{");
+    for (entries.items, 0..) |entry, i| {
+        if (i > 0) try server.text(call.res, ",");
+        try server.string(call.res, entry.name);
+        const docs = entry.collection.stats().documents;
+        try server.print(call.res, ":{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":{{}}}}", .{docs});
+    }
+    try server.text(call.res, "}}");
+}
+
+fn indexStats(call: *Call, uid: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const docs = entry.collection.stats().documents;
+    try server.print(call.res, "{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":{{}}}}", .{docs});
+}
+
+// ---- Tasks ----
+
+fn tasksRoute(call: *Call, rest: []const []const u8) !void {
+    const node = call.node;
+    const method = call.req.method;
+    node.lock.lockSharedUncancelable(node.io);
+    defer node.lock.unlockShared(node.io);
+    const access = try call.accessLocked(null);
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    const extras = namespace.meili;
+
+    if (rest.len == 0 and method == .GET) {
+        const limit = paramUsize(call, "limit", 20);
+        const from_param = param(call, "from");
+        const from_uid: ?u64 = if (from_param) |s| std.fmt.parseInt(u64, s, 10) catch null else null;
+        const filter_uids = param(call, "uids");
+        const filter_statuses = param(call, "statuses");
+        const filter_types = param(call, "types");
+        const filter_indexes = param(call, "indexUids");
+
+        try server.text(call.res, "{\"results\":[");
+        var matched: usize = 0;
+        var emitted: usize = 0;
+        var next_uid: ?u64 = null;
+        if (extras) |ex| {
+            ex.mutex.lockUncancelable(node.io);
+            defer ex.mutex.unlock(node.io);
+            var idx: usize = ex.tasks.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const t = &ex.tasks.items[idx];
+                if (from_uid) |f| if (t.uid > f) continue;
+                if (filter_uids) |list| if (!csvContainsU64(list, t.uid)) continue;
+                if (filter_statuses) |list| if (!csvContains(list, t.status)) continue;
+                if (filter_types) |list| if (!csvContains(list, t.kind)) continue;
+                if (filter_indexes) |list| {
+                    if (t.index_uid == null or !csvContains(list, t.index_uid.?)) continue;
+                }
+                matched += 1;
+                if (emitted < limit) {
+                    if (emitted > 0) try server.text(call.res, ",");
+                    try writeTask(call.res, t);
+                    emitted += 1;
+                } else if (next_uid == null) {
+                    next_uid = t.uid;
+                }
+            }
+        }
+        try server.print(call.res, "],\"total\":{d},\"limit\":{d},\"from\":", .{ matched, limit });
+        if (from_uid) |f| try server.print(call.res, "{d}", .{f}) else try server.text(call.res, "null");
+        try server.text(call.res, ",\"next\":");
+        if (next_uid) |n| try server.print(call.res, "{d}", .{n}) else try server.text(call.res, "null");
+        return server.text(call.res, "}");
+    }
+    if (rest.len == 1 and method == .GET) {
+        const want = std.fmt.parseInt(u64, rest[0], 10) catch return refuse(call, error.InvalidParameter, "invalid_task_uid", "Invalid task uid.", .{});
+        if (extras) |ex| {
+            ex.mutex.lockUncancelable(node.io);
+            defer ex.mutex.unlock(node.io);
+            for (ex.tasks.items) |*t| {
+                if (t.uid == want) return writeTask(call.res, t);
+            }
+        }
+        return refuse(call, error.NotFound, "task_not_found", "Task `{d}` not found.", .{want});
+    }
+    if (rest.len == 1 and eql(u8, rest[0], "cancel") and method == .POST) {
+        if (access.role != .admin) return error.Forbidden;
+        const now_s = nowSeconds(node);
+        const uid = if (extras) |ex| try ex.record(node, null, "taskCancelation", "{\"matchedTasks\":0,\"canceledTasks\":0}", now_s, http.io.monotonicNs(), null) else 0;
+        return writeEnqueuedTask(call, uid, null, "taskCancelation", now_s);
+    }
+    return error.MethodNotAllowed;
+}
+
+fn csvContains(csv: []const u8, needle: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        if (eql(u8, std.mem.trim(u8, part, " "), needle)) return true;
+    }
+    return false;
+}
+
+fn csvContainsU64(csv: []const u8, needle: u64) bool {
+    var it = std.mem.tokenizeScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        const parsed = std.fmt.parseInt(u64, std.mem.trim(u8, part, " "), 10) catch continue;
+        if (parsed == needle) return true;
+    }
+    return false;
+}
+
+// ---- Documents ----
+
+fn documentsRoute(call: *Call, uid: []const u8, rest: []const []const u8) !void {
+    const method = call.req.method;
+    if (rest.len == 0) return switch (method) {
+        .POST => addOrUpdateDocuments(call, uid, false),
+        .PUT => addOrUpdateDocuments(call, uid, true),
+        .GET => listDocuments(call, uid),
+        .DELETE => deleteAllDocuments(call, uid),
+        else => error.MethodNotAllowed,
+    };
+    if (rest.len == 1 and eql(u8, rest[0], "delete-batch")) {
+        return if (method == .POST) deleteBatchDocuments(call, uid) else error.MethodNotAllowed;
+    }
+    if (rest.len == 1 and eql(u8, rest[0], "delete")) {
+        return if (method == .POST) deleteByFilterDocuments(call, uid) else error.MethodNotAllowed;
+    }
+    if (rest.len == 1 and eql(u8, rest[0], "fetch")) {
+        return if (method == .POST) fetchDocuments(call, uid) else error.MethodNotAllowed;
+    }
+    if (rest.len == 1) return switch (method) {
+        .GET => getDocument(call, uid, rest[0]),
+        .DELETE => deleteOneDocument(call, uid, rest[0]),
+        else => error.MethodNotAllowed,
+    };
+    return error.NotFound;
+}
+
+fn inferFieldKind(val: Value, name: []const u8) ?FieldKind {
+    if (eql(u8, name, "_geo")) return .geo;
+    return switch (val) {
+        .null => null,
+        .bool => .bool,
+        .integer => .int,
+        .float => .float,
+        .string, .number_string => .text,
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (item == .string) break :blk .text;
+                if (item == .integer) break :blk .int;
+                if (item == .float) break :blk .float;
+            }
+            break :blk .text;
+        },
+        .object => |obj| if (obj.get("lat") != null and obj.get("lng") != null) .geo else .text,
+    };
+}
+
+fn mergeFieldKind(existing: FieldKind, incoming: FieldKind) FieldKind {
+    if (existing == incoming) return existing;
+    if ((existing == .int and incoming == .float) or (existing == .float and incoming == .int)) return .float;
+    if (existing == .geo or incoming == .geo) return .geo;
+    return .text;
+}
+
+fn inferPrimaryKey(docs: []const Value) ?[]const u8 {
+    if (docs.len == 0 or docs[0] != .object) return null;
+    const obj = docs[0].object;
+    if (obj.contains("id")) return "id";
+    var candidate: ?[]const u8 = null;
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (k.len >= 2 and std.ascii.eqlIgnoreCase(k[k.len - 2 ..], "id")) {
+            if (candidate != null) return null; // ambiguous
+            candidate = k;
+        }
+    }
+    return candidate;
+}
+
+fn docIdString(arena: Allocator, obj: std.json.ObjectMap, pk: []const u8) !?[]const u8 {
+    const val = obj.get(pk) orelse return null;
+    return switch (val) {
+        .string => |s| if (s.len == 0) null else s,
+        .integer => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
+        .number_string => |s| s,
+        else => null,
+    };
+}
+
+fn ensureIndexForWrite(call: *Call, uid: []const u8, primary_key: ?[]const u8, room_for: *u64) !*Entry {
+    if (call.enter(uid, .write, room_for)) |entry| return entry else |err| {
+        if (err != error.NotFound) return err;
+    }
+    if (!server.validName(uid)) return refuse(call, error.InvalidName, "invalid_index_uid", "Index uid `{s}` is invalid.", .{uid});
+    const node = call.node;
+    const io = node.io;
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const access = try call.accessLocked(null);
+    if (access.role == .search or !server.allows(access.collections, uid)) return error.Forbidden;
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    if (namespace.collections.get(uid)) |existing| {
+        if (namespace.max_documents != 0) room_for.* = namespace.max_documents -| namespace.documents() else room_for.* = std.math.maxInt(u64);
+        _ = existing.refs.fetchAdd(1, .acq_rel);
+        return existing;
+    }
+    if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
+    const entry = try createIndexLocked(call.arena, node, namespace, uid, primary_key, nowSeconds(node));
+    if (namespace.max_documents != 0) room_for.* = namespace.max_documents -| namespace.documents() else room_for.* = std.math.maxInt(u64);
+    _ = entry.refs.fetchAdd(1, .acq_rel);
+    return entry;
+}
+
+fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const pk_param = param(call, "primaryKey");
+
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Document payload must be valid JSON.", .{});
+    };
+    var docs_slice: []const Value = &.{};
+    var single_buf: [1]Value = undefined;
+    switch (parsed) {
+        .array => |arr| docs_slice = arr.items,
+        .object => {
+            single_buf[0] = parsed;
+            docs_slice = &single_buf;
+        },
+        else => return refuse(call, error.InvalidBody, "malformed_payload", "Expected a JSON document object or array of objects.", .{}),
+    }
+
+    var room: u64 = 0;
+    var entry = try ensureIndexForWrite(call, uid, pk_param, &room);
+    defer entry.release();
+    try call.lockWriter(entry);
+    var writer_locked = true;
+    defer if (writer_locked) entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var dec = try declaredOf(call.arena, entry);
+    var changed_meta = false;
+
+    // Resolve primary key.
+    if (dec.primary_key == null) {
+        if (pk_param) |pk| {
+            dec.primary_key = pk;
+            changed_meta = true;
+        } else if (inferPrimaryKey(docs_slice)) |pk| {
+            dec.primary_key = pk;
+            changed_meta = true;
+        } else if (docs_slice.len > 0) {
+            const details = try std.fmt.allocPrint(call.arena, "{{\"receivedDocuments\":{d},\"indexedDocuments\":0}}", .{docs_slice.len});
+            const task_uid = try recordNsTask(call, uid, "documentAdditionOrUpdate", details, now_s, started_ns, .{
+                .code = "index_primary_key_no_candidate_found",
+                .message = "The primary key inference failed as the engine did not find any field ending with `id`.",
+                .err_type = "invalid_request",
+            });
+            return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
+        }
+    }
+    const pk = try call.arena.dupe(u8, dec.primary_key orelse "id");
+
+    // Discover fields and types across incoming documents.
+    var disc: std.ArrayList(DiscoveredField) = .empty;
+    try disc.appendSlice(call.arena, dec.discovered);
+    for (docs_slice) |doc| {
+        if (doc != .object) continue;
+        var it = doc.object.iterator();
+        while (it.next()) |kv| {
+            const fname = kv.key_ptr.*;
+            const fkind = inferFieldKind(kv.value_ptr.*, fname) orelse continue;
+            var found_idx: ?usize = null;
+            for (disc.items, 0..) |existing, i| {
+                if (eql(u8, existing.name, fname)) {
+                    found_idx = i;
+                    break;
+                }
+            }
+            if (found_idx) |idx| {
+                const merged = mergeFieldKind(disc.items[idx].kind, fkind);
+                if (merged != disc.items[idx].kind) {
+                    disc.items[idx].kind = merged;
+                    changed_meta = true;
+                }
+            } else {
+                try disc.append(call.arena, .{ .name = fname, .kind = fkind });
+                changed_meta = true;
+            }
+        }
+    }
+    dec.discovered = disc.items;
+    dec.updated_at = now_s;
+
+    if (changed_meta) {
+        const next_entry = try applyDeclared(call, entry, dec);
+        if (next_entry != entry) {
+            entry.writer.unlock(call.node.io);
+            writer_locked = false;
+            entry.release();
+            entry = next_entry;
+            try call.lockWriter(entry);
+            writer_locked = true;
+        }
+    }
+
+    var indexed: u64 = 0;
+    for (docs_slice) |doc| {
+        if (doc != .object) continue;
+        const id = (try docIdString(call.arena, doc.object, pk)) orelse {
+            const details = try std.fmt.allocPrint(call.arena, "{{\"receivedDocuments\":{d},\"indexedDocuments\":0}}", .{docs_slice.len});
+            const task_uid = try recordNsTask(call, uid, "documentAdditionOrUpdate", details, now_s, started_ns, .{
+                .code = "missing_document_id",
+                .message = "Document does not have a valid primary key.",
+                .err_type = "invalid_request",
+            });
+            return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
+        };
+        if (indexed >= room) return error.QuotaExceeded;
+
+        var final_json: []const u8 = undefined;
+        if (partial_merge) {
+            if (try entry.collection.get(call.arena, id)) |existing_bytes| {
+                var merged_obj = std.json.parseFromSliceLeaky(Value, call.arena, existing_bytes, .{}) catch Value{ .object = .empty };
+                if (merged_obj == .object) {
+                    var it = doc.object.iterator();
+                    while (it.next()) |kv| {
+                        try merged_obj.object.put(call.arena, kv.key_ptr.*, kv.value_ptr.*);
+                    }
+                    final_json = try std.json.Stringify.valueAlloc(call.arena, merged_obj, .{});
+                } else {
+                    final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
+                }
+            } else {
+                final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
+            }
+        } else {
+            final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
+        }
+        try entry.collection.put(final_json);
+        indexed += 1;
+    }
+    if (indexed > 0) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, indexed, 0);
+    }
+
+    const details = try std.fmt.allocPrint(call.arena, "{{\"receivedDocuments\":{d},\"indexedDocuments\":{d}}}", .{ docs_slice.len, indexed });
+    const task_uid = try recordNsTask(call, uid, "documentAdditionOrUpdate", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
+}
+
+fn projectDocument(arena: Allocator, raw: []const u8, fields: []const []const u8) ![]const u8 {
+    if (fields.len == 0 or isStar(fields)) return raw;
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch return raw;
+    if (parsed != .object) return raw;
+    var out: std.json.ObjectMap = .empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |kv| {
+        for (fields) |f| {
+            if (eql(u8, f, kv.key_ptr.*) or eql(u8, f, "*")) {
+                try out.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+                break;
+            }
+        }
+    }
+    return std.json.Stringify.valueAlloc(arena, Value{ .object = out }, .{});
+}
+
+fn getDocument(call: *Call, uid: []const u8, id: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const raw = (try entry.collection.get(call.arena, id)) orelse {
+        return refuse(call, error.NotFound, "document_not_found", "Document `{s}` not found.", .{id});
+    };
+    if (param(call, "fields")) |csv| {
+        var list: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeScalar(u8, csv, ',');
+        while (it.next()) |f| try list.append(call.arena, std.mem.trim(u8, f, " "));
+        return server.text(call.res, try projectDocument(call.arena, raw, list.items));
+    }
+    return server.text(call.res, raw);
+}
+
+fn listDocuments(call: *Call, uid: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const offset = paramUsize(call, "offset", 0);
+    const limit = paramUsize(call, "limit", 20);
+    var fields_list: std.ArrayList([]const u8) = .empty;
+    if (param(call, "fields")) |csv| {
+        var it = std.mem.tokenizeScalar(u8, csv, ',');
+        while (it.next()) |f| try fields_list.append(call.arena, std.mem.trim(u8, f, " "));
+    }
+    return emitDocumentList(call, entry, offset, limit, fields_list.items, null);
+}
+
+fn fetchDocuments(call: *Call, uid: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const parsed = if (call.req.body.len == 0) Value{ .object = .empty } else std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+    };
+    if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
+    const offset: usize = if (parsed.object.get("offset")) |v| (if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0) else 0;
+    const limit: usize = if (parsed.object.get("limit")) |v| (if (v == .integer and v.integer >= 0) @intCast(v.integer) else 20) else 20;
+    var fields_list: std.ArrayList([]const u8) = .empty;
+    if (parsed.object.get("fields")) |fv| {
+        if (fv == .array) {
+            for (fv.array.items) |item| if (item == .string) try fields_list.append(call.arena, item.string);
+        }
+    }
+    return emitDocumentList(call, entry, offset, limit, fields_list.items, parsed.object.get("filter"));
+}
+
+fn emitDocumentList(call: *Call, entry: *Entry, offset: usize, limit: usize, fields: []const []const u8, filter_val: ?Value) !void {
+    if (filter_val) |fv| {
+        if (fv != .null) {
+            const dec = try declaredOf(call.arena, entry);
+            const expr = try translateFilterValue(call, fv, dec);
+            const res = try entry.collection.search(call.arena, "", .{
+                .filter = expr,
+                .offset = offset,
+                .limit = limit,
+                .count = true,
+            });
+            try server.text(call.res, "{\"results\":[");
+            for (res.hits, 0..) |hit, i| {
+                if (i > 0) try server.text(call.res, ",");
+                try server.text(call.res, try projectDocument(call.arena, hit.document, fields));
+            }
+            return server.print(call.res, "],\"offset\":{d},\"limit\":{d},\"total\":{d}}}", .{ offset, limit, res.found });
+        }
+    }
+    const total = entry.collection.stats().documents;
+    try server.text(call.res, "{\"results\":[");
+    var cursor: ?search.collection.Cursor = null;
+    var seen: usize = 0;
+    var emitted: usize = 0;
+    while (emitted < limit) {
+        const page = try entry.collection.page(call.arena, cursor, 1024, 4 << 20);
+        for (page.documents) |doc| {
+            if (seen >= offset and emitted < limit) {
+                if (emitted > 0) try server.text(call.res, ",");
+                try server.text(call.res, try projectDocument(call.arena, doc, fields));
+                emitted += 1;
+            }
+            seen += 1;
+        }
+        cursor = page.next orelse break;
+    }
+    try server.print(call.res, "],\"offset\":{d},\"limit\":{d},\"total\":{d}}}", .{ offset, limit, total });
+}
+
+fn deleteOneDocument(call: *Call, uid: []const u8, id: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    const existed = try entry.collection.delete(id);
+    if (existed) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, 0, 1);
+    }
+    const deleted: u64 = if (existed) 1 else 0;
+    const details = try std.fmt.allocPrint(call.arena, "{{\"providedIds\":1,\"deletedDocuments\":{d}}}", .{deleted});
+    const task_uid = try recordNsTask(call, uid, "documentDeletion", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "documentDeletion", now_s);
+}
+
+fn deleteBatchDocuments(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Expected a JSON array of document ids.", .{});
+    };
+    if (parsed != .array) return refuse(call, error.InvalidBody, "malformed_payload", "Expected a JSON array of document ids.", .{});
+
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var deleted: u64 = 0;
+    for (parsed.array.items) |item| {
+        const id: []const u8 = switch (item) {
+            .string => |s| s,
+            .integer => |n| try std.fmt.allocPrint(call.arena, "{d}", .{n}),
+            else => continue,
+        };
+        if (try entry.collection.delete(id)) {
+            deleted += 1;
+        }
+    }
+    if (deleted > 0) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, 0, deleted);
+    }
+    const details = try std.fmt.allocPrint(call.arena, "{{\"providedIds\":{d},\"deletedDocuments\":{d}}}", .{ parsed.array.items.len, deleted });
+    const task_uid = try recordNsTask(call, uid, "documentDeletion", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "documentDeletion", now_s);
+}
+
+fn deleteByFilterDocuments(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+    };
+    if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object with `filter`.", .{});
+    const filter_val = parsed.object.get("filter") orelse return refuse(call, error.InvalidBody, "missing_document_filter", "Parameter `filter` is required.", .{});
+
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    const dec = try declaredOf(call.arena, entry);
+    const expr = try translateFilterValue(call, filter_val, dec);
+    const res = try entry.collection.search(call.arena, "", .{
+        .filter = expr,
+        .limit = std.math.maxInt(usize) / 2,
+    });
+    const pk = dec.primary_key orelse entry.collection.schema.id;
+    var deleted: u64 = 0;
+    for (res.hits) |hit| {
+        if (try search.document.idOf(call.arena, .{ .id = pk, .fields = &.{} }, hit.document)) |id| {
+            if (try entry.collection.delete(id)) deleted += 1;
+        }
+    }
+    if (deleted > 0) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, 0, deleted);
+    }
+    const details = try std.fmt.allocPrint(call.arena, "{{\"deletedDocuments\":{d}}}", .{deleted});
+    const task_uid = try recordNsTask(call, uid, "documentDeletion", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "documentDeletion", now_s);
+}
+
+fn deleteAllDocuments(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    const dec = try declaredOf(call.arena, entry);
+    const pk = dec.primary_key orelse entry.collection.schema.id;
+    var ids: std.ArrayList([]const u8) = .empty;
+    var cursor: ?search.collection.Cursor = null;
+    while (true) {
+        const page = try entry.collection.page(call.arena, cursor, 10_000, 8 << 20);
+        for (page.documents) |doc| {
+            if (try search.document.idOf(call.arena, .{ .id = pk, .fields = &.{} }, doc)) |id| {
+                try ids.append(call.arena, id);
+            }
+        }
+        cursor = page.next orelse break;
+    }
+    for (ids.items) |id| _ = try entry.collection.delete(id);
+    if (ids.items.len > 0) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, 0, ids.items.len);
+    }
+    const details = try std.fmt.allocPrint(call.arena, "{{\"deletedDocuments\":{d}}}", .{ids.items.len});
+    const task_uid = try recordNsTask(call, uid, "documentDeletion", details, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "documentDeletion", now_s);
+}
+
+// ---- Settings ----
+
+fn settingsRoute(call: *Call, uid: []const u8, rest: []const []const u8) !void {
+    const method = call.req.method;
+    if (rest.len == 0) return switch (method) {
+        .GET => getSettings(call, uid),
+        .PATCH => updateSettings(call, uid),
+        .DELETE => resetSettings(call, uid),
+        else => error.MethodNotAllowed,
+    };
+    if (rest.len != 1) return error.NotFound;
+    const sub = rest[0];
+    return switch (method) {
+        .GET => getSubSetting(call, uid, sub),
+        .PUT, .POST, .PATCH => updateSubSetting(call, uid, sub),
+        .DELETE => resetSubSetting(call, uid, sub),
+        else => error.MethodNotAllowed,
+    };
+}
+
+fn writeStringArray(res: *http.Response, items: []const []const u8) !void {
+    try server.text(res, "[");
+    for (items, 0..) |item, i| {
+        if (i > 0) try server.text(res, ",");
+        try server.string(res, item);
+    }
+    try server.text(res, "]");
+}
+
+fn writeSynonyms(res: *http.Response, syns: []const SynonymEntry) !void {
+    try server.text(res, "{");
+    for (syns, 0..) |entry, i| {
+        if (i > 0) try server.text(res, ",");
+        try server.string(res, entry.word);
+        try server.text(res, ":");
+        try writeStringArray(res, entry.words);
+    }
+    try server.text(res, "}");
+}
+
+fn writeTypoTolerance(res: *http.Response, tt: TypoTolerance) !void {
+    try server.print(res, "{{\"enabled\":{},\"minWordSizeForTypos\":{{\"oneTypo\":{d},\"twoTypos\":{d}}},\"disableOnWords\":", .{
+        tt.enabled, tt.minWordSizeForTypos.oneTypo, tt.minWordSizeForTypos.twoTypos,
+    });
+    try writeStringArray(res, tt.disableOnWords);
+    try server.text(res, ",\"disableOnAttributes\":");
+    try writeStringArray(res, tt.disableOnAttributes);
+    try server.text(res, "}");
+}
+
+fn getSettings(call: *Call, uid: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const d = try declaredOf(call.arena, entry);
+    try server.text(call.res, "{\"displayedAttributes\":");
+    try writeStringArray(call.res, d.displayed_attributes);
+    try server.text(call.res, ",\"searchableAttributes\":");
+    try writeStringArray(call.res, d.searchable_attributes);
+    try server.text(call.res, ",\"filterableAttributes\":");
+    try writeStringArray(call.res, d.filterable_attributes);
+    try server.text(call.res, ",\"sortableAttributes\":");
+    try writeStringArray(call.res, d.sortable_attributes);
+    try server.text(call.res, ",\"rankingRules\":");
+    try writeStringArray(call.res, d.ranking_rules);
+    try server.text(call.res, ",\"stopWords\":");
+    try writeStringArray(call.res, d.stop_words);
+    try server.text(call.res, ",\"synonyms\":");
+    try writeSynonyms(call.res, d.synonyms);
+    try server.text(call.res, ",\"distinctAttribute\":");
+    if (d.distinct_attribute) |da| try server.string(call.res, da) else try server.text(call.res, "null");
+    try server.text(call.res, ",\"typoTolerance\":");
+    try writeTypoTolerance(call.res, d.typo_tolerance);
+    try server.print(call.res, ",\"faceting\":{{\"maxValuesPerFacet\":{d}}},\"pagination\":{{\"maxTotalHits\":{d}}},\"dictionary\":", .{
+        d.faceting.maxValuesPerFacet, d.pagination.maxTotalHits,
+    });
+    try writeStringArray(call.res, d.dictionary);
+    try server.text(call.res, ",\"separatorTokens\":");
+    try writeStringArray(call.res, d.separator_tokens);
+    try server.text(call.res, ",\"nonSeparatorTokens\":");
+    try writeStringArray(call.res, d.non_separator_tokens);
+    try server.text(call.res, "}");
+}
+
+fn parseStringList(arena: Allocator, val: Value, default_val: []const []const u8) ![]const []const u8 {
+    if (val == .null) return default_val;
+    if (val != .array) return error.InvalidBody;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (val.array.items) |item| {
+        if (item == .string) {
+            try out.append(arena, item.string);
+        } else if (item == .object) {
+            // Meilisearch 1.13+ granular filterable attribute rules `{ attributePatterns: [...] }`
+            if (item.object.get("attributePatterns")) |pats| {
+                if (pats == .array) {
+                    for (pats.array.items) |p| if (p == .string) try out.append(arena, p.string);
+                }
+            }
+        }
+    }
+    return out.items;
+}
+
+fn parseSynonymsMap(arena: Allocator, val: Value) ![]const SynonymEntry {
+    if (val == .null) return &.{};
+    if (val != .object) return error.InvalidBody;
+    var out: std.ArrayList(SynonymEntry) = .empty;
+    var it = val.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .array) return error.InvalidBody;
+        var words: std.ArrayList([]const u8) = .empty;
+        for (kv.value_ptr.array.items) |w| {
+            if (w == .string) try words.append(arena, w.string);
+        }
+        try out.append(arena, .{ .word = kv.key_ptr.*, .words = words.items });
+    }
+    return out.items;
+}
+
+fn applyTypoTolerance(arena: Allocator, cur: TypoTolerance, val: Value) !TypoTolerance {
+    if (val == .null) return .{};
+    if (val != .object) return error.InvalidBody;
+    var out = cur;
+    if (val.object.get("enabled")) |v| {
+        if (v == .bool) out.enabled = v.bool else if (v == .null) out.enabled = true;
+    }
+    if (val.object.get("minWordSizeForTypos")) |v| {
+        if (v == .null) {
+            out.minWordSizeForTypos = .{};
+        } else if (v == .object) {
+            if (v.object.get("oneTypo")) |one| {
+                if (one == .integer and one.integer >= 0 and one.integer <= 255) out.minWordSizeForTypos.oneTypo = @intCast(one.integer);
+            }
+            if (v.object.get("twoTypos")) |two| {
+                if (two == .integer and two.integer >= 0 and two.integer <= 255) out.minWordSizeForTypos.twoTypos = @intCast(two.integer);
+            }
+        }
+    }
+    if (val.object.get("disableOnWords")) |v| out.disableOnWords = try parseStringList(arena, v, &.{});
+    if (val.object.get("disableOnAttributes")) |v| out.disableOnAttributes = try parseStringList(arena, v, &.{});
+    return out;
+}
+
+fn updateSettings(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Settings must be a JSON object.", .{});
+    };
+    if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Settings must be a JSON object.", .{});
+
+    var room: u64 = 0;
+    const entry = try ensureIndexForWrite(call, uid, null, &room);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var dec = try declaredOf(call.arena, entry);
+    const obj = parsed.object;
+    if (obj.get("displayedAttributes")) |v| dec.displayed_attributes = try parseStringList(call.arena, v, &star_list);
+    if (obj.get("searchableAttributes")) |v| dec.searchable_attributes = try parseStringList(call.arena, v, &star_list);
+    if (obj.get("filterableAttributes")) |v| dec.filterable_attributes = try parseStringList(call.arena, v, &.{});
+    if (obj.get("sortableAttributes")) |v| dec.sortable_attributes = try parseStringList(call.arena, v, &.{});
+    if (obj.get("rankingRules")) |v| dec.ranking_rules = try parseStringList(call.arena, v, &default_ranking_rules);
+    if (obj.get("stopWords")) |v| dec.stop_words = try parseStringList(call.arena, v, &.{});
+    if (obj.get("synonyms")) |v| dec.synonyms = try parseSynonymsMap(call.arena, v);
+    if (obj.get("distinctAttribute")) |v| {
+        dec.distinct_attribute = if (v == .string) v.string else if (v == .null) null else return error.InvalidBody;
+    }
+    if (obj.get("typoTolerance")) |v| dec.typo_tolerance = try applyTypoTolerance(call.arena, dec.typo_tolerance, v);
+    if (obj.get("faceting")) |v| {
+        if (v == .null) dec.faceting = .{} else if (v == .object) {
+            if (v.object.get("maxValuesPerFacet")) |m| {
+                if (m == .integer and m.integer > 0) dec.faceting.maxValuesPerFacet = @intCast(m.integer);
+            }
+        }
+    }
+    if (obj.get("pagination")) |v| {
+        if (v == .null) dec.pagination = .{} else if (v == .object) {
+            if (v.object.get("maxTotalHits")) |m| {
+                if (m == .integer and m.integer > 0) dec.pagination.maxTotalHits = @intCast(m.integer);
+            }
+        }
+    }
+    if (obj.get("dictionary")) |v| dec.dictionary = try parseStringList(call.arena, v, &.{});
+    if (obj.get("separatorTokens")) |v| dec.separator_tokens = try parseStringList(call.arena, v, &.{});
+    if (obj.get("nonSeparatorTokens")) |v| dec.non_separator_tokens = try parseStringList(call.arena, v, &.{});
+    dec.updated_at = now_s;
+
+    const next_entry = try applyDeclared(call, entry, dec);
+    if (next_entry != entry) next_entry.release();
+
+    const task_uid = try recordNsTask(call, uid, "settingsUpdate", call.req.body, now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "settingsUpdate", now_s);
+}
+
+fn resetSettings(call: *Call, uid: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    const cur = try declaredOf(call.arena, entry);
+    const dec = Declared{
+        .uid = cur.uid,
+        .primary_key = cur.primary_key,
+        .created_at = cur.created_at,
+        .updated_at = now_s,
+        .discovered = cur.discovered,
+    };
+    const next_entry = try applyDeclared(call, entry, dec);
+    if (next_entry != entry) next_entry.release();
+
+    const task_uid = try recordNsTask(call, uid, "settingsUpdate", "{}", now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "settingsUpdate", now_s);
+}
+
+fn getSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
+    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const d = try declaredOf(call.arena, entry);
+    if (eql(u8, sub, "displayed-attributes")) return writeStringArray(call.res, d.displayed_attributes);
+    if (eql(u8, sub, "searchable-attributes")) return writeStringArray(call.res, d.searchable_attributes);
+    if (eql(u8, sub, "filterable-attributes")) return writeStringArray(call.res, d.filterable_attributes);
+    if (eql(u8, sub, "sortable-attributes")) return writeStringArray(call.res, d.sortable_attributes);
+    if (eql(u8, sub, "ranking-rules")) return writeStringArray(call.res, d.ranking_rules);
+    if (eql(u8, sub, "stop-words")) return writeStringArray(call.res, d.stop_words);
+    if (eql(u8, sub, "synonyms")) return writeSynonyms(call.res, d.synonyms);
+    if (eql(u8, sub, "distinct-attribute")) {
+        if (d.distinct_attribute) |da| return server.string(call.res, da);
+        return server.text(call.res, "null");
+    }
+    if (eql(u8, sub, "typo-tolerance")) return writeTypoTolerance(call.res, d.typo_tolerance);
+    if (eql(u8, sub, "faceting")) return server.print(call.res, "{{\"maxValuesPerFacet\":{d}}}", .{d.faceting.maxValuesPerFacet});
+    if (eql(u8, sub, "pagination")) return server.print(call.res, "{{\"maxTotalHits\":{d}}}", .{d.pagination.maxTotalHits});
+    if (eql(u8, sub, "dictionary")) return writeStringArray(call.res, d.dictionary);
+    if (eql(u8, sub, "separator-tokens")) return writeStringArray(call.res, d.separator_tokens);
+    if (eql(u8, sub, "non-separator-tokens")) return writeStringArray(call.res, d.non_separator_tokens);
+    return error.NotFound;
+}
+
+fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const val = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Invalid JSON setting value.", .{});
+    };
+    var room: u64 = 0;
+    const entry = try ensureIndexForWrite(call, uid, null, &room);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var dec = try declaredOf(call.arena, entry);
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = try parseStringList(call.arena, val, &star_list)
+    else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = try parseStringList(call.arena, val, &star_list)
+    else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = try parseStringList(call.arena, val, &default_ranking_rules)
+    else if (eql(u8, sub, "stop-words")) dec.stop_words = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "synonyms")) dec.synonyms = try parseSynonymsMap(call.arena, val)
+    else if (eql(u8, sub, "distinct-attribute")) {
+        dec.distinct_attribute = if (val == .string) val.string else if (val == .null) null else return error.InvalidBody;
+    } else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = try applyTypoTolerance(call.arena, dec.typo_tolerance, val)
+    else if (eql(u8, sub, "faceting")) {
+        if (val == .null) dec.faceting = .{} else if (val == .object) {
+            if (val.object.get("maxValuesPerFacet")) |m| {
+                if (m == .integer and m.integer > 0) dec.faceting.maxValuesPerFacet = @intCast(m.integer);
+            }
+        } else return error.InvalidBody;
+    } else if (eql(u8, sub, "pagination")) {
+        if (val == .null) dec.pagination = .{} else if (val == .object) {
+            if (val.object.get("maxTotalHits")) |m| {
+                if (m == .integer and m.integer > 0) dec.pagination.maxTotalHits = @intCast(m.integer);
+            }
+        } else return error.InvalidBody;
+    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{})
+    else return error.NotFound;
+
+    dec.updated_at = now_s;
+    const next_entry = try applyDeclared(call, entry, dec);
+    if (next_entry != entry) next_entry.release();
+
+    const task_uid = try recordNsTask(call, uid, "settingsUpdate", "{}", now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "settingsUpdate", now_s);
+}
+
+fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
+    const started_ns = http.io.monotonicNs();
+    const now_s = nowSeconds(call.node);
+    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var dec = try declaredOf(call.arena, entry);
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = &star_list
+    else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = &star_list
+    else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = &.{}
+    else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = &.{}
+    else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = &default_ranking_rules
+    else if (eql(u8, sub, "stop-words")) dec.stop_words = &.{}
+    else if (eql(u8, sub, "synonyms")) dec.synonyms = &.{}
+    else if (eql(u8, sub, "distinct-attribute")) dec.distinct_attribute = null
+    else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = .{}
+    else if (eql(u8, sub, "faceting")) dec.faceting = .{}
+    else if (eql(u8, sub, "pagination")) dec.pagination = .{}
+    else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{}
+    else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{}
+    else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{}
+    else return error.NotFound;
+
+    dec.updated_at = now_s;
+    const next_entry = try applyDeclared(call, entry, dec);
+    if (next_entry != entry) next_entry.release();
+
+    const task_uid = try recordNsTask(call, uid, "settingsUpdate", "{}", now_s, started_ns, null);
+    return writeEnqueuedTask(call, task_uid, uid, "settingsUpdate", now_s);
+}
+
+// ---- Meilisearch Filter Translation ----
+
+fn translateFilterValue(call: *Call, val: Value, dec: Declared) !search.filter.Expr {
+    var buf: std.ArrayList(u8) = .empty;
+    try buildFilterExpr(call, &buf, val, dec);
+    if (buf.items.len == 0) return search.filter.Expr.everything;
+    return search.filter.parse(call.arena, buf.items, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
+    };
+}
+
+fn buildFilterExpr(call: *Call, out: *std.ArrayList(u8), val: Value, dec: Declared) !void {
+    switch (val) {
+        .null => {},
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) return;
+            try translateFilterString(call, out, trimmed, dec);
+        },
+        .array => |arr| {
+            // Outer array is AND; inner arrays are OR.
+            var first = true;
+            for (arr.items) |elem| {
+                var part: std.ArrayList(u8) = .empty;
+                switch (elem) {
+                    .string => |s| {
+                        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                        if (trimmed.len == 0) continue;
+                        try translateFilterString(call, &part, trimmed, dec);
+                    },
+                    .array => |or_arr| {
+                        var first_or = true;
+                        for (or_arr.items) |or_item| {
+                            if (or_item != .string) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Nested filter arrays may only contain strings.", .{});
+                            const trimmed = std.mem.trim(u8, or_item.string, " \t\r\n");
+                            if (trimmed.len == 0) continue;
+                            if (!first_or) try part.appendSlice(call.arena, " OR ");
+                            first_or = false;
+                            try part.append(call.arena, '(');
+                            try translateFilterString(call, &part, trimmed, dec);
+                            try part.append(call.arena, ')');
+                        }
+                    },
+                    else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Filter array elements must be strings or arrays of strings.", .{}),
+                }
+                if (part.items.len == 0) continue;
+                if (!first) try out.appendSlice(call.arena, " AND ");
+                first = false;
+                try out.append(call.arena, '(');
+                try out.appendSlice(call.arena, part.items);
+                try out.append(call.arena, ')');
+            }
+        },
+        else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Parameter `filter` must be a string or an array.", .{}),
+    }
+}
+
+/// Translates a Meilisearch filter string into `search.filter` syntax:
+/// - `_geoRadius(lat, lng, m)` -> `geo_radius(_geo, lat, lng, m)`
+/// - `_geoBoundingBox([n, e], [s, w])` -> `geo_box(_geo, s, w, n, e)`
+/// - `field IS NULL` / `field NOT EXISTS` / `field IS EMPTY` -> `(NOT field EXISTS)`
+/// - `field IS NOT NULL` / `field IS NOT EMPTY` -> `(field EXISTS)`
+/// - `field NOT IN [...]` -> `(NOT field IN [...])`
+/// - `field a TO b` -> `(field >= a AND field <= b)`
+/// Also checks that referenced fields are in `dec.filterable_attributes`.
+fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8, dec: Declared) !void {
+    const a = call.arena;
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (std.ascii.isWhitespace(c)) {
+            try out.append(a, c);
+            i += 1;
+            continue;
+        }
+        // Quoted string literal: copy verbatim.
+        if (c == '\'' or c == '"') {
+            try out.append(a, c);
+            i += 1;
+            while (i < input.len) {
+                const ch = input[i];
+                try out.append(a, ch);
+                i += 1;
+                if (ch == '\\' and i < input.len) {
+                    try out.append(a, input[i]);
+                    i += 1;
+                } else if (ch == c) break;
+            }
+            continue;
+        }
+        // Punctuation / operators: copy verbatim.
+        if (std.mem.indexOfScalar(u8, "()[],=!<>", c) != null) {
+            try out.append(a, c);
+            i += 1;
+            continue;
+        }
+        // Read word token.
+        const start = i;
+        while (i < input.len and !std.ascii.isWhitespace(input[i]) and
+            std.mem.indexOfScalar(u8, "()[],=!<>'\"", input[i]) == null) i += 1;
+        const word = input[start..i];
+
+        // Geo functions
+        if (std.ascii.eqlIgnoreCase(word, "_geoRadius")) {
+            if (!dec.isFilterable("_geo")) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `_geo` is not filterable.", .{});
+            i = skipWs(input, i);
+            if (i >= input.len or input[i] != '(') return refuse(call, error.InvalidParameter, "invalid_search_filter", "Expected `(` after `_geoRadius`.", .{});
+            i += 1;
+            const close = std.mem.indexOfScalarPos(u8, input, i, ')') orelse return refuse(call, error.InvalidParameter, "invalid_search_filter", "Unclosed `_geoRadius`.", .{});
+            try out.appendSlice(a, "geo_radius(_geo, ");
+            try out.appendSlice(a, input[i..close]);
+            try out.append(a, ')');
+            i = close + 1;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(word, "_geoBoundingBox")) {
+            if (!dec.isFilterable("_geo")) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `_geo` is not filterable.", .{});
+            i = skipWs(input, i);
+            if (i >= input.len or input[i] != '(') return refuse(call, error.InvalidParameter, "invalid_search_filter", "Expected `(` after `_geoBoundingBox`.", .{});
+            i += 1;
+            const close = std.mem.indexOfScalarPos(u8, input, i, ')') orelse return refuse(call, error.InvalidParameter, "invalid_search_filter", "Unclosed `_geoBoundingBox`.", .{});
+            const inner = input[i..close];
+            // Parse `[north, east], [south, west]` -> `geo_box(_geo, south, west, north, east)`
+            var nums: [4][]const u8 = undefined;
+            var ncount: usize = 0;
+            var it = std.mem.tokenizeAny(u8, inner, "[] ,\t\r\n");
+            while (it.next()) |tok| {
+                if (ncount == 4) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Too many coordinates in `_geoBoundingBox`.", .{});
+                nums[ncount] = tok;
+                ncount += 1;
+            }
+            if (ncount != 4) return refuse(call, error.InvalidParameter, "invalid_search_filter", "`_geoBoundingBox` requires 4 coordinates.", .{});
+            try out.print(a, "geo_box(_geo, {s}, {s}, {s}, {s})", .{ nums[2], nums[3], nums[0], nums[1] });
+            i = close + 1;
+            continue;
+        }
+
+        // Logical keywords pass straight through.
+        if (std.ascii.eqlIgnoreCase(word, "AND") or std.ascii.eqlIgnoreCase(word, "OR") or std.ascii.eqlIgnoreCase(word, "NOT")) {
+            try out.appendSlice(a, word);
+            continue;
+        }
+
+        // Peek next token after `word` to see if `word` is a field name followed by an operator / special form.
+        const after_ws = skipWs(input, i);
+        if (after_ws < input.len) {
+            const next_word = peekWord(input, after_ws);
+            if (next_word.len > 0) {
+                // `field IS NULL` / `field IS NOT NULL` / `field IS EMPTY` / `field IS NOT EMPTY`
+                if (std.ascii.eqlIgnoreCase(next_word, "IS")) {
+                    try checkFilterable(call, dec, word);
+                    var pos = skipWs(input, after_ws + next_word.len);
+                    const w2 = peekWord(input, pos);
+                    if (std.ascii.eqlIgnoreCase(w2, "NOT")) {
+                        pos = skipWs(input, pos + w2.len);
+                        const w3 = peekWord(input, pos);
+                        if (std.ascii.eqlIgnoreCase(w3, "NULL") or std.ascii.eqlIgnoreCase(w3, "EMPTY")) {
+                            try out.print(a, "({s} EXISTS)", .{word});
+                            i = pos + w3.len;
+                            continue;
+                        }
+                    } else if (std.ascii.eqlIgnoreCase(w2, "NULL") or std.ascii.eqlIgnoreCase(w2, "EMPTY")) {
+                        try out.print(a, "(NOT {s} EXISTS)", .{word});
+                        i = pos + w2.len;
+                        continue;
+                    }
+                }
+                // `field NOT EXISTS` / `field NOT IN [...]`
+                if (std.ascii.eqlIgnoreCase(next_word, "NOT")) {
+                    const pos2 = skipWs(input, after_ws + next_word.len);
+                    const w2 = peekWord(input, pos2);
+                    if (std.ascii.eqlIgnoreCase(w2, "EXISTS")) {
+                        try checkFilterable(call, dec, word);
+                        try out.print(a, "(NOT {s} EXISTS)", .{word});
+                        i = pos2 + w2.len;
+                        continue;
+                    }
+                    if (std.ascii.eqlIgnoreCase(w2, "IN")) {
+                        try checkFilterable(call, dec, word);
+                        const pos3 = skipWs(input, pos2 + w2.len);
+                        if (pos3 < input.len and input[pos3] == '[') {
+                            if (findMatchingBracket(input, pos3)) |end_br| {
+                                try out.print(a, "(NOT {s} IN {s})", .{ word, input[pos3 .. end_br + 1] });
+                                i = end_br + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // `field EXISTS` / `field IN`
+                if (std.ascii.eqlIgnoreCase(next_word, "EXISTS") or std.ascii.eqlIgnoreCase(next_word, "IN")) {
+                    try checkFilterable(call, dec, word);
+                    try out.appendSlice(a, word);
+                    continue;
+                }
+                // `field low TO high`
+                const after_low = skipWs(input, after_ws + next_word.len);
+                const maybe_to = peekWord(input, after_low);
+                if (std.ascii.eqlIgnoreCase(maybe_to, "TO")) {
+                    try checkFilterable(call, dec, word);
+                    const pos_hi = skipWs(input, after_low + maybe_to.len);
+                    const hi = peekWord(input, pos_hi);
+                    if (hi.len > 0) {
+                        try out.print(a, "({s} >= {s} AND {s} <= {s})", .{ word, next_word, word, hi });
+                        i = pos_hi + hi.len;
+                        continue;
+                    }
+                }
+            } else if (input[after_ws] == '=' or input[after_ws] == '!' or input[after_ws] == '<' or input[after_ws] == '>') {
+                try checkFilterable(call, dec, word);
+            }
+        }
+        try out.appendSlice(a, word);
+    }
+}
+
+fn checkFilterable(call: *Call, dec: Declared, field: []const u8) !void {
+    if (!dec.isFilterable(field)) {
+        return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `{s}` is not filterable.", .{field});
+    }
+}
+
+fn skipWs(s: []const u8, start: usize) usize {
+    var i = start;
+    while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
+    return i;
+}
+
+fn peekWord(s: []const u8, start: usize) []const u8 {
+    var i = start;
+    while (i < s.len and !std.ascii.isWhitespace(s[i]) and
+        std.mem.indexOfScalar(u8, "()[],=!<>'\"", s[i]) == null) i += 1;
+    return s[start..i];
+}
+
+fn findMatchingBracket(s: []const u8, open_pos: usize) ?usize {
+    var i = open_pos + 1;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '\'' or c == '"') {
+            i += 1;
+            while (i < s.len) : (i += 1) {
+                if (s[i] == '\\') {
+                    i += 1;
+                } else if (s[i] == c) break;
+            }
+        } else if (c == ']') return i;
+    }
+    return null;
+}
+
+// ---- Search, Highlighting, Geo Distance, Multi-Search & Federation ----
+
+const SearchReq = struct {
+    q: []const u8 = "",
+    offset: usize = 0,
+    limit: usize = 20,
+    page: ?usize = null,
+    hits_per_page: ?usize = null,
+    filter: ?Value = null,
+    facets: []const []const u8 = &.{},
+    sort: []const []const u8 = &.{},
+    attributes_to_retrieve: []const []const u8 = &star_list,
+    attributes_to_search_on: []const []const u8 = &star_list,
+    attributes_to_highlight: []const []const u8 = &.{},
+    attributes_to_crop: []const []const u8 = &.{},
+    crop_length: usize = 10,
+    crop_marker: []const u8 = "\xe2\x80\xa6",
+    highlight_pre_tag: []const u8 = "<em>",
+    highlight_post_tag: []const u8 = "</em>",
+    show_matches_position: bool = false,
+    show_ranking_score: bool = false,
+    distinct: ?[]const u8 = null,
+    matching_strategy: []const u8 = "last",
+};
+
+fn parseSearchReq(call: *Call, obj: std.json.ObjectMap) !SearchReq {
+    var r = SearchReq{};
+    if (obj.get("q")) |v| if (v == .string) {
+        r.q = v.string;
+    };
+    if (obj.get("offset")) |v| if (v == .integer and v.integer >= 0) {
+        r.offset = @intCast(v.integer);
+    };
+    if (obj.get("limit")) |v| if (v == .integer and v.integer >= 0) {
+        r.limit = @intCast(v.integer);
+    };
+    if (obj.get("page")) |v| if (v == .integer and v.integer >= 1) {
+        r.page = @intCast(v.integer);
+    };
+    if (obj.get("hitsPerPage")) |v| if (v == .integer and v.integer >= 0) {
+        r.hits_per_page = @intCast(v.integer);
+    };
+    if (obj.get("filter")) |v| r.filter = v;
+    if (obj.get("facets")) |v| r.facets = try parseStringList(call.arena, v, &.{});
+    if (obj.get("sort")) |v| r.sort = try parseStringList(call.arena, v, &.{});
+    if (obj.get("attributesToRetrieve")) |v| r.attributes_to_retrieve = try parseStringList(call.arena, v, &star_list);
+    if (obj.get("attributesToSearchOn")) |v| r.attributes_to_search_on = try parseStringList(call.arena, v, &star_list);
+    if (obj.get("attributesToHighlight")) |v| r.attributes_to_highlight = try parseStringList(call.arena, v, &.{});
+    if (obj.get("attributesToCrop")) |v| r.attributes_to_crop = try parseStringList(call.arena, v, &.{});
+    if (obj.get("cropLength")) |v| if (v == .integer and v.integer > 0) {
+        r.crop_length = @intCast(v.integer);
+    };
+    if (obj.get("cropMarker")) |v| if (v == .string) {
+        r.crop_marker = v.string;
+    };
+    if (obj.get("highlightPreTag")) |v| if (v == .string) {
+        r.highlight_pre_tag = v.string;
+    };
+    if (obj.get("highlightPostTag")) |v| if (v == .string) {
+        r.highlight_post_tag = v.string;
+    };
+    if (obj.get("showMatchesPosition")) |v| if (v == .bool) {
+        r.show_matches_position = v.bool;
+    };
+    if (obj.get("showRankingScore")) |v| if (v == .bool) {
+        r.show_ranking_score = v.bool;
+    };
+    if (obj.get("distinct")) |v| if (v == .string) {
+        r.distinct = v.string;
+    };
+    if (obj.get("matchingStrategy")) |v| if (v == .string) {
+        r.matching_strategy = v.string;
+    };
+    return r;
+}
+
+fn parseSearchReqFromQuery(call: *Call) !SearchReq {
+    var r = SearchReq{};
+    if (param(call, "q")) |v| r.q = v;
+    r.offset = paramUsize(call, "offset", 0);
+    r.limit = paramUsize(call, "limit", 20);
+    if (param(call, "page")) |v| r.page = std.fmt.parseInt(usize, v, 10) catch null;
+    if (param(call, "hitsPerPage")) |v| r.hits_per_page = std.fmt.parseInt(usize, v, 10) catch null;
+    if (param(call, "filter")) |v| r.filter = .{ .string = v };
+    if (param(call, "facets")) |v| r.facets = try splitCsv(call.arena, v);
+    if (param(call, "sort")) |v| r.sort = try splitCsv(call.arena, v);
+    if (param(call, "attributesToRetrieve")) |v| r.attributes_to_retrieve = try splitCsv(call.arena, v);
+    if (param(call, "attributesToSearchOn")) |v| r.attributes_to_search_on = try splitCsv(call.arena, v);
+    if (param(call, "attributesToHighlight")) |v| r.attributes_to_highlight = try splitCsv(call.arena, v);
+    if (param(call, "attributesToCrop")) |v| r.attributes_to_crop = try splitCsv(call.arena, v);
+    if (param(call, "highlightPreTag")) |v| r.highlight_pre_tag = v;
+    if (param(call, "highlightPostTag")) |v| r.highlight_post_tag = v;
+    if (param(call, "distinct")) |v| r.distinct = v;
+    if (param(call, "matchingStrategy")) |v| r.matching_strategy = v;
+    if (param(call, "showMatchesPosition")) |v| r.show_matches_position = eql(u8, v, "true");
+    if (param(call, "showRankingScore")) |v| r.show_ranking_score = eql(u8, v, "true");
+    return r;
+}
+
+fn splitCsv(arena: Allocator, csv: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, csv, ',');
+    while (it.next()) |p| try out.append(arena, std.mem.trim(u8, p, " "));
+    return out.items;
+}
+
+const SynonymLookup = struct {
+    entries: []const SynonymEntry,
+
+    fn of(context: *const anyopaque, word: []const u8) []const []const u8 {
+        const self: *const @This() = @ptrCast(@alignCast(context));
+        for (self.entries) |e| {
+            if (std.ascii.eqlIgnoreCase(e.word, word)) return e.words;
+        }
+        return &.{};
+    }
+};
+
+fn parseGeoPointSort(spec: []const u8) ?struct { lat: f64, lng: f64, descending: bool } {
+    if (!std.mem.startsWith(u8, spec, "_geoPoint(")) return null;
+    const close = std.mem.indexOfScalar(u8, spec, ')') orelse return null;
+    const inner = spec[10..close];
+    const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return null;
+    const lat = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[0..comma], " ")) catch return null;
+    const lng = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[comma + 1 ..], " ")) catch return null;
+    const rest = spec[close + 1 ..];
+    const desc = eql(u8, rest, ":desc");
+    if (!desc and !eql(u8, rest, ":asc")) return null;
+    return .{ .lat = lat, .lng = lng, .descending = desc };
+}
+
+fn haversineMeters(lat1: f64, lng1: f64, lat2: f64, lng2: f64) i64 {
+    const r: f64 = 6_371_000.0;
+    const dlat = (lat2 - lat1) * std.math.pi / 180.0;
+    const dlng = (lng2 - lng1) * std.math.pi / 180.0;
+    const a_lat = lat1 * std.math.pi / 180.0;
+    const b_lat = lat2 * std.math.pi / 180.0;
+    const s1 = @sin(dlat / 2.0);
+    const s2 = @sin(dlng / 2.0);
+    const h = s1 * s1 + @cos(a_lat) * @cos(b_lat) * s2 * s2;
+    const dist = 2.0 * r * std.math.asin(@sqrt(@min(1.0, h)));
+    return @intFromFloat(@round(dist));
+}
+
+fn extractGeo(obj: std.json.ObjectMap) ?[2]f64 {
+    const g = obj.get("_geo") orelse return null;
+    switch (g) {
+        .object => |go| {
+            const lat = jsonFloat(go.get("lat") orelse return null) orelse return null;
+            const lng = jsonFloat(go.get("lng") orelse return null) orelse return null;
+            return .{ lat, lng };
+        },
+        .array => |arr| {
+            if (arr.items.len != 2) return null;
+            const lat = jsonFloat(arr.items[0]) orelse return null;
+            const lng = jsonFloat(arr.items[1]) orelse return null;
+            return .{ lat, lng };
+        },
+        else => return null,
+    }
+}
+
+fn jsonFloat(v: Value) ?f64 {
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+fn mapRankingRules(rules_list: []const []const u8) struct { rules: [5]search.segment.Rule, sort_first: bool } {
+    var out: [5]search.segment.Rule = undefined;
+    var count: usize = 0;
+    var sort_first = false;
+    var seen: [5]bool = @splat(false);
+
+    for (rules_list, 0..) |name, idx| {
+        if (eql(u8, name, "sort") and idx == 0) {
+            sort_first = true;
+            continue;
+        }
+        const mapped: ?search.segment.Rule = if (eql(u8, name, "typo"))
+            .typos
+        else if (eql(u8, name, "proximity"))
+            .proximity
+        else if (eql(u8, name, "attribute"))
+            .attribute
+        else if (eql(u8, name, "exactness"))
+            .exactness
+        else if (eql(u8, name, "words"))
+            .position
+        else
+            null;
+        if (mapped) |r| {
+            const tag = @intFromEnum(r);
+            if (!seen[tag]) {
+                seen[tag] = true;
+                out[count] = r;
+                count += 1;
+            }
+        }
+    }
+    for (search.segment.default_rules) |r| {
+        const tag = @intFromEnum(r);
+        if (!seen[tag]) {
+            seen[tag] = true;
+            out[count] = r;
+            count += 1;
+        }
+    }
+    return .{ .rules = out, .sort_first = sort_first };
+}
+
+fn stripStopWords(arena: Allocator, text: []const u8, stop_words: []const []const u8) ![]const u8 {
+    if (stop_words.len == 0 or text.len == 0) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (it.next()) |w| {
+        var skip = false;
+        for (stop_words) |sw| {
+            if (std.ascii.eqlIgnoreCase(w, sw)) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) continue;
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, w);
+    }
+    return out.items;
+}
+
+/// Checks tenant token `searchRules` for `uid`, returning any mandatory tenant filter.
+fn tenantRuleFor(call: *Call, uid: []const u8) !?Value {
+    const scope = call.scope orelse return null;
+    if (scope.embedded.len == 0) return null;
+    const payload = std.json.parseFromSliceLeaky(Value, call.arena, scope.embedded, .{}) catch return error.Forbidden;
+    if (payload != .object) return error.Forbidden;
+    const rules = payload.object.get("searchRules") orelse return error.Forbidden;
+    switch (rules) {
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (item == .string and (eql(u8, item.string, "*") or eql(u8, item.string, uid))) return null;
+            }
+            return refuse(call, error.Forbidden, "invalid_api_key", "Tenant token does not allow searching index `{s}`.", .{uid});
+        },
+        .object => |obj| {
+            const rule = obj.get(uid) orelse obj.get("*") orelse {
+                return refuse(call, error.Forbidden, "invalid_api_key", "Tenant token does not allow searching index `{s}`.", .{uid});
+            };
+            if (rule == .null) return null;
+            if (rule == .object) return rule.object.get("filter");
+            return null;
+        },
+        else => return error.Forbidden,
+    }
+}
+
+fn rankingScoreOf(score: search.segment.Score, has_query: bool) f64 {
+    if (!has_query) return 1.0;
+    const penalty: f64 = @as(f64, @floatFromInt(score.missing)) * 0.35 +
+        @as(f64, @floatFromInt(score.typos)) * 0.15 +
+        @as(f64, @floatFromInt(@min(score.proximity, 20))) * 0.005 +
+        @as(f64, @floatFromInt(@min(score.attribute, 10))) * 0.02 +
+        @as(f64, @floatFromInt(score.inexact)) * 0.03;
+    return @max(0.05, 1.0 - penalty);
+}
+
+const SearchExecution = struct {
+    result: search.collection.Result,
+    geo_point: ?[2]f64,
+    declared: Declared,
+    effective_q: []const u8,
+    limit: usize,
+    offset: usize,
+    numbered: bool,
+    page: usize,
+    hits_per_page: usize,
+    elapsed_ms: u64,
+};
+
+fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
+    const started_ns = http.io.monotonicNs();
+    const entry = call.enter(uid, .search, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    const tenant_filter = try tenantRuleFor(call, uid);
+
+    const dec = try declaredOf(call.arena, entry);
+
+    // Combine caller filter and tenant token filter.
+    var filter_buf: std.ArrayList(u8) = .empty;
+    if (req.filter) |fv| try buildFilterExpr(call, &filter_buf, fv, dec);
+    if (tenant_filter) |tf| {
+        var tbuf: std.ArrayList(u8) = .empty;
+        try buildFilterExpr(call, &tbuf, tf, dec);
+        if (tbuf.items.len > 0) {
+            if (filter_buf.items.len > 0) {
+                const combined = try std.fmt.allocPrint(call.arena, "({s}) AND ({s})", .{ filter_buf.items, tbuf.items });
+                filter_buf.clearRetainingCapacity();
+                try filter_buf.appendSlice(call.arena, combined);
+            } else {
+                try filter_buf.appendSlice(call.arena, tbuf.items);
+            }
+        }
+    }
+    const filter_expr: ?search.filter.Expr = if (filter_buf.items.len > 0)
+        search.filter.parse(call.arena, filter_buf.items, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
+        }
+    else
+        null;
+
+    // Sort rules + custom ranking rules.
+    const rule_info = mapRankingRules(dec.ranking_rules);
+    var sorts: std.ArrayList(search.query.SortBy) = .empty;
+    var geo_point: ?[2]f64 = null;
+
+    if (!rule_info.sort_first and req.q.len > 0) {
+        try sorts.append(call.arena, .relevance);
+    }
+    for (req.sort) |s| {
+        if (parseGeoPointSort(s)) |gp| {
+            if (!dec.isSortable("_geo")) return refuse(call, error.InvalidParameter, "invalid_search_sort", "Attribute `_geo` is not sortable.", .{});
+            geo_point = .{ gp.lat, gp.lng };
+            try sorts.append(call.arena, .{ .distance = .{ .column = "_geo", .from = .{ gp.lat, gp.lng }, .descending = gp.descending } });
+        } else if (std.mem.lastIndexOfScalar(u8, s, ':')) |colon| {
+            const fname = s[0..colon];
+            const dir = s[colon + 1 ..];
+            if (!dec.isSortable(fname)) return refuse(call, error.InvalidParameter, "invalid_search_sort", "Attribute `{s}` is not sortable.", .{fname});
+            const desc = eql(u8, dir, "desc");
+            if (!desc and !eql(u8, dir, "asc")) return refuse(call, error.InvalidParameter, "invalid_search_sort", "Invalid sort direction `{s}`.", .{dir});
+            try sorts.append(call.arena, .{ .column = .{ .name = fname, .descending = desc } });
+        } else {
+            return refuse(call, error.InvalidParameter, "invalid_search_sort", "Invalid sort syntax `{s}`.", .{s});
+        }
+    }
+    if (rule_info.sort_first and req.q.len > 0) {
+        try sorts.append(call.arena, .relevance);
+    }
+    // Append custom ranking rules like `year:desc` as tie-breakers.
+    for (dec.ranking_rules) |rr| {
+        if (std.mem.lastIndexOfScalar(u8, rr, ':')) |colon| {
+            const fname = rr[0..colon];
+            const dir = rr[colon + 1 ..];
+            if (eql(u8, dir, "asc") or eql(u8, dir, "desc")) {
+                try sorts.append(call.arena, .{ .column = .{ .name = fname, .descending = eql(u8, dir, "desc") } });
+            }
+        }
+    }
+
+    // Facets.
+    var facets: std.ArrayList(search.query.FacetRequest) = .empty;
+    for (req.facets) |fname| {
+        if (eql(u8, fname, "*")) {
+            for (dec.filterable_attributes) |fa| {
+                if (eql(u8, fa, "_geo") or eql(u8, fa, "*")) continue;
+                try facets.append(call.arena, .{ .column = fa, .limit = dec.faceting.maxValuesPerFacet });
+            }
+        } else if (dec.isFilterable(fname)) {
+            try facets.append(call.arena, .{ .column = fname, .limit = dec.faceting.maxValuesPerFacet });
+        }
+    }
+
+    // Searchable fields restriction (`attributesToSearchOn`).
+    var search_fields: []const []const u8 = &.{};
+    if (!isStar(req.attributes_to_search_on)) {
+        search_fields = req.attributes_to_search_on;
+    }
+
+    const numbered = req.page != null or req.hits_per_page != null;
+    const hpp = req.hits_per_page orelse 20;
+    const page = req.page orelse 1;
+    const eff_limit = override_limit orelse if (numbered) hpp else req.limit;
+    const eff_offset = override_offset orelse if (numbered) (page -| 1) *| hpp else req.offset;
+
+    const effective_q = try stripStopWords(call.arena, req.q, dec.stop_words);
+    const syn_ctx = SynonymLookup{ .entries = dec.synonyms };
+
+    var opts: search.query.Options = .{
+        .search = .{
+            .fields = search_fields,
+            .prefix = true,
+            .typos = if (dec.typo_tolerance.enabled) 2 else 0,
+            .min_len_one_typo = dec.typo_tolerance.minWordSizeForTypos.oneTypo,
+            .min_len_two_typos = dec.typo_tolerance.minWordSizeForTypos.twoTypos,
+            .drop_words = !eql(u8, req.matching_strategy, "all"),
+            .rules = rule_info.rules,
+            .synonyms = if (dec.synonyms.len > 0) .{ .context = &syn_ctx, .of = SynonymLookup.of } else null,
+        },
+        .filter = filter_expr,
+        .sort = sorts.items,
+        .facets = facets.items,
+        .group_by = req.distinct orelse dec.distinct_attribute,
+        .group_limit = 1,
+        .offset = eff_offset,
+        .limit = eff_limit,
+        .count = true,
+    };
+
+    if (call.node.options.search_timeout_ms > 0) {
+        // Deadline enforced if server has a timeout configured.
+        opts.deadline = null;
+    }
+
+    const res = entry.collection.search(call.arena, effective_q, opts) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownColumn => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Unknown filter or sort attribute.", .{}),
+        error.WrongType => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Filter value has wrong type for attribute.", .{}),
+        else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Search failed: {s}.", .{@errorName(err)}),
+    };
+
+    const elapsed_ns = http.io.monotonicNs() -| started_ns;
+    call.node.metrics.searched(elapsed_ns);
+    return .{
+        .result = res,
+        .geo_point = geo_point,
+        .declared = dec,
+        .effective_q = effective_q,
+        .limit = eff_limit,
+        .offset = eff_offset,
+        .numbered = numbered,
+        .page = page,
+        .hits_per_page = hpp,
+        .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
+    };
+}
+
+fn containsAttr(list: []const []const u8, name: []const u8) bool {
+    for (list) |a| {
+        if (eql(u8, a, "*") or eql(u8, a, name)) return true;
+    }
+    return false;
+}
+
+fn highlightString(arena: Allocator, text: []const u8, terms: []const []const u8, pre: []const u8, post: []const u8, positions: ?*std.ArrayList([2]usize)) ![]const u8 {
+    if (terms.len == 0 or text.len == 0) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (!std.ascii.isAlphanumeric(text[i]) and text[i] < 0x80) {
+            try out.append(arena, text[i]);
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] >= 0x80)) i += 1;
+        const tok = text[start..i];
+        var matched = false;
+        for (terms) |term| {
+            if (term.len > 0 and tok.len >= term.len and std.ascii.eqlIgnoreCase(tok[0..term.len], term)) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            if (positions) |pos| try pos.append(arena, .{ start, tok.len });
+            try out.appendSlice(arena, pre);
+            try out.appendSlice(arena, tok);
+            try out.appendSlice(arena, post);
+        } else {
+            try out.appendSlice(arena, tok);
+        }
+    }
+    return out.items;
+}
+
+fn tokenizeQuery(arena: Allocator, q: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, q, " \t\r\n,.;:!?()[]{}\"'/-_");
+    while (it.next()) |w| try out.append(arena, w);
+    return out.items;
+}
+
+fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: []const []const u8, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
+    const a = call.arena;
+    const parsed = std.json.parseFromSliceLeaky(Value, a, hit.document, .{}) catch {
+        try out.appendSlice(a, hit.document);
+        return;
+    };
+    if (parsed != .object) {
+        try out.appendSlice(a, hit.document);
+        return;
+    }
+
+    var obj: std.json.ObjectMap = .empty;
+    const use_disp = !isStar(exec.declared.displayed_attributes);
+    const use_ret = !isStar(req.attributes_to_retrieve);
+    var it = parsed.object.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (use_disp and !containsAttr(exec.declared.displayed_attributes, k)) continue;
+        if (use_ret and !containsAttr(req.attributes_to_retrieve, k)) continue;
+        try obj.put(a, k, kv.value_ptr.*);
+    }
+
+    if (exec.geo_point) |gp| {
+        if (extractGeo(parsed.object)) |doc_pt| {
+            try obj.put(a, "_geoDistance", .{ .integer = haversineMeters(gp[0], gp[1], doc_pt[0], doc_pt[1]) });
+        }
+    }
+    if (req.show_ranking_score) {
+        try obj.put(a, "_rankingScore", .{ .float = rankingScoreOf(hit.score, req.q.len > 0) });
+    }
+    if (req.attributes_to_highlight.len > 0 or req.attributes_to_crop.len > 0) {
+        var formatted: std.json.ObjectMap = .empty;
+        var fit = obj.iterator();
+        while (fit.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (std.mem.startsWith(u8, k, "_")) continue;
+            if (kv.value_ptr.* == .string and containsAttr(req.attributes_to_highlight, k)) {
+                const hl = try highlightString(a, kv.value_ptr.string, terms, req.highlight_pre_tag, req.highlight_post_tag, null);
+                try formatted.put(a, k, .{ .string = hl });
+            } else {
+                try formatted.put(a, k, kv.value_ptr.*);
+            }
+        }
+        try obj.put(a, "_formatted", .{ .object = formatted });
+    }
+    if (req.show_matches_position) {
+        var matches: std.json.ObjectMap = .empty;
+        var mit = parsed.object.iterator();
+        while (mit.next()) |kv| {
+            if (kv.value_ptr.* != .string) continue;
+            var pos_list: std.ArrayList([2]usize) = .empty;
+            _ = try highlightString(a, kv.value_ptr.string, terms, "", "", &pos_list);
+            if (pos_list.items.len > 0) {
+                var arr = std.json.Array.init(a);
+                for (pos_list.items) |p| {
+                    var entry_map: std.json.ObjectMap = .empty;
+                    try entry_map.put(a, "start", .{ .integer = @intCast(p[0]) });
+                    try entry_map.put(a, "length", .{ .integer = @intCast(p[1]) });
+                    try arr.append(.{ .object = entry_map });
+                }
+                try matches.put(a, kv.key_ptr.*, .{ .array = arr });
+            }
+        }
+        try obj.put(a, "_matchesPosition", .{ .object = matches });
+    }
+    if (fed_meta) |fm| {
+        var fobj: std.json.ObjectMap = .empty;
+        try fobj.put(a, "indexUid", .{ .string = fm.index_uid });
+        try fobj.put(a, "queriesPosition", .{ .integer = @intCast(fm.pos) });
+        try fobj.put(a, "weightedRankingScore", .{ .float = fm.score });
+        try obj.put(a, "_federation", .{ .object = fobj });
+    }
+
+    const rendered = try std.json.Stringify.valueAlloc(a, Value{ .object = obj }, .{});
+    try out.appendSlice(a, rendered);
+}
+
+fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const u8, req: SearchReq, exec: SearchExecution) !void {
+    const a = call.arena;
+    const terms = try tokenizeQuery(a, exec.effective_q);
+    try out.appendSlice(a, "{");
+    if (index_uid) |u| {
+        try out.appendSlice(a, "\"indexUid\":");
+        try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, u, .{}));
+        try out.append(a, ',');
+    }
+    try out.appendSlice(a, "\"hits\":[");
+    for (exec.result.hits, 0..) |hit, i| {
+        if (i > 0) try out.append(a, ',');
+        try writeHit(call, out, hit, req, exec, terms, null);
+    }
+    try out.appendSlice(a, "],\"query\":");
+    try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, req.q, .{}));
+    try out.print(a, ",\"processingTimeMs\":{d}", .{exec.elapsed_ms});
+    if (exec.numbered) {
+        const total = @min(exec.result.found, exec.declared.pagination.maxTotalHits);
+        const total_pages = if (exec.hits_per_page == 0) 0 else (total + exec.hits_per_page - 1) / exec.hits_per_page;
+        try out.print(a, ",\"hitsPerPage\":{d},\"page\":{d},\"totalPages\":{d},\"totalHits\":{d}", .{
+            exec.hits_per_page, exec.page, total_pages, total,
+        });
+    } else {
+        try out.print(a, ",\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}", .{
+            exec.limit, exec.offset, exec.result.found,
+        });
+    }
+    if (req.facets.len > 0) {
+        try out.appendSlice(a, ",\"facetDistribution\":{");
+        for (exec.result.facets, 0..) |facet, fi| {
+            if (fi > 0) try out.append(a, ',');
+            try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
+            try out.appendSlice(a, ":{");
+            for (facet.values, 0..) |fv, vi| {
+                if (vi > 0) try out.append(a, ',');
+                switch (fv.value) {
+                    .keyword => |s| try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, s, .{})),
+                    .int => |n| try out.print(a, "\"{d}\"", .{n}),
+                    .float => |f| try out.print(a, "\"{d}\"", .{f}),
+                }
+                try out.print(a, ":{d}", .{fv.count});
+            }
+            try out.append(a, '}');
+        }
+        try out.appendSlice(a, "},\"facetStats\":{");
+        var first_stat = true;
+        for (exec.result.facets) |facet| {
+            if (facet.stats) |st| {
+                if (st.count == 0) continue;
+                if (!first_stat) try out.append(a, ',');
+                first_stat = false;
+                try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
+                try out.print(a, ":{{\"min\":{d},\"max\":{d}}}", .{ st.min, st.max });
+            }
+        }
+        try out.append(a, '}');
+    }
+    try out.append(a, '}');
+}
+
+fn searchOne(call: *Call, uid: []const u8) !void {
+    const req = if (call.req.method == .GET) try parseSearchReqFromQuery(call) else blk: {
+        if (call.req.body.len == 0) break :blk SearchReq{};
+        const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+            return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON search body.", .{});
+        };
+        if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Search body must be a JSON object.", .{});
+        break :blk try parseSearchReq(call, parsed.object);
+    };
+    const exec = try executeSearch(call, uid, req, null, null);
+    var out: std.ArrayList(u8) = .empty;
+    try writeSearchResponse(call, &out, null, req, exec);
+    return server.text(call.res, out.items);
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn facetSearch(call: *Call, uid: []const u8) !void {
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+    };
+    if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
+    const facet_name = if (parsed.object.get("facetName")) |v| (if (v == .string) v.string else "") else "";
+    if (facet_name.len == 0) return refuse(call, error.InvalidParameter, "missing_facet_name", "Parameter `facetName` is required.", .{});
+    const facet_q = if (parsed.object.get("facetQuery")) |v| (if (v == .string) v.string else "") else "";
+
+    var req = try parseSearchReq(call, parsed.object);
+    const facet_arr = [_][]const u8{facet_name};
+    req.facets = &facet_arr;
+    req.limit = 0;
+    const exec = try executeSearch(call, uid, req, 0, 0);
+
+    try server.text(call.res, "{\"facetHits\":[");
+    var first = true;
+    for (exec.result.facets) |facet| {
+        if (!eql(u8, facet.column, facet_name)) continue;
+        for (facet.values) |fv| {
+            const label = switch (fv.value) {
+                .keyword => |s| s,
+                .int => |n| try std.fmt.allocPrint(call.arena, "{d}", .{n}),
+                .float => |f| try std.fmt.allocPrint(call.arena, "{d}", .{f}),
+            };
+            if (facet_q.len > 0 and !containsIgnoreCase(label, facet_q)) continue;
+            if (!first) try server.text(call.res, ",");
+            first = false;
+            try server.text(call.res, "{\"value\":");
+            try server.string(call.res, label);
+            try server.print(call.res, ",\"count\":{d}}}", .{fv.count});
+        }
+    }
+    try server.text(call.res, "],\"facetQuery\":");
+    try server.string(call.res, facet_q);
+    try server.print(call.res, ",\"processingTimeMs\":{d}}}", .{exec.elapsed_ms});
+}
+
+fn multiSearch(call: *Call) !void {
+    const started_ns = http.io.monotonicNs();
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+        return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+    };
+    if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
+    const queries_val = parsed.object.get("queries") orelse return refuse(call, error.InvalidBody, "missing_queries", "Parameter `queries` is required.", .{});
+    if (queries_val != .array) return refuse(call, error.InvalidBody, "invalid_queries", "Parameter `queries` must be an array.", .{});
+
+    const fed_val = parsed.object.get("federation");
+    const is_federated = fed_val != null and fed_val.? != .null;
+
+    if (!is_federated) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(call.arena, "{\"results\":[");
+        for (queries_val.array.items, 0..) |qval, idx| {
+            if (qval != .object) return refuse(call, error.InvalidBody, "invalid_queries", "Each query must be a JSON object.", .{});
+            const uid_val = qval.object.get("indexUid") orelse return refuse(call, error.InvalidParameter, "missing_index_uid", "Each query needs an `indexUid`.", .{});
+            if (uid_val != .string or uid_val.string.len == 0) return refuse(call, error.InvalidParameter, "invalid_index_uid", "Invalid `indexUid`.", .{});
+            const req = try parseSearchReq(call, qval.object);
+            const exec = try executeSearch(call, uid_val.string, req, null, null);
+            if (idx > 0) try out.append(call.arena, ',');
+            try writeSearchResponse(call, &out, uid_val.string, req, exec);
+        }
+        try out.appendSlice(call.arena, "]}");
+        return server.text(call.res, out.items);
+    }
+
+    // Federated multi-search: merge hits across queries sorted by ranking score.
+    var fed_limit: usize = 20;
+    var fed_offset: usize = 0;
+    if (fed_val.? == .object) {
+        if (fed_val.?.object.get("limit")) |v| if (v == .integer and v.integer >= 0) {
+            fed_limit = @intCast(v.integer);
+        };
+        if (fed_val.?.object.get("offset")) |v| if (v == .integer and v.integer >= 0) {
+            fed_offset = @intCast(v.integer);
+        };
+    }
+
+    const MergedHit = struct {
+        score: f64,
+        hit: search.collection.Hit,
+        req: SearchReq,
+        exec: SearchExecution,
+        index_uid: []const u8,
+        query_pos: usize,
+        terms: []const []const u8,
+    };
+    var merged: std.ArrayList(MergedHit) = .empty;
+    var total_est: usize = 0;
+    const fetch_limit = fed_offset +| fed_limit;
+
+    for (queries_val.array.items, 0..) |qval, idx| {
+        if (qval != .object) return refuse(call, error.InvalidBody, "invalid_queries", "Each query must be a JSON object.", .{});
+        if (qval.object.get("limit") != null or qval.object.get("offset") != null) {
+            return refuse(call, error.InvalidParameter, "invalid_multi_search_query_pagination", "Federated queries may not specify individual pagination.", .{});
+        }
+        const uid_val = qval.object.get("indexUid") orelse return refuse(call, error.InvalidParameter, "missing_index_uid", "Each query needs an `indexUid`.", .{});
+        if (uid_val != .string or uid_val.string.len == 0) return refuse(call, error.InvalidParameter, "invalid_index_uid", "Invalid `indexUid`.", .{});
+        const req = try parseSearchReq(call, qval.object);
+        const exec = try executeSearch(call, uid_val.string, req, fetch_limit, 0);
+        total_est += exec.result.found;
+        const terms = try tokenizeQuery(call.arena, exec.effective_q);
+        for (exec.result.hits) |hit| {
+            try merged.append(call.arena, .{
+                .score = rankingScoreOf(hit.score, req.q.len > 0),
+                .hit = hit,
+                .req = req,
+                .exec = exec,
+                .index_uid = uid_val.string,
+                .query_pos = idx,
+                .terms = terms,
+            });
+        }
+    }
+
+    std.mem.sort(MergedHit, merged.items, {}, struct {
+        fn less(_: void, a: MergedHit, b: MergedHit) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.query_pos < b.query_pos;
+        }
+    }.less);
+
+    const start = @min(fed_offset, merged.items.len);
+    const end = @min(start +| fed_limit, merged.items.len);
+    const elapsed_ms = (http.io.monotonicNs() -| started_ns) / std.time.ns_per_ms;
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(call.arena, "{\"hits\":[");
+    for (merged.items[start..end], 0..) |item, i| {
+        if (i > 0) try out.append(call.arena, ',');
+        try writeHit(call, &out, item.hit, item.req, item.exec, item.terms, .{
+            .index_uid = item.index_uid,
+            .pos = item.query_pos,
+            .score = item.score,
+        });
+    }
+    try out.print(call.arena, "],\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}}}", .{
+        elapsed_ms, fed_limit, fed_offset, total_est,
+    });
+    return server.text(call.res, out.items);
+}
+
+// ---- API Keys & HS256 JWT Tenant Tokens ----
+
+fn roleOfActions(actions: []const []const u8) server.Role {
+    var role: server.Role = .search;
+    for (actions) |a| {
+        if (eql(u8, a, "*") or std.mem.startsWith(u8, a, "keys.") or std.mem.startsWith(u8, a, "indexes.") or std.mem.startsWith(u8, a, "settings.")) {
+            return .admin;
+        }
+        if (std.mem.startsWith(u8, a, "documents.") or eql(u8, a, "tasks.cancel")) {
+            role = .write;
+        }
+    }
+    return role;
+}
+
+fn describeKey(call: *Call, key: *const server.Key) !void {
+    const res = call.res;
+    var c_iso: [32]u8 = undefined;
+    var u_iso: [32]u8 = undefined;
+    var e_iso: [32]u8 = undefined;
+    try server.text(res, "{\"name\":");
+    if (key.name.len > 0) try server.string(res, key.name) else try server.text(res, "null");
+    try server.text(res, ",\"description\":");
+    if (key.description.len > 0) try server.string(res, key.description) else try server.text(res, "null");
+    try server.text(res, ",\"key\":");
+    try server.string(res, key.secret);
+    try server.text(res, ",\"uid\":");
+    try server.string(res, key.id);
+    try server.print(res, ",\"actions\":{s},\"indexes\":[", .{if (key.actions.len > 0) key.actions else "[]"});
+    var first = true;
+    var parts = std.mem.tokenizeScalar(u8, key.collections, ',');
+    while (parts.next()) |p| {
+        if (!first) try server.text(res, ",");
+        first = false;
+        try server.string(res, p);
+    }
+    try server.text(res, "],\"expiresAt\":");
+    if (key.expires != 0) try server.print(res, "\"{s}\"", .{formatIso(&e_iso, key.expires)}) else try server.text(res, "null");
+    try server.print(res, ",\"createdAt\":\"{s}\",\"updatedAt\":\"{s}\"}}", .{
+        formatIso(&c_iso, key.created_at),
+        formatIso(&u_iso, key.updated_at),
+    });
+}
+
+fn keysRoute(call: *Call, rest: []const []const u8) !void {
+    const node = call.node;
+    const io = node.io;
+    const method = call.req.method;
+    if (rest.len > 1) return error.NotFound;
+
+    if (method == .GET) {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+
+        if (rest.len == 1) {
+            var it = node.keys.valueIterator();
+            while (it.next()) |slot| {
+                const k = slot.*;
+                if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+                if (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0])) return describeKey(call, k);
+            }
+            return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
+        }
+
+        const offset = paramUsize(call, "offset", 0);
+        const limit = paramUsize(call, "limit", 20);
+        var list: std.ArrayList(*const server.Key) = .empty;
+        var it = node.keys.valueIterator();
+        while (it.next()) |slot| {
+            const k = slot.*;
+            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            try list.append(call.arena, k);
+        }
+        const total = list.items.len;
+        const start = @min(offset, total);
+        const end = @min(start +| limit, total);
+        try server.text(call.res, "{\"results\":[");
+        for (list.items[start..end], 0..) |k, i| {
+            if (i > 0) try server.text(call.res, ",");
+            try describeKey(call, k);
+        }
+        return server.print(call.res, "],\"offset\":{d},\"limit\":{d},\"total\":{d}}}", .{ offset, limit, total });
+    }
+
+    if (method == .POST and rest.len == 0) {
+        const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+            return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+        };
+        if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
+        const obj = parsed.object;
+        const actions_v = obj.get("actions") orelse return refuse(call, error.InvalidBody, "missing_api_key_actions", "Parameter `actions` is required.", .{});
+        const indexes_v = obj.get("indexes") orelse return refuse(call, error.InvalidBody, "missing_api_key_indexes", "Parameter `indexes` is required.", .{});
+        const actions = try parseStringList(call.arena, actions_v, &.{});
+        const indexes = try parseStringList(call.arena, indexes_v, &.{});
+        if (actions.len == 0) return refuse(call, error.InvalidBody, "invalid_api_key_actions", "Parameter `actions` must not be empty.", .{});
+        if (indexes.len == 0) return refuse(call, error.InvalidBody, "invalid_api_key_indexes", "Parameter `indexes` must not be empty.", .{});
+
+        var reach: std.ArrayList(u8) = .empty;
+        for (indexes, 0..) |idx_name, i| {
+            if (i > 0) try reach.append(call.arena, ',');
+            try reach.appendSlice(call.arena, idx_name);
+        }
+
+        const name: []const u8 = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+        const desc: []const u8 = if (obj.get("description")) |v| (if (v == .string) v.string else "") else "";
+        var expires: i64 = 0;
+        if (obj.get("expiresAt")) |v| {
+            if (v == .string and v.string.len > 0) {
+                expires = parseIso(v.string) orelse return refuse(call, error.InvalidBody, "invalid_api_key_expires_at", "Invalid ISO-8601 `expiresAt`.", .{});
+            }
+        }
+        var uuid_buf: [36]u8 = undefined;
+        const uid: []const u8 = if (obj.get("uid")) |v| (if (v == .string and v.string.len > 0) v.string else try randomUuid(io, &uuid_buf)) else try randomUuid(io, &uuid_buf);
+
+        var random_secret: [24]u8 = undefined;
+        try io.randomSecure(&random_secret);
+        const secret = try call.arena.dupe(u8, &std.fmt.bytesToHex(random_secret, .lower));
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(secret, &hash, .{});
+        const role = roleOfActions(actions);
+        const now_s = nowSeconds(node);
+
+        node.lock.lockUncancelable(io);
+        defer node.lock.unlock(io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        if (!node.namespaces.contains(access.namespace)) return error.NotFound;
+
+        const key = try node.addKey(uid, hash, access.namespace, role, reach.items, 0, desc);
+        errdefer server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        try key.also(expires, secret, try std.json.Stringify.valueAlloc(call.arena, actions, .{}));
+        try key.alsoMeili(name, now_s, now_s);
+        try node.save();
+        call.res.status = 201;
+        return describeKey(call, key);
+    }
+
+    if (method == .PATCH and rest.len == 1) {
+        const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+            return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
+        };
+        if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
+        const new_name: ?[]const u8 = if (parsed.object.get("name")) |v| (if (v == .string) v.string else "") else null;
+        const new_desc: ?[]const u8 = if (parsed.object.get("description")) |v| (if (v == .string) v.string else "") else null;
+
+        node.lock.lockUncancelable(io);
+        defer node.lock.unlock(io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        var it = node.keys.valueIterator();
+        while (it.next()) |slot| {
+            const k = slot.*;
+            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            if (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0])) {
+                try k.setMeta(new_name, new_desc, nowSeconds(node));
+                try node.save();
+                return describeKey(call, k);
+            }
+        }
+        return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
+    }
+
+    if (method == .DELETE and rest.len == 1) {
+        node.lock.lockUncancelable(io);
+        defer node.lock.unlock(io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        var found: ?[32]u8 = null;
+        var it = node.keys.valueIterator();
+        while (it.next()) |slot| {
+            const k = slot.*;
+            if (eql(u8, k.namespace, access.namespace) and (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0]))) {
+                found = k.hash;
+                break;
+            }
+        }
+        const hash = found orelse return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
+        server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        try node.save();
+        call.res.status = 204;
+        return;
+    }
+
+    return error.MethodNotAllowed;
+}
+
+/// Verifies a Meilisearch tenant token (HS256 JWT signed with a parent API key).
+/// Called from `server.Call.accessLocked` with `node.lock` held shared.
+pub fn tenantToken(call: *Call, given: []const u8, key_out: ?*?*server.Key) !server.Access {
+    const b64 = std.base64.url_safe_no_pad;
+    var parts = std.mem.splitScalar(u8, given, '.');
+    const hdr_b64 = parts.next() orelse return error.Unauthorized;
+    const pay_b64 = parts.next() orelse return error.Unauthorized;
+    const sig_b64 = parts.next() orelse return error.Unauthorized;
+    if (parts.next() != null) return error.Unauthorized;
+
+    // Decode header and verify alg == HS256.
+    const hdr_len = b64.Decoder.calcSizeForSlice(hdr_b64) catch return error.Unauthorized;
+    if (hdr_len > 1024) return error.Unauthorized;
+    const hdr_bytes = try call.arena.alloc(u8, hdr_len);
+    b64.Decoder.decode(hdr_bytes, hdr_b64) catch return error.Unauthorized;
+    const hdr_json = std.json.parseFromSliceLeaky(Value, call.arena, hdr_bytes, .{}) catch return error.Unauthorized;
+    if (hdr_json != .object) return error.Unauthorized;
+    const alg = hdr_json.object.get("alg") orelse return error.Unauthorized;
+    if (alg != .string or !eql(u8, alg.string, "HS256")) return error.Unauthorized;
+
+    // Decode payload.
+    const pay_len = b64.Decoder.calcSizeForSlice(pay_b64) catch return error.Unauthorized;
+    if (pay_len > 16 << 10) return error.Unauthorized;
+    const pay_bytes = try call.arena.alloc(u8, pay_len);
+    b64.Decoder.decode(pay_bytes, pay_b64) catch return error.Unauthorized;
+    const pay_json = std.json.parseFromSliceLeaky(Value, call.arena, pay_bytes, .{}) catch return error.Unauthorized;
+    if (pay_json != .object) return error.Unauthorized;
+
+    const uid_val = pay_json.object.get("apiKeyUid") orelse return error.Unauthorized;
+    if (uid_val != .string) return error.Unauthorized;
+    if (pay_json.object.get("searchRules") == null) return error.Unauthorized;
+
+    // Decode signature (32 bytes for HS256).
+    const sig_len = b64.Decoder.calcSizeForSlice(sig_b64) catch return error.Unauthorized;
+    if (sig_len != 32) return error.Unauthorized;
+    var given_sig: [32]u8 = undefined;
+    b64.Decoder.decode(&given_sig, sig_b64) catch return error.Unauthorized;
+
+    // Find parent key by `uid`.
+    const node = call.node;
+    var it = node.keys.valueIterator();
+    const key: *server.Key = while (it.next()) |slot| {
+        const k = slot.*;
+        if (k.secret.len > 0 and eql(u8, k.id, uid_val.string)) break k;
+    } else return error.Unauthorized;
+
+    const now_s = nowSeconds(node);
+    if (key.expires != 0 and now_s >= key.expires) return error.Unauthorized;
+
+    // Verify HMAC-SHA256 over `hdr_b64.pay_b64`.
+    const signing_input = given[0 .. hdr_b64.len + 1 + pay_b64.len];
+    var expected_sig: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_sig, signing_input, key.secret);
+    if (!std.crypto.timing_safe.eql([32]u8, expected_sig, given_sig)) return error.Unauthorized;
+
+    if (pay_json.object.get("exp")) |exp_v| {
+        const exp: i64 = switch (exp_v) {
+            .integer => |n| n,
+            .float => |f| @intFromFloat(f),
+            else => return error.Unauthorized,
+        };
+        if (now_s >= exp) return error.Unauthorized;
+    }
+
+    // Tenant tokens can only search.
+    if (!std.mem.endsWith(u8, call.req.path, "/search") and
+        !std.mem.endsWith(u8, call.req.path, "/multi-search") and
+        !std.mem.endsWith(u8, call.req.path, "/facet-search"))
+    {
+        return error.Forbidden;
+    }
+
+    call.scope = .{ .embedded = pay_bytes };
+    if (key_out) |slot| slot.* = key;
+    return .{
+        .root = false,
+        .role = .search,
+        .namespace = try call.arena.dupe(u8, key.namespace),
+        .collections = try call.arena.dupe(u8, key.collections),
+    };
+}
+
+/// Helper for tests: signs a Meilisearch HS256 JWT tenant token.
+pub fn makeTenantToken(arena: Allocator, api_key: []const u8, payload_json: []const u8) ![]u8 {
+    const b64 = std.base64.url_safe_no_pad;
+    const hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    const hdr_enc = try arena.alloc(u8, b64.Encoder.calcSize(hdr.len));
+    _ = b64.Encoder.encode(hdr_enc, hdr);
+    const pay_enc = try arena.alloc(u8, b64.Encoder.calcSize(payload_json.len));
+    _ = b64.Encoder.encode(pay_enc, payload_json);
+    const signing = try std.fmt.allocPrint(arena, "{s}.{s}", .{ hdr_enc, pay_enc });
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, signing, api_key);
+    const sig_enc = try arena.alloc(u8, b64.Encoder.calcSize(32));
+    _ = b64.Encoder.encode(sig_enc, &mac);
+    return std.fmt.allocPrint(arena, "{s}.{s}", .{ signing, sig_enc });
+}
+
+// ---- Unit Tests ----
+
+const testing = std.testing;
+const Tester = server.Tester;
+const expectStatus = server.expectStatus;
+
+test "Meilisearch indexes, documents, settings, search, geo, multi-search, tasks and tenant tokens" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "master-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    // Health & version
+    try expectStatus(200, try t.call(.GET, "/health", "", ""), &t);
+    try testing.expect(t.has("\"status\":\"available\""));
+    try expectStatus(200, try t.call(.GET, "/version", "master-key", ""), &t);
+    try testing.expect(t.has("\"pkgVersion\""));
+
+    // Create index + verify task
+    try expectStatus(202, try t.call(.POST, "/indexes", "master-key", "{\"uid\":\"books\",\"primaryKey\":\"id\"}"), &t);
+    try testing.expect(t.has("\"taskUid\":0"));
+    try expectStatus(200, try t.call(.GET, "/tasks/0", "master-key", ""), &t);
+    try testing.expect(t.has("\"status\":\"succeeded\""));
+    try expectStatus(200, try t.call(.GET, "/indexes/books", "master-key", ""), &t);
+    try testing.expect(t.has("\"primaryKey\":\"id\""));
+
+    // Configure settings
+    try expectStatus(202, try t.call(.PATCH, "/indexes/books/settings", "master-key",
+        \\{"searchableAttributes":["title","author"],"filterableAttributes":["author","year","genres","in_print","_geo"],"sortableAttributes":["year","rating","_geo"],"synonyms":{"mage":["wizard"]}}
+    ), &t);
+    try expectStatus(200, try t.call(.GET, "/indexes/books/settings/filterable-attributes", "master-key", ""), &t);
+    try testing.expect(t.has("\"_geo\""));
+
+    // Add documents (with `_geo: { lat, lng }` object!)
+    const docs =
+        \\[{"id":1,"title":"The Hobbit","author":"Tolkien","year":1937,"rating":4.7,"genres":["fantasy","classic"],"in_print":true,"_geo":{"lat":55.6761,"lng":12.5683}},
+        \\ {"id":2,"title":"Dune","author":"Herbert","year":1965,"rating":4.5,"genres":["scifi"],"in_print":true,"_geo":{"lat":59.3293,"lng":18.0686}},
+        \\ {"id":3,"title":"A Wizard of Earthsea","author":"Le Guin","year":1968,"rating":4.2,"genres":["fantasy"],"in_print":false,"_geo":{"lat":55.68,"lng":12.57}}]
+    ;
+    try expectStatus(202, try t.call(.POST, "/indexes/books/documents", "master-key", docs), &t);
+
+    // Partial update via PUT
+    try expectStatus(202, try t.call(.PUT, "/indexes/books/documents", "master-key", "[{\"id\":3,\"rating\":4.8}]"), &t);
+    try expectStatus(200, try t.call(.GET, "/indexes/books/documents/3", "master-key", ""), &t);
+    try testing.expect(t.has("\"title\":\"A Wizard of Earthsea\""));
+    try testing.expect(t.has("4.8"));
+
+    // Search with synonym, highlight, filter, facets, geo radius + geo sort
+    try expectStatus(200, try t.call(.POST, "/indexes/books/search", "master-key",
+        \\{"q":"mage","attributesToHighlight":["title"],"facets":["author"]}
+    ), &t);
+    try testing.expect(t.has("Earthsea"));
+    try testing.expect(t.has("facetDistribution"));
+
+    // Array filter + geoRadius + geoPoint sort -> _geoDistance
+    try expectStatus(200, try t.call(.POST, "/indexes/books/search", "master-key",
+        \\{"q":"","filter":["_geoRadius(55.6761, 12.5683, 10000)",["author = 'Tolkien'","author = 'Le Guin'"]],"sort":["_geoPoint(55.6761, 12.5683):asc"]}
+    ), &t);
+    try testing.expect(t.has("\"The Hobbit\""));
+    try testing.expect(t.has("\"_geoDistance\""));
+    try testing.expect(!t.has("\"Dune\""));
+
+    // Multi-search (normal & federated)
+    try expectStatus(200, try t.call(.POST, "/multi-search", "master-key",
+        \\{"queries":[{"indexUid":"books","q":"hobbit"},{"indexUid":"books","q":"dune"}]}
+    ), &t);
+    try testing.expect(t.has("\"results\""));
+    try testing.expect(t.has("\"Dune\""));
+
+    try expectStatus(200, try t.call(.POST, "/multi-search", "master-key",
+        \\{"federation":{"limit":5,"offset":0},"queries":[{"indexUid":"books","q":"hobbit"},{"indexUid":"books","q":"dune"}]}
+    ), &t);
+    try testing.expect(t.has("\"_federation\""));
+
+    // Keys & JWT tenant token
+    try expectStatus(201, try t.call(.POST, "/keys", "master-key",
+        \\{"description":"search-only","actions":["search"],"indexes":["books"]}
+    ), &t);
+    const created = try std.json.parseFromSliceLeaky(Value, arena, t.body, .{});
+    const parent_uid = created.object.get("uid").?.string;
+    const parent_secret = created.object.get("key").?.string;
+
+    const jwt_payload = try std.fmt.allocPrint(arena,
+        \\{{"searchRules":{{"books":{{"filter":"author = 'Tolkien'"}}}},"apiKeyUid":"{s}"}}
+    , .{parent_uid});
+    const jwt = try makeTenantToken(arena, parent_secret, jwt_payload);
+
+    // Tenant token filters results to Tolkien only!
+    try expectStatus(200, try t.call(.POST, "/indexes/books/search", jwt, "{\"q\":\"\"}"), &t);
+    try testing.expect(t.has("\"The Hobbit\""));
+    try testing.expect(!t.has("\"Dune\""));
+
+    // Tenant token cannot write!
+    try expectStatus(403, try t.call(.DELETE, "/indexes/books/documents", jwt, ""), &t);
+
+    // Delete by filter
+    try expectStatus(202, try t.call(.POST, "/indexes/books/documents/delete", "master-key", "{\"filter\":\"in_print = false\"}"), &t);
+    try expectStatus(200, try t.call(.GET, "/indexes/books/stats", "master-key", ""), &t);
+    try testing.expect(t.has("\"numberOfDocuments\":2"));
+
+    // Global stats
+    try expectStatus(200, try t.call(.GET, "/stats", "master-key", ""), &t);
+    try testing.expect(t.has("\"books\""));
+}

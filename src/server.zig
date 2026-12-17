@@ -48,6 +48,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Collection = search.collection.Collection;
 const typesense = @import("typesense.zig");
+const meilisearch = @import("meilisearch.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Counter = std.atomic.Value(u64);
 
@@ -118,10 +119,14 @@ pub const Key = struct {
 
     /// Seconds since 1970 after which it is no key; 0 for never.
     expires: i64 = 0,
-    /// For a key made through the Typesense API: the key itself, which that API's scoped
-    /// keys are signed with, and what it was said to be allowed, as it was said.
+    /// For a key made through the Typesense or Meilisearch API: the key itself, which
+    /// scoped keys / tenant tokens are signed with, and its declared actions.
     secret: []const u8 = "",
     actions: []const u8 = "",
+    name: []const u8 = "",
+    created_at: i64 = 0,
+    updated_at: i64 = 0,
+    is_meili: bool = false,
 
     /// What a key made through the Typesense API has besides.
     pub fn also(self: *Key, expires: i64, secret: []const u8, actions: []const u8) !void {
@@ -129,6 +134,21 @@ pub const Key = struct {
         self.expires = expires;
         self.secret = try a.dupe(u8, secret);
         self.actions = try a.dupe(u8, actions);
+    }
+
+    pub fn alsoMeili(self: *Key, name: []const u8, created_at: i64, updated_at: i64) !void {
+        const a = self.arena.allocator();
+        self.name = try a.dupe(u8, name);
+        self.created_at = created_at;
+        self.updated_at = updated_at;
+        self.is_meili = true;
+    }
+
+    pub fn setMeta(self: *Key, name: ?[]const u8, description: ?[]const u8, updated_at: i64) !void {
+        const a = self.arena.allocator();
+        if (name) |n| self.name = try a.dupe(u8, n);
+        if (description) |d| self.description = try a.dupe(u8, d);
+        self.updated_at = updated_at;
     }
 };
 
@@ -158,6 +178,8 @@ pub const Namespace = struct {
     limited: Counter = .init(0),
     /// Synonym sets, curation sets and presets made through the Typesense API.
     extras: ?*typesense.Extras = null,
+    /// Tasks made through the Meilisearch API.
+    meili: ?*meilisearch.Extras = null,
 
     pub fn resolve(self: *const Namespace, name: []const u8) ?*Entry {
         if (self.collections.get(name)) |entry| return entry;
@@ -274,6 +296,8 @@ pub const Entry = struct {
     cache: Cache = .{},
     /// What the Typesense API keeps of a collection made through it.
     ts: std.atomic.Value(?*typesense.Meta) = .init(null),
+    /// What the Meilisearch API keeps of an index made through it.
+    ms: std.atomic.Value(?*meilisearch.Meta) = .init(null),
     /// Where the collection's files are when that is no longer under its name: one that
     /// was put aside when another took its name.
     aside: ?[]const u8 = null,
@@ -283,6 +307,7 @@ pub const Entry = struct {
         const node = self.node;
         self.cache.deinit(node);
         if (self.ts.load(.acquire)) |meta| meta.destroy(node.gpa);
+        if (self.ms.load(.acquire)) |meta| meta.destroy(node.gpa);
         self.collection.close();
         if (self.dropped.load(.acquire)) {
             var buf: [200]u8 = undefined;
@@ -429,6 +454,10 @@ const Saved = struct {
         expires: i64 = 0,
         secret: []const u8 = "",
         actions: []const u8 = "",
+        name: []const u8 = "",
+        created_at: i64 = 0,
+        updated_at: i64 = 0,
+        is_meili: bool = false,
     };
 };
 
@@ -562,6 +591,7 @@ pub const Node = struct {
                 const role = std.meta.stringToEnum(Role, from.role) orelse return error.CorruptNode;
                 const key = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
                 try key.also(from.expires, from.secret, from.actions);
+                if (from.is_meili) try key.alsoMeili(from.name, from.created_at, from.updated_at);
             }
         }
         if (!self.namespaces.contains(default_namespace)) {
@@ -634,6 +664,7 @@ pub const Node = struct {
         }
         namespace.aliases.deinit(gpa);
         if (namespace.extras) |extras| extras.release();
+        if (namespace.meili) |meili| meili.destroy(gpa);
         gpa.free(namespace.name);
         gpa.destroy(namespace);
     }
@@ -655,6 +686,7 @@ pub const Node = struct {
         defer dir.close(self.io);
         try typesense.tidy(self, dir);
         namespace.extras = typesense.Extras.load(self, namespace.name) catch null;
+        namespace.meili = meilisearch.Extras.create(self.gpa) catch null;
         var entries = dir.iterate();
         while (try entries.next(self.io)) |found| {
             if (found.kind != .directory or !validName(found.name)) continue;
@@ -667,6 +699,7 @@ pub const Node = struct {
             try collection.refresh();
             const entry = try self.addEntry(namespace, found.name, collection);
             typesense.load(self, entry);
+            meilisearch.load(self, entry);
         }
     }
 
@@ -769,6 +802,11 @@ pub const Node = struct {
                 try text(&res, ",\"actions\":");
                 try string(&res, key.actions);
             }
+            if (key.is_meili) {
+                try text(&res, ",\"is_meili\":true,\"name\":");
+                try string(&res, key.name);
+                try print(&res, ",\"created_at\":{d},\"updated_at\":{d}", .{ key.created_at, key.updated_at });
+            }
             try text(&res, "}");
         }
         try text(&res, "]}\n");
@@ -795,7 +833,11 @@ pub const Node = struct {
     fn changes(req: *const http.Request) bool {
         return switch (req.method) {
             .GET, .HEAD, .OPTIONS => false,
-            else => !std.mem.endsWith(u8, req.path, "/search") and !std.mem.endsWith(u8, req.path, "/multi_search"),
+            else => !std.mem.endsWith(u8, req.path, "/search") and
+                !std.mem.endsWith(u8, req.path, "/multi_search") and
+                !std.mem.endsWith(u8, req.path, "/multi-search") and
+                !std.mem.endsWith(u8, req.path, "/facet-search") and
+                !std.mem.endsWith(u8, req.path, "/documents/fetch"),
         };
     }
 
@@ -878,9 +920,27 @@ pub const Call = struct {
     scope: ?Scope = null,
     /// Whether the request came by the Typesense API, whose errors are written its way.
     as_typesense: bool = false,
+    /// Whether the request came by the Meilisearch API, whose errors are written its way.
+    as_meilisearch: bool = false,
+    /// Optional machine-readable error code for Meilisearch responses.
+    error_code: ?[]const u8 = null,
 
     fn writeFailure(self: *Call, failure: Failure) !void {
         const res = self.res;
+        if (self.as_meilisearch) {
+            const code = self.error_code orelse switch (failure.status) {
+                401 => if (self.bearer() == null) "missing_authorization_header" else "invalid_api_key",
+                403 => "invalid_api_key",
+                404 => "not_found",
+                409 => "index_already_exists",
+                else => failure.code,
+            };
+            const err_type = if (failure.status == 401 or failure.status == 403) "auth" else if (failure.status >= 500) "internal" else "invalid_request";
+            try text(res, "{\"message\":");
+            try string(res, self.detail orelse failure.message);
+            try print(res, ",\"code\":\"{s}\",\"type\":\"{s}\",\"link\":\"https://docs.meilisearch.com/errors#{s}\"}}\n", .{ code, err_type, code });
+            return;
+        }
         if (self.as_typesense) {
             try text(res, "{\"message\":");
             try string(res, self.detail orelse failure.message);
@@ -902,8 +962,16 @@ pub const Call = struct {
             count += 1;
         }
         const path = parts[0..count];
-        if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true}\n");
+        if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true,\"status\":\"available\"}\n");
         if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
+        if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
+            self.as_meilisearch = true;
+            return meilisearch.route(self, path);
+        }
+        if (path.len >= 1 and meilisearch.handles(path[0])) {
+            self.as_meilisearch = true;
+            return meilisearch.route(self, path);
+        }
         if (path.len >= 1 and typesense.handles(path[0])) {
             self.as_typesense = true;
             return typesense.route(self, path);
@@ -959,6 +1027,7 @@ pub const Call = struct {
         }
         if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
         const key = self.node.keys.get(hash) orelse {
+            if (self.as_meilisearch) return meilisearch.tenantToken(self, given, key_out);
             if (self.as_typesense) return typesense.scoped(self, given, key_out);
             return error.Unauthorized;
         };
@@ -1821,6 +1890,7 @@ const streets = "{\"fields\":[\"name\"],\"columns\":[{\"name\":\"city\",\"type\"
 
 test {
     _ = typesense;
+    _ = meilisearch;
 }
 
 pub fn expectStatus(want: u16, got: u16, tester: *const Tester) !void {
