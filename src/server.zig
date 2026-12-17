@@ -149,23 +149,34 @@ const Namespace = struct {
 
 /// Answers kept to be given again while the collection has not changed.
 const Cache = struct {
-    /// Each question has one place, and takes it from whatever was there: with many more
-    /// places than questions asked often, few are lost that way.
-    const slots = 8192;
+    /// A question may be kept in any of the places of its row. A new one takes the place of
+    /// the same question, else an empty place, else an answer from before the last change,
+    /// else the one that was asked for longest ago.
+    const rows = 2048;
+    const places = 4;
     const largest = 256 * 1024;
 
-    const Slot = struct { hash: u64 = 0, generation: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
+    const Slot = struct { hash: u64 = 0, generation: u64 = 0, used: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
 
     mutex: Io.Mutex = .init,
     table: []Slot = &.{},
+    clock: u64 = 0,
+
+    fn row(self: *Cache, hash: u64) []Slot {
+        return self.table[(hash % rows) * places ..][0..places];
+    }
 
     fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.table.len == 0) return null;
-        const slot = &self.table[hash % slots];
-        if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) return null;
-        return arena.dupe(u8, slot.body) catch null;
+        for (self.row(hash)) |*slot| {
+            if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) continue;
+            self.clock += 1;
+            slot.used = self.clock;
+            return arena.dupe(u8, slot.body) catch null;
+        }
+        return null;
     }
 
     fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
@@ -174,10 +185,26 @@ const Cache = struct {
         self.mutex.lockUncancelable(node.io);
         defer self.mutex.unlock(node.io);
         if (self.table.len == 0) {
-            self.table = gpa.alloc(Slot, slots) catch return;
+            self.table = gpa.alloc(Slot, rows * places) catch return;
             @memset(self.table, .{});
         }
-        const slot = &self.table[hash % slots];
+        const candidates = self.row(hash);
+        var slot = &candidates[0];
+        var best: u8 = 0;
+        for (candidates) |*candidate| {
+            const worth: u8 = if (candidate.hash == hash and std.mem.eql(u8, candidate.key, key))
+                4
+            else if (candidate.key.len == 0)
+                3
+            else if (candidate.generation != generation)
+                2
+            else
+                1;
+            if (worth > best or (worth == best and candidate.used < slot.used)) {
+                best = worth;
+                slot = candidate;
+            }
+        }
         const old = slot.key.len + slot.body.len;
         const used = node.cache_used.load(.monotonic);
         if (used - @min(used, old) + key.len + body.len > node.options.cache_bytes) return;
@@ -190,7 +217,8 @@ const Cache = struct {
         gpa.free(slot.body);
         _ = node.cache_used.fetchSub(old, .monotonic);
         add(&node.cache_used, key.len + body.len);
-        slot.* = .{ .hash = hash, .generation = generation, .key = new_key, .body = new_body };
+        self.clock += 1;
+        slot.* = .{ .hash = hash, .generation = generation, .used = self.clock, .key = new_key, .body = new_body };
     }
 
     fn deinit(self: *Cache, node: *Node) void {
@@ -1871,6 +1899,39 @@ test "a write that waits does not keep the worker from its searches" {
     try testing.expect(std.mem.indexOf(u8, try readAnswer(writing, &buf), "\"put\":1") != null);
     try asking.writeAll("GET /v1/collections/streets/search?q=main HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n");
     try testing.expect(std.mem.indexOf(u8, try readAnswer(asking, &buf), "\"found\":2") != null);
+}
+
+test "answers kept: questions of one row do not push each other out, and the oldest goes first" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false, .writers = 0 });
+    defer node.close();
+    var cache: Cache = .{};
+    defer cache.deinit(node);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const io = testing.io;
+    // Five questions of one row, which has four places.
+    const row: u64 = 77;
+    var hashes: [5]u64 = undefined;
+    for (&hashes, 0..) |*hash, i| hash.* = row + i * Cache.rows;
+    for (hashes[0..4], 0..) |hash, i| cache.put(node, hash, &.{@intCast('a' + i)}, 1, "body");
+    for (hashes[0..4], 0..) |hash, i| try testing.expect(cache.get(io, a, hash, &.{@intCast('a' + i)}, 1) != null);
+    // The first is asked for again, so the second is now the one asked for longest ago.
+    try testing.expect(cache.get(io, a, hashes[0], "a", 1) != null);
+    cache.put(node, hashes[4], "e", 1, "body");
+    try testing.expect(cache.get(io, a, hashes[1], "b", 1) == null);
+    for ([_]usize{ 0, 2, 3, 4 }) |i| try testing.expect(cache.get(io, a, hashes[i], &.{@intCast('a' + i)}, 1) != null);
+    // After a change, what was kept before it goes first, whenever it was asked for.
+    try testing.expect(cache.get(io, a, hashes[0], "a", 1) != null);
+    cache.put(node, hashes[1], "b", 2, "body");
+    try testing.expect(cache.get(io, a, hashes[1], "b", 2) != null);
+    cache.put(node, hashes[2], "c", 2, "new");
+    try testing.expectEqualStrings("new", cache.get(io, a, hashes[2], "c", 2).?);
+    try testing.expect(cache.get(io, a, hashes[1], "b", 2) != null);
+    // The same hash with another question is another question.
+    try testing.expect(cache.get(io, a, hashes[1], "x", 2) == null);
 }
 
 fn foundIn(body: []const u8) !u64 {
