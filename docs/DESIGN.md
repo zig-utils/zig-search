@@ -91,6 +91,7 @@ The filter is applied inside the text search: the search goes as if the other do
    - When the order does not look at relevance and enough documents match as typed, which documents match is read without working out how well each does; only the page is scored.
    - Facets and a count with the default order take the page from a search that stops early, and the facets from that plain read of every match.
    - With no text, the first documents by a number or by distance are read from the column's buckets, nearest bucket first, and the read stops when no later bucket can hold a document that belongs on the page.
+   - With text in such an order, the same read asks each document whether it has the words as typed. It is tried when the rarest word is in at least one document in 64, and given up after `read_ahead` documents (4,096, and 256 more for each one wanted), when every match is read instead. It also goes on until as many match as typed as a search would settle for without looking for typos.
 5. With grouping, documents with the same value gather behind the best of them.
 6. A page is taken, of groups or of documents, with the number of matches. When the page can be had without reading every match, the count is a lower bound and says so.
 

@@ -975,6 +975,8 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
         .offset = random.uintLessThan(usize, 6),
         // Few enough, now and then, that a range is read by groups of buckets or not at all.
         .filter_lists = ([_]usize{ 64, 64, 2, 1 })[random.uintLessThan(usize, 4)],
+        // Now and then too few for the read in order to finish, or none.
+        .read_ahead = ([_]usize{ 4096, 4096, 3, 0 })[random.uintLessThan(usize, 4)],
         .limit = random.uintLessThan(usize, 20),
         .count = random.uintLessThan(u8, 4) == 0,
         .group_limit = 1 + random.uintLessThan(usize, 3),
@@ -1036,7 +1038,6 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
         }
     }
     const by_relevance = sort_count == 0 or (sort_count == 1 and sorts[0].kind == .relevance);
-    const everything = !by_relevance or facet_count > 0 or options.group_by != null or options.count;
     const fail = struct {
         fn because(what: anyerror, query_text: []const u8, filter_text: []const u8, with: query.Options) anyerror {
             std.debug.print("query '{s}' filter '{s}' sort {any} group {?s} offset {d} limit {d}\n", .{ query_text, filter_text, with.sort, with.group_by, with.offset, with.limit });
@@ -1046,7 +1047,8 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     if (result.found > all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
     if (result.found_exact and result.found != all.items.len) return fail(error.FuzzQueryFound, text.items, filter_gen.text.items, options);
     // An order alone does not ask for a count: the first few may be had without the rest.
-    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and everything);
+    // Text in an order of its own is counted too, unless the read in order may answer it.
+    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and !by_relevance and options.read_ahead == 0);
     if (counts and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
 
     // Facets, over every match.

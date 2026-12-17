@@ -60,30 +60,32 @@ Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#r
 
 The two engines return the same first result for 246 of the 250 full-address queries and 179 of the 200 with typos. They differ more often on short prefixes, where the ranking rules differ by design.
 
-With columns on the same index (not compared with Typesense yet):
+With columns on the same index, both engines given the same four columns (country, postcodes, a number, a point). Typesense used 722 MB with them, zig-search 62 MB.
 
-| Query | Time |
-|---|---|
-| The 1,190 queries filtered to one country (a sixth of the index) | median 0.3 ms, 95th percentile 1.2 ms, slowest 2.9 ms |
-| The same filtered to one postcode | median 0.3 ms, 95th percentile 1.0 ms, slowest 2.6 ms |
-| The same filtered to a range of a number (`n_addr > 200`) | median 0.3 ms, 95th percentile 1.1 ms, slowest 2.2 ms |
-| The same filtered to 5 km around a point | median 0.5 ms, 95th percentile 1.4 ms, slowest 4.6 ms |
-| Every street of one postcode, grouped by country | under 0.01 ms |
-| The streets of one country, largest first | 0.03 ms |
-| All 665,385 streets, nearest to a point first | 0.2 ms |
-| "vej" (304,416 matches) with a facet over all of them | 3.4 ms |
-| "vej" sorted by a number | 4.5 ms |
-| "vej" sorted by distance from a point | 9.4 ms |
-| A common word and its own start ("vej v"), or the word twice ("vej vej") | 1.2 ms, 2.3 ms |
+| Query | Typesense 30.2 | zig-search |
+|---|---|---|
+| The 1,190 queries filtered to one country (a sixth of the index) | median 8 ms, 95th percentile 332 ms, slowest 1,044 ms | median 0.3 ms, 95th percentile 1.2 ms, slowest 2.9 ms |
+| The same filtered to one postcode | median 8 ms, 95th percentile 333 ms, slowest 1,040 ms | median 0.3 ms, 95th percentile 1.0 ms, slowest 2.6 ms |
+| The same filtered to a range of a number (`n_addr > 200`) | median 6 ms, 95th percentile 325 ms, slowest 1,051 ms | median 0.3 ms, 95th percentile 1.1 ms, slowest 2.2 ms |
+| The same filtered to 5 km around a point | median 11 ms, 95th percentile 329 ms, slowest 1,105 ms | median 0.5 ms, 95th percentile 1.4 ms, slowest 4.6 ms |
+| Every street of one postcode, grouped by country | 1 ms | under 0.01 ms |
+| The streets of one country, largest first | 6 ms | 0.03 ms |
+| All 665,385 streets, nearest to a point first | 37 ms | 0.2 ms |
+| "vej" (304,416 matches), largest first | 131 ms | 0.06 ms |
+| "vej", nearest to a point first | 169 ms | 1.0 ms |
+| "vej" with a facet over every match | 142 ms | 3.4 ms |
+| "vej" by a number whose lowest values are all elsewhere (`n_addr` rising) | not run | 4.7 ms |
+| A common word and its own start ("vej v") | 5 ms | 1.2 ms |
+| A common word twice ("vej vej") | 483 ms | 2.3 ms |
 
-The machine was busy with other work during these runs, so they are on the slow side.
+Typesense's times are the search time it reports, in whole milliseconds; zig-search's are measured in process, with no HTTP or JSON. The machine was busy with other work during these runs, so both are on the slow side.
 
 Not good enough yet:
 
-- A facet, a count, or a sort by a column over a text query still reads every match, though no longer scores them: the time grows with the number of matches. Sorting matches by distance works out the distance of each.
+- A facet or a count over a text query reads every match, though it no longer scores them: the time grows with the number of matches. So does a sort by a column when the documents that come first in that order do not have the words.
 - A filter that says what a document must not be (`NOT`, `!=`) is asked about each document.
 - Indexing memory still grows with the index; a fixed bound comes with live writes.
-- None of this has been measured on the full 15.5 million streets yet, and the filtered rows have no Typesense numbers beside them.
+- None of this has been measured on the full 15.5 million streets yet.
 
 ## What it will be
 

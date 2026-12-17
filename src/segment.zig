@@ -1208,6 +1208,25 @@ pub const Segment = struct {
         return docs.items;
     }
 
+    /// The query as typed, ready to say of any document whether it matches: for a caller that
+    /// comes to the documents in an order of its own. Null when no document can match it so.
+    pub fn typed(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Typed {
+        const ready = (try self.prepare(arena, query, options)) orelse return null;
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning };
+        const found = try arena.alloc([]const Source, ready.words.len);
+        var fewest: u64 = std.math.maxInt(u64);
+        var more_ways = options.split_join;
+        for (found, ready.words) |*slot, word| {
+            slot.* = try searcher.sources(word, .without_typos);
+            if (slot.len == 0) return null;
+            var docs: u64 = 0;
+            for (slot.*) |source| docs += postings.Iterator.init(source.list).len();
+            fewest = @min(fewest, docs);
+            more_ways = more_ways or word.typos > 0;
+        }
+        return .{ .found = found, .fewest = fewest, .enough = if (more_ways) @max(options.typos_below, 1) else 1 };
+    }
+
     /// How well each of `docs` matches the query as typed: what `search` gives a document it
     /// finds that way. Every one of them must match it so, as the documents of `matching` do.
     pub fn scoresOf(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, docs: []const u32) ![]Score {
@@ -1415,6 +1434,35 @@ fn known(fields: []const *const Segment.Field, word: Word) bool {
     }
     return false;
 }
+
+/// A query as typed: see `Segment.typed`.
+pub const Typed = struct {
+    found: []const []const Source,
+    /// At most how many documents the rarest word is in.
+    fewest: u64,
+    /// With fewer matches than this, a search would not stop at the query as typed: it would
+    /// look for typos, move a space, or leave a word out.
+    enough: usize,
+
+    pub const Reader = struct {
+        unions: []Union,
+
+        /// Whether the document matches. Ask about documents in rising order.
+        pub fn has(self: *Reader, doc: u32) bool {
+            for (self.unions) |*word| {
+                if (word.advance(doc) != doc) return false;
+            }
+            return true;
+        }
+    };
+
+    /// A fresh reader, at the first document.
+    pub fn reader(self: *const Typed, arena: Allocator) !Reader {
+        const unions = try arena.alloc(Union, self.found.len);
+        for (unions, self.found) |*slot, sources| slot.* = try Union.init(arena, sources);
+        return .{ .unions = unions };
+    }
+};
 
 /// The lists each word of one query was found to match through. A query that matches nothing
 /// is tried again in other ways, mostly with the same words: each is looked up once.

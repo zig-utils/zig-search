@@ -52,6 +52,11 @@ pub const Options = struct {
     /// At most how many posting lists a filter reads for one of its tests: more values or
     /// buckets than this, and that test is asked document by document.
     filter_lists: usize = filter_mod.Filter.most_lists,
+    /// With text and an order by a number or by distance, the column's buckets are read in
+    /// that order and each document is asked whether it matches the text, which finds the
+    /// first few without reading every match. It is given up after this many documents, and
+    /// a sixteenth as many again for each one wanted. 0 is: never try.
+    read_ahead: usize = 4096,
 };
 
 pub const Group = struct {
@@ -158,7 +163,21 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     // Typos are decided by the page asked for, however many matches are read.
     search.typos_below = @min(search.typos_below, @max(page_end, 1));
     search.allow = allow;
-    if (has_words) {
+    const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0;
+    var read: ?InOrder = null;
+    if (has_words and order_only and !by_score and options.read_ahead > 0) {
+        if (try index.typed(arena, text, search)) |as_typed| {
+            // Worth it when the words are common: with rare ones, reading every match is
+            // little work and most buckets would be read for nothing.
+            if (as_typed.fewest >= index.doc_count / 64) {
+                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16));
+            }
+        }
+    }
+    if (read) |in_order| {
+        docs = in_order.docs;
+        exact = in_order.all;
+    } else if (has_words) {
         search.limit = std.math.maxInt(usize);
         // When enough match as typed, which documents match is known without working out
         // how well each does.
@@ -182,10 +201,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             exact = result.exhaustive;
         }
     } else {
-        var read: ?InOrder = null;
-        if (!by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0) {
-            read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end);
-        }
+        if (order_only) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize));
         if (read) |in_order| {
             docs = in_order.docs;
             exact = in_order.all;
@@ -319,11 +335,24 @@ const InOrder = struct {
     all: bool,
 };
 
-/// With no text to search, the first `wanted` documents by a number or by distance can be read
-/// from the column's buckets, nearest bucket first, without touching the rest. Returns those
-/// and maybe more, in no order: every document that could be among the first `wanted` is
-/// there. Null when the column cannot say, and every document has to be read.
-fn readInOrder(arena: Allocator, index: *const Segment, by: SortBy, column: ?*const columns.Column, allow: ?segment.Allow, wanted: usize) !?InOrder {
+/// The first `wanted` documents by a number or by distance can be read from the column's
+/// buckets, nearest bucket first, without touching the rest. Returns those and maybe more, in
+/// no order: every document that could be among the first `wanted` is there. With `typed`,
+/// only documents that match that text, and at most `most` documents are looked at.
+///
+/// Null when this cannot say, and the matches have to be read another way: the column has no
+/// buckets, too few documents were found before `most` ran out, or fewer match as typed than
+/// a search would settle for.
+fn readInOrder(
+    arena: Allocator,
+    index: *const Segment,
+    by: SortBy,
+    column: ?*const columns.Column,
+    allow: ?segment.Allow,
+    wanted: usize,
+    typed: ?*const segment.Typed,
+    most: usize,
+) !?InOrder {
     const from = column orelse return null;
     if (from.buckets == 0) return null;
     switch (by) {
@@ -371,17 +400,31 @@ fn readInOrder(arena: Allocator, index: *const Segment, by: SortBy, column: ?*co
     // The `wanted` least keys read so far, with the greatest of them on top.
     var heap: std.ArrayList(u64) = .empty;
     var stopped = false;
+    var looked_at: usize = 0;
+    const enough: usize = if (typed) |it| it.enough else 0;
+    // A bucket's documents start low again, so the text is opened anew for each.
+    var scratch = std.heap.ArenaAllocator.init(arena);
+    defer scratch.deinit();
     for (buckets) |bucket| {
         // A tie is still read: which of two equal documents comes first is not decided here.
-        if (heap.items.len == wanted and bucket.least > heap.items[0]) {
+        // And with text, until enough match that a search would look no further than the
+        // query as typed.
+        if (heap.items.len == wanted and bucket.least > heap.items[0] and docs.items.len >= enough) {
             stopped = true;
             break;
         }
+        if (looked_at >= most) return null;
+        _ = scratch.reset(.retain_capacity);
+        var matches: ?segment.Typed.Reader = if (typed) |it| try it.reader(scratch.allocator()) else null;
         var list = postings.Iterator.init(from.bucketDocs(bucket.at));
         var doc = list.next();
         while (doc != postings.no_more) : (doc = list.next()) {
+            looked_at += 1;
             if (allow) |it| {
                 if (!it.passes(it.context, doc)) continue;
+            }
+            if (matches) |*reader| {
+                if (!reader.has(doc)) continue;
             }
             try docs.append(arena, doc);
             const key: u64 = switch (by) {
@@ -413,6 +456,8 @@ fn readInOrder(arena: Allocator, index: *const Segment, by: SortBy, column: ?*co
     // Documents with no value, or with one that is in no bucket, come after all of these.
     const others = from.present.len > 0 or from.outside > 0;
     if (docs.items.len < wanted and others) return null;
+    // With so few as typed, a search looks for typos or leaves words out.
+    if (docs.items.len < enough) return null;
     return .{ .docs = docs.items, .all = !stopped and !others };
 }
 
@@ -637,4 +682,50 @@ test "what cannot be asked" {
     try std.testing.expectError(error.UnknownColumn, index.query("", "", .{ .facets = &.{.{ .column = "nowhere" }} }));
     try std.testing.expectError(error.WrongType, index.query("", "", .{ .group_by = "at" }));
     try std.testing.expectError(error.UnknownColumn, index.query("", "nowhere = 1", .{}));
+}
+
+test "text in the order of a number is read from the buckets, or not" {
+    const allocator = std.testing.allocator;
+    var builder = try segment.Builder.init(allocator, &.{"name"}, .{});
+    defer builder.deinit();
+    builder.bucket_docs = 2;
+    try builder.setColumns(&.{.{ .name = "rank", .kind = .int }});
+    _ = try builder.addWith("0", &.{"low lane"}, &.{.{ .int = 0 }});
+    var rank: i64 = 1;
+    while (rank <= 30) : (rank += 1) _ = try builder.addWith("m", &.{"main street"}, &.{.{ .int = rank }});
+    _ = try builder.addWith("31", &.{"birch lane"}, &.{.{ .int = 50 }});
+    _ = try builder.addWith("32", &.{"birck lane"}, &.{.{ .int = 60 }});
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const up = [_]SortBy{.{ .column = .{ .name = "rank" } }};
+    const down = [_]SortBy{.{ .column = .{ .name = "rank", .descending = true } }};
+
+    // A common word: the first few are found without reading the rest.
+    const lowest = try run(arena, &index, "main", .{ .sort = &up, .limit = 3 });
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, lowest.docs);
+    try std.testing.expect(!lowest.found_exact);
+    const highest = try run(arena, &index, "main", .{ .sort = &down, .limit = 3 });
+    try std.testing.expectEqualSlices(u32, &.{ 30, 29, 28 }, highest.docs);
+    // Told not to, it reads every match and gives the same.
+    const counted = try run(arena, &index, "main", .{ .sort = &up, .limit = 3, .read_ahead = 0 });
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, counted.docs);
+    try std.testing.expect(counted.found_exact);
+    try std.testing.expectEqual(@as(usize, 30), counted.found);
+
+    // Too few match as typed, so one with a typo belongs there too.
+    const with_typo = try run(arena, &index, "birch", .{ .sort = &down, .limit = 5, .search = .{ .prefix = false, .typos_below = 3 } });
+    try std.testing.expectEqualSlices(u32, &.{ 32, 31 }, with_typo.docs);
+    // Enough match as typed, so it does not.
+    const as_typed = try run(arena, &index, "birch", .{ .sort = &down, .limit = 5, .search = .{ .prefix = false } });
+    try std.testing.expectEqualSlices(u32, &.{31}, as_typed.docs);
+
+    // Given up before the second is found, the page is still whole.
+    const far_apart = try run(arena, &index, "lane", .{ .sort = &up, .limit = 2, .read_ahead = 2, .search = .{ .prefix = false } });
+    try std.testing.expectEqualSlices(u32, &.{ 0, 31 }, far_apart.docs);
 }
