@@ -124,10 +124,18 @@ An HNSW graph per segment with int8 (and optionally binary) quantization, memory
 
 ## Server
 
-- One event loop per core, zero-copy request parsing, a result cache, and a bound on concurrent work.
-- A request that reaches its deadline returns the best results found so far with a flag, never an empty timeout.
-- Multi-tenancy inside the engine: a namespace per project, hashed API keys, scoped keys, per-key rate limits, per-tenant quotas and usage counters.
-- Availability in the first version: one writer and read replicas fed by segment shipping. Multi-writer consensus is out of scope for now.
+`zig-search serve <directory>` is the node: [src/server.zig](../src/server.zig) over [zig-http](https://github.com/zig-utils/zig-http).
+
+- **Threads.** One event loop per core. A search is answered by the worker that read it: a shared lock on the node to find the collection, the collection's own shared lock to read it, and no hand-off. On Linux every worker has its own `SO_REUSEPORT` listener; macOS would give every connection to one of them, so there one thread accepts and gives each worker its turn.
+- **Searches beside writes.** A collection keeps two answers to "which documents are removed": the truth, which the writer changes as it goes, and what searches have been shown. `refresh` builds the segments of fresh documents outside the lock, then under it puts them in place and shows the removals. So a search sees each document as it was or as it is, never neither, and is held up only for that swap. A flush and a merge swap their segments in the same way.
+- **Writes.** Writes to one collection take turns. A request's documents are logged, committed, refreshed and only then answered. A collection that is dropped is closed when the last search of it ends.
+- **Namespaces** are tenants: a directory each, with limits on collections, documents and searches a second (a bucket that holds a second's worth), and counters of what was used. Nothing of one can be named from another.
+- **Keys.** The node's own key comes from the environment and may do anything. Other keys are random, shown once and kept as SHA-256 hashes in `node.json` beside the namespaces and aliases, which is written whole and renamed into place. A key has a namespace, a role, the collections it reaches and its own rate.
+- **Aliases** are a name for a collection, changed under the node's lock: the step that moves a release.
+- **Answers kept.** Each collection keeps answers by the question's bytes, with the collection's generation, which every write raises. One budget of memory is shared by the node.
+- **Deadlines.** A search has a time by which it stops looking further; it is asked between the steps of a search (all words, one left out, fewer), and what was found by then is returned marked `partial`.
+- **Metrics.** Prometheus text at `/metrics`: requests, errors, rate limits, documents, cache, and a histogram of search times.
+- **Not yet:** writes on a thread of their own, scoped keys, TLS, replicas fed by segment shipping. Multi-writer consensus is out of scope for now.
 
 ## Targets
 

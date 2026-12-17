@@ -144,7 +144,9 @@ const Namespace = struct {
 
 /// Answers kept to be given again while the collection has not changed.
 const Cache = struct {
-    const slots = 1024;
+    /// Each question has one place, and takes it from whatever was there: with many more
+    /// places than questions asked often, few are lost that way.
+    const slots = 8192;
     const largest = 256 * 1024;
 
     const Slot = struct { hash: u64 = 0, generation: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
@@ -1702,5 +1704,139 @@ test "the server answers over a socket, with many connections at once" {
             try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
             try testing.expect(std.mem.indexOf(u8, answer, "\"found\":1") != null);
         }
+    }
+}
+
+fn foundIn(body: []const u8) !u64 {
+    const at = (std.mem.indexOf(u8, body, "\"found\":") orelse return error.NoCount) + 8;
+    var end = at;
+    while (end < body.len and std.ascii.isDigit(body[end])) end += 1;
+    return std.fmt.parseInt(u64, body[at..end], 10);
+}
+
+test "random requests give what a list of the documents gives" {
+    // No word begins another, so a word finds the documents that hold it and no others.
+    const words = [_][]const u8{ "alder", "birch", "cedar", "dogwood", "elm", "fir", "ginkgo", "hazel" };
+    const ids = 24;
+    var path_buf: [256]u8 = undefined;
+    var body_buf: [1024]u8 = undefined;
+    for (1..5) |seed| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/trees", "root-key", "{\"fields\":[\"name\"]}"), &t);
+        // Which two words each document holds, when there is one.
+        var model: [ids]?[2]u8 = @splat(null);
+
+        for (0..400) |_| {
+            const choice = random.uintLessThan(u8, 100);
+            if (choice < 40) {
+                var len: usize = 0;
+                for (0..1 + random.uintLessThan(usize, 4)) |_| {
+                    const id = random.uintLessThan(usize, ids);
+                    const pair = [2]u8{ random.uintLessThan(u8, words.len), random.uintLessThan(u8, words.len) };
+                    len += (try std.fmt.bufPrint(body_buf[len..], "{{\"id\":\"{d}\",\"name\":\"{s} {s}\"}}\n", .{ id, words[pair[0]], words[pair[1]] })).len;
+                    model[id] = pair;
+                }
+                try expectStatus(200, try t.call(.POST, "/v1/collections/trees/documents", "root-key", body_buf[0..len]), &t);
+                try testing.expect(t.has("\"failed\":0,\"refused\":0"));
+            } else if (choice < 55) {
+                const id = random.uintLessThan(usize, ids);
+                const path = try std.fmt.bufPrint(&path_buf, "/v1/collections/trees/documents/{d}", .{id});
+                try expectStatus(if (model[id] == null) 404 else 200, try t.call(.DELETE, path, "root-key", ""), &t);
+                model[id] = null;
+            } else if (choice < 95) {
+                const word = random.uintLessThan(u8, words.len);
+                var want: u64 = 0;
+                for (model) |maybe| {
+                    if (maybe) |pair| want += @intFromBool(pair[0] == word or pair[1] == word);
+                }
+                const path = try std.fmt.bufPrint(&path_buf, "/v1/collections/trees/search?q={s}&typos=0&count=true&limit={d}", .{ words[word], random.uintLessThan(u8, 5) });
+                try expectStatus(200, try t.call(.GET, path, "root-key", ""), &t);
+                try testing.expectEqual(want, try foundIn(t.body));
+                // Asked again at once, it is what was kept, and the same.
+                const first = try testing.allocator.dupe(u8, t.body);
+                defer testing.allocator.free(first);
+                const was_cached = t.cached;
+                try expectStatus(200, try t.call(.GET, path, "root-key", ""), &t);
+                try testing.expectEqualStrings(first, t.body);
+                try testing.expect(t.cached or was_cached);
+            } else {
+                t.deinit();
+                node.close();
+                node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+                t = Tester.init(node);
+            }
+        }
+    }
+}
+
+const Watcher = struct {
+    node: *Node,
+    stop: std.atomic.Value(bool) = .init(false),
+    searches: usize = 0,
+    wrong: usize = 0,
+
+    fn watch(self: *Watcher) void {
+        var t = Tester.init(self.node);
+        defer t.deinit();
+        var path_buf: [128]u8 = undefined;
+        while (!self.stop.load(.acquire)) {
+            // Now and then a question never asked before, so that not all is from what was kept.
+            const path = std.fmt.bufPrint(&path_buf, "/v1/collections/streets/search?q=main&count=true&limit={d}", .{self.searches % 7}) catch unreachable;
+            const status = t.call(.GET, path, "root-key", "") catch 0;
+            self.searches += 1;
+            const found = foundIn(t.body) catch 0;
+            if (status != 200 or found != 30) self.wrong += 1;
+        }
+    }
+};
+
+test "searches beside writes to the node see every document, from many threads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..30) |id| try body.print(testing.allocator, "{{\"id\":\"{d}\",\"name\":\"Main Street\"}}\n", .{id});
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", body.items), &t);
+
+    var watchers: [3]Watcher = undefined;
+    var threads: [3]std.Thread = undefined;
+    for (&watchers, &threads) |*watcher, *thread| {
+        watcher.* = .{ .node = node };
+        thread.* = try std.Thread.spawn(.{}, Watcher.watch, .{watcher});
+    }
+    var failure: ?anyerror = null;
+    var bad_status: usize = 0;
+    for (0..300) |round| {
+        body.clearRetainingCapacity();
+        for (0..3) |n| body.print(testing.allocator, "{{\"id\":\"{d}\",\"name\":\"Main Road {d}\"}}\n", .{ (round * 3 + n) % 30, round }) catch |err| {
+            failure = err;
+        };
+        const status = t.call(.POST, "/v1/collections/streets/documents", "root-key", body.items) catch |err| status: {
+            failure = err;
+            break :status 0;
+        };
+        if (status != 200) bad_status += 1;
+    }
+    for (&watchers, &threads) |*watcher, *thread| {
+        watcher.stop.store(true, .release);
+        thread.join();
+    }
+    if (failure) |err| return err;
+    try testing.expectEqual(@as(usize, 0), bad_status);
+    for (&watchers) |*watcher| {
+        try testing.expect(watcher.searches > 0);
+        try testing.expectEqual(@as(usize, 0), watcher.wrong);
     }
 }

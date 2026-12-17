@@ -18,7 +18,8 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Compressed document store (LZ4 blocks) | Working, tested and fuzzed |
 | Collections: live writes, replacing and removing documents, a write-ahead log, merges in the background, crash recovery | Working, tested, fuzzed against a model, killed 600 times without losing a reported change, and fuzzed against a model of a power cut |
 | Search over several segments that returns what one segment would | Working, tested and fuzzed |
-| HTTP server, API keys, multi-tenancy | Planned |
+| Searches from many threads beside the one that writes, each seeing every document as it was or as it is | Working, tested from several threads |
+| HTTP server with a native API: namespaces for tenants, hashed keys with roles, limits, aliases, a cache of answers, deadlines, metrics | Working, tested against a model and from several threads; held 1,000 searches a second on a laptop |
 | Typesense- and Meilisearch-compatible APIs | Planned |
 | Vector and hybrid search | Planned |
 
@@ -56,6 +57,42 @@ A segment file is written once. A **collection** is a directory that documents c
 ```
 
 A change is done when its commit returns: `put` commits every 1,000 documents (`--batch`), and waits for the disk each time unless told `--no-sync`. A process that is killed loses nothing it had committed, and nor does a power cut when commits wait for the disk (on macOS that means the drive itself, which costs about 3 ms a commit). How this works is in [docs/DESIGN.md](docs/DESIGN.md#collections).
+
+## Serve it
+
+```sh
+ZIG_SEARCH_ADMIN_KEY=<a long secret> ./zig-out/bin/zig-search serve data --port 8108
+
+K="Authorization: Bearer <the same secret>"
+curl -X PUT -H "$K" localhost:8108/v1/collections/streets \
+  -d '{"fields":["name","city"],"columns":[{"name":"country","type":"keyword"},{"name":"population","type":"int"}]}'
+curl -X POST -H "$K" localhost:8108/v1/collections/streets/documents --data-binary @streets.jsonl
+curl -H "$K" 'localhost:8108/v1/collections/streets/search?q=main+st&limit=5&filter=country+%3D+dk&sort=-population&facets=country'
+curl -X POST -H "$K" localhost:8108/v1/collections/streets/search -d '{"q":"main st","limit":5,"count":true}'
+```
+
+- **Documents** are sent one JSON object a line. They are on disk and can be searched for when the answer comes back; a search never sees a document gone between its removal and what replaced it.
+- **Searches** take `q`, `limit`, `offset`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `count` and `timeout_ms`, in the address or as a JSON object. A search that runs out of time returns what it has with `"partial": true`.
+- **Namespaces** keep tenants apart: `PUT /v1/namespaces/acme` with limits on collections, documents and searches a second. The same collection name in two namespaces is two collections.
+- **Keys** are made with `POST /v1/keys` for one namespace, with a role (`search`, `write` or `admin`), the collections they reach (`*`, names, or `prefix*`) and their own searches a second. A key is shown once; the node keeps its hash.
+- **Aliases** (`PUT /v1/aliases/live` with `{"collection":"streets-v2"}`) move a name to another collection in one step.
+- **`GET /metrics`** gives Prometheus numbers, and `GET /v1/namespaces/acme` what a tenant has used.
+
+The whole list of paths is at the top of [src/server.zig](src/server.zig). The server is [zig-http](https://github.com/zig-utils/zig-http): a thread per core, each answering searches itself with no hand-off.
+
+### The server under load
+
+665,385 streets with six columns, on a laptop whose other programs kept its load average at 14 to 18 on 11 cores throughout, so every time here is longer than the server's own. `zig build load` asks at a fixed rate and times each search from when it was due, so a late answer is charged in full. The 1,190 queries of the mix are asked in turn.
+
+| | Answered | From when sent: median / 95th / 99th | From when due: 95th / 99th |
+|---|---|---|---|
+| 1,000 a second, nothing kept (`--cache-mb 0`), 8 connections | 1,000 a second, none failed | 0.30 / 9.2 / 18 ms | 27 / 51 ms |
+| 1,000 a second, answers kept | 1,000 a second, none failed, 81% from what was kept | 0.09 / 1.2 / 7.6 ms | 2.9 / 14 ms |
+| 5,000 a second asked, nothing kept, 32 connections | 4,127 a second, none failed | 1.8 / 33 / 64 ms | behind |
+| 500 a second with exact counts while all 665,385 documents are put again | 484 a second, none failed | 0.93 / 45 / 114 ms | 451 / 555 ms |
+
+- **Memory:** 147 MB resident while serving, 454 MB at the most while every document was replaced.
+- **Loading over HTTP** in requests of 5,000 documents: 14.5 s (46,000 a second), each request synced to the drive; 25.9 s when it replaced every document while the collection was searched.
 
 ## First numbers
 
@@ -114,7 +151,11 @@ Collections, on the same 665,385 streets (macOS, where every sync now waits for 
 
 Not good enough yet:
 
-- A collection is still used by one thread at a time. A merge now runs on a thread of its own and a commit takes it up when it is done, but a search cannot run beside a write: that comes with the server.
+- The server's times above are from a laptop that was busy with other work, and say little about its tail. They have to be taken again on a quiet Linux machine, which is also where the server has not run at all yet: only its build for Linux was checked.
+- A write is done by the worker thread that read it, and other connections of that worker wait meanwhile: while documents were loaded, one search in a hundred took 114 ms or more. Writes need a thread of their own.
+- The cache of answers gives each question one place, and loses it to the next question that lands there.
+- A search checks its deadline between its steps, not inside one.
+- The server has no TLS of its own, no scoped keys, and no way to read documents back in bulk.
 - A merge builds the table of ids of its segment in memory, 16 bytes or more for each document, and `optimize` of 2.66 million documents took 353 MB. Segments made by a merge are capped at a million documents unless `optimize` is asked for.
 - Loading 100,000 documents a second is reached on this laptop only when commits are 8,192 documents or the log is not synced. It has not been measured on Linux, or on the 15.5 million streets.
 - The power-cut test is a model of a disk. It checks the order of writes and syncs, not the drive or the operating system.
@@ -125,7 +166,7 @@ Not good enough yet:
 
 ## What it will be
 
-- **One static binary** that serves a native HTTP API, plus Typesense-compatible and Meilisearch-compatible APIs, so existing clients keep working.
+- **One static binary** that serves the native HTTP API it has now, plus Typesense-compatible and Meilisearch-compatible APIs, so existing clients keep working.
 - **A library** for Zig (`@import("search")`), for C (`include/zig_search.h`) and for Bun (`ts/index.ts`), so an application can run the engine in its own process with no server.
 - **Indexes on disk:** immutable, memory-mapped segments with a write-ahead log for new writes.
 
@@ -150,7 +191,7 @@ bun scripts/check-pin.ts        # the Zig pin agrees across zon, deps.yaml, CI a
 
 ## Dependencies
 
-Zig dependencies are declared in `build.zig.zon` as pantry registry tarballs with a hash, never as relative paths, so a fresh clone builds without sibling checkouts.
+Zig dependencies are declared in `build.zig.zon` with a hash, never as relative paths, so a fresh clone builds without sibling checkouts: pantry registry tarballs, and [zig-http](https://github.com/zig-utils/zig-http) by commit until it has its first release there.
 
 ## License
 

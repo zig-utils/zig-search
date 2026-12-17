@@ -35,6 +35,21 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // What asks a running server so many searches a second: `zig build load -- <port> ...`.
+    const load_exe = b.addExecutable(.{
+        .name = "zig-search-load",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/load.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http", .module = http_mod }},
+        }),
+    });
+    b.installArtifact(load_exe);
+    const run_load = b.addRunArtifact(load_exe);
+    run_load.addPassthruArgs();
+    b.step("load", "Ask a running server so many searches a second").dependOn(&run_load.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

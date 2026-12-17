@@ -21,8 +21,8 @@
         },
         // By commit until zig-http has its first release on the pantry registry.
         .http = .{
-            .url = "git+https://github.com/zig-utils/zig-http.git#d5d8f1ceb744758887f80326fca135e64a8e0f6e",
-            .hash = "zig_http-0.1.0-jwO_7Q1rAQBSO07hS52t9B9u65CpocdPD4SPFK17sJUH",
+            .url = "git+https://github.com/zig-utils/zig-http.git#2dcc590ad7cca574f310d06a4c2fb5cff997c7b0",
+            .hash = "zig_http-0.1.0-jwO_7TiDAQCgAB4dxO4CJ2yRSSIowN8n3Xddo37ecLqp",
         },
     },
 
