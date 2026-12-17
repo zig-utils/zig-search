@@ -16,7 +16,8 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Filters, sorting, facets, grouping, geo radius and box, distance sort, paging | Working, tested and fuzzed against a brute-force check |
 | Buckets by value and by place, for range and area filters and for sorted reads | Working, tested and fuzzed |
 | Compressed document store (LZ4 blocks) | Working, tested and fuzzed |
-| Live writes, crash recovery | Planned |
+| Collections: live writes, replacing and removing documents, a write-ahead log, merges, crash recovery | Working, tested, fuzzed against a model, and killed 600 times without losing a reported change |
+| Search over several segments that returns what one segment would | Working, tested and fuzzed |
 | HTTP server, API keys, multi-tenancy | Planned |
 | Typesense- and Meilisearch-compatible APIs | Planned |
 | Vector and hybrid search | Planned |
@@ -42,6 +43,19 @@ zig build -Doptimize=fast
 Results are ranked by how well they match (see [docs/DESIGN.md](docs/DESIGN.md#ranking)); equal matches come back in the order the documents were indexed, so index the most important documents first. `--sort` puts them in another order, `--group` gathers them by a column, and `--offset` pages. The filter language is described in [docs/DESIGN.md](docs/DESIGN.md#filters).
 
 `zig-search bench streets.zseg queries.txt` runs a file of queries, one per line, and prints the time of each.
+
+A segment file is written once. A **collection** is a directory that documents can be put into, replaced in and removed from while it is searched:
+
+```sh
+./zig-out/bin/zig-search create streets name,city country:keyword,population:int   # documents are told apart by "id"
+./zig-out/bin/zig-search put streets streets.jsonl      # adds, or replaces by id
+./zig-out/bin/zig-search delete streets 1234
+./zig-out/bin/zig-search get streets 5678
+./zig-out/bin/zig-search search streets "main st" 5 --filter "country = dk"
+./zig-out/bin/zig-search optimize streets               # one segment, removed documents dropped
+```
+
+A change is done when its commit returns: `put` commits every 1,000 documents (`--batch`), and waits for the disk each time unless told `--no-sync`. A process that is killed loses nothing it had committed. How this works is in [docs/DESIGN.md](docs/DESIGN.md#collections).
 
 ## First numbers
 
@@ -80,11 +94,26 @@ With columns on the same index, both engines given the same four columns (countr
 
 Typesense's times are the search time it reports, in whole milliseconds; zig-search's are measured in process, with no HTTP or JSON. The machine was busy with other work during these runs, so both are on the slow side.
 
+Collections, on the same 665,385 streets:
+
+| Measure | Result |
+|---|---|
+| Putting them all, committing every 1,000, segments of 8,192 merged as they gather | 20 s (33,000 a second), 518 MB peak |
+| The same with segments of 65,536 (`--flush 65536`) | 14 s (47,000 a second), 533 MB peak |
+| Writing to the log and memory alone, before any segment is built | 2.8 s (240,000 a second) |
+| The 1,190 queries over the four segments that leaves | median 0.07 ms, 95th percentile 1.3 ms, slowest 3.7 ms; the same first result and count as one segment for every query, filtered or not |
+| Memory while serving those | 96 MB |
+| Merging everything into one segment (`optimize`) | 6.8 s, 544 MB peak |
+| Killed with SIGKILL at a random moment, 600 times over 5.2 million changes | every change reported done was there afterwards, and nothing half done |
+
 Not good enough yet:
 
+- A merge builds its segment again from the stored documents, so a document is indexed again each time its segment grows eight times, and a merge of a million documents needs about half a gigabyte. Merging the posting lists themselves would cost a fraction of both, and is what a bounded-memory import of 15.5 million streets needs.
+- A collection is used by one thread at a time, and a merge runs inside the commit that sets it off: a commit now and then takes as long as a merge. Readers that carry on during writes and merges come with the server.
+- The first search after a write builds a small segment of the fresh documents: up to a quarter of them at a time, which at 8,192 should be about 14 ms going by the indexing rate. That has not been measured on its own.
 - A facet or a count over a text query reads every match, though it no longer scores them: the time grows with the number of matches. So does a sort by a column when the documents that come first in that order do not have the words.
 - A filter that says what a document must not be (`NOT`, `!=`) is asked about each document.
-- Indexing memory still grows with the index; a fixed bound comes with live writes.
+- Building one segment file with `index` still takes memory that grows with it.
 - None of this has been measured on the full 15.5 million streets yet.
 
 ## What it will be
@@ -106,6 +135,7 @@ zig build test                  # every Zig module plus the C smoke test
 zig build test -Doptimize=safe  # the same with ReleaseSafe
 zig build lib -Doptimize=fast   # zig-out/lib: static + shared library, zig-out/include: header
 zig build fuzz -Dfuzz-iterations=100000 -Dfuzz-seed=1
+tools/crash_loop.py zig-out/bin/zig-search /tmp/crash 300   # kill a writer 300 times; nothing reported may be lost
 zig build bench -- zig-out/bench.json   # zig-bench benchmarks, JSON results
 bun test ts                     # the Bun binding against zig-out
 bun scripts/check-pin.ts        # the Zig pin agrees across zon, deps.yaml, CI and this README

@@ -11,7 +11,7 @@ This is the plan the engine is being built to. Parts that exist are marked in th
 
 ## Storage
 
-- A collection is a set of **immutable segments**, each a memory-mapped file, plus a write-ahead log and a small in-memory segment for writes that have not been flushed. Background merges combine small segments.
+- A collection is a set of **immutable segments**, each a memory-mapped file, plus a write-ahead log and a small in-memory segment for writes that have not been flushed. Merges combine small segments. See [Collections](#collections).
 - A **manifest** names the live segments. Replacing it is atomic, which is what makes snapshots (hard links), replicas (ship the new segments) and alias swaps cheap.
 - Deletes are a bitmap per segment until a merge drops the documents.
 
@@ -94,6 +94,26 @@ The filter is applied inside the text search: the search goes as if the other do
    - With text in such an order, the same read asks each document whether it has the words as typed. It is tried when the rarest word is in at least one document in 64, and given up after `read_ahead` documents (4,096, and 256 more for each one wanted), when every match is read instead. It also goes on until as many match as typed as a search would settle for without looking for typos.
 5. With grouping, documents with the same value gather behind the best of them.
 6. A page is taken, of groups or of documents, with the number of matches. When the page can be had without reading every match, the count is a lower bound and says so.
+
+## Collections
+
+A segment never changes, so a collection (`src/collection.zig`) is several segments and the little that is not in one yet.
+
+- **The log.** Every change is first a record in a write-ahead log (`src/wal.zig`): the length of its payload, a CRC-32, a kind, and the payload, which is a whole document or the id of one to remove. Records gather in memory and `commit` writes them; a change is done when `commit` returns. With `sync` (the default) that is when they are on disk; without, when the operating system has them, which outlasts the process but not a power cut.
+- **A cut-off end.** A process killed part-way through a write leaves a record cut short. Reading a log stops at the first record that is not whole and right, and the file is cut there before anything is added.
+- **Fresh documents** are kept in memory. A search builds a segment of them when it needs one, and a second small one for the few that have come since, so that a write followed by a search does not build everything again.
+- **A flush** writes the fresh documents as a segment file, starts a new log, and then replaces the manifest: after 8,192 documents or 16 MB by default.
+- **Finding a document by id.** Beside each segment is a table of 64-bit slots, at most half full: half a hash of the id and the document's number. A put looks its id up in every segment, newest first; the half hash settles nearly every miss without reading a document, and a hit is checked against the stored document.
+- **Removing.** Replacing or removing a document sets a bit for it in its segment. Searches leave those out (`query.Options.deleted`), and a merge drops them.
+- **The manifest** names the segments in order, holds the removed bits of each, the schema, and which log goes with them. It is written to a new file and renamed over the old one, so it is always one state or the next. Files that no manifest names are cleared away when the collection is opened.
+- **Opening** reads the manifest and plays the log back. Playing a record twice does no harm: a put first removes whatever has its id, and a delete of something gone does nothing. So the log may be older than the manifest beside it, which is what a merge leaves; and a merge commits the log first, so the removed bits it writes down are never ahead of it.
+- **Merging.** Segments are of a size by how many documents they hold: up to 8,192, up to eight times that, and so on. Eight neighbours of one size are merged into one of the next, as is any segment more than half removed. Merging only neighbours keeps documents in the order they were last put, which is the order equal matches come back in. A merge builds its segment from the stored documents of the old ones; merging posting lists directly is still to come.
+
+### Searching several segments
+
+Every segment is asked, and the answers are put together: pages merged by the same keys a segment sorts by (a keyword by its text, since a segment's own numbering of its strings means nothing outside it), counts added, facet values added up by value, groups joined by value.
+
+What comes back does not depend on how the documents are spread over segments. A search of one segment decides for itself how far to go: the query as typed if enough match that way, otherwise with typos and moved spaces; and when nothing has every word, without any one of them, then with fewer and fewer from the start. Left to themselves, two segments would decide differently, and a document with a typo in one would be returned although enough matched as typed in the other. So the collection decides for all of them: it asks how many match one step as typed, across segments, stopping as soon as there are enough, and then asks each segment for exactly that step (`segment.Stage`). The fuzzer checks that a collection, whatever its segments, answers as one segment built from the same documents does.
 
 ## Vectors
 
