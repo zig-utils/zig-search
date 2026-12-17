@@ -58,6 +58,8 @@ pub const Node = union(enum) {
     compare: struct { column: []const u8, op: Op, value: Literal },
     in: struct { column: []const u8, values: []const Literal },
     exists: []const u8,
+    /// A searched field that has every word of `text`, each as a whole word, anywhere in it.
+    has: struct { field: []const u8, text: []const u8 },
     /// Centre as latitude and longitude in degrees.
     geo_radius: struct { column: []const u8, centre: [2]f64, metres: f64 },
     geo_box: struct { column: []const u8, from: [2]f64, to: [2]f64 },
@@ -245,6 +247,11 @@ const Parser = struct {
             try self.advance();
             return self.add(.{ .exists = name });
         }
+        if (self.isWord("has")) {
+            try self.advance();
+            const words = try self.literal();
+            return self.add(.{ .has = .{ .field = name, .text = words.text } });
+        }
         if (self.isWord("in")) {
             try self.advance();
             try self.expect(.open_list);
@@ -298,6 +305,8 @@ pub const Filter = struct {
         keyword: struct { column: *const columns.Column, low: u32, high: u32 },
         geo_radius: struct { column: *const columns.Column, centre: [2]f64, metres: f64 },
         geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
+        /// The documents that pass, smallest first: read once from the words' own lists.
+        docs: []const u32,
     };
 
     pub fn init(arena: Allocator, expr: Expr, index: *const segment.Segment) (Error || Allocator.Error)!Filter {
@@ -409,6 +418,21 @@ pub const Filter = struct {
             },
             .not => |inner| return put(arena, tests, .{ .not = try build(arena, tests, expr, inner, index) }),
             .exists => |name| return put(arena, tests, .{ .exists = try find(index, name) }),
+            .has => |has| {
+                if (index.field(has.field) == null) return error.UnknownColumn;
+                const docs = index.matching(arena, has.text, .{
+                    .fields = &.{has.field},
+                    .prefix = false,
+                    .typos = 0,
+                    .drop_words = false,
+                    .split_join = false,
+                    .limit = std.math.maxInt(usize),
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidFilter,
+                };
+                return put(arena, tests, if (docs) |found| .{ .docs = found } else .none);
+            },
             .compare => |compare| return comparison(arena, tests, try find(index, compare.column), compare.op, compare.value),
             .in => |in| {
                 const column = try find(index, in.column);
@@ -485,6 +509,11 @@ pub const Filter = struct {
             },
             .not => |inner| return !self.check(inner, doc),
             .exists => |column| return column.has(doc),
+            .docs => |docs| return std.sort.binarySearch(u32, docs, doc, struct {
+                fn order(wanted: u32, have: u32) std.math.Order {
+                    return std.math.order(wanted, have);
+                }
+            }.order) != null,
             .int => |it| return holds(i64, it.column.int(doc) orelse return false, it.op, it.value),
             .number => |it| return holds(f64, it.column.number(doc) orelse return false, it.op, it.value),
             .keyword => |it| {
@@ -545,6 +574,47 @@ pub fn inBox(point: [2]f64, from: [2]f64, to: [2]f64) bool {
     if (point[0] < @min(from[0], to[0]) or point[0] > @max(from[0], to[0])) return false;
     if (from[1] <= to[1]) return point[1] >= from[1] and point[1] <= to[1];
     return point[1] >= from[1] or point[1] <= to[1];
+}
+
+test "a searched field is asked for words, wherever they are in it" {
+    const allocator = std.testing.allocator;
+    var builder = try segment.Builder.init(allocator, &.{ "name", "town" }, .{});
+    defer builder.deinit();
+    _ = try builder.add("0", &.{ "Unter den Linden", "Berlin" });
+    _ = try builder.add("1", &.{ "Lindenstraße", "Linden" });
+    _ = try builder.add("2", &.{ "Den Haag Weg", "Unter" });
+    _ = try builder.add("3", &.{ "linden den", "" });
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try segment.Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { text: []const u8, docs: []const u32 }{
+        .{ .text = "name HAS linden", .docs = &.{ 0, 3 } },
+        .{ .text = "name has \"den LINDEN\"", .docs = &.{ 0, 3 } },
+        .{ .text = "name HAS 'unter den'", .docs = &.{0} },
+        .{ .text = "town HAS linden", .docs = &.{1} },
+        // Not the start of a word, and not a word with a typo.
+        .{ .text = "name HAS lind", .docs = &.{} },
+        .{ .text = "name HAS lindem", .docs = &.{} },
+        .{ .text = "name HAS \"\"", .docs = &.{} },
+        .{ .text = "NOT name HAS den", .docs = &.{1} },
+        .{ .text = "name HAS weg OR town HAS berlin", .docs = &.{ 0, 2 } },
+    };
+    for (cases) |case| {
+        const made = try Filter.init(a, try parse(a, case.text, null), &index);
+        var got: std.ArrayList(u32) = .empty;
+        for (0..index.doc_count) |doc| {
+            if (made.passes(@intCast(doc))) try got.append(a, @intCast(doc));
+        }
+        std.testing.expectEqualSlices(u32, case.docs, got.items) catch |err| {
+            std.debug.print("filter: {s}\n", .{case.text});
+            return err;
+        };
+    }
+    try std.testing.expectError(error.UnknownColumn, Filter.init(a, try parse(a, "nowhere HAS x", null), &index));
 }
 
 const TestIndex = struct {

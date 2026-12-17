@@ -419,3 +419,90 @@ describe('synonyms, curation and presets', () => {
     expect(await typesense.getPreset(PRESET)).toBeNull()
   })
 })
+
+describe('beyond what the driver asks', () => {
+  const search = async (query: string) => (await raw('GET', `/collections/${BOOKS}/documents/search?${query}`)).json
+  const found = async (query: string) => (await search(query)).hits.map((h: any) => h.document.id).sort()
+
+  test('a string is filtered by its words, or with = by the whole of it', async () => {
+    expect(await found('q=*&filter_by=title:the')).toEqual(['1', '2', '5'])
+    expect(await found('q=*&filter_by=title:=the')).toEqual([])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=The Hobbit')}`)).toEqual(['1'])
+    expect(await found('q=*&filter_by=genres:fiction')).toEqual(['3', '4', '5'])
+    expect(await found('q=*&filter_by=genres:=fiction')).toEqual([])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:[hobbit, dune]')}`)).toEqual(['1', '3'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:the && genres:classic')}`)).toEqual(['1', '5'])
+    // Not the start of a word.
+    expect(await found('q=*&filter_by=title:hobb')).toEqual([])
+  })
+
+  test('the words asked for are marked in what was found', async () => {
+    const one = (await search('q=hobbit&query_by=title')).hits[0]
+    expect(one.highlight).toEqual({ title: { matched_tokens: ['Hobbit'], snippet: 'The <mark>Hobbit</mark>' } })
+    expect(one.highlights).toEqual([{ field: 'title', matched_tokens: ['Hobbit'], snippet: 'The <mark>Hobbit</mark>' }])
+    // The start of a word, with tags of the asker's own.
+    const typed = (await search('q=neuro&query_by=title&highlight_start_tag=%5B&highlight_end_tag=%5D')).hits[0]
+    expect(typed.highlight.title.snippet).toBe('[Neuro]mancer')
+    // Each value of a list, and which of them.
+    const listed = (await search('q=cyberpunk&query_by=genres')).hits[0]
+    expect(listed.highlight).toEqual({ genres: [{ matched_tokens: [], snippet: 'science fiction' }, { matched_tokens: ['cyberpunk'], snippet: '<mark>cyberpunk</mark>' }] })
+    expect(listed.highlights).toEqual([{ field: 'genres', indices: [1], matched_tokens: [['cyberpunk']], snippets: ['<mark>cyberpunk</mark>'] }])
+    // Nothing is marked when nothing was asked for.
+    expect((await search('q=*')).hits[0].highlight).toEqual({})
+  })
+
+  test('the values of a facet can be searched', async () => {
+    const facets = (await search('q=*&facet_by=genres&facet_query=genres:sci')).facet_counts[0]
+    expect(facets.counts.map((c: any) => [c.value, c.count, c.highlighted])).toEqual([['science fiction', 3, '<mark>sci</mark>ence fiction']])
+    const second = (await search('q=*&facet_by=genres&facet_query=genres:fic')).facet_counts[0]
+    expect(second.counts.map((c: any) => c.value)).toEqual(['science fiction'])
+    expect((await raw('GET', `/collections/${BOOKS}/documents/search?q=*&facet_by=genres&facet_query=author:x`)).status).toBe(400)
+  })
+
+  test('words a search is told to leave out', async () => {
+    const SET = name('stops')
+    const put = await raw('PUT', `/stopwords/${SET}`, KEY, { stopwords: ['the', 'of'] })
+    expect(put.status).toBe(200)
+    expect(put.json).toMatchObject({ id: SET, stopwords: ['the', 'of'] })
+    expect((await raw('GET', `/stopwords/${SET}`)).json.stopwords.stopwords.sort()).toEqual(['of', 'the'])
+    expect((await raw('GET', '/stopwords')).json.stopwords.some((s: any) => s.id === SET)).toBe(true)
+    expect(await found('q=the+dune&query_by=title&drop_tokens_threshold=0')).toEqual([])
+    expect(await found(`q=the+dune&query_by=title&drop_tokens_threshold=0&stopwords=${SET}`)).toEqual(['3'])
+    expect((await raw('DELETE', `/stopwords/${SET}`)).json).toEqual({ id: SET })
+    expect((await raw('GET', `/stopwords/${SET}`)).status).toBe(404)
+  })
+
+  test('words that mean the same may be more than one word', async () => {
+    expect(await found('q=trilogy&query_by=title')).toEqual([])
+    await typesense.updateSynonyms(BOOKS, { 'trilogy': ['lord of the rings'], 'middle earth': ['hobbit', 'rings'] } as any)
+    expect(await found('q=trilogy&query_by=title')).toEqual(['2'])
+    expect(await found('q=middle+earth&query_by=title')).toEqual(['1', '2'])
+    // In order, across what each wording found.
+    const ordered = (await search('q=middle+earth&query_by=title&sort_by=year:desc')).hits.map((h: any) => h.document.id)
+    expect(ordered).toEqual(['2', '1'])
+    await typesense.resetSynonyms(BOOKS)
+    expect(await found('q=trilogy&query_by=title')).toEqual([])
+  })
+
+  test('an alias may name a collection that is not there yet', async () => {
+    const ALIAS = name('ahead')
+    const LATER = name('later')
+    expect((await raw('PUT', `/aliases/${ALIAS}`, KEY, { collection_name: LATER })).status).toBe(200)
+    expect((await raw('GET', `/collections/${ALIAS}/documents/search?q=*`)).status).toBe(404)
+    expect((await raw('POST', '/collections', KEY, { name: LATER, fields: [{ name: 'title', type: 'string' }] })).status).toBe(201)
+    expect((await raw('GET', `/collections/${ALIAS}/documents/search?q=*`)).status).toBe(200)
+    await raw('DELETE', `/aliases/${ALIAS}`)
+    await raw('DELETE', `/collections/${LATER}`)
+  })
+
+  test('a curation outside its time is not read', async () => {
+    await typesense.upsertCuration(BOOKS, { id: 'timed', query: 'dune', match: 'exact', hide: ['3'] })
+    expect(await found('q=dune&query_by=title')).toEqual([])
+    const set = (await raw('GET', `/collections/${BOOKS}`)).json.curation_sets[0]
+    const item = (await raw('GET', `/curation_sets/${set}/items/timed`)).json
+    const past = Math.floor(Date.now() / 1000) - 3600
+    expect((await raw('PUT', `/curation_sets/${set}/items/timed`, KEY, { ...item, effective_to_ts: past })).status).toBe(200)
+    expect(await found('q=dune&query_by=title')).toEqual(['3'])
+    await typesense.deleteCuration(BOOKS, 'timed')
+  })
+})
