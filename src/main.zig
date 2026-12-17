@@ -217,6 +217,8 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         defer collection.close();
         const stats = collection.stats();
         try out.print("{d} documents: {d} segments, {d} not yet in one, {d} removed and not yet dropped\n", .{ stats.documents, stats.segments, stats.fresh, stats.removed });
+    } else if (std.mem.eql(u8, command, "lag") and args.count == 2) {
+        try lag(init, out, args);
     } else if (std.mem.eql(u8, command, "stress") and args.count == 3) {
         try stress(init, out, args);
     } else if (std.mem.eql(u8, command, "stress-check") and args.count == 3) {
@@ -589,6 +591,56 @@ const StressOp = struct {
         return self.id_buf[0..self.id_len];
     }
 };
+
+/// How long the first search after a write takes: it is the one that indexes what was
+/// written. Puts documents of a file again, in batches of growing size, and times a search
+/// after each; then one document and one search, over and over.
+fn lag(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    var collection = try Collection.open(gpa, io, std.Io.Dir.cwd(), args.plain[0], .{ .sync = args.sync, .flush_docs = args.flush, .flush_bytes = std.math.maxInt(usize), .background = args.background });
+    defer collection.close();
+    const file = try std.Io.Dir.cwd().openFile(io, args.plain[1], .{});
+    defer file.close(io);
+    const buffer = try gpa.alloc(u8, 4 * 1024 * 1024);
+    defer gpa.free(buffer);
+    var reader = file.reader(io, buffer);
+    const in = &reader.interface;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+
+    {
+        _ = scratch.reset(.retain_capacity);
+        const start = std.Io.Timestamp.now(io, .awake);
+        _ = try collection.search(scratch.allocator(), "a", .{ .limit = 10 });
+        try out.print("with nothing written: {d:.3} ms\n", .{milliseconds(start, io)});
+    }
+    for ([_]usize{ 1, 10, 100, 1000, 4000, 8000 }) |size| {
+        for (0..size) |_| try collection.put((try in.takeDelimiter('\n')) orelse return error.EndOfStream);
+        try collection.commit();
+        _ = scratch.reset(.retain_capacity);
+        const start = std.Io.Timestamp.now(io, .awake);
+        _ = try collection.search(scratch.allocator(), "a", .{ .limit = 10 });
+        const first = milliseconds(start, io);
+        _ = scratch.reset(.retain_capacity);
+        const again = std.Io.Timestamp.now(io, .awake);
+        _ = try collection.search(scratch.allocator(), "a", .{ .limit = 10 });
+        try out.print("after {d} more documents ({d} not yet in a segment): {d:.3} ms, and the next {d:.3} ms\n", .{ size, collection.stats().fresh, first, milliseconds(again, io) });
+    }
+    const rounds = 2000;
+    const times = try gpa.alloc(f64, rounds);
+    defer gpa.free(times);
+    for (times) |*slot| {
+        try collection.put((try in.takeDelimiter('\n')) orelse return error.EndOfStream);
+        try collection.commit();
+        _ = scratch.reset(.retain_capacity);
+        const start = std.Io.Timestamp.now(io, .awake);
+        _ = try collection.search(scratch.allocator(), "a", .{ .limit = 10 });
+        slot.* = milliseconds(start, io);
+    }
+    std.mem.sort(f64, times, {}, std.sort.asc(f64));
+    try out.print("one document then one search, {d} times: median {d:.3} ms, 95th percentile {d:.3} ms, slowest {d:.3} ms\n", .{ rounds, times[rounds / 2], times[rounds * 95 / 100], times[rounds - 1] });
+}
 
 fn stress(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     const seed = std.fmt.parseInt(u64, args.plain[1], 10) catch return error.InvalidArguments;

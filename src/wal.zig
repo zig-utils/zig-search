@@ -11,6 +11,7 @@
 //! right, and the file is cut there before anything is added. Nothing after a bad record is
 //! used, wherever it is.
 const std = @import("std");
+const power = @import("power.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -70,26 +71,40 @@ pub const Log = struct {
     written: u64,
     /// Records added since the last `commit`.
     pending: std.ArrayList(u8) = .empty,
+    /// Told of each sync in place of it: see `power.zig`.
+    tracker: ?*power.Tracker = null,
+    name_buf: [40]u8 = undefined,
+    name_len: usize = 0,
 
     /// A new, empty log. It is on disk when this returns.
-    pub fn create(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8) !Log {
+    pub fn create(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, tracker: ?*power.Tracker) !Log {
+        try power.creating(tracker, name);
         const file = try dir.createFile(io, name, .{ .read = true });
         errdefer file.close(io);
         try file.writePositionalAll(io, magic, 0);
-        try file.sync(io);
-        return .{ .allocator = allocator, .io = io, .file = file, .written = magic.len };
+        try power.sync(tracker, io, file, name);
+        var self = Log{ .allocator = allocator, .io = io, .file = file, .written = magic.len, .tracker = tracker };
+        self.setName(name);
+        return self;
+    }
+
+    fn setName(self: *Log, name: []const u8) void {
+        @memcpy(self.name_buf[0..name.len], name);
+        self.name_len = name.len;
     }
 
     /// Opens a log to add to, after its good records have been read: `good` is how far they
     /// go (`Reader.good`). Whatever follows is cut off.
-    pub fn openAt(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, good: u64) !Log {
+    pub fn openAt(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, good: u64, tracker: ?*power.Tracker) !Log {
         const file = try dir.openFile(io, name, .{ .mode = .read_write });
         errdefer file.close(io);
         if (try file.length(io) != good) {
             try file.setLength(io, good);
-            try file.sync(io);
+            try power.sync(tracker, io, file, name);
         }
-        return .{ .allocator = allocator, .io = io, .file = file, .written = good };
+        var self = Log{ .allocator = allocator, .io = io, .file = file, .written = good, .tracker = tracker };
+        self.setName(name);
+        return self;
     }
 
     pub fn close(self: *Log) void {
@@ -121,7 +136,7 @@ pub const Log = struct {
     pub fn commit(self: *Log, sync: bool) !void {
         if (self.pending.items.len == 0) return;
         try self.file.writePositionalAll(self.io, self.pending.items, self.written);
-        if (sync) try self.file.sync(self.io);
+        if (sync) try power.sync(self.tracker, self.io, self.file, self.name_buf[0..self.name_len]);
         self.written += self.pending.items.len;
         self.pending.clearRetainingCapacity();
     }
@@ -133,7 +148,7 @@ test "records come back, and a cut or damaged end is left out" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var log = try Log.create(allocator, io, tmp.dir, "wal");
+    var log = try Log.create(allocator, io, tmp.dir, "wal", null);
     try log.append(.put, "{\"id\":1}");
     try log.append(.delete, "1");
     try log.commit(true);
@@ -174,7 +189,7 @@ test "records come back, and a cut or damaged end is left out" {
     try std.testing.expectError(error.CorruptLog, Reader.init("ZWAL"));
 
     // Opened again after the first record, the rest is gone and new records follow it.
-    var again = try Log.openAt(allocator, io, tmp.dir, "wal", ends[1]);
+    var again = try Log.openAt(allocator, io, tmp.dir, "wal", ends[1], null);
     try again.append(.delete, "2");
     try again.commit(true);
     again.close();

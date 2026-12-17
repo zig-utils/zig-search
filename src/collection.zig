@@ -40,6 +40,7 @@ const query = @import("query.zig");
 const segment_mod = @import("segment.zig");
 const merge_mod = @import("merge.zig");
 const wal = @import("wal.zig");
+const power = @import("power.zig");
 const Segment = segment_mod.Segment;
 const Score = segment_mod.Score;
 
@@ -63,6 +64,9 @@ pub const Options = struct {
     /// that threads can share. Off, a merge is done before the commit that set it off
     /// returns.
     background: bool = true,
+    /// For tests of what a power cut leaves: told of each sync in place of it, see
+    /// `power.zig`. With one, merges are not done on another thread.
+    power: ?*power.Tracker = null,
     /// A search builds a segment of the fresh documents. When only a few have come since it
     /// last did, it builds a second small one of just those: up to this many, or a quarter of
     /// what the first holds if that is more.
@@ -140,14 +144,19 @@ const Disk = struct {
         var name_buf: [32]u8 = undefined;
         const file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id}), .{});
         errdefer file.close(io);
-        var map = try file.createMemoryMap(io, .{ .len = @intCast(try file.length(io)), .protection = .{ .read = true }, .populate = false });
+        // An empty file cannot be mapped, and is no segment.
+        const len = try file.length(io);
+        if (len == 0) return error.CorruptCollection;
+        var map = try file.createMemoryMap(io, .{ .len = @intCast(len), .protection = .{ .read = true }, .populate = false });
         errdefer map.destroy(io);
         var segment = try Segment.init(allocator, map.memory);
         errdefer segment.deinit(allocator);
 
         const ids_file = try dir.openFile(io, try std.fmt.bufPrint(&name_buf, "{d}.ids", .{id}), .{});
         errdefer ids_file.close(io);
-        var ids_map = try ids_file.createMemoryMap(io, .{ .len = @intCast(try ids_file.length(io)), .protection = .{ .read = true }, .populate = false });
+        const ids_len = try ids_file.length(io);
+        if (ids_len == 0) return error.CorruptCollection;
+        var ids_map = try ids_file.createMemoryMap(io, .{ .len = @intCast(ids_len), .protection = .{ .read = true }, .populate = false });
         errdefer ids_map.destroy(io);
         const ids = ids_map.memory;
         if (ids.len < ids_head or !std.mem.eql(u8, ids[0..ids_magic.len], ids_magic)) return error.CorruptCollection;
@@ -200,7 +209,7 @@ const Disk = struct {
 /// `removed`: from what the segments hold and not from their documents, see `merge.zig`.
 /// False, and nothing written, when no document is left. Touches nothing but the two files
 /// it makes, so it can run beside everything else.
-fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, id: u64, old: []const *Disk, removed: []const ?[]u64) !bool {
+fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Tracker, id: u64, old: []const *Disk, removed: []const ?[]u64) !bool {
     const sources = try allocator.alloc(merge_mod.Source, old.len);
     defer allocator.free(sources);
     for (sources, old, removed) |*source, disk, bits| source.* = .{ .segment = &disk.segment, .deleted = bits };
@@ -215,10 +224,11 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, id: u64, old: []const 
     const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
     const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
     errdefer {
-        dir.deleteFile(io, name) catch {};
-        dir.deleteFile(io, ids_name) catch {};
+        power.remove(tracker, io, dir, name);
+        power.remove(tracker, io, dir, ids_name);
     }
     {
+        try power.creating(tracker, name);
         const file = try dir.createFile(io, name, .{});
         defer file.close(io);
         const buffer = try allocator.alloc(u8, 256 * 1024);
@@ -226,7 +236,7 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, id: u64, old: []const 
         var writer = file.writer(io, buffer);
         _ = try merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false });
         try writer.interface.flush();
-        try file.sync(io);
+        try power.sync(tracker, io, file, name);
     }
     {
         const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
@@ -246,12 +256,20 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, id: u64, old: []const 
                 idsPut(table, slots, slot >> 32, map.of(doc) orelse continue);
             }
         }
+        try power.creating(tracker, ids_name);
         const file = try dir.createFile(io, ids_name, .{});
         defer file.close(io);
         try file.writePositionalAll(io, table, 0);
-        try file.sync(io);
+        try power.sync(tracker, io, file, ids_name);
     }
     return true;
+}
+
+/// Makes the names in a directory safe from a power cut, where a directory can be synced.
+fn syncDir(io: Io, dir: Io.Dir) void {
+    const file = dir.openFile(io, ".", .{}) catch return;
+    defer file.close(io);
+    power.syncFile(io, file) catch {};
 }
 
 /// Documents not yet in a segment on disk.
@@ -407,7 +425,7 @@ pub const Collection = struct {
         result: anyerror!bool = false,
 
         fn work(self: *Running) void {
-            self.result = writeMerged(self.allocator, self.io, self.dir, self.id, self.old, self.removed);
+            self.result = writeMerged(self.allocator, self.io, self.dir, null, self.id, self.old, self.removed);
             self.done.store(true, .release);
         }
 
@@ -430,7 +448,7 @@ pub const Collection = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const kept = try schema.dupe(arena.allocator());
-        var log = try wal.Log.create(allocator, io, dir, "wal-1.log");
+        var log = try wal.Log.create(allocator, io, dir, "wal-1.log", options.power);
         errdefer log.close();
         var self = Collection{
             .allocator = allocator,
@@ -446,6 +464,8 @@ pub const Collection = struct {
             .scratch = std.heap.ArenaAllocator.init(allocator),
         };
         try self.writeManifest(self.disks.items, 1);
+        // The collection's own name is in the directory above.
+        syncDir(io, parent);
         return self;
     }
 
@@ -499,7 +519,7 @@ pub const Collection = struct {
                 .delete => _ = try self.applyDelete(record.payload),
             }
         }
-        self.log = try wal.Log.openAt(allocator, io, dir, log_name, reader.good);
+        self.log = try wal.Log.openAt(allocator, io, dir, log_name, reader.good, options.power);
         return self;
     }
 
@@ -642,6 +662,7 @@ pub const Collection = struct {
         var hashes: std.ArrayList(u64) = .empty;
         defer hashes.deinit(allocator);
         {
+            try power.creating(self.options.power, name);
             const file = try self.dir.createFile(io, name, .{});
             defer file.close(io);
             const buffer = try allocator.alloc(u8, 256 * 1024);
@@ -659,12 +680,12 @@ pub const Collection = struct {
                 _ = scratch.reset(.retain_capacity);
             }
             if (hashes.items.len == 0) {
-                self.dir.deleteFile(io, name) catch {};
+                power.remove(self.options.power, io, self.dir, name);
                 return null;
             }
             _ = try builder.finishTo();
             try writer.interface.flush();
-            try file.sync(io);
+            try power.sync(self.options.power, io, file, name);
         }
         {
             // At most half full, so a search for an id that is not there soon ends.
@@ -677,24 +698,34 @@ pub const Collection = struct {
             for (hashes.items, 0..) |hash, doc| {
                 idsPut(table, slots, hash & 0xffff_ffff, @intCast(doc));
             }
+            try power.creating(self.options.power, ids_name);
             const file = try self.dir.createFile(io, ids_name, .{});
             defer file.close(io);
             try file.writePositionalAll(io, table, 0);
-            try file.sync(io);
+            try power.sync(self.options.power, io, file, ids_name);
         }
         return try Disk.open(allocator, io, self.dir, id);
     }
 
     fn removeFiles(self: *Collection, id: u64) void {
         var name_buf: [32]u8 = undefined;
-        if (std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id})) |name| self.dir.deleteFile(self.io, name) catch {} else |_| {}
-        if (std.fmt.bufPrint(&name_buf, "{d}.ids", .{id})) |name| self.dir.deleteFile(self.io, name) catch {} else |_| {}
+        if (std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id})) |name| power.remove(self.options.power, self.io, self.dir, name) else |_| {}
+        if (std.fmt.bufPrint(&name_buf, "{d}.ids", .{id})) |name| power.remove(self.options.power, self.io, self.dir, name) else |_| {}
     }
 
     /// Writes the fresh documents as a segment and starts a new log. After an error the
     /// collection should be closed and opened again.
     pub fn flush(self: *Collection) !void {
         try self.log.commit(self.options.sync);
+        try self.writeFresh();
+        try self.takeUp(false);
+        if (!self.options.auto_merge) return;
+        if (self.options.background and self.options.power == null) try self.startMerge() else try self.merge();
+    }
+
+    /// The fresh documents become a segment, and the log starts again. All of it or none:
+    /// when it fails the collection is as it was.
+    fn writeFresh(self: *Collection) !void {
         // Nothing has changed since the last flush.
         if (self.log.written == wal.magic.len) return;
 
@@ -712,7 +743,7 @@ pub const Collection = struct {
 
         var name_buf: [40]u8 = undefined;
         const new_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{self.wal_id + 1});
-        var new_log = try wal.Log.create(self.allocator, self.io, self.dir, new_name);
+        var new_log = try wal.Log.create(self.allocator, self.io, self.dir, new_name, self.options.power);
         errdefer new_log.close();
         try self.writeManifest(list.items, self.wal_id + 1);
 
@@ -720,16 +751,12 @@ pub const Collection = struct {
         var old_buf: [40]u8 = undefined;
         const old_name = try std.fmt.bufPrint(&old_buf, "wal-{d}.log", .{self.wal_id});
         self.log.close();
-        self.dir.deleteFile(self.io, old_name) catch {};
+        power.remove(self.options.power, self.io, self.dir, old_name);
         self.log = new_log;
         self.wal_id += 1;
         self.disks.deinit(self.allocator);
         self.disks = list;
         self.fresh.clear(self.allocator);
-
-        try self.takeUp(false);
-        if (!self.options.auto_merge) return;
-        if (self.options.background) try self.startMerge() else try self.merge();
     }
 
     /// Merges segments until none are due: neighbours of about one size once there are
@@ -781,29 +808,32 @@ pub const Collection = struct {
             error.KeyOutOfOrder => return self.mergeRun(start, running.old.len),
             else => return err,
         };
-        const made = if (wrote) try Disk.open(self.allocator, self.io, self.dir, running.id) else null;
-        errdefer if (made) |disk| {
-            disk.close(self.allocator, self.io);
-            self.removeFiles(running.id);
-        };
-        // What was removed while the merge ran is removed from what it made.
-        const sources = try self.allocator.alloc(merge_mod.Source, running.old.len);
-        defer self.allocator.free(sources);
-        for (sources, running.old, running.removed) |*source, disk, before| source.* = .{ .segment = &disk.segment, .deleted = before };
-        const maps = try merge_mod.remaps(self.allocator, sources);
-        defer merge_mod.freeRemaps(self.allocator, maps, maps);
-        for (running.old, maps) |disk, map| {
-            if (disk.deleted_count == 0) continue;
-            for (0..disk.segment.doc_count) |at| {
-                const doc: u32 = @intCast(at);
-                if (!bitHas(disk.deleted, doc)) continue;
-                const to = map.of(doc) orelse continue;
-                bitSet(made.?.deleted, to);
-                made.?.deleted_count += 1;
+        {
+            const made = if (wrote) try Disk.open(self.allocator, self.io, self.dir, running.id) else null;
+            errdefer if (made) |disk| {
+                disk.close(self.allocator, self.io);
+                self.removeFiles(running.id);
+            };
+            // What was removed while the merge ran is removed from what it made.
+            const sources = try self.allocator.alloc(merge_mod.Source, running.old.len);
+            defer self.allocator.free(sources);
+            for (sources, running.old, running.removed) |*source, disk, before| source.* = .{ .segment = &disk.segment, .deleted = before };
+            const maps = try merge_mod.remaps(self.allocator, sources);
+            defer merge_mod.freeRemaps(self.allocator, maps, maps);
+            for (running.old, maps) |disk, map| {
+                if (disk.deleted_count == 0) continue;
+                for (0..disk.segment.doc_count) |at| {
+                    const doc: u32 = @intCast(at);
+                    if (!bitHas(disk.deleted, doc)) continue;
+                    const to = map.of(doc) orelse continue;
+                    bitSet(made.?.deleted, to);
+                    made.?.deleted_count += 1;
+                }
             }
+            try self.replace(start, running.old.len, made);
         }
-        try self.replace(start, running.old.len, made);
-        if (!wait and self.options.auto_merge) try self.startMerge();
+        // What the merge made is the collection's from here on, whatever comes of the next.
+        if (!wait and self.options.auto_merge and self.options.power == null) try self.startMerge();
     }
 
     /// Waits for the merges going on in the background, and those they set off, and takes
@@ -812,7 +842,7 @@ pub const Collection = struct {
         try self.log.commit(self.options.sync);
         while (self.running != null) {
             try self.takeUp(true);
-            if (self.options.auto_merge and self.options.background) try self.startMerge();
+            if (self.options.auto_merge and self.options.background and self.options.power == null) try self.startMerge();
         }
     }
 
@@ -866,7 +896,7 @@ pub const Collection = struct {
         defer self.allocator.free(removed);
         for (removed, old) |*slot, disk| slot.* = if (disk.deleted_count > 0) disk.deleted else null;
         const made = made: {
-            const wrote = writeMerged(self.allocator, self.io, self.dir, id, old, removed) catch |err| switch (err) {
+            const wrote = writeMerged(self.allocator, self.io, self.dir, self.options.power, id, old, removed) catch |err| switch (err) {
                 // A term with a byte in it that the order of neighbour lists does not allow
                 // for: the segment is built from the documents instead.
                 error.KeyOutOfOrder => {
@@ -936,17 +966,16 @@ pub const Collection = struct {
 
         const io = self.io;
         {
+            try power.creating(self.options.power, manifest_tmp);
             const file = try self.dir.createFile(io, manifest_tmp, .{});
             defer file.close(io);
             try file.writePositionalAll(io, out.items, 0);
-            try file.sync(io);
+            try power.sync(self.options.power, io, file, manifest_tmp);
         }
+        if (self.options.power) |tracker| try tracker.renaming(manifest_tmp, manifest_name);
         try self.dir.rename(manifest_tmp, self.dir, manifest_name, io);
         // The new name is in the directory, which is a file to be made safe like any other.
-        if (self.dir.openFile(io, ".", .{})) |file| {
-            file.sync(io) catch {};
-            file.close(io);
-        } else |_| {}
+        if (self.options.power) |tracker| try tracker.dirSynced() else syncDir(io, self.dir);
     }
 
     fn readManifest(self: *Collection, bytes: []const u8) !void {
@@ -1014,7 +1043,7 @@ pub const Collection = struct {
             } else if (!std.mem.eql(u8, name, manifest_tmp)) continue;
             if (!keep) try stale.append(self.allocator, try self.allocator.dupe(u8, name));
         }
-        for (stale.items) |name| self.dir.deleteFile(self.io, name) catch {};
+        for (stale.items) |name| power.remove(self.options.power, self.io, self.dir, name);
     }
 
     // ---- Searching ----

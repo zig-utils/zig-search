@@ -19,6 +19,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzMerge(init.gpa, random, iterations / 100 + 1);
     try fuzzDocument(init.gpa, random, iterations);
     try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
+    try fuzzPower(init.gpa, init.io, random, iterations / 100 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -1564,6 +1565,145 @@ fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, 
             if (got != null and !std.mem.eql(u8, got.?, want.?)) return error.FuzzCollectionGet;
         }
     }
+}
+
+/// Whether the collection holds the documents of `model` and no others.
+fn collectionIs(arena: std.mem.Allocator, collection: *search.collection.Collection, model: *const CollectionModel, ids: usize) !bool {
+    if (collection.stats().documents != model.docs.items.len) return false;
+    for (0..ids) |n| {
+        const id = try std.fmt.allocPrint(arena, "d{d}", .{n});
+        const got = try collection.get(arena, id);
+        var want: ?[]const u8 = null;
+        for (model.docs.items) |doc| {
+            if (std.mem.eql(u8, doc.id, id)) want = doc.json;
+        }
+        if ((got == null) != (want == null)) return false;
+        if (got != null and !std.mem.eql(u8, got.?, want.?)) return false;
+    }
+    return true;
+}
+
+/// Histories that end in a power cut, at a step of a commit, a flush or a merge. What the disk
+/// is left holding (see `power.zig`) opens as a collection with everything that was committed
+/// and, of what was not, the first few changes at most: and it answers as one segment of those
+/// documents does.
+fn fuzzPower(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterations: usize) !void {
+    const Collection = search.collection.Collection;
+    const schema = search.document.Schema{
+        .fields = &fuzz_fields,
+        .columns = &.{
+            .{ .name = "country", .kind = .keyword },
+            .{ .name = "rank", .kind = .int },
+            .{ .name = "score", .kind = .float },
+            .{ .name = "at", .kind = .geo },
+            .{ .name = "tags", .kind = .keyword },
+        },
+    };
+    var parent = try std.Io.Dir.cwd().createDirPathOpen(io, ".zig-cache/tmp/fuzz-power", .{});
+    defer parent.close(io);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var cuts: usize = 0;
+    for (0..iterations) |round| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        parent.deleteTree(io, "live") catch {};
+        parent.deleteTree(io, "after") catch {};
+        var live = try parent.createDirPathOpen(io, "live", .{ .open_options = .{ .iterate = true } });
+        defer live.close(io);
+        var after = try parent.createDirPathOpen(io, "after", .{});
+        defer after.close(io);
+        var tracker = try search.power.Tracker.init(allocator, io, live);
+        defer tracker.deinit();
+        tracker.arm(random.uintLessThan(u64, ([_]u64{ 12, 50, 160 })[random.uintLessThan(usize, 3)]), after, random);
+        var options = search.collection.Options{
+            .sync = true,
+            .flush_docs = 1 + random.uintLessThan(usize, 12),
+            .merge_factor = 2 + random.uintLessThan(usize, 3),
+            .max_merged_docs = ([_]u32{ 6, 40, 1_000_000 })[random.uintLessThan(usize, 3)],
+            .auto_merge = random.uintLessThan(u8, 4) != 0,
+            .fresh_tail = ([_]usize{ 0, 2, 64 })[random.uintLessThan(usize, 3)],
+            .power = &tracker,
+        };
+
+        // What the collection may hold after the cut: what was committed, and that with each
+        // of the changes made since, in turn.
+        var allowed: std.ArrayList(CollectionModel) = .empty;
+        var model = CollectionModel{};
+        try allowed.append(arena, model);
+        const ids = 4 + random.uintLessThan(usize, 36);
+        var made = false;
+        history: {
+            var collection = Collection.create(allocator, io, parent, "live", schema, options) catch |err| switch (err) {
+                error.PowerCut => break :history,
+                else => return err,
+            };
+            defer collection.close();
+            made = true;
+            for (0..30 + random.uintLessThan(usize, 120)) |_| {
+                const id = try std.fmt.allocPrint(arena, "d{d}", .{random.uintLessThan(usize, ids)});
+                const done: anyerror!void = switch (random.uintLessThan(u8, 100)) {
+                    0...49 => {
+                        const json = try collectionDoc(arena, random, id);
+                        try collection.put(json);
+                        _ = model.remove(id);
+                        try model.docs.append(arena, .{ .id = id, .json = json });
+                        try allowed.append(arena, try model.copy(arena));
+                        continue;
+                    },
+                    50...64 => {
+                        _ = try collection.delete(id);
+                        _ = model.remove(id);
+                        try allowed.append(arena, try model.copy(arena));
+                        continue;
+                    },
+                    65...84 => collection.commit(),
+                    85...92 => collection.flush(),
+                    93...96 => collection.merge(),
+                    97...98 => collection.settle(),
+                    else => collection.optimize(),
+                };
+                done catch |err| switch (err) {
+                    error.PowerCut => break :history,
+                    else => return err,
+                };
+                // It is committed: nothing before it is allowed any more.
+                allowed.clearRetainingCapacity();
+                try allowed.append(arena, try model.copy(arena));
+            }
+        }
+        if (!tracker.cut) continue;
+        cuts += 1;
+
+        options.power = null;
+        options.sync = false;
+        var collection = Collection.open(allocator, io, parent, "after", options) catch |err| {
+            // Cut while it was being made, there may be no collection yet.
+            if (err == error.NoCollection and !made) continue;
+            std.debug.print("power fuzz: round {d}: after a cut at step {d}, it does not open: {t}\n", .{ round, tracker.steps, err });
+            return err;
+        };
+        defer collection.close();
+        const is: *const CollectionModel = for (allowed.items) |*state| {
+            if (try collectionIs(arena, &collection, state, ids)) break state;
+        } else {
+            std.debug.print("power fuzz: round {d}: after a cut at step {d}, {d} documents: not what was committed ({d}), nor that with the first of the {d} changes since\n", .{
+                round, tracker.steps, collection.stats().documents, allowed.items[0].docs.items.len, allowed.items.len - 1,
+            });
+            return error.FuzzPowerLost;
+        };
+        for (0..6) |_| try fuzzCollectionQuery(allocator, arena, random, &collection, schema, is);
+        // And it goes on as a collection does.
+        var next = try is.copy(arena);
+        const json = try collectionDoc(arena, random, "d0");
+        try collection.put(json);
+        _ = next.remove("d0");
+        try next.docs.append(arena, .{ .id = "d0", .json = json });
+        try collection.optimize();
+        if (!try collectionIs(arena, &collection, &next, ids)) return error.FuzzPowerAfter;
+        try fuzzCollectionQuery(allocator, arena, random, &collection, schema, &next);
+    }
+    if (iterations >= 20 and cuts * 3 < iterations) return error.FuzzPowerTooFewCuts;
 }
 
 fn fuzzCollectionQuery(
