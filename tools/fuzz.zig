@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzDocument(init.gpa, random, iterations);
     try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
     try fuzzPower(init.gpa, init.io, random, iterations / 100 + 1);
+    try fuzzVector(init.gpa, random, iterations / 200 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -1832,6 +1833,78 @@ fn fuzzCollectionQuery(
         if (a.stats) |stats| {
             const other = b.stats.?;
             if (stats.count != other.count or stats.min != other.min or stats.max != other.max or @abs(stats.sum - other.sum) > 1e-9) return fail(error.FuzzCollectionFacets, text.items, filter_text, options);
+        }
+    }
+}
+
+/// Random HNSW vector indexes, filtered kNN vs exact oracle, and corrupt-byte resilience.
+fn fuzzVector(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const vector = search.vector;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const dims: u16 = switch (random.uintLessThan(u8, 4)) {
+            0 => 4,
+            1 => 16,
+            2 => 32,
+            else => 64,
+        };
+        const metric: vector.Metric = switch (random.uintLessThan(u8, 3)) {
+            0 => .cosine,
+            1 => .dot,
+            else => .l2,
+        };
+        const quant: vector.Quantization = if (random.uintLessThan(u8, 4) == 0) .binary else .int8;
+        const n: usize = 1 + random.uintLessThan(usize, 80);
+
+        var builder = vector.Builder.init(allocator, .{
+            .name = "v",
+            .dims = dims,
+            .metric = metric,
+            .quantization = quant,
+            .m = 8,
+            .ef_construction = 32,
+        });
+        defer builder.deinit();
+
+        const buf = try arena.alloc(f32, dims);
+        for (0..n) |i| {
+            for (buf) |*x| x.* = random.floatNorm(f32);
+            try builder.add(@intCast(i * 3), buf);
+        }
+        const bytes = try builder.finish(allocator);
+        defer allocator.free(bytes);
+
+        const idx = try vector.Index.open(bytes);
+        if (idx.count != n) return error.FuzzVectorCount;
+
+        for (buf) |*x| x.* = random.floatNorm(f32);
+        const mask_mod: u32 = 1 + random.uintLessThan(u32, 5);
+        const Mask = struct {
+            m: u32,
+            fn passes(ctx: *const anyopaque, doc: u32) bool {
+                const self: *const @This() = @ptrCast(@alignCast(ctx));
+                return doc % self.m == 0;
+            }
+        };
+        const mask = Mask{ .m = mask_mod };
+        const allow: vector.Allow = .{ .context = &mask, .passes = Mask.passes };
+        const k: usize = 1 + random.uintLessThan(usize, 10);
+        const got = try idx.search(arena, buf, k, .{ .ef = 32, .allow = allow });
+        const exact = try idx.exactSearch(arena, buf, k, allow);
+        if (got.len != exact.len) return error.FuzzVectorFilterCount;
+        for (got) |h| {
+            if (!allow.passes(allow.context, h.doc)) return error.FuzzVectorFilterViolation;
+        }
+        // Damaged bytes must be rejected cleanly without crashing.
+        if (bytes.len > 16) {
+            const bad = try arena.dupe(u8, bytes);
+            bad[0] ^= 0xff;
+            if (vector.Index.open(bad)) |_| return error.FuzzVectorCorruptAccepted else |_| {}
+            _ = vector.Index.open(bytes[0 .. bytes.len / 2]) catch {};
         }
     }
 }

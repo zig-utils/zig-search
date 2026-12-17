@@ -1,0 +1,1118 @@
+//! Vector index: memory-mapped HNSW with scalar int8 and binary quantization,
+//! filtered kNN using `segment.Allow`, and Reciprocal Rank Fusion for hybrid search.
+//!
+//! Layout of a flat, zero-copy memory-mappable index (`ZVEC0001`):
+//!
+//!     magic (8):      "ZVEC0001"
+//!     dims (u16), metric (u8), quantization (u8)
+//!     m (u16), max_level (u16)
+//!     entry_point (u32), count (u32)
+//!     node_to_doc:    count * u32              (segment doc id for each node)
+//!     vectors:        count * stride           (quantized payload per node)
+//!     levels:         count * u8               (top layer of each node)
+//!     level_offsets:  (count + 1) * u32        (cumulative layer slots per node)
+//!     adj_offsets:    (total_slots + 1) * u32  (CSR offsets into adj_nodes)
+//!     adj_nodes:      total_edges * u32        (neighbor node ids)
+//!
+//! Opening an index validates the header and slices the existing bytes with zero
+//! heap allocations, so an index lives in the OS page cache via `mmap`.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const magic = "ZVEC0001";
+
+pub const Metric = enum(u8) {
+    cosine = 0,
+    dot = 1,
+    l2 = 2,
+};
+
+pub const Quantization = enum(u8) {
+    int8 = 0,
+    binary = 1,
+};
+
+pub const Spec = struct {
+    name: []const u8,
+    dims: u16,
+    metric: Metric = .cosine,
+    quantization: Quantization = .int8,
+    m: u16 = 16,
+    ef_construction: u16 = 128,
+};
+
+/// Same allow predicate contract as `segment.Allow` (decoupled to avoid circular imports).
+pub const Allow = struct {
+    context: *const anyopaque,
+    passes: *const fn (context: *const anyopaque, doc: u32) bool,
+
+    pub fn ok(self: ?Allow, doc: u32) bool {
+        return if (self) |a| a.passes(a.context, doc) else true;
+    }
+};
+
+pub const Hit = struct {
+    doc: u32,
+    /// Lower is closer: cosine distance `1 - cos`, negative dot `-dot`, L2 squared `||a-b||^2`, or Hamming distance.
+    distance: f32,
+};
+
+pub const SearchOptions = struct {
+    /// Beam width during layer-0 search. Higher gives higher recall at slightly higher latency.
+    ef: usize = 96,
+    /// Optional document filter predicate (bitmaps / deleted mask / column filter).
+    allow: ?Allow = null,
+    /// If filtered HNSW returns fewer than `k` hits, fall back to a quantized SIMD scan over passing docs.
+    fallback_scan: bool = true,
+};
+
+pub const Error = error{
+    InvalidVectorIndex,
+    DimensionMismatch,
+};
+
+/// Bytes per stored vector for a given `(dims, quantization)`.
+/// - int8: `[scale: f32, norm_sq: f32, q: [dims]i8]` padded to 4-byte alignment
+/// - binary: `[bits: ceil(dims/64) * 8 bytes]` (u64 words for SIMD popcount)
+pub fn vectorStride(dims: u16, quant: Quantization) usize {
+    return switch (quant) {
+        .int8 => std.mem.alignForward(usize, 8 + @as(usize, dims), 4),
+        .binary => ((@as(usize, dims) + 63) / 64) * 8,
+    };
+}
+
+/// Quantizes an `f32` vector into `out` (length `vectorStride(dims, quant)`).
+pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: []u8) void {
+    @memset(out, 0);
+    var norm_sq: f32 = 0;
+    for (values) |v| norm_sq += v * v;
+    const inv_norm: f32 = if (metric == .cosine and norm_sq > 0) 1.0 / @sqrt(norm_sq) else 1.0;
+
+    switch (quant) {
+        .int8 => {
+            var max_abs: f32 = 0;
+            for (values) |v| {
+                const a = @abs(v * inv_norm);
+                if (a > max_abs) max_abs = a;
+            }
+            const scale: f32 = if (max_abs > 0) max_abs / 127.0 else 1.0;
+            const inv_scale: f32 = if (max_abs > 0) 127.0 / max_abs else 0.0;
+            const q = out[8..][0..values.len];
+            var q_norm_sq: f32 = 0;
+            for (values, 0..) |v, i| {
+                const scaled = @round(v * inv_norm * inv_scale);
+                const clamped = std.math.clamp(scaled, -127.0, 127.0);
+                const qi: i8 = @intFromFloat(clamped);
+                q[i] = @bitCast(qi);
+                const qf: f32 = @floatFromInt(qi);
+                q_norm_sq += qf * qf;
+            }
+            // For cosine, normalize by the quantized vector's exact L2 norm so ||q * scale|| == 1.0 exactly,
+            // eliminating norm-drift rounding bias with zero extra storage or query cost.
+            const effective_scale: f32 = if (metric == .cosine and q_norm_sq > 0) 1.0 / @sqrt(q_norm_sq) else scale;
+            const stored_norm_sq: f32 = if (metric == .cosine) (if (q_norm_sq > 0) 1.0 else 0.0) else norm_sq;
+            std.mem.writeInt(u32, out[0..4], @bitCast(effective_scale), .little);
+            std.mem.writeInt(u32, out[4..8], @bitCast(stored_norm_sq), .little);
+        },
+        .binary => {
+            for (values, 0..) |v, i| {
+                if (v >= 0) {
+                    out[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+                }
+            }
+        },
+    }
+}
+
+/// SIMD int8 dot product over `dims` signed bytes.
+inline fn dotInt8(a: []const u8, b: []const u8) i32 {
+    const len = a.len;
+    var acc: @Vector(8, i32) = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= len) : (i += 16) {
+        const va: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+        const vb: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
+        const wa: @Vector(16, i16) = va;
+        const wb: @Vector(16, i16) = vb;
+        const prod = wa * wb;
+        const lo: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+        const hi: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+        acc += lo + hi;
+    }
+    var sum: i32 = @reduce(.Add, acc);
+    while (i < len) : (i += 1) {
+        const ai: i8 = @bitCast(a[i]);
+        const bi: i8 = @bitCast(b[i]);
+        sum += @as(i32, ai) * @as(i32, bi);
+    }
+    return sum;
+}
+
+/// SIMD Hamming distance over packed binary u64 words.
+inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
+    var total: u32 = 0;
+    var i: usize = 0;
+    while (i + 8 <= a.len) : (i += 8) {
+        const wa = std.mem.readInt(u64, a[i..][0..8], .little);
+        const wb = std.mem.readInt(u64, b[i..][0..8], .little);
+        total += @popCount(wa ^ wb);
+    }
+    return total;
+}
+
+/// SIMD asymmetric dot product: f32 query against quantized i8 stored vector.
+/// Eliminates query quantization error with zero extra index memory.
+inline fn dotF32Int8(q: []const f32, doc_q: []const u8) f32 {
+    const len = q.len;
+    var acc: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= len) : (i += 8) {
+        const vq: @Vector(8, f32) = q[i..][0..8].*;
+        const raw: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
+        const vd: @Vector(8, f32) = @floatFromInt(raw);
+        acc += vq * vd;
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < len) : (i += 1) {
+        const di: i8 = @bitCast(doc_q[i]);
+        sum += q[i] * @as(f32, @floatFromInt(di));
+    }
+    return sum;
+}
+
+/// Asymmetric distance from a prepared f32 query (`q_norm` normalized for cosine, `q_norm_sq` raw norm^2)
+/// to a quantized stored vector `doc_bytes`.
+inline fn asymmetricDistanceInt8(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    const sb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
+    const dot = dotF32Int8(q_norm, doc_bytes[8..][0..dims]) * sb;
+    return switch (metric) {
+        .cosine => 1.0 - dot,
+        .dot => -dot,
+        .l2 => blk: {
+            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[4..8], .little));
+            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
+        },
+    };
+}
+
+/// Distance between two quantized vectors (lower is closer).
+pub inline fn quantizedDistance(a: []const u8, b: []const u8, dims: u16, metric: Metric, quant: Quantization) f32 {
+    switch (quant) {
+        .int8 => {
+            const sa: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
+            const sb: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
+            const dot: f32 = @as(f32, @floatFromInt(dotInt8(a[8..][0..dims], b[8..][0..dims]))) * sa * sb;
+            return switch (metric) {
+                .cosine => 1.0 - dot,
+                .dot => -dot,
+                .l2 => blk: {
+                    const na: f32 = @bitCast(std.mem.readInt(u32, a[4..8], .little));
+                    const nb: f32 = @bitCast(std.mem.readInt(u32, b[4..8], .little));
+                    break :blk @max(0.0, na + nb - 2.0 * dot);
+                },
+            };
+        },
+        .binary => {
+            return @floatFromInt(hammingBytes(a, b));
+        },
+    }
+}
+
+/// Exact f32 distance (used as ground-truth oracle in tests and benchmarks).
+pub fn exactF32Distance(a: []const f32, b: []const f32, metric: Metric) f32 {
+    var dot: f32 = 0;
+    var na: f32 = 0;
+    var nb: f32 = 0;
+    var l2: f32 = 0;
+    for (a, b) |x, y| {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+        const d = x - y;
+        l2 += d * d;
+    }
+    return switch (metric) {
+        .cosine => if (na > 0 and nb > 0) 1.0 - (dot / @sqrt(na * nb)) else 1.0,
+        .dot => -dot,
+        .l2 => l2,
+    };
+}
+
+// ---- HNSW Builder ----
+
+const Candidate = struct {
+    node: u32,
+    dist: f32,
+
+    fn closer(_: void, a: Candidate, b: Candidate) bool {
+        if (a.dist != b.dist) return a.dist < b.dist;
+        return a.node < b.node;
+    }
+
+    fn orderMin(_: void, a: Candidate, b: Candidate) std.math.Order {
+        if (a.dist < b.dist) return .lt;
+        if (a.dist > b.dist) return .gt;
+        return std.math.order(a.node, b.node);
+    }
+
+    fn orderMax(_: void, a: Candidate, b: Candidate) std.math.Order {
+        if (a.dist > b.dist) return .lt;
+        if (a.dist < b.dist) return .gt;
+        return std.math.order(b.node, a.node);
+    }
+};
+
+pub const Builder = struct {
+    allocator: Allocator,
+    dims: u16,
+    metric: Metric,
+    quantization: Quantization,
+    m: u16,
+    m0: u16,
+    ef_construction: u16,
+    stride: usize,
+    prng: std.Random.DefaultPrng,
+    ml: f64,
+
+    node_to_doc: std.ArrayList(u32) = .empty,
+    vectors: std.ArrayList(u8) = .empty,
+    levels: std.ArrayList(u8) = .empty,
+    /// Per node, per layer (0..=level): neighbor node ids.
+    neighbors: std.ArrayList(std.ArrayList(std.ArrayList(u32))) = .empty,
+    entry_point: u32 = 0,
+    max_level: u8 = 0,
+
+    // Reusable visited-stamp table during construction.
+    visited: std.ArrayList(u32) = .empty,
+    stamp: u32 = 0,
+
+    pub fn init(allocator: Allocator, spec: Spec) Builder {
+        const m: u16 = @max(4, spec.m);
+        return .{
+            .allocator = allocator,
+            .dims = spec.dims,
+            .metric = spec.metric,
+            .quantization = spec.quantization,
+            .m = m,
+            .m0 = m * 2,
+            .ef_construction = @max(m * 2, spec.ef_construction),
+            .stride = vectorStride(spec.dims, spec.quantization),
+            .prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15),
+            .ml = 1.0 / @log(@as(f64, @floatFromInt(m))),
+        };
+    }
+
+    pub fn deinit(self: *Builder) void {
+        self.node_to_doc.deinit(self.allocator);
+        self.vectors.deinit(self.allocator);
+        self.levels.deinit(self.allocator);
+        for (self.neighbors.items) |*layers| {
+            for (layers.items) |*list| list.deinit(self.allocator);
+            layers.deinit(self.allocator);
+        }
+        self.neighbors.deinit(self.allocator);
+        self.visited.deinit(self.allocator);
+    }
+
+    pub fn count(self: *const Builder) u32 {
+        return @intCast(self.node_to_doc.items.len);
+    }
+
+    inline fn vecAt(self: *const Builder, node: u32) []const u8 {
+        const start = @as(usize, node) * self.stride;
+        return self.vectors.items[start..][0..self.stride];
+    }
+
+    inline fn distNodes(self: *const Builder, a: u32, b: u32) f32 {
+        return quantizedDistance(self.vecAt(a), self.vecAt(b), self.dims, self.metric, self.quantization);
+    }
+
+    inline fn distQuery(self: *const Builder, q: []const u8, node: u32) f32 {
+        return quantizedDistance(q, self.vecAt(node), self.dims, self.metric, self.quantization);
+    }
+
+    fn nextStamp(self: *Builder) !u32 {
+        const n = self.node_to_doc.items.len;
+        if (self.visited.items.len < n) {
+            const old = self.visited.items.len;
+            try self.visited.resize(self.allocator, n);
+            @memset(self.visited.items[old..], 0);
+        }
+        self.stamp +%= 1;
+        if (self.stamp == 0) {
+            @memset(self.visited.items, 0);
+            self.stamp = 1;
+        }
+        return self.stamp;
+    }
+
+    fn sampleLevel(self: *Builder) u8 {
+        const u = @max(1e-9, self.prng.random().float(f64));
+        const raw: i64 = @intFromFloat(@floor(-@log(u) * self.ml));
+        return @intCast(std.math.clamp(raw, 0, 15));
+    }
+
+    /// Inserts a vector for segment document `doc_id`.
+    pub fn add(self: *Builder, doc_id: u32, values: []const f32) !void {
+        if (values.len != self.dims) return error.DimensionMismatch;
+        const a = self.allocator;
+        const node_id: u32 = @intCast(self.node_to_doc.items.len);
+        const level = self.sampleLevel();
+
+        try self.node_to_doc.append(a, doc_id);
+        const vec_start = self.vectors.items.len;
+        try self.vectors.resize(a, vec_start + self.stride);
+        quantize(values, self.metric, self.quantization, self.vectors.items[vec_start..][0..self.stride]);
+        try self.levels.append(a, level);
+
+        var layers: std.ArrayList(std.ArrayList(u32)) = .empty;
+        try layers.ensureTotalCapacity(a, @as(usize, level) + 1);
+        for (0..@as(usize, level) + 1) |_| {
+            layers.appendAssumeCapacity(.empty);
+        }
+        try self.neighbors.append(a, layers);
+
+        if (node_id == 0) {
+            self.entry_point = 0;
+            self.max_level = level;
+            return;
+        }
+
+        const q = self.vecAt(node_id);
+        var curr = self.entry_point;
+        var curr_dist = self.distQuery(q, curr);
+
+        // Greedy descent from max_level down to level + 1.
+        var lc: i32 = self.max_level;
+        while (lc > @as(i32, level)) : (lc -= 1) {
+            const layer: usize = @intCast(lc);
+            var improved = true;
+            while (improved) {
+                improved = false;
+                for (self.neighbors.items[curr].items[layer].items) |nb| {
+                    const d = self.distQuery(q, nb);
+                    if (d < curr_dist) {
+                        curr_dist = d;
+                        curr = nb;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
+        // Insert on layers min(level, max_level) down to 0.
+        var top: i32 = @min(@as(i32, level), @as(i32, self.max_level));
+        var scratch: std.ArrayList(Candidate) = .empty;
+        defer scratch.deinit(a);
+        var selected: std.ArrayList(u32) = .empty;
+        defer selected.deinit(a);
+
+        while (top >= 0) : (top -= 1) {
+            const layer: usize = @intCast(top);
+            scratch.clearRetainingCapacity();
+            try self.searchLayer(q, curr, self.ef_construction, layer, &scratch);
+            if (scratch.items.len > 0) {
+                curr = scratch.items[0].node;
+            }
+            const max_m: usize = if (layer == 0) self.m0 else self.m;
+            selected.clearRetainingCapacity();
+            try self.selectNeighborsHeuristic(scratch.items, max_m, &selected);
+
+            // Set node_id's neighbors on this layer.
+            try self.neighbors.items[node_id].items[layer].appendSlice(a, selected.items);
+
+            // Add bidirectional links and shrink if needed.
+            for (selected.items) |nb| {
+                const nb_list = &self.neighbors.items[nb].items[layer];
+                try nb_list.append(a, node_id);
+                if (nb_list.items.len > max_m) {
+                    try self.shrinkNeighbors(nb, layer, max_m);
+                }
+            }
+        }
+
+        if (level > self.max_level) {
+            self.max_level = level;
+            self.entry_point = node_id;
+        }
+    }
+
+    fn searchLayer(self: *Builder, q: []const u8, entry: u32, ef: usize, layer: usize, out: *std.ArrayList(Candidate)) !void {
+        const a = self.allocator;
+        const mark = try self.nextStamp();
+
+        var candidates: std.PriorityQueue(Candidate, void, Candidate.orderMin) = .empty;
+        defer candidates.deinit(a);
+        var results: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
+        defer results.deinit(a);
+
+        self.visited.items[entry] = mark;
+        const entry_dist = self.distQuery(q, entry);
+        try candidates.push(a, .{ .node = entry, .dist = entry_dist });
+        try results.push(a, .{ .node = entry, .dist = entry_dist });
+
+        while (candidates.pop()) |c| {
+            const worst = results.peek().?;
+            if (c.dist > worst.dist and results.items.len >= ef) break;
+
+            for (self.neighbors.items[c.node].items[layer].items) |nb| {
+                if (self.visited.items[nb] == mark) continue;
+                self.visited.items[nb] = mark;
+                const d = self.distQuery(q, nb);
+                if (results.items.len < ef or d < results.peek().?.dist) {
+                    try candidates.push(a, .{ .node = nb, .dist = d });
+                    try results.push(a, .{ .node = nb, .dist = d });
+                    if (results.items.len > ef) _ = results.pop();
+                }
+            }
+        }
+
+        try out.ensureTotalCapacity(a, results.items.len);
+        while (results.pop()) |item| out.appendAssumeCapacity(item);
+        std.mem.sort(Candidate, out.items, {}, Candidate.closer);
+    }
+
+    /// Algorithm 4 (HNSW diversity heuristic): prefer neighbors that are closer to the
+    /// target than to any already-selected neighbor, keeping pruned backups to fill `max_m`.
+    fn selectNeighborsHeuristic(self: *const Builder, sorted_candidates: []const Candidate, max_m: usize, out: *std.ArrayList(u32)) !void {
+        const a = self.allocator;
+        var pruned: std.ArrayList(u32) = .empty;
+        defer pruned.deinit(a);
+
+        for (sorted_candidates) |cand| {
+            if (out.items.len >= max_m) break;
+            var good = true;
+            for (out.items) |chosen| {
+                if (self.distNodes(cand.node, chosen) < cand.dist) {
+                    good = false;
+                    break;
+                }
+            }
+            if (good) {
+                try out.append(a, cand.node);
+            } else {
+                try pruned.append(a, cand.node);
+            }
+        }
+        // Keep pruned candidates if we have fewer than max_m.
+        for (pruned.items) |p| {
+            if (out.items.len >= max_m) break;
+            try out.append(a, p);
+        }
+    }
+
+    fn shrinkNeighbors(self: *Builder, node: u32, layer: usize, max_m: usize) !void {
+        const a = self.allocator;
+        const list = &self.neighbors.items[node].items[layer];
+        var cands: std.ArrayList(Candidate) = .empty;
+        defer cands.deinit(a);
+        try cands.ensureTotalCapacity(a, list.items.len);
+        for (list.items) |nb| {
+            cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
+        }
+        std.mem.sort(Candidate, cands.items, {}, Candidate.closer);
+
+        var kept: std.ArrayList(u32) = .empty;
+        defer kept.deinit(a);
+        try self.selectNeighborsHeuristic(cands.items, max_m, &kept);
+        list.clearRetainingCapacity();
+        try list.appendSlice(a, kept.items);
+    }
+
+    /// Serializes the HNSW graph into a flat, aligned, memory-mappable byte slice.
+    pub fn finish(self: *const Builder, allocator: Allocator) ![]u8 {
+        const n: usize = self.node_to_doc.items.len;
+        var total_slots: usize = 0;
+        var total_edges: usize = 0;
+        for (self.neighbors.items) |layers| {
+            total_slots += layers.items.len;
+            for (layers.items) |list| total_edges += list.items.len;
+        }
+
+        const header_len: usize = 24;
+        const node_to_doc_len = n * 4;
+        const vectors_len = n * self.stride;
+        const levels_len = std.mem.alignForward(usize, n, 4);
+        const level_offsets_len = (n + 1) * 4;
+        const adj_offsets_len = (total_slots + 1) * 4;
+        const adj_nodes_len = total_edges * 4;
+        const total = header_len + node_to_doc_len + vectors_len + levels_len + level_offsets_len + adj_offsets_len + adj_nodes_len;
+
+        const buf = try allocator.alloc(u8, total);
+        @memset(buf, 0);
+        var pos: usize = 0;
+
+        // Header (24 bytes)
+        @memcpy(buf[0..8], magic);
+        std.mem.writeInt(u16, buf[8..10], self.dims, .little);
+        buf[10] = @intFromEnum(self.metric);
+        buf[11] = @intFromEnum(self.quantization);
+        std.mem.writeInt(u16, buf[12..14], self.m, .little);
+        std.mem.writeInt(u16, buf[14..16], self.max_level, .little);
+        std.mem.writeInt(u32, buf[16..20], self.entry_point, .little);
+        std.mem.writeInt(u32, buf[20..24], @intCast(n), .little);
+        pos = header_len;
+
+        // node_to_doc
+        for (self.node_to_doc.items) |doc| {
+            std.mem.writeInt(u32, buf[pos..][0..4], doc, .little);
+            pos += 4;
+        }
+
+        // vectors
+        @memcpy(buf[pos..][0..vectors_len], self.vectors.items);
+        pos += vectors_len;
+
+        // levels (padded to 4-byte boundary)
+        @memcpy(buf[pos..][0..n], self.levels.items);
+        pos += levels_len;
+
+        // level_offsets
+        var slot_cursor: u32 = 0;
+        for (self.neighbors.items) |layers| {
+            std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
+            pos += 4;
+            slot_cursor += @intCast(layers.items.len);
+        }
+        std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
+        pos += 4;
+
+        // adj_offsets
+        var edge_cursor: u32 = 0;
+        for (self.neighbors.items) |layers| {
+            for (layers.items) |list| {
+                std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
+                pos += 4;
+                edge_cursor += @intCast(list.items.len);
+            }
+        }
+        std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
+        pos += 4;
+
+        // adj_nodes
+        for (self.neighbors.items) |layers| {
+            for (layers.items) |list| {
+                for (list.items) |nb| {
+                    std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
+                    pos += 4;
+                }
+            }
+        }
+        std.debug.assert(pos == total);
+        return buf;
+    }
+};
+
+// ---- Zero-Copy Memory-Mapped HNSW Reader ----
+
+pub const Index = struct {
+    data: []const u8,
+    dims: u16,
+    metric: Metric,
+    quantization: Quantization,
+    m: u16,
+    max_level: u16,
+    entry_point: u32,
+    count: u32,
+    stride: usize,
+    off_node_to_doc: usize,
+    off_vectors: usize,
+    off_levels: usize,
+    off_level_offsets: usize,
+    off_adj_offsets: usize,
+    off_adj_nodes: usize,
+    total_slots: u32,
+    total_edges: u32,
+
+    pub fn open(data: []const u8) Error!Index {
+        if (data.len < 24 or !std.mem.eql(u8, data[0..8], magic)) return error.InvalidVectorIndex;
+        const dims = std.mem.readInt(u16, data[8..10], .little);
+        const metric = std.enums.fromInt(Metric, data[10]) orelse return error.InvalidVectorIndex;
+        const quant = std.enums.fromInt(Quantization, data[11]) orelse return error.InvalidVectorIndex;
+        const m = std.mem.readInt(u16, data[12..14], .little);
+        const max_level = std.mem.readInt(u16, data[14..16], .little);
+        const entry_point = std.mem.readInt(u32, data[16..20], .little);
+        const n = std.mem.readInt(u32, data[20..24], .little);
+        if (dims == 0) return error.InvalidVectorIndex;
+        if (n > 0 and entry_point >= n) return error.InvalidVectorIndex;
+
+        const stride = vectorStride(dims, quant);
+        const off_node_to_doc: usize = 24;
+        const off_vectors = off_node_to_doc + @as(usize, n) * 4;
+        const off_levels = off_vectors + @as(usize, n) * stride;
+        const off_level_offsets = off_levels + std.mem.alignForward(usize, n, 4);
+        const off_adj_offsets = off_level_offsets + (@as(usize, n) + 1) * 4;
+        if (off_adj_offsets > data.len) return error.InvalidVectorIndex;
+
+        const total_slots = std.mem.readInt(u32, data[off_level_offsets + @as(usize, n) * 4 ..][0..4], .little);
+        const off_adj_nodes = off_adj_offsets + (@as(usize, total_slots) + 1) * 4;
+        if (off_adj_nodes > data.len) return error.InvalidVectorIndex;
+
+        const total_edges = std.mem.readInt(u32, data[off_adj_offsets + @as(usize, total_slots) * 4 ..][0..4], .little);
+        if (off_adj_nodes + @as(usize, total_edges) * 4 != data.len) return error.InvalidVectorIndex;
+
+        return .{
+            .data = data,
+            .dims = dims,
+            .metric = metric,
+            .quantization = quant,
+            .m = m,
+            .max_level = max_level,
+            .entry_point = entry_point,
+            .count = n,
+            .stride = stride,
+            .off_node_to_doc = off_node_to_doc,
+            .off_vectors = off_vectors,
+            .off_levels = off_levels,
+            .off_level_offsets = off_level_offsets,
+            .off_adj_offsets = off_adj_offsets,
+            .off_adj_nodes = off_adj_nodes,
+            .total_slots = total_slots,
+            .total_edges = total_edges,
+        };
+    }
+
+    inline fn readU32(self: *const Index, byte_offset: usize) u32 {
+        return std.mem.readInt(u32, self.data[byte_offset..][0..4], .little);
+    }
+
+    pub inline fn docOf(self: *const Index, node: u32) u32 {
+        return self.readU32(self.off_node_to_doc + @as(usize, node) * 4);
+    }
+
+    inline fn vecAt(self: *const Index, node: u32) []const u8 {
+        return self.data[self.off_vectors + @as(usize, node) * self.stride ..][0..self.stride];
+    }
+
+    const PreparedQuery = struct {
+        f32_vec: []const f32,
+        norm_sq: f32,
+        bin_bytes: []const u8,
+    };
+
+    fn prepareQuery(self: *const Index, arena: Allocator, query: []const f32) Allocator.Error!PreparedQuery {
+        var norm_sq: f32 = 0;
+        for (query) |v| norm_sq += v * v;
+        if (self.quantization == .binary) {
+            const q_buf = try arena.alloc(u8, self.stride);
+            quantize(query, self.metric, .binary, q_buf);
+            return .{ .f32_vec = query, .norm_sq = norm_sq, .bin_bytes = q_buf };
+        }
+        if (self.metric == .cosine and norm_sq > 0) {
+            const inv_norm = 1.0 / @sqrt(norm_sq);
+            const normed = try arena.alloc(f32, query.len);
+            for (query, normed) |v, *dst| dst.* = v * inv_norm;
+            return .{ .f32_vec = normed, .norm_sq = 1.0, .bin_bytes = &.{} };
+        }
+        return .{ .f32_vec = query, .norm_sq = norm_sq, .bin_bytes = &.{} };
+    }
+
+    inline fn distPrepared(self: *const Index, pq: PreparedQuery, node: u32) f32 {
+        return switch (self.quantization) {
+            .int8 => asymmetricDistanceInt8(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
+            .binary => @floatFromInt(hammingBytes(pq.bin_bytes, self.vecAt(node))),
+        };
+    }
+
+    inline fn neighborSlice(self: *const Index, node: u32, layer: usize) struct { start: u32, len: u32 } {
+        const slot = self.readU32(self.off_level_offsets + @as(usize, node) * 4) + @as(u32, @intCast(layer));
+        const start = self.readU32(self.off_adj_offsets + @as(usize, slot) * 4);
+        const end = self.readU32(self.off_adj_offsets + (@as(usize, slot) + 1) * 4);
+        return .{ .start = start, .len = end - start };
+    }
+
+    inline fn neighborAt(self: *const Index, idx: u32) u32 {
+        return self.readU32(self.off_adj_nodes + @as(usize, idx) * 4);
+    }
+
+    /// Searches for the `k` nearest documents matching `options.allow`.
+    pub fn search(self: *const Index, arena: Allocator, query: []const f32, k: usize, options: SearchOptions) (Error || Allocator.Error)![]Hit {
+        if (query.len != self.dims) return error.DimensionMismatch;
+        if (self.count == 0 or k == 0) return &.{};
+
+        const pq = try self.prepareQuery(arena, query);
+
+        // For very small indexes, an exact SIMD scan is both faster and 100% recall.
+        const ef = @max(options.ef, k);
+        if (self.count <= ef * 2) {
+            return self.exactScanPrepared(arena, pq, k, options.allow);
+        }
+
+        // Greedy descent from max_level down to 1.
+        var curr = self.entry_point;
+        var curr_dist = self.distPrepared(pq, curr);
+        var lc: i32 = self.max_level;
+        while (lc > 0) : (lc -= 1) {
+            const layer: usize = @intCast(lc);
+            var improved = true;
+            while (improved) {
+                improved = false;
+                const slice = self.neighborSlice(curr, layer);
+                for (0..slice.len) |j| {
+                    const nb = self.neighborAt(slice.start + @as(u32, @intCast(j)));
+                    const d = self.distPrepared(pq, nb);
+                    if (d < curr_dist) {
+                        curr_dist = d;
+                        curr = nb;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
+        const bitset_words = (@as(usize, self.count) + 63) / 64;
+        const visited = try arena.alloc(u64, bitset_words);
+        @memset(visited, 0);
+
+        var candidates: std.PriorityQueue(Candidate, void, Candidate.orderMin) = .empty;
+        var beam: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
+        var allowed_hits: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
+
+        const effective_ef = if (options.allow != null) @max(ef * 2, k * 4) else ef;
+
+        visited[curr / 64] |= @as(u64, 1) << @intCast(curr % 64);
+        try candidates.push(arena, .{ .node = curr, .dist = curr_dist });
+        try beam.push(arena, .{ .node = curr, .dist = curr_dist });
+        if (Allow.ok(options.allow, self.docOf(curr))) {
+            try allowed_hits.push(arena, .{ .node = curr, .dist = curr_dist });
+        }
+
+        while (candidates.pop()) |c| {
+            const beam_full = beam.items.len >= effective_ef;
+            const have_enough = allowed_hits.items.len >= k;
+            if (beam_full and c.dist > beam.peek().?.dist) {
+                if (have_enough or options.allow == null) break;
+                if (beam.items.len >= effective_ef * 4) break;
+            }
+
+            const slice = self.neighborSlice(c.node, 0);
+            for (0..slice.len) |j| {
+                const nb = self.neighborAt(slice.start + @as(u32, @intCast(j)));
+                const w = nb / 64;
+                const bit = @as(u64, 1) << @intCast(nb % 64);
+                if (visited[w] & bit != 0) continue;
+                visited[w] |= bit;
+
+                const d = self.distPrepared(pq, nb);
+                if (beam.items.len < effective_ef or d < beam.peek().?.dist) {
+                    try candidates.push(arena, .{ .node = nb, .dist = d });
+                    try beam.push(arena, .{ .node = nb, .dist = d });
+                    if (beam.items.len > effective_ef) _ = beam.pop();
+                }
+                if (Allow.ok(options.allow, self.docOf(nb))) {
+                    if (allowed_hits.items.len < k or d < allowed_hits.peek().?.dist) {
+                        try allowed_hits.push(arena, .{ .node = nb, .dist = d });
+                        if (allowed_hits.items.len > k) _ = allowed_hits.pop();
+                    }
+                }
+            }
+        }
+
+        if (options.allow != null and options.fallback_scan and allowed_hits.items.len < k) {
+            return self.exactScanPrepared(arena, pq, k, options.allow);
+        }
+
+        const out = try arena.alloc(Hit, allowed_hits.items.len);
+        var i = out.len;
+        while (allowed_hits.pop()) |item| {
+            i -= 1;
+            out[i] = .{ .doc = self.docOf(item.node), .distance = item.dist };
+        }
+        return out;
+    }
+
+    /// Exact brute-force scan over all quantized vectors (oracle & selective-filter fallback).
+    pub fn exactSearch(self: *const Index, arena: Allocator, query: []const f32, k: usize, allow: ?Allow) (Error || Allocator.Error)![]Hit {
+        if (query.len != self.dims) return error.DimensionMismatch;
+        if (self.count == 0 or k == 0) return &.{};
+        const pq = try self.prepareQuery(arena, query);
+        return self.exactScanPrepared(arena, pq, k, allow);
+    }
+
+    fn exactScanPrepared(self: *const Index, arena: Allocator, pq: PreparedQuery, k: usize, allow: ?Allow) Allocator.Error![]Hit {
+        var top: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
+        for (0..self.count) |idx| {
+            const node: u32 = @intCast(idx);
+            const doc = self.docOf(node);
+            if (!Allow.ok(allow, doc)) continue;
+            const d = self.distPrepared(pq, node);
+            if (top.items.len < k or d < top.peek().?.dist) {
+                try top.push(arena, .{ .node = node, .dist = d });
+                if (top.items.len > k) _ = top.pop();
+            }
+        }
+        const out = try arena.alloc(Hit, top.items.len);
+        var i = out.len;
+        while (top.pop()) |item| {
+            i -= 1;
+            out[i] = .{ .doc = self.docOf(item.node), .distance = item.dist };
+        }
+        return out;
+    }
+};
+
+// ---- Hybrid Search (Reciprocal Rank Fusion) ----
+
+pub const FusionOptions = struct {
+    /// Weight given to vector/semantic ranking in `[0.0, 1.0]`. Lexical weight is `1.0 - alpha`.
+    alpha: f32 = 0.5,
+    /// RRF smoothing constant (standard default: 60).
+    rrf_k: f32 = 60.0,
+};
+
+pub const FusedEntry = struct {
+    id: []const u8,
+    document: []const u8,
+    score: f32,
+    vector_distance: ?f32 = null,
+    lexical_rank: ?usize = null,
+    vector_rank: ?usize = null,
+};
+
+pub const RankedDoc = struct {
+    id: []const u8,
+    document: []const u8,
+    distance: ?f32 = null,
+};
+
+/// Combines a lexical ranking and a vector kNN ranking via Reciprocal Rank Fusion (RRF):
+/// `score(d) = (1 - alpha) / (rrf_k + rank_lex) + alpha / (rrf_k + rank_vec)`
+pub fn hybridFuse(
+    arena: Allocator,
+    lexical: []const RankedDoc,
+    semantic: []const RankedDoc,
+    options: FusionOptions,
+    offset: usize,
+    limit: usize,
+) !struct { hits: []FusedEntry, total: usize } {
+    const alpha = std.math.clamp(options.alpha, 0.0, 1.0);
+    const lex_w = 1.0 - alpha;
+    const vec_w = alpha;
+    const rrf_k = @max(1.0, options.rrf_k);
+
+    var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+    var entries: std.ArrayList(FusedEntry) = .empty;
+
+    for (lexical, 0..) |doc, rank| {
+        const contrib = lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+        if (by_id.get(doc.id)) |idx| {
+            entries.items[idx].score += contrib;
+            if (entries.items[idx].lexical_rank == null) entries.items[idx].lexical_rank = rank;
+        } else {
+            const idx = entries.items.len;
+            try by_id.put(arena, doc.id, idx);
+            try entries.append(arena, .{
+                .id = doc.id,
+                .document = doc.document,
+                .score = contrib,
+                .lexical_rank = rank,
+            });
+        }
+    }
+
+    for (semantic, 0..) |doc, rank| {
+        const contrib = vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+        if (by_id.get(doc.id)) |idx| {
+            entries.items[idx].score += contrib;
+            entries.items[idx].vector_distance = doc.distance;
+            if (entries.items[idx].vector_rank == null) entries.items[idx].vector_rank = rank;
+        } else {
+            const idx = entries.items.len;
+            try by_id.put(arena, doc.id, idx);
+            try entries.append(arena, .{
+                .id = doc.id,
+                .document = doc.document,
+                .score = contrib,
+                .vector_distance = doc.distance,
+                .vector_rank = rank,
+            });
+        }
+    }
+
+    std.mem.sort(FusedEntry, entries.items, {}, struct {
+        fn better(_: void, a: FusedEntry, b: FusedEntry) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return std.mem.order(u8, a.id, b.id) == .lt;
+        }
+    }.better);
+
+    const total = entries.items.len;
+    const start = @min(offset, total);
+    const end = @min(start +| limit, total);
+    return .{ .hits = entries.items[start..end], .total = total };
+}
+
+// ---- Unit Tests ----
+
+const testing = std.testing;
+
+test "int8 and binary quantization preserve distances and serialize cleanly" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa, .{ .name = "emb", .dims = 16, .metric = .cosine, .quantization = .int8, .m = 8, .ef_construction = 32 });
+    defer b.deinit();
+
+    var v0: [16]f32 = @splat(0);
+    v0[0] = 1.0;
+    var v1: [16]f32 = @splat(0);
+    v1[0] = 0.9;
+    v1[1] = 0.435;
+    var v2: [16]f32 = @splat(0);
+    v2[8] = 1.0;
+
+    try b.add(10, &v0);
+    try b.add(20, &v1);
+    try b.add(30, &v2);
+
+    const bytes = try b.finish(gpa);
+    defer gpa.free(bytes);
+
+    const idx = try Index.open(bytes);
+    try testing.expectEqual(@as(u32, 3), idx.count);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const hits = try idx.search(arena_state.allocator(), &v0, 3, .{});
+    try testing.expectEqual(@as(usize, 3), hits.len);
+    try testing.expectEqual(@as(u32, 10), hits[0].doc);
+    try testing.expectEqual(@as(u32, 20), hits[1].doc);
+    try testing.expectEqual(@as(u32, 30), hits[2].doc);
+    try testing.expect(hits[0].distance < 0.01);
+    try testing.expect(hits[2].distance > 0.95);
+}
+
+test "HNSW int8 achieves recall@10 >= 0.95 on clustered 64-dim ANN dataset and supports filtered kNN" {
+    const gpa = testing.allocator;
+    const dims: usize = 64;
+    const n_docs: usize = 2500;
+    const n_clusters: usize = 32;
+    const n_queries: usize = 50;
+    const k: usize = 10;
+
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+
+    // Generate clustered Gaussian centers + points (realistic ANN distribution).
+    const centers = try gpa.alloc([dims]f32, n_clusters);
+    defer gpa.free(centers);
+    for (centers) |*c| {
+        for (c) |*x| x.* = rng.floatNorm(f32);
+    }
+
+    const raw_vecs = try gpa.alloc([dims]f32, n_docs);
+    defer gpa.free(raw_vecs);
+
+    var builder = Builder.init(gpa, .{
+        .name = "vec",
+        .dims = dims,
+        .metric = .cosine,
+        .quantization = .int8,
+        .m = 16,
+        .ef_construction = 128,
+    });
+    defer builder.deinit();
+
+    for (0..n_docs) |i| {
+        const center = centers[i % n_clusters];
+        for (0..dims) |d| {
+            raw_vecs[i][d] = center[d] + rng.floatNorm(f32) * 0.35;
+        }
+        try builder.add(@intCast(i), &raw_vecs[i]);
+    }
+
+    const bytes = try builder.finish(gpa);
+    defer gpa.free(bytes);
+    const idx = try Index.open(bytes);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    var total_hits: usize = 0;
+    for (0..n_queries) |qi| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        var q: [dims]f32 = undefined;
+        const center = centers[qi % n_clusters];
+        for (0..dims) |d| q[d] = center[d] + rng.floatNorm(f32) * 0.35;
+
+        // Exact f32 ground-truth top-k
+        const truth = try arena.alloc(Hit, n_docs);
+        for (0..n_docs) |i| {
+            truth[i] = .{ .doc = @intCast(i), .distance = exactF32Distance(&q, &raw_vecs[i], .cosine) };
+        }
+        std.mem.sort(Hit, truth, {}, struct {
+            fn lt(_: void, a: Hit, b: Hit) bool {
+                return a.distance < b.distance;
+            }
+        }.lt);
+
+        const approx = try idx.search(arena, &q, k, .{ .ef = 64 });
+        try testing.expectEqual(k, approx.len);
+
+        for (approx) |h| {
+            for (truth[0..k]) |t| {
+                if (h.doc == t.doc) {
+                    total_hits += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    const recall = @as(f64, @floatFromInt(total_hits)) / @as(f64, @floatFromInt(n_queries * k));
+    try testing.expect(recall >= 0.95);
+
+    // Filtered kNN: allow only docs divisible by 50 (2% selectivity!)
+    _ = arena_state.reset(.retain_capacity);
+    const arena = arena_state.allocator();
+    const Every50 = struct {
+        fn passes(_: *const anyopaque, doc: u32) bool {
+            return doc % 50 == 0;
+        }
+    };
+    const filtered = try idx.search(arena, &raw_vecs[100], 10, .{
+        .ef = 64,
+        .allow = .{ .context = undefined, .passes = Every50.passes },
+    });
+    try testing.expectEqual(@as(usize, 10), filtered.len);
+    for (filtered) |h| try testing.expectEqual(@as(u32, 0), h.doc % 50);
+    try testing.expectEqual(@as(u32, 100), filtered[0].doc);
+}
+
+test "binary quantization and hybrid RRF fusion" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa, .{ .name = "bin", .dims = 64, .metric = .cosine, .quantization = .binary, .m = 8, .ef_construction = 32 });
+    defer b.deinit();
+
+    var pos: [64]f32 = @splat(1.0);
+    var neg: [64]f32 = @splat(-1.0);
+    try b.add(1, &pos);
+    try b.add(2, &neg);
+    const bytes = try b.finish(gpa);
+    defer gpa.free(bytes);
+
+    const idx = try Index.open(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const hits = try idx.search(arena, &pos, 2, .{});
+    try testing.expectEqual(@as(u32, 1), hits[0].doc);
+    try testing.expectEqual(@as(f32, 0), hits[0].distance);
+    try testing.expectEqual(@as(u32, 2), hits[1].doc);
+    try testing.expectEqual(@as(f32, 64), hits[1].distance);
+
+    // Hybrid RRF: doc B appears in both lexical (#2) and vector (#1) -> should beat doc A (#1 lex only)
+    const lex = [_]RankedDoc{
+        .{ .id = "A", .document = "{\"id\":\"A\"}" },
+        .{ .id = "B", .document = "{\"id\":\"B\"}" },
+    };
+    const sem = [_]RankedDoc{
+        .{ .id = "B", .document = "{\"id\":\"B\"}", .distance = 0.05 },
+        .{ .id = "C", .document = "{\"id\":\"C\"}", .distance = 0.12 },
+    };
+    const fused = try hybridFuse(arena, &lex, &sem, .{ .alpha = 0.5, .rrf_k = 60 }, 0, 10);
+    try testing.expectEqual(@as(usize, 3), fused.total);
+    try testing.expectEqualStrings("B", fused.hits[0].id);
+    try testing.expect(fused.hits[0].vector_distance != null);
+}

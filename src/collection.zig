@@ -41,6 +41,8 @@ const segment_mod = @import("segment.zig");
 const merge_mod = @import("merge.zig");
 const wal = @import("wal.zig");
 const power = @import("power.zig");
+const vector = @import("vector.zig");
+const filter_mod = @import("filter.zig");
 const Segment = segment_mod.Segment;
 const Score = segment_mod.Score;
 
@@ -821,11 +823,12 @@ pub const Collection = struct {
             var builder = try segment_mod.Builder.initTo(allocator, self.schema.fields, self.schema.text, &writer.interface);
             defer builder.deinit();
             try builder.setColumns(self.schema.columns);
+            try builder.setVectors(self.schema.vectors);
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             while (try feed.next(scratch.allocator())) |json| {
                 const read = try document.read(scratch.allocator(), self.schema, json);
-                _ = try builder.addWith(json, read.values, read.column_values);
+                _ = try builder.addFull(json, read.values, read.column_values, read.vector_values);
                 try hashes.append(allocator, idHash(read.id orelse return error.CorruptCollection));
                 _ = scratch.reset(.retain_capacity);
             }
@@ -937,7 +940,7 @@ pub const Collection = struct {
 
     /// Starts on another thread the merge that is due, if one is and none is running.
     fn startMerge(self: *Collection) !void {
-        if (self.running != null) return;
+        if (self.running != null or self.schema.vectors.len > 0) return;
         const run = self.dueForMerge() orelse return;
         const allocator = self.allocator;
         const running = try allocator.create(Running);
@@ -1063,6 +1066,10 @@ pub const Collection = struct {
         defer self.allocator.free(removed);
         for (removed, old) |*slot, disk| slot.* = if (disk.deleted_count > 0) disk.deleted else null;
         const made = made: {
+            if (self.schema.vectors.len > 0) {
+                var feed = Feed{ .disks = old };
+                break :made try self.writeSegment(&feed);
+            }
             const wrote = writeMerged(self.allocator, self.io, self.dir, self.options.power, id, old, removed) catch |err| switch (err) {
                 // A term with a byte in it that the order of neighbour lists does not allow
                 // for: the segment is built from the documents instead.
@@ -1134,6 +1141,17 @@ pub const Collection = struct {
             try putInt(allocator, &out, u32, disk.deleted_count);
             for (disk.deleted) |word| try putInt(allocator, &out, u64, word);
         }
+        if (self.schema.vectors.len > 0) {
+            try putInt(allocator, &out, u32, @intCast(self.schema.vectors.len));
+            for (self.schema.vectors) |spec| {
+                try putText(allocator, &out, spec.name);
+                try putInt(allocator, &out, u16, spec.dims);
+                try out.append(allocator, @intFromEnum(spec.metric));
+                try out.append(allocator, @intFromEnum(spec.quantization));
+                try putInt(allocator, &out, u16, spec.m);
+                try putInt(allocator, &out, u16, spec.ef_construction);
+            }
+        }
         std.mem.writeInt(u32, out.items[8..12], std.hash.Crc32.hash(out.items[12..]), .little);
 
         const io = self.io;
@@ -1189,6 +1207,22 @@ pub const Collection = struct {
             disk.deleted_count = deleted_count;
             try self.disks.append(self.allocator, disk);
         }
+        if (pos < bytes.len) {
+            const vec_count = try takeInt(bytes, &pos, u32);
+            const vec_specs = try a.alloc(vector.Spec, vec_count);
+            for (vec_specs) |*slot| {
+                const vname = try a.dupe(u8, try takeText(bytes, &pos));
+                const dims = try takeInt(bytes, &pos, u16);
+                if (pos + 2 > bytes.len) return error.CorruptCollection;
+                const metric = std.enums.fromInt(vector.Metric, bytes[pos]) orelse return error.CorruptCollection;
+                const quant = std.enums.fromInt(vector.Quantization, bytes[pos + 1]) orelse return error.CorruptCollection;
+                pos += 2;
+                const m = try takeInt(bytes, &pos, u16);
+                const efc = try takeInt(bytes, &pos, u16);
+                slot.* = .{ .name = vname, .dims = dims, .metric = metric, .quantization = quant, .m = m, .ef_construction = efc };
+            }
+            self.schema.vectors = vec_specs;
+        }
         if (pos != bytes.len) return error.CorruptCollection;
     }
 
@@ -1225,12 +1259,13 @@ pub const Collection = struct {
         var builder = try segment_mod.Builder.init(self.allocator, self.schema.fields, self.schema.text);
         defer builder.deinit();
         try builder.setColumns(self.schema.columns);
+        try builder.setVectors(self.schema.vectors);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         // Removed ones too, so that a document's number is its place among the fresh ones.
         for (self.fresh.docs.items[from..to]) |json| {
             const read = try document.read(scratch.allocator(), self.schema, json);
-            _ = try builder.addWith(json, read.values, read.column_values);
+            _ = try builder.addFull(json, read.values, read.column_values, read.vector_values);
             _ = scratch.reset(.retain_capacity);
         }
         return builder.finish();
@@ -1374,6 +1409,137 @@ pub const Collection = struct {
         result.partial = partial;
         if (partial) result.found_exact = false;
         return result;
+    }
+
+    pub const VectorHit = struct {
+        document: []const u8,
+        distance: f32,
+    };
+
+    pub const VectorSearchOptions = struct {
+        filter: ?filter_mod.Expr = null,
+        k: usize = 10,
+        offset: usize = 0,
+        ef: usize = 64,
+    };
+
+    pub const VectorResult = struct {
+        hits: []const VectorHit,
+        found: usize,
+    };
+
+    /// Searches a dense vector field across every live segment (disk + fresh), applying
+    /// deleted bitmaps and optional column filters (`filter.Expr`).
+    pub fn vectorFind(self: *Collection, arena: Allocator, field: []const u8, query_vec: []const f32, options: VectorSearchOptions) !VectorResult {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
+
+        var views: std.ArrayList(View) = .empty;
+        for (self.disks.items) |disk| {
+            if (disk.segment.doc_count == disk.seen_count) continue;
+            try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
+        }
+        const fresh = &self.fresh;
+        if (fresh.built) |*built| {
+            if (fresh.built_docs > fresh.seen_built) {
+                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_built } });
+            }
+        }
+        if (fresh.tail) |*tail| {
+            if (fresh.tail_docs > fresh.seen_tail) {
+                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
+            }
+        }
+        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0 };
+
+        const want = options.offset +| options.k;
+        var all: std.ArrayList(VectorHit) = .empty;
+
+        const Gate = struct {
+            deleted: query.Deleted,
+            compiled: ?filter_mod.Filter,
+
+            fn passes(context: *const anyopaque, doc: u32) bool {
+                const g: *const @This() = @ptrCast(@alignCast(context));
+                if (g.deleted.has(doc)) return false;
+                if (g.compiled) |*f| return f.passes(doc);
+                return true;
+            }
+        };
+
+        var found_field = false;
+        for (views.items) |view| {
+            const vidx = view.segment.vectorField(field) orelse continue;
+            found_field = true;
+            const compiled: ?filter_mod.Filter = if (options.filter) |expr|
+                try filter_mod.Filter.init(arena, expr, view.segment)
+            else
+                null;
+            const gate = Gate{ .deleted = view.deleted, .compiled = compiled };
+            const hits = try vidx.search(arena, query_vec, want, .{
+                .ef = options.ef,
+                .allow = .{ .context = &gate, .passes = Gate.passes },
+            });
+            for (hits) |h| {
+                const doc_bytes = try view.segment.document(arena, h.doc);
+                try all.append(arena, .{ .document = doc_bytes, .distance = h.distance });
+            }
+        }
+        if (!found_field) return error.UnknownColumn;
+
+        std.mem.sort(VectorHit, all.items, {}, struct {
+            fn lt(_: void, a: VectorHit, b: VectorHit) bool {
+                return a.distance < b.distance;
+            }
+        }.lt);
+
+        const total = all.items.len;
+        const start = @min(options.offset, total);
+        const end = @min(start +| options.k, total);
+        return .{ .hits = all.items[start..end], .found = total };
+    }
+
+    pub const HybridOptions = struct {
+        query: query.Options = .{},
+        ef: usize = 64,
+        /// Candidate pool fetched from each leg before Reciprocal Rank Fusion.
+        candidates: usize = 64,
+        fusion: vector.FusionOptions = .{},
+    };
+
+    pub const HybridResult = struct {
+        hits: []const vector.FusedEntry,
+        found: usize,
+    };
+
+    /// Hybrid search: combines lexical search and filtered kNN via Reciprocal Rank Fusion.
+    pub fn hybridFind(self: *Collection, arena: Allocator, text: []const u8, field: []const u8, query_vec: []const f32, options: HybridOptions) !HybridResult {
+        const pool = @max(options.candidates, options.query.offset +| options.query.limit);
+        var lex_opts = options.query;
+        lex_opts.offset = 0;
+        lex_opts.limit = pool;
+
+        const lex_res = if (text.len > 0) try self.find(arena, text, lex_opts) else Result{ .hits = &.{}, .found = 0, .found_exact = true };
+        const vec_res = try self.vectorFind(arena, field, query_vec, .{
+            .filter = options.query.filter,
+            .k = pool,
+            .offset = 0,
+            .ef = options.ef,
+        });
+
+        var lex_ranked: std.ArrayList(vector.RankedDoc) = .empty;
+        for (lex_res.hits) |h| {
+            const id = (try document.idOf(arena, self.schema, h.document)) orelse continue;
+            try lex_ranked.append(arena, .{ .id = id, .document = h.document });
+        }
+        var vec_ranked: std.ArrayList(vector.RankedDoc) = .empty;
+        for (vec_res.hits) |h| {
+            const id = (try document.idOf(arena, self.schema, h.document)) orelse continue;
+            try vec_ranked.append(arena, .{ .id = id, .document = h.document, .distance = h.distance });
+        }
+
+        const fused = try vector.hybridFuse(arena, lex_ranked.items, vec_ranked.items, options.fusion, options.query.offset, options.query.limit);
+        return .{ .hits = fused.hits, .found = fused.total };
     }
 };
 

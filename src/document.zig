@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const columns = @import("columns.zig");
 const analysis = @import("analysis.zig");
+const vector = @import("vector.zig");
 
 pub const Schema = struct {
     /// The member that identifies a document: a string or a whole number.
@@ -14,6 +15,8 @@ pub const Schema = struct {
     /// Searched text, most important first.
     fields: []const []const u8,
     columns: []const columns.Spec = &.{},
+    /// Optional dense vector fields indexed with HNSW.
+    vectors: []const vector.Spec = &.{},
     /// How text is split into words, for documents and for queries alike.
     text: analysis.Config = .{},
 
@@ -23,10 +26,20 @@ pub const Schema = struct {
         for (fields, self.fields) |*slot, name| slot.* = try arena.dupe(u8, name);
         const specs = try arena.alloc(columns.Spec, self.columns.len);
         for (specs, self.columns) |*slot, spec| slot.* = .{ .name = try arena.dupe(u8, spec.name), .kind = spec.kind };
+        const vecs = try arena.alloc(vector.Spec, self.vectors.len);
+        for (vecs, self.vectors) |*slot, spec| slot.* = .{
+            .name = try arena.dupe(u8, spec.name),
+            .dims = spec.dims,
+            .metric = spec.metric,
+            .quantization = spec.quantization,
+            .m = spec.m,
+            .ef_construction = spec.ef_construction,
+        };
         return .{
             .id = try arena.dupe(u8, self.id),
             .fields = fields,
             .columns = specs,
+            .vectors = vecs,
             .text = .{
                 .split = self.text.split,
                 .separators = try arena.dupe(u8, self.text.separators),
@@ -64,6 +77,8 @@ pub const Read = struct {
     values: []const []const u8,
     /// The value of each column, in the schema's order.
     column_values: []const columns.Value,
+    /// Optional vector for each vector field, in the schema's order.
+    vector_values: []const ?[]const f32 = &.{},
     /// Values that were not of their column's kind, and so were left out.
     mistyped: usize,
 };
@@ -82,10 +97,11 @@ pub fn readSlow(scratch: Allocator, schema: Schema, json: []const u8) Error!Read
 }
 
 fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) Error!Read {
-    // The id, then the fields, then the columns.
-    const members = try scratch.alloc(?std.json.Value, 1 + schema.fields.len + schema.columns.len);
+    // The id, then the fields, then the columns, then the vectors.
+    const base_count = 1 + schema.fields.len + schema.columns.len;
+    const members = try scratch.alloc(?std.json.Value, base_count + schema.vectors.len);
     @memset(members, null);
-    if (!quick or !try quickMembers(scratch, schema, json, members)) {
+    if (!quick or schema.vectors.len > 0 or !try quickMembers(scratch, schema, json, members[0..base_count])) {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.NotAnObject,
@@ -93,16 +109,46 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
         if (parsed != .object) return error.NotAnObject;
         members[0] = parsed.object.get(schema.id);
         for (schema.fields, members[1..][0..schema.fields.len]) |name, *member| member.* = parsed.object.get(name);
-        for (schema.columns, members[1 + schema.fields.len ..]) |spec, *member| member.* = parsed.object.get(spec.name);
+        for (schema.columns, members[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *member| member.* = parsed.object.get(spec.name);
+        for (schema.vectors, members[base_count..]) |spec, *member| member.* = parsed.object.get(spec.name);
     }
     const values = try scratch.alloc([]const u8, schema.fields.len);
     for (values, members[1..][0..schema.fields.len]) |*value, member| value.* = try textOf(scratch, member);
     const column_values = try scratch.alloc(columns.Value, schema.columns.len);
     var mistyped: usize = 0;
-    for (schema.columns, column_values, members[1 + schema.fields.len ..]) |spec, *value, member| {
+    for (schema.columns, column_values, members[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *value, member| {
         value.* = try columnValue(scratch, spec.kind, member, &mistyped);
     }
-    return .{ .id = try idText(scratch, members[0]), .values = values, .column_values = column_values, .mistyped = mistyped };
+    const vector_values = if (schema.vectors.len == 0) &[_]?[]const f32{} else blk: {
+        const out = try scratch.alloc(?[]const f32, schema.vectors.len);
+        for (schema.vectors, out, members[base_count..]) |spec, *slot, member| {
+            slot.* = try vectorValue(scratch, spec.dims, member, &mistyped);
+        }
+        break :blk out;
+    };
+    return .{ .id = try idText(scratch, members[0]), .values = values, .column_values = column_values, .vector_values = vector_values, .mistyped = mistyped };
+}
+
+fn vectorValue(scratch: Allocator, dims: u16, maybe_value: ?std.json.Value, mistyped: *usize) Allocator.Error!?[]const f32 {
+    const value = maybe_value orelse return null;
+    if (value == .null) return null;
+    if (value != .array or value.array.items.len != dims) {
+        mistyped.* += 1;
+        return null;
+    }
+    const out = try scratch.alloc(f32, dims);
+    for (value.array.items, out) |item, *slot| {
+        const num = numberOf(item) orelse {
+            mistyped.* += 1;
+            return null;
+        };
+        if (!std.math.isFinite(num)) {
+            mistyped.* += 1;
+            return null;
+        }
+        slot.* = @floatCast(num);
+    }
+    return out;
 }
 
 /// Only the id of a document, or null when it has none.

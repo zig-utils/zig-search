@@ -31,6 +31,7 @@ pub const wal = @import("wal.zig");
 pub const collection = @import("collection.zig");
 pub const merge = @import("merge.zig");
 pub const power = @import("power.zig");
+pub const vector = @import("vector.zig");
 
 test {
     std.testing.refAllDecls(@This());

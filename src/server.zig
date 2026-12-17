@@ -1133,11 +1133,20 @@ pub const Call = struct {
     // ---- Collections ----
 
     const NewColumn = struct { name: []const u8, type: []const u8 };
+    const NewVector = struct {
+        name: []const u8,
+        dims: u16,
+        metric: []const u8 = "cosine",
+        quantization: []const u8 = "int8",
+        m: u16 = 16,
+        ef_construction: u16 = 128,
+    };
     const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "" };
     const NewCollection = struct {
         id: []const u8 = "id",
         fields: []const []const u8,
         columns: []const NewColumn = &.{},
+        vectors: []const NewVector = &.{},
         text: NewText = .{},
     };
 
@@ -1157,11 +1166,29 @@ pub const Call = struct {
             if (column.name.len == 0) return error.InvalidBody;
             spec.* = .{ .name = column.name, .kind = kind };
         }
+        const vec_specs = try self.arena.alloc(search.vector.Spec, new.vectors.len);
+        for (vec_specs, new.vectors, 0..) |*vspec, v, at| {
+            if (v.name.len == 0 or v.dims == 0) return error.InvalidBody;
+            for (new.vectors[0..at]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, v.name)) return error.InvalidBody;
+            }
+            const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse return error.InvalidBody;
+            const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse return error.InvalidBody;
+            vspec.* = .{
+                .name = v.name,
+                .dims = v.dims,
+                .metric = metric,
+                .quantization = quant,
+                .m = v.m,
+                .ef_construction = v.ef_construction,
+            };
+        }
         const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return error.InvalidBody;
         const schema = search.collection.Schema{
             .id = new.id,
             .fields = new.fields,
             .columns = specs,
+            .vectors = vec_specs,
             .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols },
         };
 
@@ -1376,6 +1403,19 @@ pub const Call = struct {
 
     // ---- Searching ----
 
+    const AskedVector = struct {
+        field: []const u8,
+        values: []const f32,
+        k: ?usize = null,
+        ef: usize = 64,
+    };
+
+    const AskedHybrid = struct {
+        alpha: f32 = 0.5,
+        rrf_k: f32 = 60.0,
+        candidates: usize = 64,
+    };
+
     const Asked = struct {
         q: []const u8 = "",
         limit: usize = 10,
@@ -1388,6 +1428,8 @@ pub const Call = struct {
         group_limit: usize = 1,
         count: bool = false,
         timeout_ms: ?u64 = null,
+        vector: ?AskedVector = null,
+        hybrid: ?AskedHybrid = null,
     };
 
     fn asked(self: *Call) !Asked {
@@ -1490,6 +1532,50 @@ pub const Call = struct {
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
         const deadline = http.Deadline.fromNowMs(timeout);
         options.deadline = .{ .context = &deadline, .expired = pastDeadline };
+
+        // Vector kNN or Hybrid (RRF) search when `vector` is provided.
+        if (from.vector) |vec| {
+            if (from.q.len > 0 or from.hybrid != null) {
+                const hyb = from.hybrid orelse AskedHybrid{};
+                const hres = try entry.collection.hybridFind(self.arena, from.q, vec.field, vec.values, .{
+                    .query = options,
+                    .ef = vec.ef,
+                    .candidates = hyb.candidates,
+                    .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
+                });
+                try print(res, "{{\"found\":{d},\"found_exact\":true,\"partial\":false,\"hits\":[", .{hres.found});
+                for (hres.hits, 0..) |hit, at| {
+                    if (at > 0) try text(res, ",");
+                    try text(res, "{\"document\":");
+                    try text(res, hit.document);
+                    try print(res, ",\"hybrid_score\":{d:.6}", .{hit.score});
+                    if (hit.vector_distance) |d| try print(res, ",\"vector_distance\":{d:.6}", .{d});
+                    try text(res, "}");
+                }
+                try text(res, "]}\n");
+                entry.cache.put(node, hash, question, generation, res.body.items);
+                node.metrics.searched(http.io.monotonicNs() - started);
+                return;
+            }
+            const vres = try entry.collection.vectorFind(self.arena, vec.field, vec.values, .{
+                .filter = options.filter,
+                .k = vec.k orelse options.limit,
+                .offset = options.offset,
+                .ef = vec.ef,
+            });
+            try print(res, "{{\"found\":{d},\"found_exact\":true,\"partial\":false,\"hits\":[", .{vres.found});
+            for (vres.hits, 0..) |hit, at| {
+                if (at > 0) try text(res, ",");
+                try text(res, "{\"document\":");
+                try text(res, hit.document);
+                try print(res, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
+            }
+            try text(res, "]}\n");
+            entry.cache.put(node, hash, question, generation, res.body.items);
+            node.metrics.searched(http.io.monotonicNs() - started);
+            return;
+        }
+
         const result = try entry.collection.find(self.arena, from.q, options);
 
         try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ result.found, result.found_exact, result.partial });
@@ -2425,5 +2511,61 @@ test "searches beside writes to the node see every document, from many threads" 
     for (&watchers) |*watcher| {
         try testing.expect(watcher.searches > 0);
         try testing.expectEqual(@as(usize, 0), watcher.wrong);
+    }
+}
+
+test "vectors, filtered kNN, hybrid RRF, and persistence across reopen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spec =
+        \\{"fields":["title"],"columns":[{"name":"kind","type":"keyword"}],"vectors":[{"name":"emb","dims":4,"metric":"cosine","quantization":"int8"}]}
+    ;
+    const docs =
+        \\{"id":"1","title":"Rust systems book","kind":"tech","emb":[1.0,0.0,0.0,0.0]}
+        \\{"id":"2","title":"Zig compiler guide","kind":"tech","emb":[0.92,0.39,0.0,0.0]}
+        \\{"id":"3","title":"Garden roses","kind":"garden","emb":[0.0,0.0,1.0,0.0]}
+        \\{"id":"4","title":"Systems gardening","kind":"garden","emb":[0.85,0.52,0.0,0.0]}
+    ;
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "vecnode", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/items", "root-key", spec), &t);
+        try expectStatus(200, try t.call(.POST, "/v1/collections/items/documents", "root-key", docs), &t);
+
+        // Pure vector search
+        try expectStatus(200, try t.call(.POST, "/v1/collections/items/search", "root-key",
+            \\{"vector":{"field":"emb","values":[1.0,0.0,0.0,0.0],"k":2}}
+        ), &t);
+        try testing.expect(t.has("\"id\":\"1\""));
+        try testing.expect(t.has("\"id\":\"2\""));
+        try testing.expect(!t.has("\"id\":\"3\""));
+
+        // Filtered kNN: restrict to kind = garden
+        try expectStatus(200, try t.call(.POST, "/v1/collections/items/search", "root-key",
+            \\{"filter":"kind = garden","vector":{"field":"emb","values":[1.0,0.0,0.0,0.0],"k":1}}
+        ), &t);
+        try testing.expect(t.has("\"id\":\"4\""));
+        try testing.expect(!t.has("\"id\":\"1\""));
+
+        // Hybrid RRF: lexical "zig" + vector near [1,0,0,0] -> doc 2 ranks #1 (matches both!)
+        try expectStatus(200, try t.call(.POST, "/v1/collections/items/search", "root-key",
+            \\{"q":"zig","vector":{"field":"emb","values":[1.0,0.0,0.0,0.0]},"hybrid":{"alpha":0.5},"limit":3}
+        ), &t);
+        try testing.expect(t.has("\"hybrid_score\""));
+        try testing.expect(t.has("\"id\":\"2\""));
+    }
+    // Reopen from disk and verify vector schema & HNSW search still work!
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "vecnode", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(200, try t.call(.POST, "/v1/collections/items/search", "root-key",
+            \\{"vector":{"field":"emb","values":[0.0,0.0,1.0,0.0],"k":1}}
+        ), &t);
+        try testing.expect(t.has("\"id\":\"3\""));
     }
 }

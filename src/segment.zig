@@ -80,6 +80,7 @@ const fst = @import("fst.zig");
 const levenshtein = @import("levenshtein.zig");
 const postings = @import("postings.zig");
 const columns = @import("columns.zig");
+const vector = @import("vector.zig");
 const lz4 = @import("lz4.zig");
 
 const Allocator = std.mem.Allocator;
@@ -126,6 +127,8 @@ pub const Builder = struct {
     stored_len: u64 = 0,
     column_names: [][]const u8 = &.{},
     column_writers: []columns.Writer = &.{},
+    vector_names: [][]const u8 = &.{},
+    vector_builders: []vector.Builder = &.{},
 
     const Field = struct {
         name: []const u8,
@@ -241,7 +244,26 @@ pub const Builder = struct {
         self.column_writers = writers;
     }
 
+    /// Declares optional dense vector fields indexed with HNSW. Call once, before the first document.
+    pub fn setVectors(self: *Builder, specs: []const vector.Spec) !void {
+        std.debug.assert(self.count() == 0 and self.vector_builders.len == 0);
+        if (specs.len == 0) return;
+        const a = self.arena.allocator();
+        const names = try a.alloc([]const u8, specs.len);
+        const builders = try a.alloc(vector.Builder, specs.len);
+        for (specs, names, builders, 0..) |spec, *name, *builder, i| {
+            for (specs[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.name, spec.name)) return error.DuplicateColumn;
+            }
+            name.* = try a.dupe(u8, spec.name);
+            builder.* = vector.Builder.init(self.allocator, spec);
+        }
+        self.vector_names = names;
+        self.vector_builders = builders;
+    }
+
     pub fn deinit(self: *Builder) void {
+        for (self.vector_builders) |*vb| vb.deinit();
         for (self.column_writers) |*writer| writer.deinit();
         for (self.fields) |*field| {
             var terms = field.terms.valueIterator();
@@ -297,14 +319,25 @@ pub const Builder = struct {
     /// Like `add`, with the document's value in each column, in the order they were declared.
     /// No `column_values` at all means the document has none.
     pub fn addWith(self: *Builder, stored: []const u8, values: []const []const u8, column_values: []const columns.Value) !u32 {
+        return self.addFull(stored, values, column_values, &.{});
+    }
+
+    /// Like `addWith`, also adding optional vectors for declared vector fields.
+    pub fn addFull(self: *Builder, stored: []const u8, values: []const []const u8, column_values: []const columns.Value, vector_values: []const ?[]const f32) !u32 {
         std.debug.assert(values.len == self.fields.len);
         std.debug.assert(column_values.len == 0 or column_values.len == self.column_writers.len);
+        std.debug.assert(vector_values.len == 0 or vector_values.len == self.vector_builders.len);
         if (self.docs >= postings.no_more) return error.TooManyDocuments;
         if (stored.len > std.math.maxInt(u32)) return error.DocumentTooLong;
         // Checked before anything is added, so that a refused document leaves no trace.
         for (column_values, 0..) |value, i| try self.column_writers[i].check(value);
         for (self.column_writers, 0..) |*writer, i| try writer.add(if (column_values.len == 0) .none else column_values[i]);
         const doc: u32 = self.docs;
+        for (self.vector_builders, 0..) |*vb, i| {
+            if (i < vector_values.len) {
+                if (vector_values[i]) |vals| try vb.add(doc, vals);
+            }
+        }
         try self.pending.appendSlice(self.allocator, stored);
         try self.pending_lens.append(self.allocator, @intCast(stored.len));
         self.docs += 1;
@@ -483,6 +516,19 @@ pub const Builder = struct {
             try putInt(self.allocator, &footer, u64, area.items.len);
             try out.writeAll(area.items);
             pos += area.items.len;
+        }
+
+        if (self.vector_builders.len > 0) {
+            try putInt(self.allocator, &footer, u32, @intCast(self.vector_builders.len));
+            for (self.vector_builders, self.vector_names) |*vb, name| {
+                const bytes = try vb.finish(self.allocator);
+                defer self.allocator.free(bytes);
+                try putBytes(self.allocator, &footer, name);
+                try putInt(self.allocator, &footer, u64, pos);
+                try putInt(self.allocator, &footer, u64, bytes.len);
+                try out.writeAll(bytes);
+                pos += bytes.len;
+            }
         }
 
         try out.writeAll(footer.items);
@@ -1180,10 +1226,16 @@ pub const Segment = struct {
     block_starts: []const u8,
     fields: []Field,
     columns: []NamedColumn = &.{},
+    vectors: []NamedVector = &.{},
 
     pub const NamedColumn = struct {
         name: []const u8,
         column: columns.Column,
+    };
+
+    pub const NamedVector = struct {
+        name: []const u8,
+        index: vector.Index,
     };
 
     pub const Field = struct {
@@ -1243,6 +1295,16 @@ pub const Segment = struct {
             const bytes = try part(data, try footer.int(u64), try footer.int(u64));
             slot.* = .{ .name = name, .column = columns.Column.init(bytes, doc_count) catch return error.InvalidSegment };
         }
+        const named_vecs: []NamedVector = if (footer.pos < footer.data.len) blk: {
+            const vecs = try allocator.alloc(NamedVector, try footer.int(u32));
+            errdefer allocator.free(vecs);
+            for (vecs) |*slot| {
+                const name = try footer.bytes();
+                const bytes = try part(data, try footer.int(u64), try footer.int(u64));
+                slot.* = .{ .name = name, .index = vector.Index.open(bytes) catch return error.InvalidSegment };
+            }
+            break :blk vecs;
+        } else &.{};
         return .{
             .data = data,
             .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols },
@@ -1253,18 +1315,27 @@ pub const Segment = struct {
             .block_starts = block_starts,
             .fields = fields,
             .columns = named,
+            .vectors = named_vecs,
         };
     }
 
     pub fn deinit(self: *Segment, allocator: Allocator) void {
         allocator.free(self.fields);
         allocator.free(self.columns);
+        if (self.vectors.len > 0) allocator.free(self.vectors);
         self.* = undefined;
     }
 
     pub fn column(self: *const Segment, name: []const u8) ?*const columns.Column {
         for (self.columns) |*candidate| {
             if (std.mem.eql(u8, candidate.name, name)) return &candidate.column;
+        }
+        return null;
+    }
+
+    pub fn vectorField(self: *const Segment, name: []const u8) ?*const vector.Index {
+        for (self.vectors) |*candidate| {
+            if (std.mem.eql(u8, candidate.name, name)) return &candidate.index;
         }
         return null;
     }
