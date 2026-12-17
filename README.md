@@ -19,7 +19,7 @@ A full-text and vector search engine written in Zig, in the same class as Typese
 | Collections: live writes, replacing and removing documents, a write-ahead log, merges in the background, crash recovery | Working, tested, fuzzed against a model, killed 600 times without losing a reported change, and fuzzed against a model of a power cut |
 | Search over several segments that returns what one segment would | Working, tested and fuzzed |
 | Searches from many threads beside the one that writes, each seeing every document as it was or as it is | Working, tested from several threads |
-| HTTP server with a native API: namespaces for tenants, hashed keys with roles, limits, aliases, a cache of answers, deadlines, metrics | Working, tested against a model and from several threads; held 1,000 searches a second on a laptop |
+| HTTP server with a native API: namespaces for tenants, hashed keys with roles, scoped keys, limits, aliases, a cache of answers, deadlines, metrics, every document read back in pages | Working, tested against a model and from several threads, on macOS and Linux; held 1,000 searches a second on a laptop and in a Linux VM |
 | Typesense- and Meilisearch-compatible APIs | Planned |
 | Vector and hybrid search | Planned |
 
@@ -76,6 +76,8 @@ curl -X POST -H "$K" localhost:8108/v1/collections/streets/search -d '{"q":"main
 - **Namespaces** keep tenants apart: `PUT /v1/namespaces/acme` with limits on collections, documents and searches a second. The same collection name in two namespaces is two collections.
 - **Keys** are made with `POST /v1/keys` for one namespace, with a role (`search`, `write` or `admin`), the collections they reach (`*`, names, or `prefix*`) and their own searches a second. A key is shown once; the node keeps its hash.
 - **Aliases** (`PUT /v1/aliases/live` with `{"collection":"streets-v2"}`) move a name to another collection in one step.
+- **Scoped keys** narrow a search key to a filter, to collections and to a time, and are made by whoever holds the key without asking the node: `ZIG_SEARCH_KEY=<search key> zig-search scope --filter 'tenant = 42' --expires-in 3600`. A scoped key searches and does nothing else; its filter is added to whatever a search asks for.
+- **Every document** is read back with `GET /v1/collections/streets/documents?limit=10000`, one a line; the `X-Next` header of a page is the `after` of the next. When the collection's segments change between pages the answer is 410 and the reading starts again.
 - **`GET /metrics`** gives Prometheus numbers, and `GET /v1/namespaces/acme` what a tenant has used.
 
 The whole list of paths is at the top of [src/server.zig](src/server.zig). The server is [zig-http](https://github.com/zig-utils/zig-http): a thread per core, each answering searches itself with no hand-off.
@@ -93,6 +95,19 @@ The whole list of paths is at the top of [src/server.zig](src/server.zig). The s
 
 - **Memory:** 147 MB resident while serving, 454 MB at the most while every document was replaced.
 - **Loading over HTTP** in requests of 5,000 documents: 14.5 s (46,000 a second), each request synced to the drive; 25.9 s when it replaced every document while the collection was searched.
+
+Those runs were before writes had threads of their own. The same on Linux afterwards (aarch64, kernel 6.8, a VM of 4 CPUs and 2 GB on the same busy laptop, with the load tool on the same 4 CPUs as the server):
+
+| | Answered | From when sent: median / 95th / 99th | From when due: 95th / 99th |
+|---|---|---|---|
+| 1,000 a second, nothing kept, 8 connections | 1,000 a second, none failed | 0.16 / 8.1 / 14 ms | 21 / 62 ms |
+| 1,000 a second, answers kept | 1,000 a second, none failed, 92% from what was kept | 0.05 / 0.34 / 3.3 ms | 0.43 / 6.0 ms |
+| 5,000 a second asked, nothing kept, 32 connections | 3,978 a second, none failed | 4.1 / 20 / 30 ms | behind |
+| 500 a second with exact counts while all 665,385 documents are put again | 497 a second, none failed | 0.65 / 30 / 56 ms | 157 / 277 ms |
+
+- **Memory:** 174 to 268 MB resident while serving, 491 MB at the most while every document was replaced.
+- **Loading over HTTP:** 15.9 s (42,000 a second) synced, 18.8 s when it replaced every document while the collection was searched. The slowest request of 5,000 documents took a second.
+- **Reading every document back:** 665,385 in 67 pages, 2.1 s.
 
 ## First numbers
 
@@ -151,11 +166,13 @@ Collections, on the same 665,385 streets (macOS, where every sync now waits for 
 
 Not good enough yet:
 
-- The server's times above are from a laptop that was busy with other work, and say little about its tail. They have to be taken again on a quiet Linux machine, which is also where the server has not run at all yet: only its build for Linux was checked.
-- A write is done by the worker thread that read it, and other connections of that worker wait meanwhile: while documents were loaded, one search in a hundred took 114 ms or more. Writes need a thread of their own.
-- The cache of answers gives each question one place, and loses it to the next question that lands there.
-- A search checks its deadline between its steps, not inside one.
-- The server has no TLS of its own, no scoped keys, and no way to read documents back in bulk.
+- The server's times above are from a laptop that was busy with other work, and on Linux from a small VM on it that the load tool shared: they say little about its tail. They have to be taken again on a quiet machine.
+- While documents are loaded, one search in a hundred still takes 56 ms or more, and one request of 5,000 documents took a second on Linux. Why has not been looked into.
+- The threads that write are four for the node, and a write waiting for its collection keeps one: four waiting on one collection hold up the writes to the others.
+- A deadline stops the loops that read lists, not the looking up of words with typos, nor the counting and sorting of matches already read.
+- A reading of every document starts again when the collection's segments change under it.
+- Whoever can read `node.json` can make scoped keys of the keys in it, though not use the keys themselves: the hash kept there is what a scoped key is signed with.
+- The server has no TLS of its own, and limits are kept by each node for itself.
 - A merge builds the table of ids of its segment in memory, 16 bytes or more for each document, and `optimize` of 2.66 million documents took 353 MB. Segments made by a merge are capped at a million documents unless `optimize` is asked for.
 - Loading 100,000 documents a second is reached on this laptop only when commits are 8,192 documents or the log is not synced. It has not been measured on Linux, or on the 15.5 million streets.
 - The power-cut test is a model of a disk. It checks the order of writes and syncs, not the drive or the operating system.
