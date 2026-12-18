@@ -64,7 +64,9 @@ pub const Field = struct {
         if (std.mem.eql(u8, t, "int32") or std.mem.eql(u8, t, "int64") or std.mem.eql(u8, t, "bool")) return .int;
         if (std.mem.eql(u8, t, "float")) return .float;
         if (std.mem.eql(u8, t, "geopoint")) return .geo;
-        if (self.isText()) return .keyword;
+        // A string is searched, and asked for a whole value through that; it is kept a
+        // second time only to be counted, grouped or ordered by.
+        if (self.isText()) return if (self.facet or self.sort == true) .keyword else null;
         return null;
     }
 
@@ -1772,7 +1774,8 @@ const Translator = struct {
         if (name.len == 0 or !self.starts(":")) return error.Invalid;
         self.at += 1;
         const field = self.declared.field(name) orelse return self.fail("Could not find a filter field named `{s}` in the schema.", .{name});
-        const kind = field.kind() orelse return self.fail("Field `{s}` is not kept for filtering: declare it with `facet: true`.", .{name});
+        const searched_only = field.isText() and field.kind() == null;
+        const kind = field.kind() orelse if (searched_only) search.columns.Kind.keyword else return self.fail("Field `{s}` is not kept for filtering: declare it with `facet: true`.", .{name});
         self.space();
         if (kind == .geo) return self.place(name);
         var op: []const u8 = "=";
@@ -1798,7 +1801,7 @@ const Translator = struct {
                 self.space();
                 if (self.starts("]")) break;
                 if (count > 0) try self.add(" OR ");
-                try self.item(name, "=", kind, ",]", words);
+                try self.item(name, "=", kind, ",]", words, searched_only);
                 count += 1;
                 self.space();
                 if (self.starts(",")) self.at += 1;
@@ -1808,11 +1811,11 @@ const Translator = struct {
             try self.add(")");
             return;
         }
-        try self.item(name, op, kind, "", words);
+        try self.item(name, op, kind, "", words, searched_only);
     }
 
     /// One value or one range of values, written as a comparison with the column.
-    fn item(self: *Translator, name: []const u8, op: []const u8, kind: search.columns.Kind, enders: []const u8, words: bool) Error!void {
+    fn item(self: *Translator, name: []const u8, op: []const u8, kind: search.columns.Kind, enders: []const u8, words: bool, searched_only: bool) Error!void {
         const given = try self.valueText(enders);
         if (kind != .keyword) {
             if (std.mem.indexOf(u8, given, "..")) |dots| {
@@ -1822,7 +1825,11 @@ const Translator = struct {
             try self.to.print(self.arena, "{s} {s} {s}", .{ name, op, given });
             return;
         }
-        try self.to.print(self.arena, "{s} {s} \"", .{ name, if (words) "HAS" else op });
+        if (searched_only and !words) {
+            // The whole of a value, asked of the field as it is searched.
+            if (!eql(u8, op, "=") and !eql(u8, op, "!=")) return self.fail("Field `{s}` is a string: it is asked for a value with `:=` or `:!=`.", .{name});
+            try self.to.print(self.arena, "{s}{s} IS \"", .{ if (eql(u8, op, "!=")) "NOT " else "", name });
+        } else try self.to.print(self.arena, "{s} {s} \"", .{ name, if (words) "HAS" else op });
         for (given) |byte| {
             if (byte == '"' or byte == '\\') try self.to.append(self.arena, '\\');
             try self.to.append(self.arena, byte);

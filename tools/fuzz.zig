@@ -975,7 +975,7 @@ const FilterGen = struct {
     fn gen(self: *FilterGen, depth: usize) ![]bool {
         const r = self.random;
         const out = try self.arena.alloc(bool, self.cols.len);
-        const pick = if (depth >= 3) 3 + r.uintLessThan(u8, 9) else r.uintLessThan(u8, 12);
+        const pick = if (depth >= 3) 3 + r.uintLessThan(u8, 10) else r.uintLessThan(u8, 13);
         switch (pick) {
             0 => {
                 try self.write(if (r.boolean()) "NOT (" else "not(");
@@ -1054,6 +1054,47 @@ const FilterGen = struct {
                         3 => col.tags != 0,
                         else => col.at != null,
                     };
+                }
+            },
+            12 => {
+                // A whole value of a searched field: its words and no others, in that order.
+                const field = r.uintLessThan(usize, fuzz_fields.len);
+                var asked: [3]u8 = undefined;
+                var n = 1 + r.uintLessThan(usize, asked.len);
+                for (asked[0..n]) |*word| word.* = r.uintLessThan(u8, fuzz_vocabulary.len);
+                // Half the time a value that is there.
+                if (self.docs.len > 0 and r.boolean()) {
+                    const from = self.docs[r.uintLessThan(usize, self.docs.len)];
+                    const count = from.counts[field];
+                    if (count > 0) {
+                        var first: usize = r.uintLessThan(usize, count);
+                        while (first > 0 and from.positions[field][first] == from.positions[field][first - 1] + 1) first -= 1;
+                        var end = first + 1;
+                        while (end < count and end - first < asked.len and from.positions[field][end] == from.positions[field][end - 1] + 1) end += 1;
+                        n = end - first;
+                        @memcpy(asked[0..n], from.words[field][first..end]);
+                    }
+                }
+                try self.text.print(self.arena, "{s} {s} \"", .{ fuzz_fields[field], if (r.boolean()) "IS" else "is" });
+                for (asked[0..n], 0..) |word, at| {
+                    if (at > 0) try self.write(" ");
+                    try self.write(fuzz_vocabulary[word]);
+                }
+                try self.write("\"");
+                for (out, self.docs) |*slot, doc| {
+                    const have = doc.words[field][0..doc.counts[field]];
+                    const places = doc.positions[field][0..doc.counts[field]];
+                    slot.* = false;
+                    var first: usize = 0;
+                    while (first + n <= have.len) : (first += 1) {
+                        if (!std.mem.eql(u8, have[first..][0..n], asked[0..n])) continue;
+                        if (first > 0 and places[first] == places[first - 1] + 1) continue;
+                        if (first + n < have.len and places[first + n] == places[first + n - 1] + 1) continue;
+                        const together = for (1..n) |i| {
+                            if (places[first + i] != places[first + i - 1] + 1) break false;
+                        } else true;
+                        if (together) slot.* = true;
+                    }
                 }
             },
             11 => {

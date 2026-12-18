@@ -533,6 +533,19 @@ describe('beyond what the driver asks', () => {
     expect(await found(`q=*&filter_by=${encodeURIComponent('genres:classic fiction')}`)).toEqual(['5'])
   })
 
+  test('a string that is no facet is asked for a whole value', async () => {
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=Dune')}`)).toEqual(['3'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=The Lord of the Rings')}`)).toEqual(['2'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=Lord of the Rings')}`)).toEqual([])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=The Lord of the')}`)).toEqual([])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:=[The Hobbit, Dune, Rings]')}`)).toEqual(['1', '3'])
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:!=Dune')}`)).not.toContain('3')
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:!=Dune')}`)).toContain('1')
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:!=[Dune, The Hobbit]')}`)).not.toContain('1')
+    expect(await found(`q=*&filter_by=${encodeURIComponent('title:!=[Dune, The Hobbit]')}`)).toContain('2')
+    expect(await found(`q=hobbit&query_by=title&filter_by=${encodeURIComponent('title:=The Hobbit && year:<1950')}`)).toEqual(['1'])
+  })
+
   test('what a curation leaves out is not counted, and a pin may be asked to pass the filter', async () => {
     await typesense.upsertCuration(BOOKS, { id: 'fewer', query: 'the', match: 'exact', hide: ['5'] })
     const one = await search('q=the&query_by=title&sort_by=year:asc&per_page=1')

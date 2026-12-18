@@ -28,6 +28,7 @@
 const std = @import("std");
 const analysis = @import("analysis.zig");
 const columns = @import("columns.zig");
+const postings = @import("postings.zig");
 const segment = @import("segment.zig");
 
 const Allocator = std.mem.Allocator;
@@ -61,6 +62,8 @@ pub const Node = union(enum) {
     exists: []const u8,
     /// A searched field that has every word of `text`, each as a whole word, anywhere in it.
     has: struct { field: []const u8, text: []const u8 },
+    /// A searched field with a value that is the words of `text` and no others, in that order.
+    is: struct { field: []const u8, text: []const u8 },
     /// Centre as latitude and longitude in degrees.
     geo_radius: struct { column: []const u8, centre: [2]f64, metres: f64 },
     geo_box: struct { column: []const u8, from: [2]f64, to: [2]f64 },
@@ -253,6 +256,11 @@ const Parser = struct {
             const words = try self.literal();
             return self.add(.{ .has = .{ .field = name, .text = words.text } });
         }
+        if (self.isWord("is")) {
+            try self.advance();
+            const words = try self.literal();
+            return self.add(.{ .is = .{ .field = name, .text = words.text } });
+        }
         if (self.isWord("in")) {
             try self.advance();
             try self.expect(.open_list);
@@ -282,6 +290,56 @@ const Parser = struct {
 };
 
 /// A filter tied to one segment.
+/// Those of `docs`, which have every word, where the words one after the other are the whole
+/// of one value. `words` holds each word's posting lists and `forward` the field's record of
+/// where its values end.
+fn wholeValue(arena: Allocator, forward: []const u8, doc_count: u32, words: []const []const []const u8, docs: []const u32) ![]const u32 {
+    const Reader = struct { list: postings.Iterator, at: u32 = 0, started: bool = false };
+    const readers = try arena.alloc([]Reader, words.len);
+    for (readers, words) |*slot, lists| {
+        slot.* = try arena.alloc(Reader, lists.len);
+        for (slot.*, lists) |*reader, list| reader.* = .{ .list = postings.Iterator.init(list) };
+    }
+    const places = try arena.alloc(std.ArrayList(u32), words.len);
+    for (places) |*place| place.* = .empty;
+    var in_field: std.ArrayList(segment.Forward.Start) = .empty;
+    var kept: std.ArrayList(u32) = .empty;
+    const n: u32 = @intCast(words.len);
+    for (docs) |doc| {
+        for (readers, places) |word, *place| {
+            place.clearRetainingCapacity();
+            for (word) |*reader| {
+                if (!reader.started or reader.at < doc) {
+                    reader.at = reader.list.advance(doc);
+                    reader.started = true;
+                }
+                if (reader.at == doc) try reader.list.positions(arena, place);
+            }
+            std.sort.pdq(u32, place.items, {}, std.sort.asc(u32));
+        }
+        in_field.clearRetainingCapacity();
+        try segment.Forward.read(arena, try segment.Forward.record(forward, doc_count, doc), &in_field);
+        const all = in_field.items;
+        const there = for (places[0].items) |start| {
+            const follows = for (places[1..], 1..) |place, nth| {
+                if (std.mem.indexOfScalar(u32, place.items, start + @as(u32, @intCast(nth))) == null) break false;
+            } else true;
+            if (!follows) continue;
+            // The word before is in another value, and so is the word after.
+            const at = for (all, 0..) |word, i| {
+                if (word.place == start) break i;
+            } else continue;
+            if (at > 0 and all[at].place - all[at - 1].place == 1) continue;
+            const last = at + n - 1;
+            if (last >= all.len) continue;
+            if (last + 1 < all.len and all[last + 1].place - all[last].place == 1) continue;
+            break true;
+        } else false;
+        if (there) try kept.append(arena, doc);
+    }
+    return kept.items;
+}
+
 pub const Filter = struct {
     tests: []const Test,
     root: u32,
@@ -460,6 +518,53 @@ pub const Filter = struct {
                 }
                 return put(arena, tests, .{ .docs = .{ .docs = found, .groups = groups.items } });
             },
+            .is => |is| {
+                const field = index.field(is.field) orelse return error.UnknownColumn;
+                var all: std.ArrayList([]const []const u8) = .empty;
+                var words = analysis.Tokenizer.init(is.text, index.config);
+                var buf: [analysis.max_token_len]u8 = undefined;
+                while (words.next(&buf)) |word| {
+                    const offset = field.dictionary.get(word.text) orelse return put(arena, tests, .none);
+                    var lists: std.ArrayList([]const u8) = .empty;
+                    for (segment.entryLists(field.postings, offset)) |maybe| {
+                        if (maybe) |list| try lists.append(arena, list);
+                    }
+                    if (all.items.len == 0) {
+                        // The first of a word's lists is of the documents where it is a whole
+                        // value, which for one word is the answer.
+                        const whole = segment.entryLists(field.postings, offset)[0];
+                        try all.append(arena, if (whole) |list| try arena.dupe([]const u8, &.{list}) else &.{});
+                    }
+                    try all.append(arena, lists.items);
+                }
+                if (all.items.len == 0) return put(arena, tests, .none);
+                var docs: std.ArrayList(u32) = .empty;
+                if (all.items.len == 2) {
+                    const whole = all.items[0];
+                    if (whole.len == 0) return put(arena, tests, .none);
+                    var list = postings.Iterator.init(whole[0]);
+                    var doc = list.next();
+                    while (doc != postings.no_more) : (doc = list.next()) try docs.append(arena, doc);
+                    return put(arena, tests, .{ .docs = .{ .docs = docs.items, .groups = try arena.dupe([]const []const u8, &.{whole}) } });
+                }
+                const found = index.matching(arena, is.text, .{
+                    .fields = &.{is.field},
+                    .prefix = false,
+                    .typos = 0,
+                    .drop_words = false,
+                    .split_join = false,
+                    .limit = std.math.maxInt(usize),
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidFilter,
+                } orelse return put(arena, tests, .none);
+                const exact = wholeValue(arena, field.forward, index.doc_count, all.items[1..], found) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidFilter,
+                };
+                if (exact.len == 0) return put(arena, tests, .none);
+                return put(arena, tests, .{ .docs = .{ .docs = exact, .groups = all.items[1..@min(all.items.len, 1 + most_groups)] } });
+            },
             .compare => |compare| return comparison(arena, tests, try find(index, compare.column), compare.op, compare.value),
             .in => |in| {
                 const column = try find(index, in.column);
@@ -601,6 +706,55 @@ pub fn inBox(point: [2]f64, from: [2]f64, to: [2]f64) bool {
     if (point[0] < @min(from[0], to[0]) or point[0] > @max(from[0], to[0])) return false;
     if (from[1] <= to[1]) return point[1] >= from[1] and point[1] <= to[1];
     return point[1] >= from[1] or point[1] <= to[1];
+}
+
+test "a searched field is asked for a whole value" {
+    const allocator = std.testing.allocator;
+    var builder = try segment.Builder.init(allocator, &.{ "name", "also" }, .{});
+    defer builder.deinit();
+    _ = try builder.add("0", &.{ "Old Main Street", "" });
+    _ = try builder.add("1", &.{ "Main Street", "Main" });
+    _ = try builder.add("2", &.{ "Street Main", "" });
+    // The words end one value and start the next.
+    _ = try builder.add("3", &.{ "North Main\nStreet South", "" });
+    _ = try builder.add("4", &.{ "Harbour\nMAIN street\nQuay", "" });
+    _ = try builder.add("5", &.{ "Main Street Main Street", "" });
+    _ = try builder.add("6", &.{ "Main\nStreet", "Main Street" });
+    _ = try builder.add("7", &.{ "The Main\nMain Street West\nMáin Street", "" });
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try segment.Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { text: []const u8, want: []const u32 }{
+        .{ .text = "name IS \"main street\"", .want = &.{ 1, 4, 7 } },
+        .{ .text = "name is 'Main Street'", .want = &.{ 1, 4, 7 } },
+        .{ .text = "name IS main", .want = &.{6} },
+        .{ .text = "name IS street", .want = &.{6} },
+        .{ .text = "name IS \"street main\"", .want = &.{2} },
+        .{ .text = "name IS \"main street main street\"", .want = &.{5} },
+        .{ .text = "name IS \"old main street\"", .want = &.{0} },
+        .{ .text = "name IS \"main street west\"", .want = &.{7} },
+        .{ .text = "name IS quay", .want = &.{4} },
+        .{ .text = "name IS \"north main street south\"", .want = &.{} },
+        .{ .text = "name IS nothing", .want = &.{} },
+        .{ .text = "name IS \"\"", .want = &.{} },
+        .{ .text = "also IS \"main street\"", .want = &.{6} },
+        .{ .text = "NOT name IS \"main street\"", .want = &.{ 0, 2, 3, 5, 6 } },
+        .{ .text = "name IS main OR also IS main", .want = &.{ 1, 6 } },
+    };
+    for (cases) |case| {
+        const made = try Filter.init(arena, try parse(arena, case.text, null), &index);
+        var got: std.ArrayList(u32) = .empty;
+        for (0..index.doc_count) |doc| if (made.passes(@intCast(doc))) try got.append(arena, @intCast(doc));
+        std.testing.expectEqualSlices(u32, case.want, got.items) catch |err| {
+            std.debug.print("filter: {s}\n", .{case.text});
+            return err;
+        };
+    }
+    try std.testing.expectError(error.UnknownColumn, Filter.init(arena, try parse(arena, "nowhere IS x", null), &index));
 }
 
 test "a searched field is asked for words, wherever they are in it" {
