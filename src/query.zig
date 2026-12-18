@@ -62,6 +62,8 @@ pub const Options = struct {
     sort: []const SortBy = &.{},
     facets: []const FacetRequest = &.{},
     group_by: ?[]const u8 = null,
+    /// Optional multi-field grouping (overrides `group_by` when non-empty).
+    group_by_fields: []const []const u8 = &.{},
     group_limit: usize = 1,
     offset: usize = 0,
     limit: usize = 10,
@@ -119,10 +121,25 @@ const Live = struct {
     }
 };
 
+pub fn groupFields(options: Options, single: *[1][]const u8) []const []const u8 {
+    if (options.group_by_fields.len > 0) return options.group_by_fields;
+    if (options.group_by) |name| {
+        single[0] = name;
+        return single[0..1];
+    }
+    return &.{};
+}
+
+pub fn hasGroup(options: Options) bool {
+    return options.group_by != null or options.group_by_fields.len > 0;
+}
+
 pub const Group = struct {
     /// The group's documents are `docs[first..][0..len]`.
     first: usize,
     len: usize,
+    /// Total matching documents in this group (may exceed `len` when capped by `group_limit`).
+    total: usize = 0,
 };
 
 pub const FacetValue = struct {
@@ -192,16 +209,19 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         slot.* = index.column(request.column) orelse return error.UnknownColumn;
         if (slot.*.kind == .geo) return error.WrongType;
     }
-    var group_column: ?*const columns.Column = null;
-    if (options.group_by) |name| {
-        group_column = index.column(name) orelse return error.UnknownColumn;
-        if (group_column.?.kind == .geo) return error.WrongType;
+    var single_group: [1][]const u8 = undefined;
+    const gfields = groupFields(options, &single_group);
+    const group_columns = try arena.alloc(*const columns.Column, gfields.len);
+    for (gfields, group_columns) |name, *slot| {
+        slot.* = index.column(name) orelse return error.UnknownColumn;
+        if (slot.*.kind == .geo) return error.WrongType;
     }
+    const has_group = group_columns.len > 0;
 
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     // By how well they match and then by something else: the search is told the rest of the
     // order, finds the best page by all of it, and the others are not read for it.
-    var then_other = options.sort.len > 1 and options.sort[0] == .relevance and group_column == null and options.alternatives.len == 0;
+    var then_other = options.sort.len > 1 and options.sort[0] == .relevance and !has_group and options.alternatives.len == 0;
     for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance;
     // With no words every document matches equally and they are read in the order asked for.
     if (then_other) {
@@ -209,7 +229,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         var asked_buf: [analysis.max_token_len]u8 = undefined;
         then_other = asked.next(&asked_buf) != null;
     }
-    const everything = (!by_relevance and !then_other) or options.facets.len > 0 or group_column != null or options.count;
+    const everything = (!by_relevance and !then_other) or options.facets.len > 0 or has_group or options.count;
     const page_end = options.offset +| options.limit;
 
     var words = analysis.Tokenizer.init(text, index.config);
@@ -294,7 +314,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
         };
     }
-    const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0 and options.alternatives.len == 0;
+    const order_only = !by_relevance and options.facets.len == 0 and !has_group and !options.count and page_end > 0 and options.alternatives.len == 0;
     var read: ?InOrder = null;
     if (has_words and order_only and !by_score and options.read_ahead > 0) {
         if (try index.typed(arena, text, search)) |as_typed| {
@@ -383,7 +403,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         search.limit = std.math.maxInt(usize);
         // When enough match as typed, which documents match is known without working out
         // how well each does.
-        const page_by_search = (by_relevance or then_other) and group_column == null;
+        const page_by_search = (by_relevance or then_other) and !has_group;
         if (everything and page_by_search and options.facets.len == 0) {
             // Count-only fast path: zero doc-ID array allocation, O(1) on single unfiltered word,
             // L1 windowed bitset for multi-list/multi-word/filtered queries, and shared Memo.
@@ -536,7 +556,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 scores = result.scores;
                 exact = result.exhaustive;
             }
-        } else if (everything and !by_score and options.sort.len == 1 and options.facets.len == 0 and group_column == null and page_end > 0 and page_end <= 4096) {
+        } else if (everything and !by_score and options.sort.len == 1 and options.facets.len == 0 and !has_group and page_end > 0 and page_end <= 4096) {
             // Zero-allocation Bitset-Streamed Single-Column Top-K Sort: counts matches AND keeps
             // the top `page_end` docs straight from L1 bitset windows with hoisted column/geo metadata.
             const prep = SortPrep.init(options.sort[0], sort_columns[0]);
@@ -588,7 +608,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     } else {
         // When there are no words and no filter, the exact count is known in O(1) so
         // bucket-ordered reads (`readInOrder`) can always run even with `count: true`.
-        const can_read_in_order = !by_relevance and options.facets.len == 0 and group_column == null and page_end > 0 and (compiled == null or !options.count);
+        const can_read_in_order = !by_relevance and options.facets.len == 0 and !has_group and page_end > 0 and (compiled == null or !options.count);
         if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1, options.cutoff_key);
         if (read) |in_order| {
             docs = in_order.docs;
@@ -602,7 +622,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // The filter is the list of its documents: nothing is asked of any other.
             const has_del = if (options.deleted) |d| d.count > 0 else false;
             if (!has_del) {
-                if (by_relevance and options.facets.len == 0 and group_column == null) {
+                if (by_relevance and options.facets.len == 0 and !has_group) {
                     docs = passing[0..@min(page_end, passing.len)];
                     if (options.count) {
                         known = passing.len;
@@ -614,7 +634,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     docs = passing;
                     exact = true;
                 }
-            } else if (by_relevance and options.facets.len == 0 and group_column == null and options.count) {
+            } else if (by_relevance and options.facets.len == 0 and !has_group and options.count) {
                 var kept: std.ArrayList(u32) = .empty;
                 try kept.ensureTotalCapacity(arena, @min(page_end, passing.len));
                 var total: usize = 0;
@@ -642,7 +662,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 }
                 docs = kept.items;
             }
-        } else if (by_relevance and options.facets.len == 0 and group_column == null and options.count) {
+        } else if (by_relevance and options.facets.len == 0 and !has_group and options.count) {
             const all = try segment.everyDocumentCounted(arena, index.doc_count, allow, page_end, search.stop);
             docs = all.docs;
             known = all.found;
@@ -672,7 +692,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     var out_places: std.ArrayList(u32) = .empty;
 
     const already_ordered = fused_ordered or by_relevance or (then_other and scores != null) or (if (read) |r| r.ordered else false);
-    if (already_ordered and group_column == null) {
+    if (already_ordered and !has_group) {
         // Fast path: `docs` is already in final order, no `order` array allocation needed.
         const first = @min(options.offset, docs.len);
         const end = @min(page_end, docs.len);
@@ -682,7 +702,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             out_docs.appendAssumeCapacity(docs[i]);
             out_places.appendAssumeCapacity(@intCast(i));
         }
-    } else if (!already_ordered and group_column == null and options.sort.len == 1 and page_end < docs.len) {
+    } else if (!already_ordered and !has_group and options.sort.len == 1 and page_end < docs.len) {
         // Streaming single-column top-K heap with hoisted column/geo metadata (avoids O(N)
         // keys/order arrays and eliminates per-doc `@cos(lat1)` on geo distance sorts).
         const Single = struct {
@@ -773,7 +793,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 }
             };
             const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs };
-            if (group_column == null and page_end < order.len) {
+            if (!has_group and page_end < order.len) {
                 const heap = order[0..page_end];
                 var i = heap.len / 2;
                 while (i > 0) {
@@ -790,16 +810,30 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             std.sort.pdq(u32, order, context, Context.before);
         }
 
-        if (group_column) |column| {
-            const Members = struct { places: std.ArrayList(u32) = .empty };
+        if (has_group) {
+            const Members = struct { places: std.ArrayList(u32) = .empty, total: usize = 0 };
             var groups: std.ArrayList(Members) = .empty;
             var by_value: std.StringHashMapUnmanaged(u32) = .empty;
             var key: std.ArrayList(u8) = .empty;
+            var part_key: std.ArrayList(u8) = .empty;
             for (order) |place| {
                 key.clearRetainingCapacity();
-                try groupKey(arena, column, docs[place], &key);
+                if (group_columns.len == 1) {
+                    try groupKey(arena, group_columns[0], docs[place], &key);
+                } else {
+                    var any_present = false;
+                    for (group_columns) |col| {
+                        part_key.clearRetainingCapacity();
+                        try groupKey(arena, col, docs[place], &part_key);
+                        if (part_key.items.len > 0) any_present = true;
+                        const part_len: u32 = @intCast(part_key.items.len);
+                        try key.appendSlice(arena, std.mem.asBytes(&part_len));
+                        try key.appendSlice(arena, part_key.items);
+                    }
+                    if (!any_present) key.clearRetainingCapacity();
+                }
                 if (key.items.len == 0) {
-                    try groups.append(arena, .{});
+                    try groups.append(arena, .{ .total = 1 });
                     try groups.items[groups.items.len - 1].places.append(arena, place);
                     continue;
                 }
@@ -810,6 +844,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     try groups.append(arena, .{});
                 }
                 const members = &groups.items[entry.value_ptr.*];
+                members.total += 1;
                 if (members.places.items.len < options.group_limit) try members.places.append(arena, place);
             }
             result.found_groups = groups.items.len;
@@ -817,7 +852,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             const first = @min(options.offset, groups.items.len);
             const end = @min(page_end, groups.items.len);
             for (groups.items[first..end]) |members| {
-                try page.append(arena, .{ .first = out_docs.items.len, .len = members.places.items.len });
+                try page.append(arena, .{ .first = out_docs.items.len, .len = members.places.items.len, .total = members.total });
                 for (members.places.items) |place| {
                     try out_docs.append(arena, docs[place]);
                     try out_places.append(arena, place);

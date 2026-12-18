@@ -3248,16 +3248,18 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         if (!listed) return problem(trouble, arena, 400, "Facet query refers to a facet field `{s}` that is not part of `facet_by` parameter.", .{it.field});
     }
     options.facets = facets.items;
-    var group_field: ?[]const u8 = null;
+    var group_fields: std.ArrayList([]const u8) = .empty;
     if (params.get("group_by")) |list| if (list.len > 0) {
         var parts = std.mem.tokenizeAny(u8, list, ", ");
-        const name = parts.next().?;
-        if (parts.next() != null) return problem(trouble, arena, 400, "Only one `group_by` field is kept by this node.", .{});
-        const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
-        if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 400, "Group by field `{s}` should be a facet field.", .{name});
-        group_field = name;
-        options.group_by = name;
-        options.group_limit = @max(params.number("group_limit", 3) catch 3, 1);
+        while (parts.next()) |name| {
+            const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
+            if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 400, "Group by field `{s}` should be a facet field.", .{name});
+            try group_fields.append(arena, name);
+        }
+        if (group_fields.items.len > 0) {
+            options.group_by_fields = group_fields.items;
+            options.group_limit = @max(params.number("group_limit", 3) catch 3, 1);
+        }
     };
 
     const timeout = @min(params.number("search_cutoff_ms", node.options.search_timeout_ms) catch node.options.search_timeout_ms, node.options.max_search_timeout_ms);
@@ -3266,7 +3268,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // Documents a curation puts in a place or leaves out. The search is then asked for
     // enough from the start to fill the page without them.
     var hidden: std.ArrayList([]const u8) = .empty;
-    if (curated) |rule| if (group_field == null and (rule.includes.len > 0 or rule.excludes.len > 0)) {
+    if (curated) |rule| if (group_fields.items.len == 0 and (rule.includes.len > 0 or rule.excludes.len > 0)) {
         for (rule.excludes) |one| try hidden.append(arena, one.id);
         for (rule.includes) |one| try hidden.append(arena, one.id);
     };
@@ -3494,6 +3496,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             counting.facets = &.{};
             counting.sort = &.{};
             counting.group_by = null;
+            counting.group_by_fields = &.{};
             counting.offset = 0;
             counting.limit = 1;
             counting.count = true;
@@ -3585,18 +3588,28 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
     const documents = result.total_docs;
     try buf.ensureUnusedCapacity(arena, result.hits.len * 320 + 256);
-    if (group_field) |name| {
+    if (group_fields.items.len > 0) {
         try buf.print(arena, "],\"found\":{d},\"found_docs\":{d},\"grouped_hits\":[", .{ result.found_groups, result.found });
         for (result.groups, 0..) |group, at| {
             if (at > 0) try buf.append(arena, ',');
             const members = result.hits[group.first..][0..group.len];
-            // The group's value is read from its first document.
-            var key: []const u8 = "[]";
+            // The group's values are read from its first document, in `group_by` field order.
+            var key_buf: std.ArrayList(u8) = .empty;
+            try key_buf.append(arena, '[');
             const parsed = std.json.parseFromSliceLeaky(Value, arena, members[0].document, .{}) catch null;
-            if (parsed) |doc| if (doc == .object) if (doc.object.get(name)) |value| {
-                key = try std.fmt.allocPrint(arena, "[{s}]", .{try std.json.Stringify.valueAlloc(arena, value, .{})});
+            if (parsed) |doc| if (doc == .object) {
+                var wrote_any = false;
+                for (group_fields.items) |gname| {
+                    if (try search.document.getPath(arena, doc, gname)) |value| {
+                        if (wrote_any) try key_buf.append(arena, ',');
+                        wrote_any = true;
+                        try key_buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, value, .{}));
+                    }
+                }
             };
-            try buf.print(arena, "{{\"found\":{d},\"group_key\":{s},\"hits\":[", .{ group.len, key });
+            try key_buf.append(arena, ']');
+            const group_found = if (group.total > 0) group.total else group.len;
+            try buf.print(arena, "{{\"found\":{d},\"group_key\":{s},\"hits\":[", .{ group_found, key_buf.items });
             for (members, 0..) |one, i| {
                 if (i > 0) try buf.append(arena, ',');
                 try Writer.hit(arena, buf, one, shape, from_point, pinned_ids, marks_ptr);
@@ -4350,4 +4363,39 @@ test "nested fields: object, object[], dotted search/filter/facet/sort/highlight
 
     try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=*&sort_by=author.age:desc", "root-key", ""), &t);
     try testing.expect(std.mem.indexOf(u8, t.body, "\"id\":\"2\"").? < std.mem.indexOf(u8, t.body, "\"id\":\"1\"").?);
+}
+
+test "multi-field group_by across single and multiple fields with group_limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key",
+        \\{"name":"products","fields":[
+        \\  {"name":"title","type":"string"},
+        \\  {"name":"brand","type":"string","facet":true},
+        \\  {"name":"category","type":"string","facet":true},
+        \\  {"name":"price","type":"int32","facet":true}
+        \\]}
+    ), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/products/documents/import", "root-key",
+        \\{"id":"1","title":"Air Max","brand":"Nike","category":"shoes","price":150}
+        \\{"id":"2","title":"Pegasus","brand":"Nike","category":"shoes","price":120}
+        \\{"id":"3","title":"Tech Fleece","brand":"Nike","category":"hoodie","price":110}
+        \\{"id":"4","title":"Ultraboost","brand":"Adidas","category":"shoes","price":180}
+        \\{"id":"5","title":"Samba","brand":"Adidas","category":"shoes","price":100}
+    ), &t);
+
+    // Group by brand,category -> 3 distinct groups: (Nike,shoes)=2, (Nike,hoodie)=1, (Adidas,shoes)=2.
+    try expectStatus(200, try t.call(.GET, "/collections/products/documents/search?q=*&group_by=brand,category&group_limit=1&sort_by=price:desc", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":3,") and t.has("\"found_docs\":5,"));
+    try testing.expect(t.has("\"found\":2,\"group_key\":[\"Adidas\",\"shoes\"]"));
+    try testing.expect(t.has("\"found\":2,\"group_key\":[\"Nike\",\"shoes\"]"));
+    try testing.expect(t.has("\"found\":1,\"group_key\":[\"Nike\",\"hoodie\"]"));
+    // Each group has at most 1 hit because group_limit=1, and highest price wins per group.
+    try testing.expect(t.has("\"id\":\"4\"") and t.has("\"id\":\"1\"") and t.has("\"id\":\"3\""));
+    try testing.expect(!t.has("\"id\":\"2\"") and !t.has("\"id\":\"5\""));
 }

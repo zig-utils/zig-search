@@ -1927,6 +1927,7 @@ pub const Collection = struct {
             lex_opts.count = false;
             lex_opts.facets = &.{};
             lex_opts.group_by = null;
+            lex_opts.group_by_fields = &.{};
             var stop: segment_mod.Stop = undefined;
             if (options.query.deadline) |deadline| {
                 stop = .{ .context = deadline.context, .expired = deadline.expired };
@@ -2053,7 +2054,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     each.search.stage = stage;
     each.offset = 0;
     each.limit = page_end;
-    if (options.group_by != null) {
+    if (query.hasGroup(options)) {
         // Every group of every segment: a group may be in several of them.
         each.limit = std.math.maxInt(usize);
     }
@@ -2064,7 +2065,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     // Cross-segment global cutoff for single-column distance / float bucket sorts: once an earlier
     // segment finds `page_end` close docs, later segments prune worse buckets immediately.
     var cutoff_key: u64 = std.math.maxInt(u64);
-    if (options.sort.len == 1 and options.facets.len == 0 and options.group_by == null) {
+    if (options.sort.len == 1 and options.facets.len == 0 and !query.hasGroup(options)) {
         each.cutoff_key = &cutoff_key;
     }
     // Cross-segment global score-key cutoff for relevance-only queries: ties on equal score key
@@ -2072,7 +2073,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     // score key is `K`, later segments cannot contribute any doc with `score.keyBy(rules) >= K`.
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     const full_words_stage = if (stage) |st| st.part == .all else true;
-    const track_score_cutoff = full_words_stage and by_relevance and options.group_by == null and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
+    const track_score_cutoff = full_words_stage and by_relevance and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
     var score_heap_stack: [64]u64 = undefined;
     var score_heap: []u64 = if (track_score_cutoff)
         (if (page_end <= score_heap_stack.len) score_heap_stack[0..page_end] else try arena.alloc(u64, page_end))
@@ -2385,7 +2386,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
     const caches: []Segment.DocCache = if (views.len <= caches_stack.len) caches_stack[0..views.len] else try arena.alloc(Segment.DocCache, views.len);
     @memset(caches, .{});
 
-    if (options.group_by == null and by_relevance) {
+    if (!query.hasGroup(options) and by_relevance) {
         // Relevance-only k-way merge fast path: each segment's results are already sorted by
         // `(score.keyBy(rules), doc)`, so we select `offset..page_end` directly without
         // allocating `ResolvedSort`, `Key`, `Candidate`, `view_cols`, or running `pdq`.
@@ -2435,17 +2436,54 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
         const candidates = try gatherCandidates(arena, views, results, options);
 
         var page: std.ArrayList(Candidate) = .empty;
-        if (options.group_by) |name| {
-            const group_cols = try arena.alloc(*const columns.Column, views.len);
-            for (group_cols, views) |*slot, view| slot.* = view.segment.column(name).?;
-            const Members = struct { all: std.ArrayList(Candidate) = .empty };
+        var single_group: [1][]const u8 = undefined;
+        const gfields = query.groupFields(options, &single_group);
+        if (gfields.len > 0) {
+            // `group_cols[view * gfields.len + fi]`
+            const group_cols = try arena.alloc(*const columns.Column, views.len * gfields.len);
+            for (views, 0..) |view, vi| {
+                for (gfields, 0..) |name, fi| {
+                    group_cols[vi * gfields.len + fi] = view.segment.column(name).?;
+                }
+            }
+            // Extra hidden docs per segment group when `group_limit` truncated inside a segment:
+            // attribute `group.total - group.len` to the first doc of each segment's group.
+            var extra_by_doc: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+            for (results, 0..) |r, vi| {
+                for (r.groups) |g| {
+                    if (g.total > g.len and g.len > 0) {
+                        const first_doc = r.docs[g.first];
+                        const id_key: u64 = (@as(u64, vi) << 32) | first_doc;
+                        try extra_by_doc.put(arena, id_key, g.total - g.len);
+                    }
+                }
+            }
+            const Members = struct { all: std.ArrayList(Candidate) = .empty, total: usize = 0 };
             var groups: std.ArrayList(Members) = .empty;
             var by_value: std.StringHashMapUnmanaged(u32) = .empty;
             var key_buf: std.ArrayList(u8) = .empty;
+            var part_buf: std.ArrayList(u8) = .empty;
             for (candidates) |candidate| {
-                const key = try groupKeyInto(arena, &key_buf, group_cols[candidate.view], candidate.doc);
+                const view_cols = group_cols[candidate.view * gfields.len ..][0..gfields.len];
+                var key: []const u8 = &.{};
+                if (gfields.len == 1) {
+                    key = try groupKeyInto(arena, &key_buf, view_cols[0], candidate.doc);
+                } else {
+                    key_buf.clearRetainingCapacity();
+                    var any_present = false;
+                    for (view_cols) |col| {
+                        const part = try groupKeyInto(arena, &part_buf, col, candidate.doc);
+                        if (part.len > 0) any_present = true;
+                        const plen: u32 = @intCast(part.len);
+                        try key_buf.appendSlice(arena, std.mem.asBytes(&plen));
+                        try key_buf.appendSlice(arena, part);
+                    }
+                    key = if (any_present) key_buf.items else &.{};
+                }
+                const doc_id_key: u64 = (@as(u64, candidate.view) << 32) | candidate.doc;
+                const extra = extra_by_doc.get(doc_id_key) orelse 0;
                 if (key.len == 0) {
-                    try groups.append(arena, .{});
+                    try groups.append(arena, .{ .total = 1 + extra });
                     try groups.items[groups.items.len - 1].all.append(arena, candidate);
                     continue;
                 }
@@ -2456,6 +2494,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                     try groups.append(arena, .{});
                 }
                 const members = &groups.items[entry.value_ptr.*];
+                members.total += 1 + extra;
                 if (members.all.items.len < options.group_limit) try members.all.append(arena, candidate);
             }
             out.found_groups = groups.items.len;
@@ -2463,7 +2502,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
             const first = @min(options.offset, groups.items.len);
             const end = @min(page_end, groups.items.len);
             for (groups.items[first..end]) |members| {
-                try shown.append(arena, .{ .first = page.items.len, .len = members.all.items.len });
+                try shown.append(arena, .{ .first = page.items.len, .len = members.all.items.len, .total = members.total });
                 try page.appendSlice(arena, members.all.items);
             }
             out.groups = shown.items;
