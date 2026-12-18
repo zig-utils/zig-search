@@ -1629,6 +1629,10 @@ pub const AnalyticsRule = struct {
     source_collections: []const []const u8 = &.{},
     destination_collection: []const u8 = "",
     counter_field: []const u8 = "",
+    event_type: []const u8 = "",
+    rule_tag: []const u8 = "",
+    weight: i64 = 1,
+    capture_search_requests: bool = true,
     events: []const AnalyticsEventSpec = &.{},
     limit: usize = 1000,
 };
@@ -1802,6 +1806,8 @@ pub const Extras = struct {
             return null;
 
         const name = if (obj.get("name")) |n| (if (n == .string and n.string.len > 0) n.string else key_name) else key_name;
+        const event_type = if (obj.get("event_type")) |v| (if (v == .string) v.string else "") else "";
+        const rule_tag = if (obj.get("rule_tag")) |v| (if (v == .string) v.string else "") else "";
         const params_val = obj.get("params") orelse return null;
         if (params_val != .object) return null;
         const p = params_val.object;
@@ -1845,11 +1851,21 @@ pub const Extras = struct {
                 dest = c.string;
             };
         }
+        // Typesense 30.2 flat counter rules increment `counter_field` on top-level `collection`.
+        if (dest.len == 0 and kind == .counter and sources.items.len > 0) {
+            dest = sources.items[0];
+        }
         if (counter_field.len == 0) {
             if (p.get("counter_field")) |cf| if (cf == .string) {
                 counter_field = cf.string;
             };
         }
+        const weight: i64 = if (p.get("weight")) |v| switch (v) {
+            .integer => |n| n,
+            .float => |f| @intFromFloat(f),
+            else => 1,
+        } else 1;
+        const capture_search_requests: bool = if (p.get("capture_search_requests")) |v| (if (v == .bool) v.bool else true) else true;
         const limit: usize = if (p.get("limit")) |lv| (if (lv == .integer and lv.integer > 0) @intCast(lv.integer) else 1000) else 1000;
 
         return .{
@@ -1858,6 +1874,10 @@ pub const Extras = struct {
             .source_collections = sources.items,
             .destination_collection = dest,
             .counter_field = counter_field,
+            .event_type = event_type,
+            .rule_tag = rule_tag,
+            .weight = weight,
+            .capture_search_requests = capture_search_requests,
             .events = events.items,
             .limit = limit,
         };
@@ -3898,7 +3918,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     .nohits_queries => result.found == 0,
                     .counter => false,
                 };
-                if (!wants or arule.destination_collection.len == 0) continue;
+                if (!wants or !arule.capture_search_requests or arule.destination_collection.len == 0) continue;
                 const watches = for (arule.source_collections) |sc| {
                     if (eql(u8, sc, "*") or eql(u8, sc, entry.name)) break true;
                 } else false;
@@ -4083,11 +4103,17 @@ fn analyticsRules(call: *Call, rest: []const []const u8) !void {
             const found = (if (section) |all| all.get(rest[0]) else null) orelse return refuse(call, error.NotFound, "Rule not found.", .{});
             return writeValue(call, found);
         }
+        const params = Params{ .base = call.req.query };
+        const want_tag = params.get("rule_tag") orelse "";
         try server.text(call.res, "{\"rules\":[");
         if (section) |all| {
             var each = all.iterator();
             var first = true;
             while (each.next()) |one| {
+                if (want_tag.len > 0) {
+                    const tag = if (one.value_ptr.* == .object) (if (one.value_ptr.object.get("rule_tag")) |tv| (if (tv == .string) tv.string else "") else "") else "";
+                    if (!eql(u8, tag, want_tag)) continue;
+                }
                 if (!first) try server.text(call.res, ",");
                 first = false;
                 try writeValue(call, one.value_ptr.*);
@@ -4159,10 +4185,14 @@ fn analyticsEvents(call: *Call) !void {
         else => return refuse(call, error.InvalidBody, "Bad JSON.", .{}),
     };
     if (body != .object) return refuse(call, error.InvalidBody, "Bad JSON.", .{});
-    const ev_type = if (body.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+    const ev_type = blk: {
+        if (body.object.get("event_type")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+        if (body.object.get("type")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+        break :blk "";
+    };
     const ev_name = if (body.object.get("name")) |v| (if (v == .string) v.string else "") else "";
     const data_val = body.object.get("data") orelse return refuse(call, error.InvalidBody, "Parameter `data` is required.", .{});
-    if (ev_type.len == 0 or ev_name.len == 0 or data_val != .object) return refuse(call, error.InvalidBody, "Parameters `type`, `name`, and `data` are required.", .{});
+    if (ev_type.len == 0 or ev_name.len == 0 or data_val != .object) return refuse(call, error.InvalidBody, "Parameters `type`/`event_type`, `name`, and `data` are required.", .{});
 
     var extras: ?*Extras = null;
     {
@@ -4175,15 +4205,32 @@ fn analyticsEvents(call: *Call) !void {
     defer if (extras) |have| have.release();
     const rules = if (extras) |have| have.analytics_rules else return refuse(call, error.NotFound, "No analytics rule found for event `{s}`.", .{ev_name});
 
+    var doc_ids: std.ArrayList([]const u8) = .empty;
+    if (data_val.object.get("doc_id")) |v| {
+        if (v == .string and v.string.len > 0) try doc_ids.append(a, v.string);
+    }
+    if (data_val.object.get("doc_ids")) |v| {
+        if (v == .array) {
+            for (v.array.items) |item| {
+                if (item == .string and item.string.len > 0) try doc_ids.append(a, item.string);
+            }
+        }
+    }
+
     var matched = false;
     for (rules) |rule| {
         if (rule.kind == .counter) {
-            for (rule.events) |spec| {
-                if (!eql(u8, spec.name, ev_name)) continue;
-                if (spec.type.len > 0 and !eql(u8, spec.type, ev_type)) continue;
-                const doc_id = if (data_val.object.get("doc_id")) |v| (if (v == .string) v.string else "") else "";
-                if (doc_id.len == 0) return refuse(call, error.InvalidBody, "Counter event requires `data.doc_id`.", .{});
-                try recordCounterEvent(call, rule.destination_collection, doc_id, rule.counter_field, spec.weight);
+            if (rule.events.len > 0) {
+                for (rule.events) |spec| {
+                    if (!eql(u8, spec.name, ev_name)) continue;
+                    if (spec.type.len > 0 and !eql(u8, spec.type, ev_type)) continue;
+                    if (doc_ids.items.len == 0) return refuse(call, error.InvalidBody, "Counter event requires `data.doc_id` or `data.doc_ids`.", .{});
+                    for (doc_ids.items) |doc_id| try recordCounterEvent(call, rule.destination_collection, doc_id, rule.counter_field, spec.weight);
+                    matched = true;
+                }
+            } else if (eql(u8, rule.name, ev_name) and (rule.event_type.len == 0 or eql(u8, rule.event_type, ev_type))) {
+                if (doc_ids.items.len == 0) return refuse(call, error.InvalidBody, "Counter event requires `data.doc_id` or `data.doc_ids`.", .{});
+                for (doc_ids.items) |doc_id| try recordCounterEvent(call, rule.destination_collection, doc_id, rule.counter_field, rule.weight);
                 matched = true;
             }
         } else if (eql(u8, ev_type, "search") or eql(u8, ev_type, "query")) {
@@ -5398,6 +5445,19 @@ test "analytics rules and events: popular_queries, nohits_queries, counter, and 
         try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"conversion\",\"name\":\"prod_buy\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
         try expectStatus(200, try t.call(.GET, "/collections/products/documents/p1", "root-key", ""), &t);
         try testing.expect(t.has("\"popularity\":9"));
+
+        // Typesense 30.2 flat rule schema (`collection`, `event_type`, `rule_tag`, `params.weight`), `rule_tag` filtering, and `event_type`/`doc_ids` payloads.
+        try expectStatus(201, try t.call(.POST, "/collections/products/documents", "root-key", "{\"id\":\"p2\",\"title\":\"Trail Boots\",\"popularity\":1}"), &t);
+        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+            \\{"name":"v30_clicks","type":"counter","collection":"products","event_type":"click","rule_tag":"ecommerce","params":{"counter_field":"popularity","weight":2}}
+        ), &t);
+        try expectStatus(200, try t.call(.GET, "/analytics/rules?rule_tag=ecommerce", "root-key", ""), &t);
+        try testing.expect(t.has("\"v30_clicks\"") and !t.has("\"pop_products\""));
+        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"event_type\":\"click\",\"name\":\"v30_clicks\",\"data\":{\"doc_ids\":[\"p1\",\"p2\"],\"user_id\":\"u2\"}}"), &t);
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/p1", "root-key", ""), &t);
+        try testing.expect(t.has("\"popularity\":11"));
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/p2", "root-key", ""), &t);
+        try testing.expect(t.has("\"popularity\":3"));
     }
 
     // Reopen node: rules persist, and PUT/DELETE work cleanly.
