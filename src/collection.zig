@@ -2572,17 +2572,20 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                         try values.append(arena, value);
                     }
                 }
-                if (part.stats) |more| {
-                    if (stats) |*all| {
-                        if (more.count > 0) {
-                            all.min = if (all.count == 0) more.min else @min(all.min, more.min);
-                            all.max = if (all.count == 0) more.max else @max(all.max, more.max);
-                            all.sum += more.sum;
-                            all.count += more.count;
-                        }
-                    } else stats = more;
-                }
             }
+        }
+        // A column of numbers has its numbers over everything found, and has them when nothing
+        // is found too: no value in any part does not say what kind the column is.
+        for (results) |result| {
+            const more = result.facets[at].stats orelse continue;
+            if (stats) |*all| {
+                if (more.count > 0) {
+                    all.min = if (all.count == 0) more.min else @min(all.min, more.min);
+                    all.max = if (all.count == 0) more.max else @max(all.max, more.max);
+                    all.sum += more.sum;
+                    all.count += more.count;
+                }
+            } else stats = more;
         }
         const distinct = values.items.len;
         const top = try query.topFacetValues(arena, values.items, request.limit);
@@ -2687,6 +2690,14 @@ test "documents are put, replaced, removed and found, across a flush and a merge
     try std.testing.expectEqual(@as(usize, 2), counted.found_groups);
     try std.testing.expectEqualStrings("no", counted.facets[0].values[0].value.keyword);
     try std.testing.expectEqual(@as(u64, 2), counted.facets[0].values[0].count);
+    // A column of numbers has its numbers over what is found, and has them when nothing is.
+    const one = try collection.search(arena, "square", .{ .facets = &.{.{ .column = "rank" }} });
+    try std.testing.expectEqual(@as(u64, 1), one.facets[0].stats.?.count);
+    try std.testing.expectEqual(@as(f64, 9), one.facets[0].stats.?.max);
+    const none = try collection.search(arena, "nowhere", .{ .facets = &.{ .{ .column = "rank" }, .{ .column = "country" } } });
+    try std.testing.expectEqual(@as(usize, 0), none.found);
+    try std.testing.expectEqual(@as(u64, 0), none.facets[0].stats.?.count);
+    try std.testing.expect(none.facets[1].stats == null);
 
     try collection.flush();
     try std.testing.expectEqual(@as(usize, 2), collection.stats().segments);
