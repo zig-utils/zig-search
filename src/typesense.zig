@@ -861,6 +861,128 @@ fn article(field_type: []const u8) []const u8 {
     return "of its type";
 }
 
+fn hasObjectField(declared: Declared) bool {
+    if (!declared.enable_nested_fields) return false;
+    for (declared.fields) |field| {
+        if (eql(u8, field.type, "object") or eql(u8, field.type, "object[]")) return true;
+    }
+    return false;
+}
+
+fn inferLeafType(val: Value, in_array: bool) ?[]const u8 {
+    return switch (val) {
+        .string => if (in_array) "string[]" else "string",
+        .integer => if (in_array) "int64[]" else "int64",
+        .float => if (in_array) "float[]" else "float",
+        .bool => if (in_array) "bool[]" else "bool",
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (item == .null) continue;
+                switch (item) {
+                    .string => break :blk "string[]",
+                    .integer => break :blk "int64[]",
+                    .float => break :blk "float[]",
+                    .bool => break :blk "bool[]",
+                    else => break :blk null,
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn collectNestedFields(
+    arena: Allocator,
+    fields: *std.ArrayList(Field),
+    parent: Field,
+    prefix: []const u8,
+    val: Value,
+    in_array: bool,
+    depth: usize,
+) !void {
+    if (depth >= 8 or fields.items.len >= 128) return;
+    switch (val) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                const sub_path = try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, kv.key_ptr.* });
+                const child = kv.value_ptr.*;
+                switch (child) {
+                    .object => try collectNestedFields(arena, fields, parent, sub_path, child, in_array, depth + 1),
+                    .array => |arr| {
+                        var has_obj = false;
+                        for (arr.items) |item| {
+                            if (item == .object) {
+                                has_obj = true;
+                                try collectNestedFields(arena, fields, parent, sub_path, item, true, depth + 1);
+                            }
+                        }
+                        if (!has_obj) {
+                            if (inferLeafType(child, true)) |t| try addDiscoveredField(arena, fields, parent, sub_path, t);
+                        }
+                    },
+                    else => {
+                        if (inferLeafType(child, in_array)) |t| try addDiscoveredField(arena, fields, parent, sub_path, t);
+                    },
+                }
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (item == .object) try collectNestedFields(arena, fields, parent, prefix, item, true, depth + 1);
+            }
+        },
+        else => {},
+    }
+}
+
+fn addDiscoveredField(arena: Allocator, fields: *std.ArrayList(Field), parent: Field, path: []const u8, field_type: []const u8) !void {
+    if (fields.items.len >= 128) return;
+    for (fields.items) |existing| {
+        if (eql(u8, existing.name, path)) return;
+    }
+    try fields.append(arena, .{
+        .name = path,
+        .type = field_type,
+        .facet = parent.facet,
+        .optional = true,
+        .index = parent.index,
+        .sort = parent.sort,
+        .infix = parent.infix,
+        .locale = parent.locale,
+        .stem = parent.stem,
+        .store = parent.store,
+    });
+}
+
+/// Discovers any new dotted subfields under declared `object` / `object[]` fields and
+/// atomically rebuilds the collection schema so they are indexed immediately.
+/// Caller holds `entry.writer`.
+fn maybeExpandNestedFields(call: *Call, entry: *Entry, declared_in: Declared, docs_json: []const []const u8) !void {
+    if (!hasObjectField(declared_in) or docs_json.len == 0) return;
+    const arena = call.arena;
+    var fields: std.ArrayList(Field) = .empty;
+    try fields.appendSlice(arena, declared_in.fields);
+    const before = fields.items.len;
+    for (docs_json) |raw| {
+        const parsed = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch continue;
+        if (parsed != .object) continue;
+        for (declared_in.fields) |parent| {
+            const is_obj = eql(u8, parent.type, "object");
+            const is_obj_arr = eql(u8, parent.type, "object[]");
+            if (!is_obj and !is_obj_arr) continue;
+            const child = parsed.object.get(parent.name) orelse continue;
+            try collectNestedFields(arena, &fields, parent, parent.name, child, is_obj_arr, 0);
+        }
+    }
+    if (fields.items.len == before) return;
+    var updated = declared_in;
+    updated.name = entry.name;
+    updated.fields = fields.items;
+    try rebuildEntry(call, entry, updated);
+}
+
 fn putDocument(call: *Call, name: []const u8) !void {
     const action = try actionOf(call);
     var room: u64 = 0;
@@ -883,6 +1005,7 @@ fn putDocument(call: *Call, name: []const u8) !void {
             try entry.collection.commit();
             try entry.collection.refresh();
             server.add(&entry.generation, 1);
+            try maybeExpandNestedFields(call, entry, declared, &.{doc.json});
             call.counted(entry.namespace, 1, 0);
             call.res.status = 201;
             try server.text(call.res, doc.json);
@@ -909,6 +1032,7 @@ fn patchDocument(call: *Call, name: []const u8, id: []const u8) !void {
             try entry.collection.commit();
             try entry.collection.refresh();
             server.add(&entry.generation, 1);
+            try maybeExpandNestedFields(call, entry, declared, &.{doc.json});
             try server.text(call.res, call.req.body);
         },
     }
@@ -932,6 +1056,8 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         defer batch.end();
         const use_batch = action == .upsert;
         const fast_create = action == .create;
+        const scan_nested = hasObjectField(declared);
+        var nested_samples: std.ArrayList([]const u8) = .empty;
         var lines = std.mem.splitScalar(u8, call.req.body, '\n');
         var first = true;
         while (lines.next()) |raw| {
@@ -975,6 +1101,7 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                     const put_res = if (use_batch) batch.putValidated(doc.id, doc.json) else entry.collection.put(doc.json);
                     if (put_res) {
                         put += 1;
+                        if (scan_nested) try nested_samples.append(call.arena, try call.arena.dupe(u8, doc.json));
                         try server.text(res, "{\"success\":true}");
                         continue;
                     } else |err| {
@@ -997,6 +1124,7 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         try entry.collection.commit();
         try entry.collection.refresh();
         server.add(&entry.generation, 1);
+        if (nested_samples.items.len > 0) try maybeExpandNestedFields(call, entry, declared, nested_samples.items);
     }
     call.counted(entry.namespace, put, 0);
 }
@@ -1209,6 +1337,15 @@ fn patchCollection(call: *Call, name: []const u8) !void {
     if (patch.synonym_sets) |sets| declared.synonym_sets = sets;
     if (patch.curation_sets) |sets| declared.curation_sets = sets;
     try checkDeclared(call, declared);
+    try rebuildEntry(call, entry, declared);
+    try server.text(call.res, call.req.body);
+}
+
+/// Persists `declared` and, if the underlying search schema changed, atomically rebuilds
+/// the collection beside the live one and swaps it into place. Caller holds `entry.writer`.
+fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
+    const node = call.node;
+    const io = node.io;
     const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
     const schema = try schemaOf(call.arena, declared);
     const meta = try Meta.create(node.gpa, json);
@@ -1220,7 +1357,7 @@ fn patchCollection(call: *Call, name: []const u8) !void {
         meta.older = entry.ts.load(.acquire);
         entry.ts.store(meta, .release);
         server.add(&entry.generation, 1);
-        return server.text(call.res, call.req.body);
+        return;
     }
 
     var meta_given = false;
@@ -1258,7 +1395,7 @@ fn patchCollection(call: *Call, name: []const u8) !void {
     node.lock.lockUncancelable(io);
     defer node.lock.unlock(io);
     const namespace = node.namespaces.get(entry.namespace) orelse return error.NotFound;
-    if (namespace.collections.get(entry.name) != entry) return noCollection(call, name, error.NotFound);
+    if (namespace.collections.get(entry.name) != entry) return noCollection(call, entry.name, error.NotFound);
     var aside_buf: [160]u8 = undefined;
     const aside = try std.fmt.bufPrint(&aside_buf, "{s}{s}", .{ aside_prefix, entry.name });
     const aside_path = try std.fmt.allocPrint(node.gpa, "{s}/{s}", .{ entry.namespace, aside });
@@ -1285,7 +1422,6 @@ fn patchCollection(call: *Call, name: []const u8) !void {
     entry.dropped.store(true, .release);
     // The node's own hold on the old one; this request still has its own.
     entry.release();
-    try server.text(call.res, call.req.body);
 }
 
 // ---- Keys ----
@@ -4974,6 +5110,19 @@ test "nested fields: object, object[], dotted search/filter/facet/sort/highlight
 
     try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=*&sort_by=author.age:desc", "root-key", ""), &t);
     try testing.expect(std.mem.indexOf(u8, t.body, "\"id\":\"2\"").? < std.mem.indexOf(u8, t.body, "\"id\":\"1\"").?);
+
+    // Auto-discovery: declaring ONLY `{"name":"author","type":"object","facet":true}` automatically discovers
+    // and indexes `author.name`, `author.age`, `author.country` when documents arrive.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key",
+        \\{"name":"auto_books","enable_nested_fields":true,"fields":[{"name":"author","type":"object","facet":true}]}
+    ), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/auto_books/documents", "root-key",
+        \\{"id":"1","author":{"name":"Andrei Tarkovsky","age":54,"country":"USSR"}}
+    ), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/auto_books", "root-key", ""), &t);
+    try testing.expect(t.has("\"name\":\"author.name\"") and t.has("\"name\":\"author.age\"") and t.has("\"name\":\"author.country\""));
+    try expectStatus(200, try t.call(.GET, "/collections/auto_books/documents/search?q=tarkovsky&query_by=author.name&filter_by=author.age:>40&facet_by=author.country", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("\"value\":\"USSR\""));
 }
 
 test "multi-field group_by across single and multiple fields with group_limit" {
