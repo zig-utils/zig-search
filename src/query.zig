@@ -640,17 +640,25 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 var total: usize = 0;
                 const deleted = options.deleted.?;
                 for (passing) |doc| {
+                    if (search.stop) |s| if (s.now()) {
+                        exact = false;
+                        break;
+                    };
                     if (deleted.has(doc)) continue;
                     if (kept.items.len < page_end) kept.appendAssumeCapacity(doc);
                     total += 1;
                 }
                 docs = kept.items;
                 known = total;
-                exact = true;
+                exact = if (search.stop) |s| !s.hit else true;
             } else {
                 const limit = if (everything) std.math.maxInt(usize) else page_end;
                 var kept: std.ArrayList(u32) = .empty;
                 for (passing) |doc| {
+                    if (search.stop) |s| if (s.now()) {
+                        exact = false;
+                        break;
+                    };
                     if (options.deleted) |deleted| {
                         if (deleted.has(doc)) continue;
                     }
@@ -683,7 +691,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         result.facets = ready_facets;
     } else {
         const facets = try arena.alloc(Facet, options.facets.len);
-        for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs);
+        for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs, search.stop);
         result.facets = facets;
     }
 
@@ -721,6 +729,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         if (page_end > 0) {
             try heap.ensureTotalCapacity(arena, page_end);
             for (docs, 0..) |doc, i| {
+                if (search.stop) |s| if (s.now()) break;
                 const score = if (scores) |known_scores| known_scores[i] else unscored;
                 const item = Single{
                     .key = if (sort_by == .relevance) score.keyBy(options.search.rules) else prep.key128(doc),
@@ -773,6 +782,10 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             const keys = try arena.alloc(u128, docs.len * options.sort.len);
             const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
             for (docs, 0..) |doc, i| {
+                if (search.stop) |s| if (s.now()) {
+                    order = order[0..i];
+                    break;
+                };
                 const score = if (scores) |known_scores| known_scores[i] else unscored;
                 for (options.sort, sort_columns, 0..) |by, column, k| {
                     keys[i * options.sort.len + k] = sortKey(by, column, doc, score, options.search.rules);
@@ -801,6 +814,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     siftDown(heap, i, context);
                 }
                 for (order[page_end..]) |place| {
+                    if (search.stop) |s| if (s.now()) break;
                     if (heap.len == 0 or !context.before(place, heap[0])) continue;
                     heap[0] = place;
                     siftDown(heap, 0, context);
@@ -817,6 +831,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             var key: std.ArrayList(u8) = .empty;
             var part_key: std.ArrayList(u8) = .empty;
             for (order) |place| {
+                if (search.stop) |s| if (s.now()) break;
                 key.clearRetainingCapacity();
                 if (group_columns.len == 1) {
                     try groupKey(arena, group_columns[0], docs[place], &key);
@@ -882,6 +897,9 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         @memset(out_scores, .{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 });
         result.scores = out_scores;
     }
+    if (search.stop) |s| if (s.hit) {
+        result.found_exact = false;
+    };
     return result;
 }
 
@@ -1539,7 +1557,7 @@ fn finishKeywordFacet(arena: Allocator, column: *const columns.Column, request: 
     return .{ .column = request.column, .values = try topFacetValues(arena, values.items, take), .distinct = distinct, .stats = null };
 }
 
-fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest, docs: []const u32) !Facet {
+fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest, docs: []const u32, stop: ?*segment.Stop) !Facet {
     var values: std.ArrayList(FacetValue) = .empty;
     var stats: ?Stats = null;
     switch (column.kind) {
@@ -1550,6 +1568,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
                 var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
                 try counts.ensureTotalCapacity(arena, @intCast(@min(docs.len, column.count)));
                 for (docs) |doc| {
+                    if (stop) |s| if (s.now()) break;
                     var numbers = column.numbers(doc);
                     while (numbers.next()) |number| {
                         const entry = try counts.getOrPut(arena, number);
@@ -1567,17 +1586,20 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
                 if (!column.several and column.width == 1) {
                     const vals = column.values;
                     for (docs) |doc| {
+                        if (stop) |s| if (s.now()) break;
                         const v = vals[doc];
                         if (v != 0) counts[v - 1] += 1;
                     }
                 } else if (!column.several and column.width == 2) {
                     const vals = column.values;
                     for (docs) |doc| {
+                        if (stop) |s| if (s.now()) break;
                         const v = std.mem.readInt(u16, vals[@as(usize, doc) * 2 ..][0..2], .little);
                         if (v != 0) counts[v - 1] += 1;
                     }
                 } else {
                     for (docs) |doc| {
+                        if (stop) |s| if (s.now()) break;
                         var numbers = column.numbers(doc);
                         while (numbers.next()) |number| counts[number] += 1;
                     }
@@ -1592,6 +1614,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
             var counts: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty;
             var all = Stats{};
             for (docs) |doc| {
+                if (stop) |s| if (s.now()) break;
                 const number = column.number(doc) orelse continue;
                 const bits: u64 = if (column.kind == .int) @bitCast(column.int(doc).?) else @bitCast(number);
                 const entry = try counts.getOrPut(arena, bits);

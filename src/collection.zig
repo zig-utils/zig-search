@@ -3278,3 +3278,70 @@ test "multi-segment multi-field group_by and infix search" {
     const fb_sub = try collection.search(arena, "rport", .{ .search = .{ .typos = 0, .infix = .fallback } });
     try std.testing.expectEqual(@as(usize, 1), fb_sub.found);
 }
+
+test "a deadline stops faceting, sorting, and grouping over matched documents" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const schema = Schema{
+        .fields = &.{"title"},
+        .columns = &.{
+            .{ .name = "cat", .kind = .keyword },
+            .{ .name = "price", .kind = .int },
+        },
+    };
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", schema, .{});
+    defer collection.close();
+    var buf: [128]u8 = undefined;
+    for (0..3000) |i| {
+        try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"title\":\"item {d}\",\"cat\":\"c{d}\",\"price\":{d}}}", .{ i, i, i % 10, i }));
+    }
+    try collection.commit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Numeric facet over 3,000 matches stops mid-loop when deadline expires.
+    var clock = LateAfter{ .asks_left = 1 };
+    const faceted = try collection.search(arena, "item", .{
+        .facets = &.{.{ .column = "price", .limit = 5 }},
+        .deadline = .{ .context = &clock, .expired = LateAfter.expired },
+    });
+    try std.testing.expect(faceted.partial);
+    try std.testing.expect(!faceted.found_exact);
+
+    // Multi-column sort over 3,000 matches stops mid-loop when deadline expires.
+    clock = .{ .asks_left = 1 };
+    const sorted = try collection.search(arena, "item", .{
+        .sort = &.{ .{ .column = .{ .name = "price", .descending = true } }, .{ .column = .{ .name = "cat" } } },
+        .limit = 5,
+        .deadline = .{ .context = &clock, .expired = LateAfter.expired },
+    });
+    try std.testing.expect(sorted.partial);
+    try std.testing.expect(!sorted.found_exact);
+
+    // Grouping over 3,000 matches stops mid-loop when deadline expires.
+    clock = .{ .asks_left = 1 };
+    const grouped = try collection.search(arena, "item", .{
+        .group_by = "cat",
+        .group_limit = 2,
+        .deadline = .{ .context = &clock, .expired = LateAfter.expired },
+    });
+    try std.testing.expect(grouped.partial);
+    try std.testing.expect(!grouped.found_exact);
+
+    // Generous deadline completes all three with exact counts.
+    clock = .{ .asks_left = 1_000_000 };
+    const full = try collection.search(arena, "item", .{
+        .facets = &.{.{ .column = "price", .limit = 5 }},
+        .group_by = "cat",
+        .group_limit = 2,
+        .deadline = .{ .context = &clock, .expired = LateAfter.expired },
+    });
+    try std.testing.expect(!full.partial);
+    try std.testing.expect(full.found_exact);
+    try std.testing.expectEqual(@as(usize, 3000), full.found);
+    try std.testing.expectEqual(@as(usize, 10), full.found_groups);
+}
