@@ -2478,7 +2478,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                 }
                 const doc_id_key: u64 = (@as(u64, candidate.view) << 32) | candidate.doc;
                 const extra = extra_by_doc.get(doc_id_key) orelse 0;
-                if (key.len == 0) {
+                if (key.len == 0 and !options.group_missing_values) {
                     try groups.append(arena, .{ .total = 1 + extra });
                     try groups.items[groups.items.len - 1].all.append(arena, candidate);
                     continue;

@@ -1652,6 +1652,7 @@ pub const Curation = struct {
     remove_matched_tokens: bool = false,
     filter_curated_hits: bool = false,
     stop_processing: bool = true,
+    metadata: ?Value = null,
 };
 
 /// What a namespace has of the three, as it was given and as a search reads it. It never
@@ -3515,6 +3516,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         if (group_fields.items.len > 0) {
             options.group_by_fields = group_fields.items;
             options.group_limit = @max(params.number("group_limit", 3) catch 3, 1);
+            options.group_missing_values = params.flag("group_missing_values", true);
         }
     };
 
@@ -3928,7 +3930,29 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
         }
     };
-    try buf.appendSlice(arena, "],\"out_of\":");
+    try buf.appendSlice(arena, "],");
+    // Include custom curation `metadata` when any matched curation rule provides it.
+    var merged_meta: ?Value = null;
+    for (curated.items) |hit| {
+        const meta = hit.rule.metadata orelse continue;
+        if (meta == .null) continue;
+        if (merged_meta == null) {
+            merged_meta = meta;
+        } else if (merged_meta.? == .object and meta == .object) {
+            var combined = std.json.ObjectMap.empty;
+            var it1 = merged_meta.?.object.iterator();
+            while (it1.next()) |kv| try combined.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+            var it2 = meta.object.iterator();
+            while (it2.next()) |kv| try combined.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+            merged_meta = .{ .object = combined };
+        }
+    }
+    if (merged_meta) |meta| {
+        try buf.appendSlice(arena, "\"metadata\":");
+        try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, meta, .{}));
+        try buf.append(arena, ',');
+    }
+    try buf.appendSlice(arena, "\"out_of\":");
     try server.appendU64(arena, buf, documents);
     try buf.appendSlice(arena, ",\"page\":");
     try server.appendU64(arena, buf, if (limit > 0) offset / limit + 1 else 1);
@@ -5060,7 +5084,9 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try found(&t, "q=watch%20akira%20kurosawa&query_by=maker", &.{"3"});
 
     // Curation stop_processing=false chains multiple matching rules, and combined query + filter_by requires both.
-    try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"drop-4\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"excludes\":[{\"id\":\"4\"}],\"stop_processing\":false},{\"id\":\"pin-2\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"includes\":[{\"id\":\"2\",\"position\":1}]},{\"id\":\"both\",\"rule\":{\"query\":\"samurai\",\"match\":\"exact\",\"filter_by\":\"year:>1950\"},\"includes\":[{\"id\":\"2\",\"position\":1}]}]}"), &t);
+    try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"drop-4\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"excludes\":[{\"id\":\"4\"}],\"stop_processing\":false,\"metadata\":{\"banner\":\"classic\"}},{\"id\":\"pin-2\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"includes\":[{\"id\":\"2\",\"position\":1}],\"metadata\":{\"promo\":true}},{\"id\":\"both\",\"rule\":{\"query\":\"samurai\",\"match\":\"exact\",\"filter_by\":\"year:>1950\"},\"includes\":[{\"id\":\"2\",\"position\":1}]}]}"), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=the&query_by=title&prefix=false&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"metadata\":{\"banner\":\"classic\",\"promo\":true}"));
     try found(&t, "q=the&query_by=title&prefix=false&num_typos=0", &.{ "2", "1" });
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:>1950", &.{ "2", "3" });
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:<1960", &.{"3"});
@@ -5236,6 +5262,18 @@ test "multi-field group_by across single and multiple fields with group_limit" {
     // Each group has at most 1 hit because group_limit=1, and highest price wins per group.
     try testing.expect(t.has("\"id\":\"4\"") and t.has("\"id\":\"1\"") and t.has("\"id\":\"3\""));
     try testing.expect(!t.has("\"id\":\"2\"") and !t.has("\"id\":\"5\""));
+
+    // group_missing_values: true groups missing-field docs together; false puts each in its own group.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"opt_items\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"tag\",\"type\":\"string\",\"facet\":true,\"optional\":true}]}"), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/opt_items/documents/import", "root-key",
+        \\{"id":"1","title":"One","tag":"a"}
+        \\{"id":"2","title":"Two"}
+        \\{"id":"3","title":"Three"}
+    ), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/opt_items/documents/search?q=*&group_by=tag&group_limit=1&group_missing_values=true", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":2,") and t.has("\"found_docs\":3,"));
+    try expectStatus(200, try t.call(.GET, "/collections/opt_items/documents/search?q=*&group_by=tag&group_limit=1&group_missing_values=false", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":3,") and t.has("\"found_docs\":3,"));
 }
 
 fn inOrder(body: []const u8, wanted: []const []const u8) bool {

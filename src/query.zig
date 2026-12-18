@@ -65,6 +65,8 @@ pub const Options = struct {
     /// Optional multi-field grouping (overrides `group_by` when non-empty).
     group_by_fields: []const []const u8 = &.{},
     group_limit: usize = 1,
+    /// When true, documents missing all `group_by` columns share one group instead of one each.
+    group_missing_values: bool = false,
     offset: usize = 0,
     limit: usize = 10,
     /// Count every match even when the page could be had for less.
@@ -847,7 +849,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     }
                     if (!any_present) key.clearRetainingCapacity();
                 }
-                if (key.items.len == 0) {
+                if (key.items.len == 0 and !options.group_missing_values) {
                     try groups.append(arena, .{ .total = 1 });
                     try groups.items[groups.items.len - 1].places.append(arena, place);
                     continue;

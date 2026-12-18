@@ -670,11 +670,13 @@ describe('beyond what the driver asks', () => {
           rule: { query: 'the', match: 'exact' },
           excludes: [{ id: '5' }],
           stop_processing: false,
+          metadata: { banner: 'classics' },
         },
         {
           id: 'pin-three',
           rule: { query: 'the', match: 'exact' },
           includes: [{ id: '3', position: 1 }],
+          metadata: { featured: true },
         },
         {
           id: 'combo',
@@ -688,6 +690,7 @@ describe('beyond what the driver asks', () => {
     expect(await found(`q=${encodeURIComponent('books by tolkien')}&query_by=title`)).toEqual(['1', '2'])
     const chained = await search('q=the&query_by=title&sort_by=year:asc')
     expect(chained.hits.map((h: any) => h.document.id)).toEqual(['3', '1', '2'])
+    expect(chained.metadata).toEqual({ banner: 'classics', featured: true })
     const comboHit = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:>1960')}`)
     expect(comboHit.hits.map((h: any) => h.document.id)).toEqual(['1', '3'])
     const comboMiss = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:<1970')}`)
@@ -705,6 +708,27 @@ describe('beyond what the driver asks', () => {
     expect(byKey['["Tolkien",true]']).toEqual({ found: 2, top: '2' })
     expect(byKey['["Le Guin",true]']).toEqual({ found: 1, top: '5' })
     expect(byKey['["Le Guin",false]']).toEqual({ found: 1, top: '6' })
+
+    const OPT = name('group_opt')
+    expect((await raw('POST', '/collections', KEY, {
+      name: OPT,
+      fields: [
+        { name: 'title', type: 'string' },
+        { name: 'tag', type: 'string', facet: true, optional: true },
+      ],
+    })).status).toBe(201)
+    for (const doc of [
+      { id: '1', title: 'Alpha', tag: 'a' },
+      { id: '2', title: 'Beta' },
+      { id: '3', title: 'Gamma' },
+    ]) await raw('POST', `/collections/${OPT}/documents`, KEY, doc)
+    const groupedMissing = (await raw('GET', `/collections/${OPT}/documents/search?q=*&group_by=tag&group_limit=1&group_missing_values=true`)).json
+    expect(groupedMissing.found).toBe(2)
+    expect(groupedMissing.found_docs).toBe(3)
+    const ungroupedMissing = (await raw('GET', `/collections/${OPT}/documents/search?q=*&group_by=tag&group_limit=1&group_missing_values=false`)).json
+    expect(ungroupedMissing.found).toBe(3)
+    expect(ungroupedMissing.found_docs).toBe(3)
+    await raw('DELETE', `/collections/${OPT}`)
   })
 
   test('infix search supports always, fallback, schema gating, and highlighting', async () => {
