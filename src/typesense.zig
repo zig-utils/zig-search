@@ -146,8 +146,11 @@ fn writeFile(node: *Node, path: []const u8, bytes: []const u8) !void {
     var buf: [320]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&buf, "{s}.tmp", .{path});
     {
-        const file = try node.dir.createFile(node.io, tmp, .{});
+        const file = try node.dir.createFile(node.io, tmp, .{ .permissions = if (comptime @import("builtin").os.tag != .windows) .fromMode(0o600) else .default_file });
         defer file.close(node.io);
+        if (comptime @import("builtin").os.tag != .windows) {
+            file.setPermissions(node.io, .fromMode(0o600)) catch {};
+        }
         try file.writePositionalAll(node.io, bytes, 0);
         if (node.options.sync) try search.power.syncFile(node.io, file);
     }

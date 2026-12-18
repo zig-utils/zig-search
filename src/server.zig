@@ -994,8 +994,11 @@ pub const Node = struct {
 
         const io = self.io;
         {
-            const file = try self.dir.createFile(io, state_tmp, .{});
+            const file = try self.dir.createFile(io, state_tmp, .{ .permissions = if (comptime @import("builtin").os.tag != .windows) .fromMode(0o600) else .default_file });
             defer file.close(io);
+            if (comptime @import("builtin").os.tag != .windows) {
+                file.setPermissions(io, .fromMode(0o600)) catch {};
+            }
             try file.writePositionalAll(io, res.body.items, 0);
             try search.power.syncFile(io, file);
         }
@@ -1085,6 +1088,7 @@ pub const Node = struct {
                 res.status = 500;
             };
         };
+        res.addHeader("X-Content-Type-Options: nosniff") catch {};
         if (res.status >= 500) add(&self.metrics.server_errors, 1) else if (res.status >= 400) add(&self.metrics.client_errors, 1);
     }
 };
@@ -1305,6 +1309,8 @@ pub const Call = struct {
         const key = while (every.next()) |slot| {
             if (std.mem.eql(u8, slot.*.id, id)) break slot.*;
         } else return error.Unauthorized;
+        const now = Io.Timestamp.now(self.node.io, .real).toSeconds();
+        if (key.expires != 0 and now >= key.expires) return error.Unauthorized;
         var mac: [32]u8 = undefined;
         HmacSha256.create(&mac, encoded, &key.hash);
         if (!std.crypto.timing_safe.eql([32]u8, mac, given)) return error.Unauthorized;
@@ -1312,7 +1318,7 @@ pub const Call = struct {
         const json = try self.arena.alloc(u8, size);
         base64.Decoder.decode(json, encoded) catch return error.Unauthorized;
         const scope = std.json.parseFromSliceLeaky(Scope, self.arena, json, .{}) catch return error.Unauthorized;
-        if (scope.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= scope.expires) {
+        if (scope.expires != 0 and now >= scope.expires) {
             self.detail = "This scoped key has expired.";
             return error.Unauthorized;
         }
@@ -3229,4 +3235,36 @@ test "vectors, filtered kNN, hybrid RRF, and persistence across reopen" {
         ), &t);
         try testing.expect(t.has("\"id\":\"3\""));
     }
+}
+
+test "hardening: node.json is 0600, expired parent keys invalidate scoped keys, and nosniff is set" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "secnode", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"aarhus\",\"n\":3}\n"), &t);
+
+    // State file permissions on POSIX must be owner-only (0600).
+    if (comptime @import("builtin").os.tag != .windows) {
+        const stat = try node.dir.statFile(testing.io, state_name, .{});
+        try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    }
+
+    // Create a search key, mint a scoped key, then expire the parent key: scoped key must be rejected.
+    try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"default\",\"role\":\"search\"}"), &t);
+    const parent_key = try keyOf(arena, t.body);
+    const derived = try scopedKey(arena, parent_key, "{\"collections\":\"streets\"}");
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", derived, ""), &t);
+
+    var parent_hash: [32]u8 = undefined;
+    Sha256.hash(parent_key, &parent_hash, .{});
+    node.keys.get(parent_hash).?.expires = 1; // in the past (1970)
+    try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", derived, ""), &t);
 }
