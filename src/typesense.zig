@@ -55,13 +55,15 @@ pub const Field = struct {
 
     fn isText(self: Field) bool {
         return self.index and (std.mem.eql(u8, self.type, "string") or std.mem.eql(u8, self.type, "string[]") or
-            std.mem.eql(u8, self.type, "string*") or std.mem.eql(u8, self.type, "auto"));
+            std.mem.eql(u8, self.type, "string*") or std.mem.eql(u8, self.type, "auto") or
+            std.mem.eql(u8, self.type, "object") or std.mem.eql(u8, self.type, "object[]"));
     }
 
     /// The column a field is kept in, if it is kept in one.
     fn kind(self: Field) ?search.columns.Kind {
         if (!self.index) return null;
         const t = self.type;
+        if (std.mem.eql(u8, t, "object") or std.mem.eql(u8, t, "object[]")) return null;
         if (std.mem.eql(u8, t, "int32") or std.mem.eql(u8, t, "int64") or std.mem.eql(u8, t, "bool")) return .int;
         if (std.mem.eql(u8, t, "float")) return .float;
         if (std.mem.eql(u8, t, "geopoint")) return .geo;
@@ -266,7 +268,7 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.collection.Schema {
     var fields: std.ArrayList([]const u8) = .empty;
     var specs: std.ArrayList(search.columns.Spec) = .empty;
     for (declared.fields) |field| {
-        if (eql(u8, field.name, "id") or std.mem.indexOfAny(u8, field.name, "*.") != null) continue;
+        if (eql(u8, field.name, "id") or std.mem.indexOfScalar(u8, field.name, '*') != null) continue;
         if (field.isText()) try fields.append(arena, field.name);
         if (field.kind()) |kind| try specs.append(arena, .{ .name = field.name, .kind = kind });
     }
@@ -297,6 +299,9 @@ fn checkDeclared(call: *Call, declared: Declared) !void {
             if (eql(u8, one, field.type)) break true;
         } else false;
         if (!known) return refuse(call, error.InvalidBody, "Field `{s}` has an invalid data type `{s}`, see docs for supported data types.", .{ field.name, field.type });
+        if ((eql(u8, field.type, "object") or eql(u8, field.type, "object[]")) and !declared.enable_nested_fields) {
+            return refuse(call, error.InvalidBody, "Field `{s}` has an invalid data type `{s}`: set `enable_nested_fields` to `true`.", .{ field.name, field.type });
+        }
         for (declared.fields[0..at]) |earlier| {
             if (eql(u8, earlier.name, field.name)) return refuse(call, error.InvalidBody, "There are duplicate field names in the fields.", .{});
         }
@@ -738,7 +743,7 @@ const FastJson = struct {
 };
 
 fn readyFast(declared: Declared, line: []const u8) ?Ready {
-    if (declared.fields.len > 64) return null;
+    if (declared.enable_nested_fields or declared.fields.len > 64) return null;
     var p = FastJson{ .s = line };
     p.ws();
     if (!p.take('{')) return null;
@@ -827,8 +832,8 @@ fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, 
         rewrite = true;
     }
     for (declared.fields) |field| {
-        if (eql(u8, field.name, "id") or std.mem.indexOfAny(u8, field.name, "*.") != null) continue;
-        const value = object.get(field.name) orelse {
+        if (eql(u8, field.name, "id") or std.mem.indexOfScalar(u8, field.name, '*') != null) continue;
+        const value = (try search.document.getPath(arena, .{ .object = object }, field.name)) orelse {
             if (field.optional) continue;
             return refusal(arena, 400, "Field `{s}` has been declared in the schema, but is not found in the document.", .{field.name});
         };
@@ -2419,6 +2424,8 @@ const Marks = struct {
     ) bool {
         @memset(out_vals, null);
         geo_out.* = null;
+        for (fields) |fname| if (std.mem.indexOfScalar(u8, fname, '.') != null) return false;
+        if (geo_name) |gn| if (std.mem.indexOfScalar(u8, gn, '.') != null) return false;
         var i: usize = 0;
         while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
         if (i >= raw_doc.len or raw_doc[i] != '{') return false;
@@ -2527,7 +2534,7 @@ const Marks = struct {
         var by_name: std.ArrayList(u8) = .empty;
         var listed: std.ArrayList(u8) = .empty;
         for (self.fields) |name| {
-            const value = doc.get(name) orelse continue;
+            const value = (try search.document.getPath(a, .{ .object = doc }, name)) orelse continue;
             const in_full = for (self.full) |one| {
                 if (eql(u8, one, name)) break true;
             } else false;
@@ -2548,6 +2555,26 @@ const Marks = struct {
                     }
                     try by_name.append(a, '}');
                     try listed.append(a, '}');
+                },
+                .object => |obj| {
+                    var sub_by_name: std.ArrayList(u8) = .empty;
+                    var obj_it = obj.iterator();
+                    while (obj_it.next()) |entry_kv| {
+                        if (entry_kv.value_ptr.* != .string) continue;
+                        const one = try self.mark(a, entry_kv.value_ptr.string);
+                        if (one.matched.len == 0) continue;
+                        const sub_path = try std.fmt.allocPrint(a, "{s}.{s}", .{ name, entry_kv.key_ptr.* });
+                        const tokens = try json(a, one.matched);
+                        const snippet = try json(a, one.snippet);
+                        if (sub_by_name.items.len > 0) try sub_by_name.append(a, ',');
+                        try sub_by_name.print(a, "{s}:{{\"matched_tokens\":{s},\"snippet\":{s}}}", .{ try json(a, entry_kv.key_ptr.*), tokens, snippet });
+                        if (listed.items.len > 0) try listed.append(a, ',');
+                        try listed.print(a, "{{\"field\":{s},\"matched_tokens\":{s},\"snippet\":{s}}}", .{ try json(a, sub_path), tokens, snippet });
+                    }
+                    if (sub_by_name.items.len > 0) {
+                        if (by_name.items.len > 0) try by_name.append(a, ',');
+                        try by_name.print(a, "{s}:{{{s}}}", .{ try json(a, name), sub_by_name.items });
+                    }
                 },
                 .array => |list| {
                     var each: std.ArrayList(u8) = .empty;
@@ -4267,4 +4294,60 @@ test "infix search: always, fallback, off, schema gating, and highlighting" {
 
     // Invalid infix mode returns 400.
     try expectStatus(400, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=bogus", "root-key", ""), &t);
+}
+
+test "nested fields: object, object[], dotted search/filter/facet/sort/highlight" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    // Declaring `object` without `enable_nested_fields: true` is rejected with 400.
+    try expectStatus(400, try t.call(.POST, "/collections", "root-key", "{\"name\":\"bad\",\"fields\":[{\"name\":\"author\",\"type\":\"object\"}]}"), &t);
+
+    // Collection with nested object, object[], and explicit dotted fields.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key",
+        \\{"name":"books","enable_nested_fields":true,"fields":[
+        \\  {"name":"title","type":"string"},
+        \\  {"name":"author","type":"object"},
+        \\  {"name":"author.name","type":"string","optional":true},
+        \\  {"name":"author.age","type":"int32","optional":true,"facet":true},
+        \\  {"name":"author.country","type":"string","optional":true,"facet":true},
+        \\  {"name":"chapters","type":"object[]","optional":true},
+        \\  {"name":"chapters.title","type":"string[]","optional":true},
+        \\  {"name":"chapters.tag","type":"string[]","optional":true,"facet":true}
+        \\]}
+    ), &t);
+    try testing.expect(t.has("\"enable_nested_fields\":true"));
+
+    try expectStatus(201, try t.call(.POST, "/collections/books/documents", "root-key",
+        \\{"id":"1","title":"Sculpting in Time","author":{"name":"Andrei Tarkovsky","age":54,"country":"USSR"},"chapters":[{"title":"The Beginning","tag":"theory"},{"title":"Cinema Image","tag":"art"}]}
+    ), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/books/documents", "root-key",
+        \\{"id":"2","title":"Something Like an Autobiography","author":{"name":"Akira Kurosawa","age":72,"country":"Japan"},"chapters":[{"title":"Rashomon Gate","tag":"memoir"}]}
+    ), &t);
+
+    // Search dotted text field + highlight nested field.
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=tarkovsky&query_by=author.name", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("<mark>Tarkovsky</mark>"));
+
+    // Search whole `object` field + nested highlight.
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=kurosawa&query_by=author", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\"") and t.has("<mark>Kurosawa</mark>"));
+
+    // Search dotted `object[]` subfield (`chapters.title`).
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=rashomon&query_by=chapters.title", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\""));
+
+    // Filter, sort, and facet on nested dotted fields.
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=*&filter_by=author.age:>60&facet_by=author.country", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\"") and t.has("\"value\":\"Japan\""));
+
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=*&filter_by=chapters.tag:=art", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\""));
+
+    try expectStatus(200, try t.call(.GET, "/collections/books/documents/search?q=*&sort_by=author.age:desc", "root-key", ""), &t);
+    try testing.expect(std.mem.indexOf(u8, t.body, "\"id\":\"2\"").? < std.mem.indexOf(u8, t.body, "\"id\":\"1\"").?);
 }

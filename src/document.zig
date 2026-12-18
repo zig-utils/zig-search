@@ -97,6 +97,44 @@ pub fn readSlow(scratch: Allocator, schema: Schema, json: []const u8) Error!Read
     return readWith(scratch, schema, json, false);
 }
 
+/// Traverses a dot-separated path (e.g. `author.address.city` or `items.name`) inside a JSON
+/// object, falling back from a literal flat key to nested object/array traversal. When traversing
+/// through a JSON array of objects, matching leaf values from every element are collected into
+/// a flattened `.array`.
+pub fn getPath(scratch: Allocator, root: std.json.Value, path: []const u8) Allocator.Error!?std.json.Value {
+    if (root != .object) return null;
+    if (root.object.get(path)) |direct| return direct;
+    if (std.mem.indexOfScalar(u8, path, '.') == null) return null;
+    return getPathRec(scratch, root, path);
+}
+
+fn getPathRec(scratch: Allocator, current: std.json.Value, path: []const u8) Allocator.Error!?std.json.Value {
+    switch (current) {
+        .object => |obj| {
+            if (obj.get(path)) |direct| return direct;
+            const dot = std.mem.indexOfScalar(u8, path, '.') orelse return null;
+            const head = path[0..dot];
+            const tail = path[dot + 1 ..];
+            const next = obj.get(head) orelse return null;
+            return getPathRec(scratch, next, tail);
+        },
+        .array => |arr| {
+            var collected = std.json.Array.init(scratch);
+            for (arr.items) |item| {
+                const sub = try getPathRec(scratch, item, path) orelse continue;
+                switch (sub) {
+                    .array => |nested| try collected.appendSlice(nested.items),
+                    .null => {},
+                    else => try collected.append(sub),
+                }
+            }
+            if (collected.items.len == 0) return null;
+            return .{ .array = collected };
+        },
+        else => return null,
+    }
+}
+
 fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) Error!Read {
     // The id, then the fields, then the columns, then the vectors.
     const base_count = 1 + schema.fields.len + schema.columns.len;
@@ -118,9 +156,9 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
         };
         if (parsed != .object) return error.NotAnObject;
         members[0] = parsed.object.get(schema.id);
-        for (schema.fields, members[1..][0..schema.fields.len]) |name, *member| member.* = parsed.object.get(name);
-        for (schema.columns, members[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *member| member.* = parsed.object.get(spec.name);
-        for (schema.vectors, members[base_count..]) |spec, *member| member.* = parsed.object.get(spec.name);
+        for (schema.fields, members[1..][0..schema.fields.len]) |name, *member| member.* = try getPath(scratch, parsed, name);
+        for (schema.columns, members[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *member| member.* = try getPath(scratch, parsed, spec.name);
+        for (schema.vectors, members[base_count..]) |spec, *member| member.* = try getPath(scratch, parsed, spec.name);
     }
     const values = try scratch.alloc([]const u8, schema.fields.len);
     for (values, members[1..][0..schema.fields.len]) |*value, member| value.* = try textOf(scratch, member);
@@ -222,9 +260,18 @@ fn quickMembers(
     const wanted_count = base_count + schema.vectors.len;
     if (wanted_count > wanted_marks.len) return false;
     wanted_marks[0] = markOf(schema.id);
-    for (schema.fields, wanted_marks[1..][0..schema.fields.len]) |field, *slot| slot.* = markOf(field);
-    for (schema.columns, wanted_marks[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *slot| slot.* = markOf(spec.name);
-    for (schema.vectors, wanted_marks[base_count..wanted_count]) |spec, *slot| slot.* = markOf(spec.name);
+    for (schema.fields, wanted_marks[1..][0..schema.fields.len]) |field, *slot| {
+        if (std.mem.indexOfScalar(u8, field, '.') != null) return false;
+        slot.* = markOf(field);
+    }
+    for (schema.columns, wanted_marks[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *slot| {
+        if (std.mem.indexOfScalar(u8, spec.name, '.') != null) return false;
+        slot.* = markOf(spec.name);
+    }
+    for (schema.vectors, wanted_marks[base_count..wanted_count]) |spec, *slot| {
+        if (std.mem.indexOfScalar(u8, spec.name, '.') != null) return false;
+        slot.* = markOf(spec.name);
+    }
     quick.space();
     if (!quick.take('}')) while (true) {
         const name = quick.string() orelse return false;
@@ -650,11 +697,13 @@ fn columnValue(scratch: Allocator, kind: columns.Kind, maybe_value: ?std.json.Va
         .int => switch (value) {
             .integer => |number| return .{ .int = number },
             .bool => |yes| return .{ .int = @intFromBool(yes) },
+            .array => |items| if (items.items.len == 1) return columnValue(scratch, kind, items.items[0], mistyped),
             else => {},
         },
         .float => switch (value) {
             .integer => |number| return .{ .float = @floatFromInt(number) },
             .float => |number| return .{ .float = number },
+            .array => |items| if (items.items.len == 1) return columnValue(scratch, kind, items.items[0], mistyped),
             else => {},
         },
         .keyword => switch (value) {
@@ -696,8 +745,26 @@ fn numberOf(value: std.json.Value) ?f64 {
     };
 }
 
+/// Appends every leaf text value inside an array or nested object, one per line.
+fn appendNestedText(scratch: Allocator, text: *std.ArrayList(u8), value: std.json.Value) Allocator.Error!void {
+    switch (value) {
+        .string => |s| {
+            try text.appendSlice(scratch, s);
+            try text.append(scratch, '\n');
+        },
+        .array => |items| {
+            for (items.items) |item| try appendNestedText(scratch, text, item);
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| try appendNestedText(scratch, text, entry.value_ptr.*);
+        },
+        else => {},
+    }
+}
+
 /// The text to index for a JSON value: a string as it is, a number as written, the strings of
-/// an array one per line. Anything else has no text.
+/// an array or nested object one per line. Anything else has no text.
 fn textOf(scratch: Allocator, maybe_value: ?std.json.Value) Allocator.Error![]const u8 {
     const value = maybe_value orelse return "";
     return switch (value) {
@@ -705,13 +772,9 @@ fn textOf(scratch: Allocator, maybe_value: ?std.json.Value) Allocator.Error![]co
         .number_string => |text| text,
         .integer => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
         .float => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
-        .array => |items| joined: {
+        .array, .object => joined: {
             var text: std.ArrayList(u8) = .empty;
-            for (items.items) |item| {
-                if (item != .string) continue;
-                try text.appendSlice(scratch, item.string);
-                try text.append(scratch, '\n');
-            }
+            try appendNestedText(scratch, &text, value);
             break :joined text.items;
         },
         else => "",
@@ -740,6 +803,27 @@ test "what a schema takes from a document" {
     try std.testing.expectError(error.NotAnObject, read(arena, schema, "not json"));
     try std.testing.expectError(error.InvalidColumns, Schema.parse(arena, "id", "name", "a:int,a:int"));
     try std.testing.expectError(error.NoFields, Schema.parse(arena, "id", "", ""));
+}
+
+test "nested object and dot-path extraction" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schema = try Schema.parse(arena, "id", "author,author.name,items.title", "author.age:int,items.category:keyword");
+    const json =
+        \\{"id":"1","author":{"name":"Andrei Tarkovsky","age":54,"country":"USSR"},"items":[{"title":"Solaris","category":"sci-fi"},{"title":"Stalker","category":"drama"}]}
+    ;
+    const got = try read(arena, schema, json);
+    const slow = try readSlow(arena, schema, json);
+    try std.testing.expect(sameRead(got, slow));
+    try std.testing.expectEqualStrings("Andrei Tarkovsky", got.values[1]);
+    try std.testing.expectEqualStrings("Solaris\nStalker\n", got.values[2]);
+    try std.testing.expect(std.mem.indexOf(u8, got.values[0], "Andrei Tarkovsky") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.values[0], "USSR") != null);
+    try std.testing.expectEqual(@as(i64, 54), got.column_values[0].int);
+    try std.testing.expectEqual(@as(usize, 2), got.column_values[1].keywords.len);
+    try std.testing.expectEqualStrings("sci-fi", got.column_values[1].keywords[0]);
+    try std.testing.expectEqualStrings("drama", got.column_values[1].keywords[1]);
 }
 
 fn sameRead(a: Read, b: Read) bool {
