@@ -2542,16 +2542,6 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                         try values.append(arena, value);
                     }
                 }
-                if (part.stats) |more| {
-                    if (stats) |*all| {
-                        if (more.count > 0) {
-                            all.min = if (all.count == 0) more.min else @min(all.min, more.min);
-                            all.max = if (all.count == 0) more.max else @max(all.max, more.max);
-                            all.sum += more.sum;
-                            all.count += more.count;
-                        }
-                    } else stats = more;
-                }
             }
         } else {
             var places: std.AutoHashMapUnmanaged(u64, u32) = .empty;
