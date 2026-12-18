@@ -360,6 +360,7 @@ const Fresh = struct {
     deleted_count: u32 = 0,
     /// `deleted` as searches see it, and how many of the documents of the tail it removes.
     seen: std.ArrayList(u64) = .empty,
+    seen_deleted_count: u32 = 0,
     seen_tail: u32 = 0,
     bytes: usize = 0,
     /// Immutable segments covering the first `parts_docs` documents without quadratic rebuilds.
@@ -416,6 +417,7 @@ const Fresh = struct {
         self.deleted.clearRetainingCapacity();
         self.deleted_count = 0;
         self.seen.clearRetainingCapacity();
+        self.seen_deleted_count = 0;
         self.seen_tail = 0;
         self.bytes = 0;
         _ = self.arena.reset(.retain_capacity);
@@ -1569,6 +1571,7 @@ pub const Collection = struct {
         }
         fresh.seen.clearRetainingCapacity();
         fresh.seen.appendSliceAssumeCapacity(fresh.deleted.items);
+        fresh.seen_deleted_count = fresh.deleted_count;
         if (fresh.deleted_count == 0) {
             for (fresh.parts.items) |*part| part.seen_deleted = 0;
             fresh.seen_tail = 0;
@@ -1596,16 +1599,42 @@ pub const Collection = struct {
 
     /// Searches the collection as `refresh` last showed it. Any number of threads may call
     /// this at once, and while another writes. What is returned is in `arena`.
-    /// The number in `view`'s segment of the document with this id, when it has one. For the
-    /// documents not yet in a file it is the newest with the id.
+    /// The number in `view`'s segment of the document with this id, when it has one.
+    /// Respects the published `seen` snapshot even when a fresh document has been replaced
+    /// or deleted in memory before `refresh` publishes the change.
     fn docIn(self: *Collection, arena: Allocator, view: View, id: []const u8) !?u32 {
         for (self.disks.items) |disk| {
             if (view.segment == &disk.segment) return disk.find(arena, self.schema, id);
         }
-        const doc = self.fresh.by_id.get(id) orelse return null;
-        const first = view.deleted.offset;
-        if (doc < first or doc - first >= view.segment.doc_count) return null;
-        return doc - first;
+        const first: u32 = view.deleted.offset;
+        const count: u32 = view.segment.doc_count;
+        if (self.fresh.by_id.get(id)) |doc| {
+            if (doc >= first and doc - first < count) return doc - first;
+        }
+        // Fallback when `fresh` has unpublished removals/replacements: scan only bits
+        // set in `fresh.deleted` that are still visible in `fresh.seen`.
+        if (self.fresh.deleted_count > self.fresh.seen_deleted_count) {
+            const hash = idHash(id);
+            const end: u32 = first + count;
+            var word_idx: usize = first / 64;
+            const last_word: usize = (end + 63) / 64;
+            const del_words = self.fresh.deleted.items;
+            const seen_words = self.fresh.seen.items;
+            while (word_idx < last_word and word_idx < del_words.len) : (word_idx += 1) {
+                const seen_word: u64 = if (word_idx < seen_words.len) seen_words[word_idx] else 0;
+                var diff = del_words[word_idx] & ~seen_word;
+                while (diff != 0) {
+                    const bit: u32 = @ctz(diff);
+                    diff &= diff - 1;
+                    const abs_doc: u32 = @intCast(word_idx * 64 + bit);
+                    if (abs_doc < first or abs_doc >= end) continue;
+                    if (self.fresh.id_hashes.items[abs_doc] != hash) continue;
+                    const have = try document.idOf(arena, self.schema, self.fresh.docs.items[abs_doc]) orelse continue;
+                    if (std.mem.eql(u8, have, id)) return abs_doc - first;
+                }
+            }
+        }
+        return null;
     }
 
     pub fn find(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
@@ -2661,6 +2690,39 @@ test "documents are left out of a search, or are all of it, by id" {
     const fewer = try collection.search(arena, "", .{ .filter = try filter.parse(arena, "name HAS main", null), .without = &.{"c"}, .limit = 2 });
     try std.testing.expectEqual(@as(usize, 2), fewer.hits.len);
     for (fewer.hits) |hit| try std.testing.expect(std.mem.indexOf(u8, hit.document, "Main Bridge") == null and std.mem.indexOf(u8, hit.document, "Main Road") == null);
+}
+
+test "without and only respect published fresh docs replaced or deleted before refresh" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+    try collection.put("{\"id\":\"a\",\"name\":\"Main Street\"}");
+    try collection.put("{\"id\":\"b\",\"name\":\"Main Road\"}");
+    try collection.put("{\"id\":\"c\",\"name\":\"Main Lane\"}");
+    try collection.refresh();
+
+    // Replace "b" and delete "c" without calling refresh() so searches still see the prior snapshot.
+    try collection.put("{\"id\":\"b\",\"name\":\"Main Boulevard\"}");
+    try std.testing.expect(try collection.delete("c"));
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // "b" (replaced, unpublished) and "c" (deleted, unpublished) must still be excluded by `without`.
+    const without_bc = try collection.find(arena, "main", .{ .without = &.{ "b", "c" }, .limit = 10, .count = true });
+    try std.testing.expectEqual(@as(usize, 1), without_bc.found);
+    try std.testing.expectEqual(@as(usize, 1), without_bc.hits.len);
+    try std.testing.expectEqualStrings("a", (try document.idOf(arena, collection.schema, without_bc.hits[0].document)).?);
+
+    // `only` must likewise still find the published copies of "b" and "c" prior to refresh.
+    const only_bc = try collection.find(arena, "main", .{ .only = &.{ "b", "c" }, .limit = 10, .count = true });
+    try std.testing.expectEqual(@as(usize, 2), only_bc.found);
+    try std.testing.expectEqual(@as(usize, 2), only_bc.hits.len);
 }
 
 test "a collection opened again is as it was at its last commit" {
