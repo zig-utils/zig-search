@@ -384,6 +384,103 @@ pub const Iterator = struct {
         return self.count;
     }
 
+    /// Returns the next decoded slice of up to 128 document IDs, or null when exhausted.
+    /// Avoids per-document iterator overhead for full scans over single/disjoint lists.
+    pub inline fn nextBlock(self: *Iterator) ?[]const u32 {
+        if (!self.started) {
+            self.started = true;
+            if (self.count == 0) {
+                _ = self.finish();
+                return null;
+            }
+            self.load(0);
+            return self.buf[0..self.buf_len];
+        }
+        if (self.block >= self.full_blocks) {
+            _ = self.finish();
+            return null;
+        }
+        self.load(self.block + 1);
+        if (self.buf_len == 0) {
+            _ = self.finish();
+            return null;
+        }
+        return self.buf[0..self.buf_len];
+    }
+
+    /// ORs all documents in `[base, end)` (where `end - base <= 65536`) into `bits[0..1024]`,
+    /// leaving the iterator positioned at the first document `>= end` (or `no_more`).
+    /// Bypasses per-document iterator/heap dispatch for full blocks inside the window.
+    pub fn orWindow(self: *Iterator, base: u32, end: u32, bits: *[1024]u64) void {
+        if (self.count == 0) return;
+        if (!self.started) {
+            self.started = true;
+            var low: u32 = 0;
+            var high: u32 = self.full_blocks;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                if (self.lastDocOf(mid) < base) low = mid + 1 else high = mid;
+            }
+            self.load(low);
+            if (self.buf_len == 0) {
+                _ = self.finish();
+                return;
+            }
+            if (self.buf[self.buf_len - 1] < base) {
+                _ = self.finish();
+                return;
+            }
+            if (self.buf[0] < base) {
+                var lo: u32 = 0;
+                var hi: u32 = self.buf_len;
+                while (lo < hi) {
+                    const m = lo + (hi - lo) / 2;
+                    if (self.buf[m] < base) lo = m + 1 else hi = m;
+                }
+                self.index = lo;
+            }
+            self.doc = self.buf[self.index];
+        } else if (self.doc == no_more) {
+            return;
+        } else if (self.doc < base) {
+            if (self.advance(base) == no_more) return;
+        }
+
+        while (self.doc < end) {
+            const slice = self.buf[self.index..self.buf_len];
+            if (slice[slice.len - 1] < end) {
+                for (slice) |d| {
+                    const rel = d - base;
+                    bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
+                }
+                if (self.block >= self.full_blocks) {
+                    _ = self.finish();
+                    return;
+                }
+                self.load(self.block + 1);
+                if (self.buf_len == 0) {
+                    _ = self.finish();
+                    return;
+                }
+                self.doc = self.buf[0];
+            } else {
+                var i = self.index;
+                while (i < self.buf_len) : (i += 1) {
+                    const d = self.buf[i];
+                    if (d >= end) {
+                        self.index = i;
+                        self.doc = d;
+                        return;
+                    }
+                    const rel = d - base;
+                    bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
+                }
+                _ = self.finish();
+                return;
+            }
+        }
+    }
+
     fn lastDocOf(self: *const Iterator, block: u32) u32 {
         return std.mem.readInt(u32, self.table[block * table_entry_len ..][0..4], .little);
     }

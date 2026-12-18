@@ -346,6 +346,12 @@ pub const Filter = struct {
     /// Groups of posting lists: every document that passes is in a list of each group. A
     /// search starts from these instead of trying every document. See `segment.Allow`.
     required: []const []const []const u8 = &.{},
+    /// True when `required` (and optional `excluded`) is necessary and sufficient for the whole filter.
+    required_exact: bool = false,
+    /// Posting lists whose union is excluded when `required_exact` is true (e.g., `country != FR`).
+    excluded: []const []const u8 = &.{},
+    /// Optional direct column check for dense single-column filters (`country = FR`, `country != FR`, `x 500..800`).
+    fast_filter: ?segment.FastFilter = null,
 
     /// A keyword test of more values than this is not turned into lists.
     pub const most_lists = 64;
@@ -359,9 +365,15 @@ pub const Filter = struct {
         not: u32,
         exists: *const columns.Column,
         int: struct { column: *const columns.Column, op: Op, value: i64 },
+        /// Inclusive integer range `[low, high]`, folded from `>=` / `>` and `<=` / `<` in `AND`.
+        int_range: struct { column: *const columns.Column, low: i64, high: i64 },
+        /// Sorted distinct integers for `col IN [...]`: 1 column read per document.
+        int_set: struct { column: *const columns.Column, values: []const i64 },
         number: struct { column: *const columns.Column, op: Op, value: f64 },
         /// A keyword column with a value whose number is from `low` up to, not including, `high`.
         keyword: struct { column: *const columns.Column, low: u32, high: u32 },
+        /// Sorted distinct keyword numbers for `col IN [...]`: 1 column read per document.
+        keyword_set: struct { column: *const columns.Column, values: []const u32 },
         geo_radius: struct {
             column: *const columns.Column,
             centre: [2]f64,
@@ -397,6 +409,8 @@ pub const Filter = struct {
         var tests: std.ArrayList(Test) = .empty;
         const root = try build(arena, &tests, expr, expr.root, index);
         var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root, lists)) orelse &.{};
+        var required_exact = false;
+        var excluded: []const []const u8 = &.{};
         if (required.len > most_groups) {
             // Pick the `most_groups` most selective groups (fewest total docs) rather than the first 4.
             const Ranked = struct {
@@ -416,8 +430,86 @@ pub const Filter = struct {
             const picked = try arena.alloc([]const []const u8, most_groups);
             for (picked, ranked[0..most_groups]) |*slot, item| slot.* = item.group;
             required = picked;
+        } else {
+            if (isExactRequired(tests.items, root, lists)) {
+                required_exact = true;
+            } else if (tests.items[root] == .not) {
+                const inner = tests.items[root].not;
+                if (isExactRequired(tests.items, inner, lists)) {
+                    if (try requiredOf(arena, tests.items, inner, lists)) |inner_groups| {
+                        if (inner_groups.len == 1) {
+                            excluded = inner_groups[0];
+                            required_exact = true;
+                        }
+                    }
+                }
+            }
         }
-        return .{ .tests = tests.items, .root = root, .required = required };
+        const fast_filter = buildFastFilter(tests.items, root);
+        return .{ .tests = tests.items, .root = root, .required = required, .required_exact = required_exact, .excluded = excluded, .fast_filter = fast_filter };
+    }
+
+    fn buildFastFilter(tests: []const Test, root: u32) ?segment.FastFilter {
+        switch (tests[root]) {
+            .keyword => |it| {
+                if (!it.column.several and (it.column.width == 1 or it.column.width == 2) and it.high == it.low + 1) {
+                    return .{ .kw_eq = .{ .col = it.column, .code = it.low + 1 } };
+                }
+            },
+            .not => |inner| {
+                if (tests[inner] == .keyword) {
+                    const it = tests[inner].keyword;
+                    if (!it.column.several and (it.column.width == 1 or it.column.width == 2) and it.high == it.low + 1) {
+                        return .{ .kw_ne = .{ .col = it.column, .code = it.low + 1 } };
+                    }
+                }
+            },
+            .int_range => |it| {
+                const col = it.column;
+                if (col.present.len == 0 and (col.width == 1 or col.width == 2 or col.width == 4 or col.width == 8)) {
+                    if (it.high < col.least) return null;
+                    const eff_low = @max(it.low, col.least);
+                    if (eff_low > it.high) return null;
+                    const low_off = @as(u64, @bitCast(eff_low)) -% @as(u64, @bitCast(col.least));
+                    const span = @as(u64, @bitCast(it.high)) -% @as(u64, @bitCast(eff_low));
+                    return .{ .int_range = .{ .col = col, .low_off = low_off, .span = span } };
+                }
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// True when `requiredOf` captures the exact set of passing documents (no extra check needed).
+    fn isExactRequired(tests: []const Test, at: u32, most: usize) bool {
+        return switch (tests[at]) {
+            .keyword => |it| it.high > it.low and it.high - it.low <= most,
+            .keyword_set => |it| it.values.len > 0 and it.values.len <= most,
+            .all_of => |parts| blk: {
+                for (parts) |part| {
+                    if (!isExactRequired(tests, part, most)) break :blk false;
+                }
+                break :blk parts.len > 0;
+            },
+            .any_of => |parts| blk: {
+                var total_lists: usize = 0;
+                for (parts) |part| {
+                    switch (tests[part]) {
+                        .keyword => |it| {
+                            if (it.high <= it.low or it.high - it.low > most) break :blk false;
+                            total_lists += it.high - it.low;
+                        },
+                        .keyword_set => |it| {
+                            if (it.values.len == 0 or it.values.len > most) break :blk false;
+                            total_lists += it.values.len;
+                        },
+                        else => break :blk false,
+                    }
+                }
+                break :blk total_lists > 0 and total_lists <= most;
+            },
+            else => false,
+        };
     }
 
     /// The groups of lists that a test needs a document to be in, or null when it is not
@@ -432,6 +524,13 @@ pub const Filter = struct {
                 var number = it.low;
                 while (number < it.high) : (number += 1) try lists.append(arena, it.column.docsWith(number));
                 return try arena.dupe([]const []const u8, &.{lists.items});
+            },
+            .keyword_set => |it| {
+                if (it.values.len == 0) return try arena.dupe([]const []const u8, &.{&.{}});
+                if (it.values.len > most) return null;
+                const lists = try arena.alloc([]const u8, it.values.len);
+                for (it.values, lists) |number, *slot| slot.* = it.column.docsWith(number);
+                return try arena.dupe([]const []const u8, &.{lists});
             },
             .all_of => |parts| {
                 var groups: std.ArrayList([]const []const u8) = .empty;
@@ -453,6 +552,8 @@ pub const Filter = struct {
                 return try arena.dupe([]const []const u8, &.{lists.items});
             },
             .int => |it| return if (it.op == .ne) null else bucketLists(arena, tests[at], most),
+            .int_range => return bucketLists(arena, tests[at], most),
+            .int_set => return bucketLists(arena, tests[at], most),
             .number => |it| return if (it.op == .ne) null else bucketLists(arena, tests[at], most),
             .geo_radius, .geo_box => return bucketLists(arena, tests[at], most),
             else => return null,
@@ -464,7 +565,7 @@ pub const Filter = struct {
     /// even that is more than is worth reading.
     fn bucketLists(arena: Allocator, made: Test, most: usize) Allocator.Error!?[]const []const []const u8 {
         const column = switch (made) {
-            inline .int, .number, .geo_radius, .geo_box => |it| it.column,
+            inline .int, .int_range, .int_set, .number, .geo_radius, .geo_box => |it| it.column,
             else => unreachable,
         };
         const area: [2][2]f64 = switch (made) {
@@ -477,6 +578,21 @@ pub const Filter = struct {
             const bucket: u32 = @intCast(at);
             const may = switch (made) {
                 .int => |it| reaches(i64, column.bucketInts(bucket), it.op, it.value),
+                .int_range => |it| blk: {
+                    const b = column.bucketInts(bucket);
+                    break :blk b[1] >= it.low and b[0] <= it.high;
+                },
+                .int_set => |it| blk: {
+                    const b = column.bucketInts(bucket);
+                    var hit = false;
+                    for (it.values) |v| {
+                        if (b[0] <= v and v <= b[1]) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    break :blk hit;
+                },
                 .number => |it| reaches(f64, column.bucketNumbers(bucket), it.op, it.value),
                 .geo_radius, .geo_box => columns.boxesMeet(column.bucketBox(bucket), area),
                 else => unreachable,
@@ -517,6 +633,53 @@ pub const Filter = struct {
             .all_of, .any_of => |parts| {
                 const made = try arena.alloc(u32, parts.len);
                 for (parts, made) |part, *slot| slot.* = try build(arena, tests, expr, part, index);
+                if (expr.nodes[at] == .all_of and made.len >= 2) {
+                    // Fold same-column integer lower+upper bounds (e.g., `x >= 500 AND x <= 800`)
+                    // into a single `int_range` test (1 column read + 1 unsigned compare per doc).
+                    var folded: std.ArrayList(u32) = .empty;
+                    const used = try arena.alloc(bool, made.len);
+                    @memset(used, false);
+                    for (made, 0..) |id_a, i| {
+                        if (used[i]) continue;
+                        if (tests.items[id_a] == .int) {
+                            const ta = tests.items[id_a].int;
+                            if (ta.op == .ge or ta.op == .gt or ta.op == .le or ta.op == .lt) {
+                                var low: i64 = std.math.minInt(i64);
+                                var high: i64 = std.math.maxInt(i64);
+                                var empty_range = false;
+                                var count_same: usize = 0;
+                                for (made[i..], i..) |id_b, j| {
+                                    if (used[j] or tests.items[id_b] != .int) continue;
+                                    const tb = tests.items[id_b].int;
+                                    if (tb.column != ta.column) continue;
+                                    switch (tb.op) {
+                                        .ge => low = @max(low, tb.value),
+                                        .gt => {
+                                            if (tb.value == std.math.maxInt(i64)) empty_range = true else low = @max(low, tb.value + 1);
+                                        },
+                                        .le => high = @min(high, tb.value),
+                                        .lt => {
+                                            if (tb.value == std.math.minInt(i64)) empty_range = true else high = @min(high, tb.value - 1);
+                                        },
+                                        else => continue,
+                                    }
+                                    used[j] = true;
+                                    count_same += 1;
+                                }
+                                if (count_same >= 2) {
+                                    if (empty_range or low > high) return put(arena, tests, .none);
+                                    try folded.append(arena, try put(arena, tests, .{ .int_range = .{ .column = ta.column, .low = low, .high = high } }));
+                                    continue;
+                                }
+                                used[i] = false;
+                            }
+                        }
+                        used[i] = true;
+                        try folded.append(arena, id_a);
+                    }
+                    if (folded.items.len == 1) return folded.items[0];
+                    return put(arena, tests, .{ .all_of = folded.items });
+                }
                 return put(arena, tests, if (expr.nodes[at] == .all_of) .{ .all_of = made } else .{ .any_of = made });
             },
             .not => |inner| return put(arena, tests, .{ .not = try build(arena, tests, expr, inner, index) }),
@@ -601,6 +764,57 @@ pub const Filter = struct {
             .compare => |compare| return comparison(arena, tests, try find(index, compare.column), compare.op, compare.value),
             .in => |in| {
                 const column = try find(index, in.column);
+                if (column.kind == .keyword and in.values.len >= 2) {
+                    var nums: std.ArrayList(u32) = .empty;
+                    try nums.ensureTotalCapacity(arena, in.values.len);
+                    for (in.values) |lit| {
+                        const lower = column.lowerBound(lit.text);
+                        if (lower < column.count and std.mem.eql(u8, column.text(lower), lit.text)) {
+                            nums.appendAssumeCapacity(lower);
+                        }
+                    }
+                    if (nums.items.len == 0) return put(arena, tests, .none);
+                    std.mem.sort(u32, nums.items, {}, std.sort.asc(u32));
+                    var uniq: usize = 1;
+                    for (nums.items[1..]) |v| {
+                        if (v != nums.items[uniq - 1]) {
+                            nums.items[uniq] = v;
+                            uniq += 1;
+                        }
+                    }
+                    if (uniq == 1) return put(arena, tests, .{ .keyword = .{ .column = column, .low = nums.items[0], .high = nums.items[0] + 1 } });
+                    return put(arena, tests, .{ .keyword_set = .{ .column = column, .values = nums.items[0..uniq] } });
+                }
+                if (column.kind == .int and in.values.len >= 2) {
+                    var ints: std.ArrayList(i64) = .empty;
+                    try ints.ensureTotalCapacity(arena, in.values.len);
+                    var all_int = true;
+                    for (in.values) |lit| {
+                        if (lit.quoted) return error.WrongType;
+                        if (std.ascii.eqlIgnoreCase(lit.text, "true")) {
+                            ints.appendAssumeCapacity(1);
+                        } else if (std.ascii.eqlIgnoreCase(lit.text, "false")) {
+                            ints.appendAssumeCapacity(0);
+                        } else if (std.fmt.parseInt(i64, lit.text, 10)) |whole| {
+                            ints.appendAssumeCapacity(whole);
+                        } else |_| {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                    if (all_int) {
+                        std.mem.sort(i64, ints.items, {}, std.sort.asc(i64));
+                        var uniq: usize = 1;
+                        for (ints.items[1..]) |v| {
+                            if (v != ints.items[uniq - 1]) {
+                                ints.items[uniq] = v;
+                                uniq += 1;
+                            }
+                        }
+                        if (uniq == 1) return put(arena, tests, .{ .int = .{ .column = column, .op = .eq, .value = ints.items[0] } });
+                        return put(arena, tests, .{ .int_set = .{ .column = column, .values = ints.items[0..uniq] } });
+                    }
+                }
                 const made = try arena.alloc(u32, in.values.len);
                 for (in.values, made) |value, *slot| slot.* = try comparison(arena, tests, column, .eq, value);
                 return put(arena, tests, .{ .any_of = made });
@@ -708,6 +922,22 @@ pub const Filter = struct {
                 const v = it.column.int(doc) orelse return it.op == .ne;
                 return holds(i64, v, it.op, it.value);
             },
+            .int_range => |it| {
+                const v = it.column.int(doc) orelse return false;
+                return (@as(u64, @bitCast(v)) -% @as(u64, @bitCast(it.low))) <= (@as(u64, @bitCast(it.high)) -% @as(u64, @bitCast(it.low)));
+            },
+            .int_set => |it| {
+                const v = it.column.int(doc) orelse return false;
+                if (it.values.len <= 8) {
+                    for (it.values) |w| if (w == v) return true;
+                    return false;
+                }
+                return std.sort.binarySearch(i64, it.values, v, struct {
+                    fn order(wanted: i64, have: i64) std.math.Order {
+                        return std.math.order(wanted, have);
+                    }
+                }.order) != null;
+            },
             .number => |it| {
                 const v = it.column.number(doc) orelse return it.op == .ne;
                 return holds(f64, v, it.op, it.value);
@@ -717,6 +947,23 @@ pub const Filter = struct {
                 // Smallest first, so the first one that is not too small decides.
                 while (numbers.next()) |number| {
                     if (number >= it.low) return number < it.high;
+                }
+                return false;
+            },
+            .keyword_set => |it| {
+                var numbers = it.column.numbers(doc);
+                if (it.values.len <= 8) {
+                    while (numbers.next()) |number| {
+                        for (it.values) |w| if (w == number) return true;
+                    }
+                    return false;
+                }
+                while (numbers.next()) |number| {
+                    if (std.sort.binarySearch(u32, it.values, number, struct {
+                        fn order(wanted: u32, have: u32) std.math.Order {
+                            return std.math.order(wanted, have);
+                        }
+                    }.order) != null) return true;
                 }
                 return false;
             },
@@ -737,7 +984,14 @@ pub const Filter = struct {
 
     /// For `SearchOptions.allow`. The filter must outlive the search.
     pub fn allow(self: *const Filter) segment.Allow {
-        return .{ .context = self, .passes = passesOpaque, .required = self.required };
+        return .{
+            .context = self,
+            .passes = passesOpaque,
+            .required = self.required,
+            .required_exact = self.required_exact,
+            .excluded = self.excluded,
+            .fast_filter = self.fast_filter,
+        };
     }
 
     fn passesOpaque(context: *const anyopaque, doc: u32) bool {

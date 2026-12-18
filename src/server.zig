@@ -204,14 +204,20 @@ pub const Cache = struct {
     /// else the one that was asked for longest ago.
     const rows = 2048;
     const places = 4;
+    const stripe_count = 64;
     const largest = 256 * 1024;
 
     const Slot = struct { hash: u64 = 0, generation: u64 = 0, used: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
 
-    mutex: Io.Mutex = .init,
+    init_mutex: Io.Mutex = .init,
+    stripes: [stripe_count]Io.Mutex = @splat(.init),
     has_table: std.atomic.Value(bool) = .init(false),
     table: []Slot = &.{},
-    clock: u64 = 0,
+    clock: Counter = .init(0),
+
+    inline fn stripeOf(hash: u64) usize {
+        return @intCast((hash % rows) & (stripe_count - 1));
+    }
 
     fn row(self: *Cache, hash: u64) []Slot {
         return self.table[(hash % rows) * places ..][0..places];
@@ -219,13 +225,13 @@ pub const Cache = struct {
 
     pub fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
         if (!self.has_table.load(.acquire)) return null;
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        const stripe = &self.stripes[stripeOf(hash)];
+        stripe.lockUncancelable(io);
+        defer stripe.unlock(io);
         if (self.table.len == 0) return null;
         for (self.row(hash)) |*slot| {
             if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) continue;
-            self.clock += 1;
-            slot.used = self.clock;
+            slot.used = self.clock.fetchAdd(1, .monotonic) + 1;
             return arena.dupe(u8, slot.body) catch null;
         }
         return null;
@@ -234,13 +240,13 @@ pub const Cache = struct {
     /// Appends a cached body directly into `out`, avoiding an intermediate `arena.dupe` copy.
     pub fn getInto(self: *Cache, io: Io, out_gpa: Allocator, out: *std.ArrayList(u8), hash: u64, key: []const u8, generation: u64) !bool {
         if (!self.has_table.load(.acquire)) return false;
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        const stripe = &self.stripes[stripeOf(hash)];
+        stripe.lockUncancelable(io);
+        defer stripe.unlock(io);
         if (self.table.len == 0) return false;
         for (self.row(hash)) |*slot| {
             if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) continue;
-            self.clock += 1;
-            slot.used = self.clock;
+            slot.used = self.clock.fetchAdd(1, .monotonic) + 1;
             try out.appendSlice(out_gpa, slot.body);
             return true;
         }
@@ -250,13 +256,19 @@ pub const Cache = struct {
     pub fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
         if (key.len + body.len > largest or node.options.cache_bytes == 0) return;
         const gpa = node.gpa;
-        self.mutex.lockUncancelable(node.io);
-        defer self.mutex.unlock(node.io);
-        if (self.table.len == 0) {
-            self.table = gpa.alloc(Slot, rows * places) catch return;
-            @memset(self.table, .{});
-            self.has_table.store(true, .release);
+        if (!self.has_table.load(.acquire)) {
+            self.init_mutex.lockUncancelable(node.io);
+            defer self.init_mutex.unlock(node.io);
+            if (!self.has_table.load(.acquire)) {
+                const mem = gpa.alloc(Slot, rows * places) catch return;
+                @memset(mem, .{});
+                self.table = mem;
+                self.has_table.store(true, .release);
+            }
         }
+        const stripe = &self.stripes[stripeOf(hash)];
+        stripe.lockUncancelable(node.io);
+        defer stripe.unlock(node.io);
         const candidates = self.row(hash);
         var slot = &candidates[0];
         var best: u8 = 0;
@@ -286,8 +298,8 @@ pub const Cache = struct {
         gpa.free(slot.body);
         _ = node.cache_used.fetchSub(old, .monotonic);
         add(&node.cache_used, key.len + body.len);
-        self.clock += 1;
-        slot.* = .{ .hash = hash, .generation = generation, .used = self.clock, .key = new_key, .body = new_body };
+        const ts = self.clock.fetchAdd(1, .monotonic) + 1;
+        slot.* = .{ .hash = hash, .generation = generation, .used = ts, .key = new_key, .body = new_body };
     }
 
     fn deinit(self: *Cache, node: *Node) void {
@@ -1000,7 +1012,10 @@ pub const Call = struct {
         var split = std.mem.tokenizeScalar(u8, req.path, '/');
         while (split.next()) |part| {
             if (count == parts.len) return error.NotFound;
-            parts[count] = try http.server.urlDecode(self.arena, part);
+            parts[count] = if (std.mem.indexOfAny(u8, part, "%+") == null)
+                part
+            else
+                try http.server.urlDecode(self.arena, part);
             count += 1;
         }
         const path = parts[0..count];

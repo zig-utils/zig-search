@@ -217,9 +217,29 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     if (options.deleted) |deleted| {
         if (deleted.count > 0) {
             live = .{ .deleted = deleted, .filter = allow };
-            // Read before `allow` is written over.
-            const required: []const []const []const u8 = if (allow) |it| it.required else &.{};
-            allow = .{ .context = &live, .passes = Live.passes, .required = required };
+            if (allow) |it| {
+                allow = .{
+                    .context = &live,
+                    .passes = Live.passes,
+                    .required = it.required,
+                    .required_exact = it.required_exact,
+                    .excluded = it.excluded,
+                    .fast_filter = it.fast_filter,
+                    .deleted_bits = deleted.bits,
+                    .deleted_offset = deleted.offset,
+                    .deleted_count = deleted.count,
+                    .only_deleted = false,
+                };
+            } else {
+                allow = .{
+                    .context = &live,
+                    .passes = Live.passes,
+                    .deleted_bits = deleted.bits,
+                    .deleted_offset = deleted.offset,
+                    .deleted_count = deleted.count,
+                    .only_deleted = true,
+                };
+            }
         }
     }
 
@@ -263,6 +283,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             .context = &rest,
             .before = Rest.before,
             .key = if (rest.sort.len == 1) Rest.keyOne else null,
+            .column = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.columns[0] else null,
+            .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
         };
     }
     const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0;
@@ -276,6 +298,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             }
         }
     }
+    var fused_facets: ?[]Facet = null;
+    var fused_ordered = false;
     if (read) |in_order| {
         docs = in_order.docs;
         exact = in_order.all;
@@ -286,15 +310,13 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         const page_by_search = (by_relevance or then_other) and group_column == null;
         if (everything and page_by_search and options.facets.len == 0) {
             // Count-only fast path: zero doc-ID array allocation, O(1) on single unfiltered word,
-            // and shared Memo so `searchWithMemo` skips redundant FST lookups.
+            // L1 windowed bitset for multi-list/multi-word/filtered queries, and shared Memo.
             var memo = segment.Memo{};
             const total = try index.countMatching(arena, text, search, &memo);
             const cut = if (search.stop) |stop| stop.hit else false;
             if (total) |matched_count| {
                 search.limit = page_end;
                 if (cut) {
-                    // Counting ran out of time mid-step: fetch the top page without `stop`
-                    // while leaving `stop.hit == true` so the caller marks `partial = true`.
                     var page_search = search;
                     page_search.stop = null;
                     const result = try index.searchWithMemo(arena, text, page_search, &memo);
@@ -315,8 +337,150 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 scores = result.scores;
                 exact = result.exhaustive;
             }
+        } else if (everything and page_by_search and options.facets.len > 0 and canFuseDenseKeywordFacets(facet_columns)) {
+            // Zero-allocation Count + Facet fusion: accumulates dense single-value keyword
+            // facet counts straight from L1 bitset windows while sharing Memo with `searchWithMemo`.
+            var memo = segment.Memo{};
+            const facet_counts = try arena.alloc([]u32, facet_columns.len);
+            for (facet_columns, facet_counts) |col, *slot| {
+                slot.* = try arena.alloc(u32, col.count);
+                @memset(slot.*, 0);
+            }
+            const DenseFacetVisitor = struct {
+                pub const unordered = true;
+                cols: []const *const columns.Column,
+                counts: []const []u32,
+
+                pub fn onBlock(v: *@This(), block: []const u32) !usize {
+                    if (v.cols.len == 1 and v.cols[0].width == 1) {
+                        const vals = v.cols[0].values;
+                        const cnt = v.counts[0];
+                        for (block) |d| {
+                            const code = vals[d];
+                            if (code != 0) cnt[code - 1] += 1;
+                        }
+                        return block.len;
+                    }
+                    if (v.cols.len == 1 and v.cols[0].width == 2) {
+                        const vals = v.cols[0].values;
+                        const cnt = v.counts[0];
+                        for (block) |d| {
+                            const code = std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little);
+                            if (code != 0) cnt[code - 1] += 1;
+                        }
+                        return block.len;
+                    }
+                    for (block) |d| {
+                        for (v.cols, v.counts) |col, cnt| addDenseKeyword(col, cnt, d);
+                    }
+                    return block.len;
+                }
+
+                pub fn onBitsetWindow(v: *@This(), base: u32, bit_words: []const u64) !usize {
+                    var total: usize = 0;
+                    if (v.cols.len == 1 and v.cols[0].width == 1) {
+                        const vals = v.cols[0].values;
+                        const cnt = v.counts[0];
+                        for (bit_words, 0..) |word_val, wi| {
+                            var w = word_val;
+                            const wbase = base + @as(u32, @intCast(wi * 64));
+                            while (w != 0) : (w &= w - 1) {
+                                const code = vals[wbase + @ctz(w)];
+                                if (code != 0) cnt[code - 1] += 1;
+                                total += 1;
+                            }
+                        }
+                        return total;
+                    }
+                    if (v.cols.len == 1 and v.cols[0].width == 2) {
+                        const vals = v.cols[0].values;
+                        const cnt = v.counts[0];
+                        for (bit_words, 0..) |word_val, wi| {
+                            var w = word_val;
+                            const wbase = base + @as(u32, @intCast(wi * 64));
+                            while (w != 0) : (w &= w - 1) {
+                                const d = wbase + @ctz(w);
+                                const code = std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little);
+                                if (code != 0) cnt[code - 1] += 1;
+                                total += 1;
+                            }
+                        }
+                        return total;
+                    }
+                    for (bit_words, 0..) |word_val, wi| {
+                        var w = word_val;
+                        const wbase = base + @as(u32, @intCast(wi * 64));
+                        while (w != 0) : (w &= w - 1) {
+                            const d = wbase + @ctz(w);
+                            for (v.cols, v.counts) |col, cnt| addDenseKeyword(col, cnt, d);
+                            total += 1;
+                        }
+                    }
+                    return total;
+                }
+
+                pub fn onDoc(v: *@This(), doc: u32) !void {
+                    for (v.cols, v.counts) |col, cnt| addDenseKeyword(col, cnt, doc);
+                }
+            };
+            var fv = DenseFacetVisitor{ .cols = facet_columns, .counts = facet_counts };
+            const total = try index.visitMatching(arena, text, search, &memo, &fv);
+            const cut = if (search.stop) |stop| stop.hit else false;
+            if (total) |matched_count| {
+                search.limit = page_end;
+                if (cut) {
+                    var page_search = search;
+                    page_search.stop = null;
+                    const result = try index.searchWithMemo(arena, text, page_search, &memo);
+                    docs = result.docs;
+                    scores = result.scores;
+                    known = @max(matched_count, result.docs.len);
+                    exact = false;
+                } else {
+                    const result = try index.searchWithMemo(arena, text, search, &memo);
+                    docs = result.docs;
+                    scores = result.scores;
+                    known = matched_count;
+                }
+                const built_facets = try arena.alloc(Facet, options.facets.len);
+                for (options.facets, facet_columns, facet_counts, built_facets) |request, col, cnt, *slot| {
+                    slot.* = try finishKeywordFacet(arena, col, request, cnt);
+                }
+                fused_facets = built_facets;
+            } else {
+                search.limit = std.math.maxInt(usize);
+                const result = try index.searchWithMemo(arena, text, search, &memo);
+                docs = result.docs;
+                scores = result.scores;
+                exact = result.exhaustive;
+            }
+        } else if (everything and !by_score and options.sort.len == 1 and options.facets.len == 0 and group_column == null and page_end > 0 and page_end <= 4096) {
+            // Zero-allocation Bitset-Streamed Single-Column Top-K Sort: counts matches AND keeps
+            // the top `page_end` docs straight from L1 bitset windows with hoisted column/geo metadata.
+            const prep = SortPrep.init(options.sort[0], sort_columns[0]);
+            var heap = try arena.alloc(TopKEntry, page_end);
+            var visitor = TopKVisitor{ .prep = prep, .heap = heap };
+            const total = try index.visitMatching(arena, text, search, null, &visitor);
+            const cut = if (search.stop) |stop| stop.hit else false;
+            if (total) |matched_count| {
+                const kept = heap[0..visitor.len];
+                std.sort.pdq(TopKEntry, kept, {}, TopKEntry.lt);
+                const top_docs = try arena.alloc(u32, kept.len);
+                for (kept, top_docs) |item, *slot| slot.* = item.doc;
+                docs = top_docs;
+                known = matched_count;
+                exact = !cut;
+                fused_ordered = true;
+            } else {
+                search.limit = std.math.maxInt(usize);
+                const result = try index.search(arena, text, search);
+                docs = result.docs;
+                scores = result.scores;
+                exact = result.exhaustive;
+            }
         } else {
-            const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
+            var memo = segment.Memo{};
+            const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matchingWithMemo(arena, text, search, &memo) else null;
             // Out of time while those were read: the ones read are the answer, as they come.
             const cut = if (search.stop) |stop| stop.hit else false;
             if (all != null and cut) {
@@ -324,7 +488,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             } else if (all != null and page_by_search) {
                 // The page is the best few, which a search finds without reading the rest.
                 search.limit = page_end;
-                const result = try index.search(arena, text, search);
+                const result = try index.searchWithMemo(arena, text, search, &memo);
                 docs = result.docs;
                 scores = result.scores;
                 counted = all;
@@ -333,7 +497,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 docs = all.?;
             } else {
                 search.limit = if (everything) std.math.maxInt(usize) else page_end;
-                const result = try index.search(arena, text, search);
+                const result = try index.searchWithMemo(arena, text, search, &memo);
                 docs = result.docs;
                 scores = result.scores;
                 exact = result.exhaustive;
@@ -379,15 +543,19 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
 
     var result = Result{ .docs = &.{}, .scores = &.{}, .found = known orelse docs.len, .found_exact = exact };
 
-    const facets = try arena.alloc(Facet, options.facets.len);
-    for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs);
-    result.facets = facets;
+    if (fused_facets) |ready_facets| {
+        result.facets = ready_facets;
+    } else {
+        const facets = try arena.alloc(Facet, options.facets.len);
+        for (options.facets, facet_columns, facets) |request, column, *slot| slot.* = try facet(arena, column, request, counted orelse docs);
+        result.facets = facets;
+    }
 
     var out_docs: std.ArrayList(u32) = .empty;
     // The place in `docs` of each document of the page.
     var out_places: std.ArrayList(u32) = .empty;
 
-    const already_ordered = by_relevance or (then_other and scores != null) or (if (read) |r| r.ordered else false);
+    const already_ordered = fused_ordered or by_relevance or (then_other and scores != null) or (if (read) |r| r.ordered else false);
     if (already_ordered and group_column == null) {
         // Fast path: `docs` is already in final order, no `order` array allocation needed.
         const first = @min(options.offset, docs.len);
@@ -399,7 +567,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             out_places.appendAssumeCapacity(@intCast(i));
         }
     } else if (!already_ordered and group_column == null and options.sort.len == 1 and page_end < docs.len) {
-        // Streaming single-column top-K heap: avoids allocating O(N) keys + order arrays.
+        // Streaming single-column top-K heap with hoisted column/geo metadata (avoids O(N)
+        // keys/order arrays and eliminates per-doc `@cos(lat1)` on geo distance sorts).
         const Single = struct {
             key: u128,
             doc: u32,
@@ -411,13 +580,14 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
         const sort_by = options.sort[0];
         const sort_col = sort_columns[0];
+        const prep = SortPrep.init(sort_by, sort_col);
         var heap: std.ArrayList(Single) = .empty;
         if (page_end > 0) {
             try heap.ensureTotalCapacity(arena, page_end);
             for (docs, 0..) |doc, i| {
                 const score = if (scores) |known_scores| known_scores[i] else unscored;
                 const item = Single{
-                    .key = sortKey(sort_by, sort_col, doc, score, options.search.rules),
+                    .key = if (sort_by == .relevance) score.keyBy(options.search.rules) else prep.key128(doc),
                     .doc = doc,
                     .place = @intCast(i),
                 };
@@ -829,6 +999,259 @@ fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32, key: *std
     }
 }
 
+const SortPrep = struct {
+    kind: enum { int_dense, column, distance, relevance },
+    column: ?*const columns.Column = null,
+    descending: bool = false,
+    width: u8 = 0,
+    lat1_rad: f64 = 0,
+    cos_lat1: f64 = 0,
+    lng1_rad: f64 = 0,
+
+    fn init(by: SortBy, column: ?*const columns.Column) SortPrep {
+        return switch (by) {
+            .relevance => .{ .kind = .relevance },
+            .column => |it| blk: {
+                const col = column.?;
+                if (col.kind == .int and col.present.len == 0) {
+                    break :blk .{ .kind = .int_dense, .column = col, .descending = it.descending, .width = col.width };
+                }
+                break :blk .{ .kind = .column, .column = col, .descending = it.descending, .width = col.width };
+            },
+            .distance => |it| blk: {
+                const lat1 = it.from[0] * std.math.rad_per_deg;
+                break :blk .{
+                    .kind = .distance,
+                    .column = column.?,
+                    .descending = it.descending,
+                    .lat1_rad = lat1,
+                    .cos_lat1 = @cos(lat1),
+                    .lng1_rad = it.from[1] * std.math.rad_per_deg,
+                };
+            },
+        };
+    }
+
+    inline fn key128(self: SortPrep, doc: u32) u128 {
+        const missing: u128 = @as(u128, 1) << 64;
+        return switch (self.kind) {
+            .int_dense => blk: {
+                const k = self.column.?.sortKey(doc);
+                break :blk if (self.descending) ~k else k;
+            },
+            .column => blk: {
+                const col = self.column.?;
+                if (!col.has(doc)) break :blk missing;
+                const k = col.sortKey(doc);
+                break :blk if (self.descending) ~k else k;
+            },
+            .distance => blk: {
+                const point = self.column.?.geo(doc) orelse break :blk missing;
+                const k = columns.floatKey(columns.haversineA(self.lat1_rad, self.cos_lat1, self.lng1_rad, point));
+                break :blk if (self.descending) ~k else k;
+            },
+            .relevance => unreachable,
+        };
+    }
+};
+
+const TopKEntry = struct {
+    key: u64,
+    missing: bool,
+    doc: u32,
+
+    inline fn better(a: TopKEntry, b: TopKEntry) bool {
+        if (a.missing != b.missing) return !a.missing;
+        if (a.key != b.key) return a.key < b.key;
+        return a.doc < b.doc;
+    }
+
+    fn lt(_: void, a: TopKEntry, b: TopKEntry) bool {
+        return better(a, b);
+    }
+};
+
+const TopKVisitor = struct {
+    pub const unordered = true;
+    prep: SortPrep,
+    heap: []TopKEntry,
+    len: usize = 0,
+
+    inline fn offer(self: *TopKVisitor, item: TopKEntry) void {
+        if (self.len < self.heap.len) {
+            self.heap[self.len] = item;
+            var at = self.len;
+            self.len += 1;
+            while (at > 0) {
+                const parent = (at - 1) / 2;
+                if (!TopKEntry.better(self.heap[parent], self.heap[at])) break;
+                std.mem.swap(TopKEntry, &self.heap[parent], &self.heap[at]);
+                at = parent;
+            }
+        } else if (TopKEntry.better(item, self.heap[0])) {
+            self.heap[0] = item;
+            var at: usize = 0;
+            const n = self.len;
+            while (true) {
+                const l = 2 * at + 1;
+                if (l >= n) break;
+                const r = l + 1;
+                const child = if (r < n and TopKEntry.better(self.heap[l], self.heap[r])) r else l;
+                if (!TopKEntry.better(self.heap[at], self.heap[child])) break;
+                std.mem.swap(TopKEntry, &self.heap[at], &self.heap[child]);
+                at = child;
+            }
+        }
+    }
+
+    inline fn evalEntry(self: *const TopKVisitor, doc: u32) TopKEntry {
+        return switch (self.prep.kind) {
+            .int_dense => blk: {
+                const raw = self.prep.column.?.sortKey(doc);
+                break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
+            },
+            .column => blk: {
+                const col = self.prep.column.?;
+                if (!col.has(doc)) break :blk .{ .key = 0, .missing = true, .doc = doc };
+                const raw = col.sortKey(doc);
+                break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
+            },
+            .distance => blk: {
+                const point = self.prep.column.?.geo(doc) orelse break :blk .{ .key = 0, .missing = true, .doc = doc };
+                const raw = columns.floatKey(columns.haversineA(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_rad, point));
+                break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
+            },
+            .relevance => unreachable,
+        };
+    }
+
+    inline fn scanIntDense(self: *TopKVisitor, comptime width: u8, comptime desc: bool, base: u32, words: []const u64) usize {
+        const vals = self.prep.column.?.values;
+        var total: usize = 0;
+        for (words, 0..) |word_val, wi| {
+            var w = word_val;
+            const wbase = base + @as(u32, @intCast(wi * 64));
+            while (w != 0) : (w &= w - 1) {
+                const doc = wbase + @ctz(w);
+                total += 1;
+                const off = @as(usize, doc) * width;
+                const raw: u64 = switch (width) {
+                    1 => vals[off],
+                    2 => std.mem.readInt(u16, vals[off..][0..2], .little),
+                    3 => @as(u64, vals[off]) | (@as(u64, vals[off + 1]) << 8) | (@as(u64, vals[off + 2]) << 16),
+                    4 => std.mem.readInt(u32, vals[off..][0..4], .little),
+                    8 => std.mem.readInt(u64, vals[off..][0..8], .little),
+                    else => unreachable,
+                };
+                const key: u64 = if (desc) ~raw else raw;
+                if (self.len == self.heap.len and key > self.heap[0].key) continue;
+                self.offer(.{ .key = key, .missing = false, .doc = doc });
+            }
+        }
+        return total;
+    }
+
+    inline fn scanIntDenseBlock(self: *TopKVisitor, comptime width: u8, comptime desc: bool, block: []const u32) usize {
+        const vals = self.prep.column.?.values;
+        for (block) |doc| {
+            const off = @as(usize, doc) * width;
+            const raw: u64 = switch (width) {
+                1 => vals[off],
+                2 => std.mem.readInt(u16, vals[off..][0..2], .little),
+                3 => @as(u64, vals[off]) | (@as(u64, vals[off + 1]) << 8) | (@as(u64, vals[off + 2]) << 16),
+                4 => std.mem.readInt(u32, vals[off..][0..4], .little),
+                8 => std.mem.readInt(u64, vals[off..][0..8], .little),
+                else => unreachable,
+            };
+            const key: u64 = if (desc) ~raw else raw;
+            if (self.len == self.heap.len and key > self.heap[0].key) continue;
+            self.offer(.{ .key = key, .missing = false, .doc = doc });
+        }
+        return block.len;
+    }
+
+    pub fn onBlock(self: *TopKVisitor, block: []const u32) !usize {
+        if (self.prep.kind == .int_dense) {
+            switch (self.prep.width) {
+                1 => return if (self.prep.descending) self.scanIntDenseBlock(1, true, block) else self.scanIntDenseBlock(1, false, block),
+                2 => return if (self.prep.descending) self.scanIntDenseBlock(2, true, block) else self.scanIntDenseBlock(2, false, block),
+                3 => return if (self.prep.descending) self.scanIntDenseBlock(3, true, block) else self.scanIntDenseBlock(3, false, block),
+                4 => return if (self.prep.descending) self.scanIntDenseBlock(4, true, block) else self.scanIntDenseBlock(4, false, block),
+                8 => return if (self.prep.descending) self.scanIntDenseBlock(8, true, block) else self.scanIntDenseBlock(8, false, block),
+                else => {},
+            }
+        }
+        for (block) |doc| self.offer(self.evalEntry(doc));
+        return block.len;
+    }
+
+    pub fn onBitsetWindow(self: *TopKVisitor, base: u32, words: []const u64) !usize {
+        if (self.prep.kind == .int_dense) {
+            switch (self.prep.width) {
+                1 => return if (self.prep.descending) self.scanIntDense(1, true, base, words) else self.scanIntDense(1, false, base, words),
+                2 => return if (self.prep.descending) self.scanIntDense(2, true, base, words) else self.scanIntDense(2, false, base, words),
+                3 => return if (self.prep.descending) self.scanIntDense(3, true, base, words) else self.scanIntDense(3, false, base, words),
+                4 => return if (self.prep.descending) self.scanIntDense(4, true, base, words) else self.scanIntDense(4, false, base, words),
+                8 => return if (self.prep.descending) self.scanIntDense(8, true, base, words) else self.scanIntDense(8, false, base, words),
+                else => {},
+            }
+        }
+        var total: usize = 0;
+        for (words, 0..) |word_val, wi| {
+            var w = word_val;
+            const wbase = base + @as(u32, @intCast(wi * 64));
+            while (w != 0) : (w &= w - 1) {
+                const doc = wbase + @ctz(w);
+                total += 1;
+                self.offer(self.evalEntry(doc));
+            }
+        }
+        return total;
+    }
+
+    pub fn onDoc(self: *TopKVisitor, doc: u32) !void {
+        self.offer(self.evalEntry(doc));
+    }
+};
+
+fn canFuseDenseKeywordFacets(cols: []const *const columns.Column) bool {
+    for (cols) |col| {
+        if (col.kind != .keyword or col.several or col.count > 4096) return false;
+    }
+    return true;
+}
+
+inline fn addDenseKeyword(col: *const columns.Column, counts: []u32, doc: u32) void {
+    switch (col.width) {
+        0 => {},
+        1 => {
+            const v = col.values[doc];
+            if (v != 0) counts[v - 1] += 1;
+        },
+        2 => {
+            const v = std.mem.readInt(u16, col.values[@as(usize, doc) * 2 ..][0..2], .little);
+            if (v != 0) counts[v - 1] += 1;
+        },
+        else => {
+            var numbers = col.numbers(doc);
+            if (numbers.next()) |n| counts[n] += 1;
+        },
+    }
+}
+
+fn finishKeywordFacet(arena: Allocator, column: *const columns.Column, request: FacetRequest, counts: []const u32) !Facet {
+    var values: std.ArrayList(FacetValue) = .empty;
+    for (counts, 0..) |count, number| {
+        if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });
+    }
+    const distinct = values.items.len;
+    const take = @min(request.limit, distinct);
+    if (!request.sort_values or take == 0) {
+        return .{ .column = request.column, .values = values.items[0..take], .distinct = distinct, .stats = null };
+    }
+    return .{ .column = request.column, .values = try topFacetValues(arena, values.items, take), .distinct = distinct, .stats = null };
+}
+
 fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest, docs: []const u32) !Facet {
     var values: std.ArrayList(FacetValue) = .empty;
     var stats: ?Stats = null;
@@ -854,9 +1277,23 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
             } else {
                 const counts = try arena.alloc(u32, column.count);
                 @memset(counts, 0);
-                for (docs) |doc| {
-                    var numbers = column.numbers(doc);
-                    while (numbers.next()) |number| counts[number] += 1;
+                if (!column.several and column.width == 1) {
+                    const vals = column.values;
+                    for (docs) |doc| {
+                        const v = vals[doc];
+                        if (v != 0) counts[v - 1] += 1;
+                    }
+                } else if (!column.several and column.width == 2) {
+                    const vals = column.values;
+                    for (docs) |doc| {
+                        const v = std.mem.readInt(u16, vals[@as(usize, doc) * 2 ..][0..2], .little);
+                        if (v != 0) counts[v - 1] += 1;
+                    }
+                } else {
+                    for (docs) |doc| {
+                        var numbers = column.numbers(doc);
+                        while (numbers.next()) |number| counts[number] += 1;
+                    }
                 }
                 for (counts, 0..) |count, number| {
                     if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });

@@ -2219,9 +2219,11 @@ const Marks = struct {
 
     const Asked = struct {
         text: []const u8,
+        chars: usize = 0,
         prefix: bool = false,
         typos: u8 = 0,
         automaton: ?search.levenshtein.Automaton = null,
+        synonyms: []const []const u8 = &.{},
     };
 
     const whole = std.math.maxInt(usize);
@@ -2235,11 +2237,11 @@ const Marks = struct {
             if (word.automaton) |*automaton| {
                 if (automaton.distanceOf(token) <= word.typos) return whole;
             }
-            if (self.same) |same| for (Same.of(same, word.text)) |other| {
+            for (word.synonyms) |other| {
                 if (eql(u8, other, token)) return whole;
-            };
+            }
             if (word.prefix and std.mem.startsWith(u8, token, word.text)) {
-                start = @max(start orelse 0, std.unicode.utf8CountCodepoints(word.text) catch word.text.len);
+                start = @max(start orelse 0, word.chars);
             }
         }
         return start;
@@ -2867,7 +2869,13 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
             const typos: u8 = if (chars >= options.search.min_len_two_typos) @min(options.search.typos, 2) else if (chars >= options.search.min_len_one_typo) @min(options.search.typos, 1) else 0;
             const word = try arena.dupe(u8, token.text);
-            try asked.append(arena, .{ .text = word, .typos = typos, .automaton = if (typos > 0) search.levenshtein.Automaton.init(word, typos, false) else null });
+            try asked.append(arena, .{
+                .text = word,
+                .chars = chars,
+                .typos = typos,
+                .automaton = if (typos > 0) search.levenshtein.Automaton.init(word, typos, false) else null,
+                .synonyms = if (with_synonyms) Same.of(&same, word) else &.{},
+            });
         }
         if (asked.items.len > 0 and options.search.prefix) asked.items[asked.items.len - 1].prefix = true;
         var shown: std.ArrayList([]const u8) = .empty;
@@ -3021,7 +3029,11 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 if (written == most_values) break;
                 // Every word asked for starts a word of the value.
                 var starts: std.ArrayList(Marks.Asked) = .empty;
-                for (words) |word| try starts.append(arena, .{ .text = word, .prefix = true });
+                for (words) |word| try starts.append(arena, .{
+                    .text = word,
+                    .chars = std.unicode.utf8CountCodepoints(word) catch word.len,
+                    .prefix = true,
+                });
                 const finder = Marks{ .words = starts.items, .fields = &.{}, .full = &.{}, .open = "<mark>", .close = "</mark>", .affix = 0, .threshold = std.math.maxInt(usize), .config = .{}, .same = null };
                 const have = try Extras.wordsOf(arena, shown);
                 const all_there = for (words) |word| {

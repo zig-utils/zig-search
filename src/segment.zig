@@ -1105,9 +1105,47 @@ pub const Tie = struct {
     /// Optional single-value sort key (smaller comes first; ties broken by smaller doc id).
     /// When provided, `takeByClass` evaluates it once per candidate instead of O(log N) times.
     key: ?*const fn (context: *const anyopaque, doc: u32) u128 = null,
+    /// Optional direct single-column sort descriptor for zero-indirection top-K tie-breaking.
+    column: ?*const columns.Column = null,
+    descending: bool = false,
 
     fn first(tie: ?Tie, a: u32, b: u32) bool {
         return if (tie) |it| it.before(it.context, a, b) else a < b;
+    }
+};
+
+pub const FastFilter = union(enum) {
+    /// Single-value keyword equality (`!col.several`, `width` 1 or 2): matches when stored == `code` (`number + 1`).
+    kw_eq: struct { col: *const columns.Column, code: u32 },
+    /// Single-value keyword negation (`!col.several`, `width` 1 or 2): matches when stored != `code` (`number + 1`).
+    kw_ne: struct { col: *const columns.Column, code: u32 },
+    /// Dense integer range (`col.present.len == 0`, `width` 1/2/4/8): matches when `(stored -% low_off) <= span`.
+    int_range: struct { col: *const columns.Column, low_off: u64, span: u64 },
+
+    pub inline fn passes(self: FastFilter, doc: u32) bool {
+        return switch (self) {
+            .kw_eq => |it| switch (it.col.width) {
+                1 => it.col.values[doc] == it.code,
+                2 => std.mem.readInt(u16, it.col.values[@as(usize, doc) * 2 ..][0..2], .little) == it.code,
+                else => unreachable,
+            },
+            .kw_ne => |it| switch (it.col.width) {
+                1 => it.col.values[doc] != it.code,
+                2 => std.mem.readInt(u16, it.col.values[@as(usize, doc) * 2 ..][0..2], .little) != it.code,
+                else => unreachable,
+            },
+            .int_range => |it| blk: {
+                const off = @as(usize, doc) * it.col.width;
+                const raw: u64 = switch (it.col.width) {
+                    1 => it.col.values[off],
+                    2 => std.mem.readInt(u16, it.col.values[off..][0..2], .little),
+                    4 => std.mem.readInt(u32, it.col.values[off..][0..4], .little),
+                    8 => std.mem.readInt(u64, it.col.values[off..][0..8], .little),
+                    else => unreachable,
+                };
+                break :blk (raw -% it.low_off) <= it.span;
+            },
+        };
     }
 };
 
@@ -1118,6 +1156,18 @@ pub const Allow = struct {
     /// document that passes is in at least one list of each group. A group with no lists says
     /// that nothing passes.
     required: []const []const []const u8 = &.{},
+    /// True when `required` (and optional `excluded`) is necessary and sufficient for the filter.
+    required_exact: bool = false,
+    /// Optional posting lists whose union is excluded when `required_exact` is true.
+    excluded: []const []const u8 = &.{},
+    /// Optional direct column check replacing `passes()` on dense single-column filters.
+    fast_filter: ?FastFilter = null,
+    /// Optional deleted-doc bitset so windowed bitset scans can mask deletions word-at-a-time.
+    deleted_bits: []const u64 = &.{},
+    deleted_offset: u32 = 0,
+    deleted_count: u32 = 0,
+    /// True when `passes` checks ONLY `deleted_bits` (no filter predicate).
+    only_deleted: bool = false,
 };
 
 /// The documents a search may return, from first to last: all of them, or with `allow` those
@@ -1491,18 +1541,46 @@ pub const Segment = struct {
         return .{ .fields = searched.items, .words = words.items };
     }
 
-    /// Every document that matches the query as typed, by number: for a caller that puts them
-    /// in an order of its own and has no use for how well each matches. They are the
-    /// documents `search` would return with no limit.
+    /// Clears deleted bits in `[base, base + bits.len * 64)` from `bits` in O(words).
+    fn maskDeletedWindow(bits: []u64, base: u32, del_bits: []const u64, del_offset: u32) void {
+        const start_bit: u64 = @as(u64, base) + @as(u64, del_offset);
+        const start_word: usize = @intCast(start_bit >> 6);
+        const shift: u6 = @truncate(start_bit);
+        if (shift == 0) {
+            const avail = @min(bits.len, del_bits.len -| start_word);
+            for (0..avail) |w| bits[w] &= ~del_bits[start_word + w];
+        } else {
+            const inv: u6 = @intCast(64 - @as(u7, shift));
+            for (bits, 0..) |*slot, w| {
+                const wi = start_word + w;
+                if (wi >= del_bits.len) break;
+                var mask: u64 = del_bits[wi] >> shift;
+                if (wi + 1 < del_bits.len) mask |= del_bits[wi + 1] << inv;
+                slot.* &= ~mask;
+            }
+        }
+    }
+
+    /// Visits every document matching `query` as typed, populating `memo` when provided.
+    /// Uses an L1-cache-resident 65,536-doc windowed bitset for multi-list/multi-word/filtered
+    /// queries (bypassing `Union`/`Intersection` min-heaps) and falls back to sparse `Intersection`
+    /// for rare words or selective required groups.
     ///
-    /// Null when that is not so, and `search` has to be asked: when so few match as typed
-    /// that it would also look for typos, or leave words out.
-    pub fn matching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?[]u32 {
+    /// `visitor` must expose:
+    /// - `fn onBitsetWindow(self: *@This(), base: u32, words: []const u64) !usize`
+    /// - `fn onDoc(self: *@This(), doc: u32) !void`
+    pub fn visitMatching(
+        self: *const Segment,
+        arena: Allocator,
+        query: []const u8,
+        options: SearchOptions,
+        memo: ?*Memo,
+        visitor: anytype,
+    ) !?usize {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
         var more_ways = options.split_join;
         for (ready.words) |word| more_ways = more_ways or word.typos > 0;
         if (options.stage) |stage| {
-            // Only the plain step is this simple; and whether it is enough is not for us to say.
             if (stage.part != .all or stage.ways[0] != .as_typed) return null;
             more_ways = false;
         }
@@ -1512,32 +1590,361 @@ pub const Segment = struct {
             }
         }
 
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms };
         const found = try arena.alloc([]const Source, ready.words.len);
+        var fewest: u64 = std.math.maxInt(u64);
+        var total_word_lists: usize = 0;
         for (found, ready.words) |*slot, word| {
             slot.* = try searcher.sources(word, .without_typos);
             if (slot.len == 0) return null;
+            var word_docs: u64 = 0;
+            for (slot.*) |src| word_docs += postings.Iterator.init(src.list).len();
+            fewest = @min(fewest, word_docs);
+            total_word_lists += slot.len;
         }
-        var main = try Intersection.init(arena, found, null, false);
-        var fewest: u64 = std.math.maxInt(u64);
-        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
-        const narrow = (try searcher.narrowing(arena, fewest)) orelse return null;
-        if (narrow.len > 0) {
-            const together = try arena.alloc(Union, main.unions.len + narrow.len);
-            @memcpy(together[0..main.unions.len], main.unions);
-            @memcpy(together[main.unions.len..], narrow);
-            main = try Intersection.of(arena, together);
+
+        var smallest_req: u64 = std.math.maxInt(u64);
+        if (options.allow) |allow| {
+            if (smallestGroup(allow.required)) |grp| {
+                if (grp.docs == 0) return null;
+                smallest_req = grp.docs;
+            }
         }
-        main.allow = options.allow;
-        main.stop = options.stop;
-        var docs: std.ArrayList(u32) = .empty;
-        var doc = main.advance(0);
-        while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
-            try docs.append(arena, doc);
+        const effective_fewest = @min(fewest, smallest_req);
+
+        // Direct block-streaming fast path: when there is 1 word whose posting lists are
+        // strictly pairwise disjoint (no deduplication needed!) and no much-smaller filter
+        // required group, stream decoded 128-doc blocks straight to `visitor` with zero
+        // bitset allocation/scatter and zero `Union`/`Intersection` min-heap overhead!
+        const unordered_visitor = @hasDecl(@TypeOf(visitor.*), "unordered");
+        const single_disjoint = found.len == 1 and
+            (found[0].len == 1 or (unordered_visitor and ready.fields.len == 1 and !ready.words[0].as_prefix and options.synonyms == null));
+        const no_narrower_req = smallest_req == std.math.maxInt(u64) or smallest_req * 2 >= fewest;
+
+        var count: usize = 0;
+        if (single_disjoint and no_narrower_req and (options.allow == null or (options.allow.?.deleted_count == 0 and (options.allow.?.fast_filter != null)))) {
+            const ff: ?FastFilter = if (options.allow) |allow| allow.fast_filter else null;
+            var block_num: usize = 0;
+            outer_direct: for (found[0]) |src| {
+                var it = postings.Iterator.init(src.list);
+                while (it.nextBlock()) |block| {
+                    if (options.stop) |stop| {
+                        if (block_num > 0 and (block_num & 3) == 0 and stop.look()) break :outer_direct;
+                    }
+                    block_num += 1;
+                    if (ff) |fast| {
+                        switch (fast) {
+                            .kw_eq => |kw| {
+                                const vals = kw.col.values;
+                                if (kw.col.width == 1) {
+                                    const target: u8 = @intCast(kw.code);
+                                    for (block) |d| {
+                                        if (vals[d] == target) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    }
+                                } else {
+                                    const target: u16 = @intCast(kw.code);
+                                    for (block) |d| {
+                                        if (std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little) == target) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                            },
+                            .kw_ne => |kw| {
+                                const vals = kw.col.values;
+                                if (kw.col.width == 1) {
+                                    const target: u8 = @intCast(kw.code);
+                                    for (block) |d| {
+                                        if (vals[d] != target) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    }
+                                } else {
+                                    const target: u16 = @intCast(kw.code);
+                                    for (block) |d| {
+                                        if (std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little) != target) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                            },
+                            .int_range => |ir| {
+                                const vals = ir.col.values;
+                                const low_off = ir.low_off;
+                                const span = ir.span;
+                                switch (ir.col.width) {
+                                    1 => for (block) |d| {
+                                        if ((@as(u64, vals[d]) -% low_off) <= span) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    },
+                                    2 => for (block) |d| {
+                                        const raw: u64 = std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little);
+                                        if ((raw -% low_off) <= span) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    },
+                                    4 => for (block) |d| {
+                                        const raw: u64 = std.mem.readInt(u32, vals[@as(usize, d) * 4 ..][0..4], .little);
+                                        if ((raw -% low_off) <= span) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    },
+                                    8 => for (block) |d| {
+                                        const raw: u64 = std.mem.readInt(u64, vals[@as(usize, d) * 8 ..][0..8], .little);
+                                        if ((raw -% low_off) <= span) {
+                                            try visitor.onDoc(d);
+                                            count += 1;
+                                        }
+                                    },
+                                    else => unreachable,
+                                }
+                            },
+                        }
+                    } else {
+                        count += try visitor.onBlock(block);
+                    }
+                }
+            }
+        } else if (self.doc_count > 0 and
+            found.len <= 8 and
+            (effective_fewest >= 128 or (found.len == 1 and found[0].len > 1 and effective_fewest >= 64)))
+        {
+            const word_iters = try arena.alloc([]postings.Iterator, found.len);
+            for (found, word_iters) |sources, *slot| {
+                const iters = try arena.alloc(postings.Iterator, sources.len);
+                for (sources, iters) |src, *it| it.* = postings.Iterator.init(src.list);
+                slot.* = iters;
+            }
+
+            // Collect required groups to intersect in bitset form.
+            // If `fast_filter` is present and the required group is larger than `fewest`,
+            // prefer direct column evaluation via `fast_filter` over unpacking a larger posting list!
+            var req_iters_buf: [8][]postings.Iterator = undefined;
+            var req_groups_len: usize = 0;
+            var excl_iters: []postings.Iterator = &.{};
+            const use_fast_filter_in_bitset = if (options.allow) |allow|
+                (allow.fast_filter != null and (smallest_req == std.math.maxInt(u64) or smallest_req >= fewest))
+            else
+                false;
+            const exact_bitset = if (options.allow) |allow|
+                (allow.only_deleted or (allow.required_exact and !use_fast_filter_in_bitset))
+            else
+                true;
+
+            if (options.allow) |allow| {
+                if (!use_fast_filter_in_bitset) {
+                    for (allow.required) |group| {
+                        if (req_groups_len >= req_iters_buf.len) break;
+                        var gdocs: u64 = 0;
+                        for (group) |list| gdocs += postings.Iterator.init(list).len();
+                        if (!allow.required_exact and gdocs * 2 >= self.doc_count and gdocs >= fewest) continue;
+                        const iters = try arena.alloc(postings.Iterator, group.len);
+                        for (group, iters) |list, *it| it.* = postings.Iterator.init(list);
+                        req_iters_buf[req_groups_len] = iters;
+                        req_groups_len += 1;
+                    }
+                    if (allow.required_exact and allow.excluded.len > 0) {
+                        excl_iters = try arena.alloc(postings.Iterator, allow.excluded.len);
+                        for (allow.excluded, excl_iters) |list, *it| it.* = postings.Iterator.init(list);
+                    }
+                }
+            }
+
+            var bits0: [1024]u64 = undefined;
+            var bits1: [1024]u64 = undefined;
+            var base: u32 = 0;
+            outer: while (base < self.doc_count) : (base += 65536) {
+                if (base > 0) {
+                    if (options.stop) |stop| {
+                        if (stop.look()) break :outer;
+                    }
+                }
+                const end: u32 = @min(self.doc_count, base + 65536);
+                const win_words: usize = (@as(usize, end - base) + 63) / 64;
+                @memset(bits0[0..win_words], 0);
+                for (word_iters[0]) |*it| it.orWindow(base, end, &bits0);
+
+                var any_w0: u64 = 0;
+                for (bits0[0..win_words]) |w| any_w0 |= w;
+                if (any_w0 == 0) continue;
+
+                for (word_iters[1..]) |iters| {
+                    @memset(bits1[0..win_words], 0);
+                    for (iters) |*it| it.orWindow(base, end, &bits1);
+                    var any: u64 = 0;
+                    for (0..win_words) |i| {
+                        bits0[i] &= bits1[i];
+                        any |= bits0[i];
+                    }
+                    if (any == 0) continue :outer;
+                }
+
+                for (req_iters_buf[0..req_groups_len]) |iters| {
+                    @memset(bits1[0..win_words], 0);
+                    for (iters) |*it| it.orWindow(base, end, &bits1);
+                    var any: u64 = 0;
+                    for (0..win_words) |i| {
+                        bits0[i] &= bits1[i];
+                        any |= bits0[i];
+                    }
+                    if (any == 0) continue :outer;
+                }
+
+                if (excl_iters.len > 0) {
+                    @memset(bits1[0..win_words], 0);
+                    for (excl_iters) |*it| it.orWindow(base, end, &bits1);
+                    for (0..win_words) |i| bits0[i] &= ~bits1[i];
+                }
+
+                if (options.allow) |allow| {
+                    if (allow.deleted_count > 0) {
+                        maskDeletedWindow(bits0[0..win_words], base, allow.deleted_bits, allow.deleted_offset);
+                    }
+                }
+
+                if (exact_bitset) {
+                    if (options.stop) |stop| {
+                        // Process in 8-word (512-doc) chunks so deadlines cut mid-window cleanly.
+                        var wi: usize = 0;
+                        while (wi < win_words) : (wi += 8) {
+                            if (wi > 0 and stop.look()) break :outer;
+                            const chunk_end = @min(wi + 8, win_words);
+                            count += try visitor.onBitsetWindow(base + @as(u32, @intCast(wi * 64)), bits0[wi..chunk_end]);
+                        }
+                    } else {
+                        count += try visitor.onBitsetWindow(base, bits0[0..win_words]);
+                    }
+                } else if (options.allow.?.fast_filter) |fast| {
+                    for (bits0[0..win_words], 0..) |word_val, wi| {
+                        if (options.stop) |stop| {
+                            if (wi > 0 and (wi & 7) == 0 and stop.look()) break :outer;
+                        }
+                        var w = word_val;
+                        const wbase = base + @as(u32, @intCast(wi * 64));
+                        while (w != 0) : (w &= w - 1) {
+                            const doc = wbase + @ctz(w);
+                            if (fast.passes(doc)) {
+                                try visitor.onDoc(doc);
+                                count += 1;
+                            }
+                        }
+                    }
+                } else {
+                    const allow = options.allow.?;
+                    for (bits0[0..win_words], 0..) |word_val, wi| {
+                        if (options.stop) |stop| {
+                            if (wi > 0 and (wi & 7) == 0 and stop.look()) break :outer;
+                        }
+                        var w = word_val;
+                        const wbase = base + @as(u32, @intCast(wi * 64));
+                        while (w != 0) : (w &= w - 1) {
+                            const doc = wbase + @ctz(w);
+                            if (allow.passes(allow.context, doc)) {
+                                try visitor.onDoc(doc);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            var main = try Intersection.init(arena, found, null, false);
+            var min_cost: u64 = std.math.maxInt(u64);
+            for (main.unions) |word_union| min_cost = @min(min_cost, word_union.cost);
+            const narrow = (try searcher.narrowing(arena, min_cost)) orelse return null;
+            if (narrow.len > 0) {
+                const together = try arena.alloc(Union, main.unions.len + narrow.len);
+                @memcpy(together[0..main.unions.len], main.unions);
+                @memcpy(together[main.unions.len..], narrow);
+                main = try Intersection.of(arena, together);
+            }
+            if (main.unions.len == 1 and main.unions[0].heap_len == 1 and options.stop == null) {
+                const list = &main.unions[0].lists[main.unions[0].heap[0].idx];
+                var doc = list.doc;
+                if (options.allow) |allow| {
+                    while (doc != postings.no_more) : (doc = list.next()) {
+                        if (allow.passes(allow.context, doc)) {
+                            try visitor.onDoc(doc);
+                            count += 1;
+                        }
+                    }
+                } else {
+                    while (doc != postings.no_more) : (doc = list.next()) {
+                        try visitor.onDoc(doc);
+                        count += 1;
+                    }
+                }
+            } else {
+                main.allow = options.allow;
+                main.stop = options.stop;
+                var doc = main.advance(0);
+                while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
+                    try visitor.onDoc(doc);
+                    count += 1;
+                }
+            }
         }
-        if (docs.items.len == 0) return null;
-        if (more_ways and docs.items.len < options.typos_below) return null;
-        return docs.items;
+
+        if (options.stop) |stop| {
+            if (stop.hit) return count;
+        }
+        if (count == 0) return null;
+        if (more_ways and count < options.typos_below) return null;
+        return count;
+    }
+
+    /// Every document that matches the query as typed, by number: for a caller that puts them
+    /// in an order of its own and has no use for how well each matches. They are the
+    /// documents `search` would return with no limit.
+    ///
+    /// Null when that is not so, and `search` has to be asked: when so few match as typed
+    /// that it would also look for typos, or leave words out.
+    pub fn matching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?[]u32 {
+        return self.matchingWithMemo(arena, query, options, null);
+    }
+
+    pub fn matchingWithMemo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: ?*Memo) !?[]u32 {
+        const CollectVisitor = struct {
+            arena: Allocator,
+            docs: std.ArrayList(u32) = .empty,
+
+            pub fn onBitsetWindow(v: *@This(), base: u32, words: []const u64) !usize {
+                var added: usize = 0;
+                for (words) |w| added += @popCount(w);
+                if (added == 0) return 0;
+                try v.docs.ensureUnusedCapacity(v.arena, added);
+                for (words, 0..) |word_val, wi| {
+                    var w = word_val;
+                    const wbase = base + @as(u32, @intCast(wi * 64));
+                    while (w != 0) : (w &= w - 1) {
+                        v.docs.appendAssumeCapacity(wbase + @ctz(w));
+                    }
+                }
+                return added;
+            }
+
+            pub fn onBlock(v: *@This(), block: []const u32) !usize {
+                try v.docs.appendSlice(v.arena, block);
+                return block.len;
+            }
+
+            pub fn onDoc(v: *@This(), doc: u32) !void {
+                try v.docs.append(v.arena, doc);
+            }
+        };
+        var collector = CollectVisitor{ .arena = arena };
+        _ = (try self.visitMatching(arena, query, options, memo, &collector)) orelse return null;
+        return collector.docs.items;
     }
 
     /// The query as typed, ready to say of any document whether it matches: for a caller that
@@ -1612,72 +2019,41 @@ pub const Segment = struct {
     /// Returns null in the same cases as `matching` (fewer matches than `typos_below`, or
     /// non-plain stage, or empty required group).
     pub fn countMatching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: ?*Memo) !?usize {
-        const ready = (try self.prepare(arena, query, options)) orelse return null;
-        var more_ways = options.split_join;
-        for (ready.words) |word| more_ways = more_ways or word.typos > 0;
-        if (options.stage) |stage| {
-            if (stage.part != .all or stage.ways[0] != .as_typed) return null;
-            more_ways = false;
-        }
-        if (options.allow) |allow| {
-            for (allow.required) |group| {
-                if (group.len == 0) return null;
-            }
-        }
-
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms };
-        const found = try arena.alloc([]const Source, ready.words.len);
-        for (found, ready.words) |*slot, word| {
-            slot.* = try searcher.sources(word, .without_typos);
-            if (slot.len == 0) return null;
-        }
-
-        // O(1) fast path: single word with pairwise-disjoint posting lists and no filter/deletions.
-        if (found.len == 1 and options.allow == null and (found[0].len == 1 or (ready.fields.len == 1 and !ready.words[0].as_prefix and options.synonyms == null))) {
-            var total: usize = 0;
-            for (found[0]) |src| total += postings.Iterator.init(src.list).len();
-            if (total == 0) return null;
-            if (more_ways and total < options.typos_below) return null;
-            return total;
-        }
-
-        var main = try Intersection.init(arena, found, null, false);
-        var fewest: u64 = std.math.maxInt(u64);
-        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
-        const narrow = (try searcher.narrowing(arena, fewest)) orelse return null;
-        if (narrow.len > 0) {
-            const together = try arena.alloc(Union, main.unions.len + narrow.len);
-            @memcpy(together[0..main.unions.len], main.unions);
-            @memcpy(together[main.unions.len..], narrow);
-            main = try Intersection.of(arena, together);
-        }
-        var count: usize = 0;
-        if (main.unions.len == 1 and main.unions[0].heap_len == 1 and options.stop == null) {
-            // Direct single posting-list scan without Union/Intersection dispatch overhead.
-            const list = &main.unions[0].lists[main.unions[0].heap[0].idx];
-            var doc = list.doc;
-            if (options.allow) |allow| {
-                while (doc != postings.no_more) : (doc = list.next()) {
-                    count += @intFromBool(allow.passes(allow.context, doc));
+        // O(1) fast path for single unfiltered word with pairwise-disjoint posting lists.
+        if (options.allow == null and options.synonyms == null) {
+            const ready = (try self.prepare(arena, query, options)) orelse return null;
+            if (ready.words.len == 1) {
+                var more_ways = options.split_join or ready.words[0].typos > 0;
+                if (options.stage) |stage| {
+                    if (stage.part != .all or stage.ways[0] != .as_typed) return null;
+                    more_ways = false;
                 }
-            } else {
-                // Already handled above for found.len == 1, but covers general single-list cases.
-                while (doc != postings.no_more) : (doc = list.next()) count += 1;
-            }
-        } else {
-            main.allow = options.allow;
-            main.stop = options.stop;
-            var doc = main.advance(0);
-            while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
-                count += 1;
+                var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo };
+                const found0 = try searcher.sources(ready.words[0], .without_typos);
+                if (found0.len == 0) return null;
+                if (found0.len == 1 or (ready.fields.len == 1 and !ready.words[0].as_prefix)) {
+                    var total: usize = 0;
+                    for (found0) |src| total += postings.Iterator.init(src.list).len();
+                    if (total == 0) return null;
+                    if (more_ways and total < options.typos_below) return null;
+                    return total;
+                }
             }
         }
-        if (options.stop) |stop| {
-            if (stop.hit) return count;
-        }
-        if (count == 0) return null;
-        if (more_ways and count < options.typos_below) return null;
-        return count;
+        const CountVisitor = struct {
+            pub const unordered = true;
+            pub inline fn onBlock(_: *@This(), block: []const u32) !usize {
+                return block.len;
+            }
+            pub inline fn onBitsetWindow(_: *@This(), _: u32, words: []const u64) !usize {
+                var total: usize = 0;
+                for (words) |w| total += @popCount(w);
+                return total;
+            }
+            pub inline fn onDoc(_: *@This(), _: u32) !void {}
+        };
+        var counter = CountVisitor{};
+        return self.visitMatching(arena, query, options, memo, &counter);
     }
 
     /// Counts up to `target` documents matching the query's stage as typed, without scoring.
@@ -2605,7 +2981,66 @@ const Searcher = struct {
                     first = end;
                     continue;
                 }
-                if (tie.key) |key_fn| {
+                if (tie.column) |col| {
+                    // Direct single-column tie-breaker: eliminates indirect `tie.key` function
+                    // pointer + SortBy switch per document and skips 99.9% of docs via scalar key check.
+                    const ColKeyed = struct {
+                        key: u64,
+                        missing: bool,
+                        doc: u32,
+                        inline fn better(a: @This(), b: @This()) bool {
+                            if (a.missing != b.missing) return !a.missing;
+                            if (a.key != b.key) return a.key < b.key;
+                            return a.doc < b.doc;
+                        }
+                    };
+                    var heap: std.ArrayList(ColKeyed) = .empty;
+                    if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
+                    const desc = tie.descending;
+                    const no_missing = col.present.len == 0 and col.kind == .int;
+                    while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
+                        if (!first_class and taken.contains(doc)) continue;
+                        const missing = if (no_missing) false else !col.has(doc);
+                        const raw = if (missing) @as(u64, 0) else col.sortKey(doc);
+                        const k = if (desc and !missing) ~raw else raw;
+                        const item = ColKeyed{ .key = k, .missing = missing, .doc = doc };
+                        if (heap.items.len < room) {
+                            try heap.append(self.arena, item);
+                            var at = heap.items.len - 1;
+                            while (at > 0) {
+                                const parent = (at - 1) / 2;
+                                if (!ColKeyed.better(heap.items[parent], heap.items[at])) break;
+                                std.mem.swap(ColKeyed, &heap.items[parent], &heap.items[at]);
+                                at = parent;
+                            }
+                        } else {
+                            more = true;
+                            if (!ColKeyed.better(item, heap.items[0])) continue;
+                            heap.items[0] = item;
+                            var at: usize = 0;
+                            while (true) {
+                                var worst = at;
+                                const l = 2 * at + 1;
+                                const r = 2 * at + 2;
+                                if (l < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[l])) worst = l;
+                                if (r < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (worst == at) break;
+                                std.mem.swap(ColKeyed, &heap.items[at], &heap.items[worst]);
+                                at = worst;
+                            }
+                        }
+                    }
+                    std.sort.pdq(ColKeyed, heap.items, {}, struct {
+                        fn lt(_: void, a: ColKeyed, b: ColKeyed) bool {
+                            return ColKeyed.better(a, b);
+                        }
+                    }.lt);
+                    for (heap.items) |member| {
+                        if (has_more_classes) try taken.put(self.arena, member.doc, {});
+                        try docs.append(self.arena, member.doc);
+                        try scores.append(self.arena, score);
+                    }
+                } else if (tie.key) |key_fn| {
                     const Keyed = struct {
                         key: u128,
                         doc: u32,
