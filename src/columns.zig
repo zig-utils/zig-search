@@ -461,10 +461,21 @@ fn putWidth(allocator: Allocator, out: *std.ArrayList(u8), value: u64, width: u8
     try out.appendSlice(allocator, bytes[0..width]);
 }
 
-fn takeWidth(bytes: []const u8, index: usize, width: u8) u64 {
-    var whole: [8]u8 = @splat(0);
-    @memcpy(whole[0..width], bytes[index * width ..][0..width]);
-    return std.mem.readInt(u64, &whole, .little);
+inline fn takeWidth(bytes: []const u8, index: usize, width: u8) u64 {
+    const off = index * width;
+    return switch (width) {
+        0 => 0,
+        1 => bytes[off],
+        2 => std.mem.readInt(u16, bytes[off..][0..2], .little),
+        3 => @as(u64, bytes[off]) | (@as(u64, bytes[off + 1]) << 8) | (@as(u64, bytes[off + 2]) << 16),
+        4 => std.mem.readInt(u32, bytes[off..][0..4], .little),
+        8 => std.mem.readInt(u64, bytes[off..][0..8], .little),
+        else => blk: {
+            var whole: [8]u8 = @splat(0);
+            @memcpy(whole[0..width], bytes[off..][0..width]);
+            break :blk std.mem.readInt(u64, &whole, .little);
+        },
+    };
 }
 
 /// A column opened for reading.
@@ -747,12 +758,35 @@ pub fn distance(from: [2]f64, to: [2]f64) f64 {
     const lat2 = to[0] * rad;
     const half_lat = (lat2 - lat1) / 2;
     const half_lng = (to[1] - from[1]) * rad / 2;
-    const a = std.math.sin(half_lat) * std.math.sin(half_lat) +
-        std.math.cos(lat1) * std.math.cos(lat2) * std.math.sin(half_lng) * std.math.sin(half_lng);
+    const sin_lat = @sin(half_lat);
+    const sin_lng = @sin(half_lng);
+    const a = sin_lat * sin_lat + @cos(lat1) * @cos(lat2) * sin_lng * sin_lng;
     return 2 * earth_radius * std.math.asin(@min(1.0, @sqrt(a)));
 }
 
-const earth_radius = 6_371_008.8;
+/// Monotonic half-chord haversine value `a = sin²(dlat/2) + cos(lat1)*cos(lat2)*sin²(dlng/2)`
+/// in `[0, 1]`, using precomputed `lat1_rad`, `cos_lat1`, and `lng1_rad`. Strictly increasing
+/// with `distance(from, to)` on `[0, pi * R]`, avoiding `cos(lat1)`, `sqrt`, and `asin`.
+pub inline fn haversineA(lat1_rad: f64, cos_lat1: f64, lng1_rad: f64, to: [2]f64) f64 {
+    const rad = std.math.rad_per_deg;
+    const lat2 = to[0] * rad;
+    const half_lat = (lat2 - lat1_rad) * 0.5;
+    const half_lng = (to[1] * rad - lng1_rad) * 0.5;
+    const sin_lat = @sin(half_lat);
+    const sin_lng = @sin(half_lng);
+    return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * (sin_lng * sin_lng);
+}
+
+/// Safe lower bound on `haversineA(from, p)` for every point `p` in `box`.
+pub fn atLeastA(from: [2]f64, box: [2][2]f64) f64 {
+    const d = atLeast(from, box);
+    if (d <= 0) return 0;
+    const half = @min(d / (2.0 * earth_radius), std.math.pi / 2.0);
+    const s = @sin(half);
+    return @max(0.0, s * s * (1.0 - 1e-12));
+}
+
+pub const earth_radius = 6_371_008.8;
 
 /// A box that holds every point within `metres` of `centre`, and more: its south-west corner,
 /// then its north-east one. When the east edge is west of the west edge, it crosses the date

@@ -454,6 +454,16 @@ pub const Iterator = struct {
     pub fn advance(self: *Iterator, target: u32) u32 {
         if (self.started) {
             if (self.doc == no_more or self.doc >= target) return self.doc;
+            // Fast path for sequential `advance(doc + 1)` and small jumps within the current block.
+            const next_idx = self.index + 1;
+            if (next_idx < self.buf_len) {
+                const next_doc = self.buf[next_idx];
+                if (next_doc >= target) {
+                    self.index = next_idx;
+                    self.doc = next_doc;
+                    return next_doc;
+                }
+            }
         } else {
             self.started = true;
         }

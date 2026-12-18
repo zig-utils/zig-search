@@ -536,9 +536,253 @@ fn writeObject(arena: Allocator, object: std.json.ObjectMap, id: ?[]const u8) ![
     return buf.items;
 }
 
+/// Fast zero-DOM JSON scanner/validator for `action == .upsert` bulk imports.
+/// Returns `Ready.document` on clean valid objects, or `null` to fall back to the full
+/// `std.json.Value` path (which handles rewrites, escapes in keys/ids, and detailed error messages).
+const FastJson = struct {
+    s: []const u8,
+    pos: usize = 0,
+
+    inline fn ws(self: *FastJson) void {
+        while (self.pos < self.s.len) : (self.pos += 1) {
+            switch (self.s[self.pos]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            }
+        }
+    }
+
+    inline fn take(self: *FastJson, c: u8) bool {
+        if (self.pos >= self.s.len or self.s[self.pos] != c) return false;
+        self.pos += 1;
+        return true;
+    }
+
+    /// Reads a plain string with no backslash escapes (used for keys and `id`).
+    fn plainString(self: *FastJson) ?[]const u8 {
+        if (!self.take('"')) return null;
+        const start = self.pos;
+        while (self.pos < self.s.len) : (self.pos += 1) {
+            const c = self.s[self.pos];
+            if (c == '"') {
+                const slice = self.s[start..self.pos];
+                self.pos += 1;
+                return slice;
+            }
+            if (c == '\\' or c < 0x20) return null;
+        }
+        return null;
+    }
+
+    /// Skips any valid JSON string (including escape sequences).
+    fn skipString(self: *FastJson) bool {
+        if (!self.take('"')) return false;
+        while (self.pos < self.s.len) {
+            const c = self.s[self.pos];
+            if (c == '"') {
+                self.pos += 1;
+                return true;
+            }
+            if (c == '\\') {
+                self.pos += 1;
+                if (self.pos >= self.s.len) return false;
+                const esc = self.s[self.pos];
+                switch (esc) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => self.pos += 1,
+                    'u' => {
+                        if (self.pos + 5 > self.s.len) return false;
+                        for (self.s[self.pos + 1 .. self.pos + 5]) |h| {
+                            if (!std.ascii.isHex(h)) return false;
+                        }
+                        self.pos += 5;
+                    },
+                    else => return false,
+                }
+                continue;
+            }
+            if (c < 0x20) return false;
+            self.pos += 1;
+        }
+        return false;
+    }
+
+    /// Skips a JSON number and returns `.int`, `.float`, or `null` if invalid.
+    fn skipNumber(self: *FastJson) ?enum { int, float } {
+        const start = self.pos;
+        if (self.pos < self.s.len and self.s[self.pos] == '-') self.pos += 1;
+        if (self.pos >= self.s.len) return null;
+        if (self.s[self.pos] == '0') {
+            self.pos += 1;
+        } else if (self.s[self.pos] >= '1' and self.s[self.pos] <= '9') {
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+        } else return null;
+        var is_float = false;
+        if (self.pos < self.s.len and self.s[self.pos] == '.') {
+            is_float = true;
+            self.pos += 1;
+            const fstart = self.pos;
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+            if (self.pos == fstart) return null;
+        }
+        if (self.pos < self.s.len and (self.s[self.pos] == 'e' or self.s[self.pos] == 'E')) {
+            is_float = true;
+            self.pos += 1;
+            if (self.pos < self.s.len and (self.s[self.pos] == '+' or self.s[self.pos] == '-')) self.pos += 1;
+            const estart = self.pos;
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+            if (self.pos == estart) return null;
+        }
+        if (!is_float) {
+            // Make sure integer fits in i64 like std.json.Value.integer.
+            if (self.pos - start >= 19) {
+                _ = std.fmt.parseInt(i64, self.s[start..self.pos], 10) catch return null;
+            }
+            return .int;
+        }
+        return .float;
+    }
+
+    fn skipLiteral(self: *FastJson, lit: []const u8) bool {
+        if (self.pos + lit.len > self.s.len) return false;
+        if (!std.mem.eql(u8, self.s[self.pos..][0..lit.len], lit)) return false;
+        self.pos += lit.len;
+        return true;
+    }
+
+    fn skipValue(self: *FastJson, depth: u8) bool {
+        if (depth > 32) return false;
+        self.ws();
+        if (self.pos >= self.s.len) return false;
+        return switch (self.s[self.pos]) {
+            '"' => self.skipString(),
+            't' => self.skipLiteral("true"),
+            'f' => self.skipLiteral("false"),
+            'n' => self.skipLiteral("null"),
+            '-', '0'...'9' => self.skipNumber() != null,
+            '[' => blk: {
+                self.pos += 1;
+                self.ws();
+                if (self.take(']')) break :blk true;
+                while (true) {
+                    if (!self.skipValue(depth + 1)) break :blk false;
+                    self.ws();
+                    if (self.take(']')) break :blk true;
+                    if (!self.take(',')) break :blk false;
+                }
+            },
+            '{' => blk: {
+                self.pos += 1;
+                self.ws();
+                if (self.take('}')) break :blk true;
+                while (true) {
+                    self.ws();
+                    if (!self.skipString()) break :blk false;
+                    self.ws();
+                    if (!self.take(':')) break :blk false;
+                    if (!self.skipValue(depth + 1)) break :blk false;
+                    self.ws();
+                    if (self.take('}')) break :blk true;
+                    if (!self.take(',')) break :blk false;
+                }
+            },
+            else => false,
+        };
+    }
+
+    fn validateField(self: *FastJson, field: Field) bool {
+        self.ws();
+        if (self.pos >= self.s.len) return false;
+        if (self.s[self.pos] == 'n') {
+            if (!self.skipLiteral("null")) return false;
+            return field.optional;
+        }
+        const t = field.type;
+        if (eql(u8, t, "string")) return self.skipString();
+        if (eql(u8, t, "int32") or eql(u8, t, "int64")) return (self.skipNumber() orelse return false) == .int;
+        if (eql(u8, t, "float")) return self.skipNumber() != null;
+        if (eql(u8, t, "bool")) return if (self.s[self.pos] == 't') self.skipLiteral("true") else self.skipLiteral("false");
+        if (eql(u8, t, "geopoint")) {
+            if (!self.take('[')) return false;
+            self.ws();
+            if (self.skipNumber() == null) return false;
+            self.ws();
+            if (!self.take(',')) return false;
+            self.ws();
+            if (self.skipNumber() == null) return false;
+            self.ws();
+            return self.take(']');
+        }
+        if (eql(u8, t, "string[]")) {
+            if (!self.take('[')) return false;
+            self.ws();
+            if (self.take(']')) return true;
+            while (true) {
+                self.ws();
+                if (!self.skipString()) return false;
+                self.ws();
+                if (self.take(']')) return true;
+                if (!self.take(',')) return false;
+            }
+        }
+        if (eql(u8, t, "auto") or eql(u8, t, "string*") or eql(u8, t, "image")) return self.skipValue(0);
+        return false;
+    }
+};
+
+fn readyFast(declared: Declared, line: []const u8) ?Ready {
+    if (declared.fields.len > 64) return null;
+    var p = FastJson{ .s = line };
+    p.ws();
+    if (!p.take('{')) return null;
+    p.ws();
+    if (p.take('}')) return null; // missing id
+
+    var id: ?[]const u8 = null;
+    var seen: u64 = 0;
+    while (true) {
+        p.ws();
+        const key = p.plainString() orelse return null;
+        p.ws();
+        if (!p.take(':')) return null;
+        p.ws();
+        if (eql(u8, key, "id")) {
+            const given = p.plainString() orelse return null;
+            if (given.len == 0) return null;
+            id = given;
+        } else {
+            var matched = false;
+            for (declared.fields, 0..) |field, fi| {
+                if (eql(u8, field.name, key)) {
+                    matched = true;
+                    if (!p.validateField(field)) return null;
+                    seen |= @as(u64, 1) << @intCast(fi);
+                    break;
+                }
+            }
+            if (!matched) {
+                if (!p.skipValue(0)) return null;
+            }
+        }
+        p.ws();
+        if (p.take('}')) break;
+        if (!p.take(',')) return null;
+    }
+    p.ws();
+    if (p.pos != line.len) return null;
+    const final_id = id orelse return null;
+    for (declared.fields, 0..) |field, fi| {
+        if (field.optional or eql(u8, field.name, "id") or std.mem.indexOfAny(u8, field.name, "*.") != null) continue;
+        if (seen & (@as(u64, 1) << @intCast(fi)) == 0) return null;
+    }
+    return .{ .document = .{ .json = line, .id = final_id } };
+}
+
 /// Checks a document against the declaration and gives it an id if it has none. With
 /// `update` or `emplace` it is laid over the document of that id, if there is one.
 fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, action: Action, fixed_id: ?[]const u8) !Ready {
+    if (action == .upsert and fixed_id == null) {
+        if (readyFast(declared, line)) |fast| return fast;
+    }
     const parsed = std.json.parseFromSliceLeaky(Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refusal(arena, 400, "Bad JSON: not a properly formed document.", .{}),
@@ -2015,6 +2259,7 @@ const Marks = struct {
             }
             try spans.append(a, .{ .start = token.start, .end = token.end, .until = until, .hit = chars != null });
         }
+        if (matched.items.len == 0) return .{ .snippet = raw, .value = raw, .matched = &.{} };
         const write = struct {
             fn part(marks: *const Marks, to: Allocator, text: []const u8, all: []const Span, from: usize, until: usize) ![]const u8 {
                 if (all.len == 0) return text;
@@ -2888,18 +3133,24 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     };
     const params = &all;
 
+    const use_cache = node.options.cache_bytes > 0;
+    const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
     var question: std.ArrayList(u8) = .empty;
-    try question.appendSlice(arena, "typesense\x00");
-    if (call.scope) |scope| try question.appendSlice(arena, scope.filter);
-    for (params.names.items, params.values.items) |key, value| try question.print(arena, "\x00{s}={s}", .{ key, value });
-    const generation = entry.generation.load(.monotonic);
-    const hash = std.hash.Wyhash.hash(7, question.items);
-    if (entry.cache.get(node.io, call.arena, hash, question.items, generation)) |kept| {
-        server.add(&node.metrics.cache_hits, 1);
-        return buf.appendSlice(call.arena, kept);
+    var hash: u64 = 0;
+    if (use_cache) {
+        try question.appendSlice(arena, "typesense\x00");
+        if (call.scope) |scope| try question.appendSlice(arena, scope.filter);
+        for (params.names.items, params.values.items) |key, value| try question.print(arena, "\x00{s}={s}", .{ key, value });
+        hash = std.hash.Wyhash.hash(7, question.items);
+        if (try entry.cache.getInto(node.io, call.arena, buf, hash, question.items, generation)) {
+            server.add(&node.metrics.cache_hits, 1);
+            return;
+        }
     }
     const start = buf.items.len;
-    if (try run(call, entry, params, buf, trouble, extras)) entry.cache.put(node, hash, question.items, generation, buf.items[start..]);
+    if (try run(call, entry, params, buf, trouble, extras)) {
+        if (use_cache) entry.cache.put(node, hash, question.items, generation, buf.items[start..]);
+    }
 }
 
 fn fail(call: *Call, trouble: Trouble) !void {
@@ -2912,13 +3163,12 @@ fn fail(call: *Call, trouble: Trouble) !void {
 fn searchOne(call: *Call, name: []const u8) !void {
     var params = Params{};
     for (call.req.query) |one| try params.set(call.arena, one.key, one.value);
-    var buf: std.ArrayList(u8) = .empty;
     var trouble = Trouble{};
-    answer(call, name, &params, &buf, &trouble) catch |err| {
+    answer(call, name, &params, &call.res.body, &trouble) catch |err| {
+        call.res.body.clearRetainingCapacity();
         if (err == error.InvalidParameter and trouble.message.len > 0) return fail(call, trouble);
         return err;
     };
-    try server.text(call.res, buf.items);
 }
 
 fn multiSearch(call: *Call) !void {

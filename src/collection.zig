@@ -240,11 +240,14 @@ const Disk = struct {
         self.seen_count = self.deleted_count;
     }
 
-    /// The document with this id, removed or not.
-    fn find(self: *const Disk, scratch: Allocator, schema: Schema, id: []const u8) !?u32 {
+    const FoundDoc = struct { doc: u32, bytes: []const u8 };
+
+    /// The document with this id, skipping removed docs when `skip_deleted` is given.
+    /// Returns both the doc id and its already-decompressed bytes so `Collection.get`
+    /// never decompresses the same LZ4 block twice.
+    fn findHashed(self: *const Disk, scratch: Allocator, schema: Schema, id: []const u8, hash: u64, skip_deleted: ?[]const u64) !?FoundDoc {
         const ids = self.ids_map.memory;
         const mask = std.mem.readInt(u64, ids[8..16], .little) - 1;
-        const hash = idHash(id);
         const tag: u64 = hash & 0xffff_ffff;
         var at = tag & mask;
         while (true) : (at = (at + 1) & mask) {
@@ -253,10 +256,20 @@ const Disk = struct {
             if (slot >> 32 != tag) continue;
             const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
             if (doc >= self.segment.doc_count) return error.CorruptCollection;
+            if (skip_deleted) |bits| {
+                if (bitHas(bits, doc)) continue;
+            }
             // Two ids can share a tag, so the document is asked.
-            const have = try document.idOf(scratch, schema, try self.segment.document(scratch, doc)) orelse continue;
-            if (std.mem.eql(u8, have, id)) return doc;
+            const bytes = try self.segment.document(scratch, doc);
+            const have = try document.idOf(scratch, schema, bytes) orelse continue;
+            if (std.mem.eql(u8, have, id)) return .{ .doc = doc, .bytes = bytes };
         }
+    }
+
+    /// The document with this id, removed or not.
+    fn find(self: *const Disk, scratch: Allocator, schema: Schema, id: []const u8) !?u32 {
+        const hit = try self.findHashed(scratch, schema, id, idHash(id), null) orelse return null;
+        return hit.doc;
     }
 };
 
@@ -677,16 +690,17 @@ pub const Collection = struct {
         self.dirty = true;
         if (self.fresh.remove(id)) return true;
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        const hash = idHash(id);
         // At most one segment has it and not removed.
         var at = self.disks.items.len;
         while (at > 0) {
             at -= 1;
             const disk = self.disks.items[at];
-            const doc = try disk.find(self.scratch.allocator(), self.schema, id) orelse continue;
-            if (bitHas(disk.deleted, doc)) continue;
-            bitSet(disk.deleted, doc);
+            if (disk.live() == 0) continue;
+            const hit = try disk.findHashed(self.scratch.allocator(), self.schema, id, hash, disk.deleted) orelse continue;
+            bitSet(disk.deleted, hit.doc);
             disk.deleted_count += 1;
-            self.pending.appendAssumeCapacity(.{ .disk = disk, .doc = doc });
+            self.pending.appendAssumeCapacity(.{ .disk = disk, .doc = hit.doc });
             return true;
         }
         return false;
@@ -697,13 +711,14 @@ pub const Collection = struct {
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
         if (self.fresh.by_id.get(id)) |doc| return try arena.dupe(u8, self.fresh.docs.items[doc]);
+        const hash = idHash(id);
         var at = self.disks.items.len;
         while (at > 0) {
             at -= 1;
             const disk = self.disks.items[at];
-            const doc = try disk.find(arena, self.schema, id) orelse continue;
-            if (bitHas(disk.deleted, doc)) continue;
-            return try disk.segment.document(arena, doc);
+            if (disk.live() == 0) continue;
+            const hit = try disk.findHashed(arena, self.schema, id, hash, disk.deleted) orelse continue;
+            return hit.bytes;
         }
         return null;
     }
@@ -741,12 +756,13 @@ pub const Collection = struct {
             doc = 0;
         }) {
             const disk = disks[at];
+            var doc_cache = Segment.DocCache{};
             while (doc < disk.segment.doc_count) : (doc += 1) {
                 if (bitHas(disk.seen, doc)) continue;
                 if (documents.items.len >= limit or (documents.items.len > 0 and bytes >= max_bytes)) {
                     return .{ .documents = documents.items, .next = .{ .disk = .{ .id = disk.id, .doc = doc } } };
                 }
-                const one = try disk.segment.document(arena, doc);
+                const one = try disk.segment.documentCached(arena, doc, &doc_cache);
                 try documents.append(arena, one);
                 bytes += one.len;
             }
@@ -1402,6 +1418,28 @@ pub const Collection = struct {
             stop = .{ .context = deadline.context, .expired = deadline.expired };
             timed.search.stop = &stop;
         }
+        // Single-segment fast path: bypass `staged()` + `gather()` completely.
+        // `query.run` already handles stages, offsets, limits, sorting, grouping, and facets in one pass.
+        if (views.items.len == 1) {
+            const view = views.items[0];
+            timed.deleted = view.deleted;
+            const qr = try query.run(arena, view.segment, text, timed);
+            if (timed.search.stop != null and stop.hit) partial = true;
+            var doc_cache = Segment.DocCache{};
+            const hits = try arena.alloc(Hit, qr.docs.len);
+            for (hits, qr.docs, qr.scores) |*hit, doc, score| {
+                hit.* = .{ .document = try view.segment.documentCached(arena, doc, &doc_cache), .score = score };
+            }
+            return .{
+                .hits = hits,
+                .groups = qr.groups,
+                .found = qr.found,
+                .found_exact = qr.found_exact and !partial,
+                .found_groups = qr.found_groups,
+                .facets = qr.facets,
+                .partial = partial,
+            };
+        }
         const results = try staged(arena, views.items, text, timed, page_end, &partial);
         var result = try gather(arena, views.items, results, timed, page_end);
         // A step that was cut short has not seen every match.
@@ -1428,12 +1466,7 @@ pub const Collection = struct {
         found: usize,
     };
 
-    /// Searches a dense vector field across every live segment (disk + fresh), applying
-    /// deleted bitmaps and optional column filters (`filter.Expr`).
-    pub fn vectorFind(self: *Collection, arena: Allocator, field: []const u8, query_vec: []const f32, options: VectorSearchOptions) !VectorResult {
-        self.guard.lockSharedUncancelable(self.io);
-        defer self.guard.unlockShared(self.io);
-
+    fn collectViews(self: *Collection, arena: Allocator) !std.ArrayList(View) {
         var views: std.ArrayList(View) = .empty;
         for (self.disks.items) |disk| {
             if (disk.segment.doc_count == disk.seen_count) continue;
@@ -1450,11 +1483,21 @@ pub const Collection = struct {
                 try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
             }
         }
-        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0 };
+        return views;
+    }
 
-        const want = options.offset +| options.k;
-        var all: std.ArrayList(VectorHit) = .empty;
+    const RawVectorHit = struct {
+        view: u32,
+        doc: u32,
+        distance: f32,
 
+        fn lt(_: void, a: @This(), b: @This()) bool {
+            return a.distance < b.distance;
+        }
+    };
+
+    fn vectorFindRaw(arena: Allocator, views: []const View, field: []const u8, query_vec: []const f32, filter: ?filter_mod.Expr, want: usize, ef: usize) ![]RawVectorHit {
+        var all: std.ArrayList(RawVectorHit) = .empty;
         const Gate = struct {
             deleted: query.Deleted,
             compiled: ?filter_mod.Filter,
@@ -1468,36 +1511,57 @@ pub const Collection = struct {
         };
 
         var found_field = false;
-        for (views.items) |view| {
+        for (views, 0..) |view, v_idx| {
             const vidx = view.segment.vectorField(field) orelse continue;
             found_field = true;
-            const compiled: ?filter_mod.Filter = if (options.filter) |expr|
+            const compiled: ?filter_mod.Filter = if (filter) |expr|
                 try filter_mod.Filter.init(arena, expr, view.segment)
             else
                 null;
             const gate = Gate{ .deleted = view.deleted, .compiled = compiled };
             const need_gate = view.deleted.count > 0 or compiled != null;
             const hits = try vidx.search(arena, query_vec, want, .{
-                .ef = options.ef,
+                .ef = ef,
                 .allow = if (need_gate) .{ .context = &gate, .passes = Gate.passes } else null,
             });
+            try all.ensureUnusedCapacity(arena, hits.len);
             for (hits) |h| {
-                const doc_bytes = try view.segment.document(arena, h.doc);
-                try all.append(arena, .{ .document = doc_bytes, .distance = h.distance });
+                all.appendAssumeCapacity(.{ .view = @intCast(v_idx), .doc = h.doc, .distance = h.distance });
             }
         }
         if (!found_field) return error.UnknownColumn;
+        if (views.len > 1) {
+            std.mem.sort(RawVectorHit, all.items, {}, RawVectorHit.lt);
+        }
+        return all.items;
+    }
 
-        std.mem.sort(VectorHit, all.items, {}, struct {
-            fn lt(_: void, a: VectorHit, b: VectorHit) bool {
-                return a.distance < b.distance;
-            }
-        }.lt);
+    /// Searches a dense vector field across every live segment (disk + fresh), applying
+    /// deleted bitmaps and optional column filters (`filter.Expr`).
+    pub fn vectorFind(self: *Collection, arena: Allocator, field: []const u8, query_vec: []const f32, options: VectorSearchOptions) !VectorResult {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
 
-        const total = all.items.len;
+        const views = try self.collectViews(arena);
+        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0 };
+
+        const want = options.offset +| options.k;
+        const raw = try vectorFindRaw(arena, views.items, field, query_vec, options.filter, want, options.ef);
+
+        const total = raw.len;
         const start = @min(options.offset, total);
         const end = @min(start +| options.k, total);
-        return .{ .hits = all.items[start..end], .found = total };
+        const slice = raw[start..end];
+
+        // Decompress only the final returned page, with per-segment LZ4 block caching.
+        const caches = try arena.alloc(Segment.DocCache, views.items.len);
+        @memset(caches, .{});
+        const out = try arena.alloc(VectorHit, slice.len);
+        for (out, slice) |*slot, h| {
+            const doc_bytes = try views.items[h.view].segment.documentCached(arena, h.doc, &caches[h.view]);
+            slot.* = .{ .document = doc_bytes, .distance = h.distance };
+        }
+        return .{ .hits = out, .found = total };
     }
 
     pub const HybridOptions = struct {
@@ -1514,33 +1578,176 @@ pub const Collection = struct {
     };
 
     /// Hybrid search: combines lexical search and filtered kNN via Reciprocal Rank Fusion.
+    /// Fuses directly on `(view_idx, doc_id)` before decompressing stored JSON documents,
+    /// so only the final `limit` winners are LZ4-decompressed.
     pub fn hybridFind(self: *Collection, arena: Allocator, text: []const u8, field: []const u8, query_vec: []const f32, options: HybridOptions) !HybridResult {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
+
+        var views = try self.collectViews(arena);
+        if (options.query.only) |ids| {
+            var kept: std.ArrayList(View) = .empty;
+            for (views.items) |view| {
+                const bits = try arena.alloc(u64, (view.deleted.offset + view.segment.doc_count + 63) / 64);
+                @memset(bits, std.math.maxInt(u64));
+                var narrowed = View{ .segment = view.segment, .deleted = .{ .bits = bits, .count = view.segment.doc_count, .offset = view.deleted.offset } };
+                for (ids) |id| {
+                    const doc = try self.docIn(arena, view, id) orelse continue;
+                    const at = doc + view.deleted.offset;
+                    if (view.deleted.has(doc) or bits[at / 64] >> @intCast(at % 64) & 1 == 0) continue;
+                    bits[at / 64] &= ~(@as(u64, 1) << @intCast(at % 64));
+                    narrowed.deleted.count -= 1;
+                }
+                if (narrowed.deleted.count < view.segment.doc_count) try kept.append(arena, narrowed);
+            }
+            views = kept;
+        }
+        if (options.query.without.len > 0) {
+            for (views.items) |*view| {
+                var bits: ?[]u64 = null;
+                for (options.query.without) |id| {
+                    const doc = try self.docIn(arena, view.*, id) orelse continue;
+                    if (view.deleted.has(doc)) continue;
+                    const at = doc + view.deleted.offset;
+                    if (bits == null) {
+                        bits = try arena.alloc(u64, @max(view.deleted.bits.len, (view.deleted.offset + view.segment.doc_count + 63) / 64));
+                        @memset(bits.?, 0);
+                        @memcpy(bits.?[0..view.deleted.bits.len], view.deleted.bits);
+                        view.deleted.bits = bits.?;
+                    }
+                    bits.?[at / 64] |= @as(u64, 1) << @intCast(at % 64);
+                    view.deleted.count += 1;
+                }
+            }
+        }
+        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0 };
+
         const pool = @max(options.candidates, options.query.offset +| options.query.limit);
-        var lex_opts = options.query;
-        lex_opts.offset = 0;
-        lex_opts.limit = pool;
 
-        const lex_res = if (text.len > 0) try self.find(arena, text, lex_opts) else Result{ .hits = &.{}, .found = 0, .found_exact = true };
-        const vec_res = try self.vectorFind(arena, field, query_vec, .{
-            .filter = options.query.filter,
-            .k = pool,
-            .offset = 0,
-            .ef = options.ef,
-        });
+        // 1. Vector leg (raw `(view, doc, distance)`, zero LZ4 decompression).
+        const vec_raw = try vectorFindRaw(arena, views.items, field, query_vec, options.query.filter, pool, options.ef);
+        const vec_slice = vec_raw[0..@min(pool, vec_raw.len)];
 
-        var lex_ranked: std.ArrayList(vector.RankedDoc) = .empty;
-        for (lex_res.hits) |h| {
-            const id = (try document.idOf(arena, self.schema, h.document)) orelse continue;
-            try lex_ranked.append(arena, .{ .id = id, .document = h.document });
+        // 2. Lexical leg (raw `(view, doc)`, zero LZ4 decompression).
+        const LexDoc = struct { view: u32, doc: u32 };
+        var lex_docs: std.ArrayList(LexDoc) = .empty;
+        if (text.len > 0) {
+            var lex_opts = options.query;
+            lex_opts.offset = 0;
+            lex_opts.limit = pool;
+            lex_opts.count = false;
+            lex_opts.facets = &.{};
+            lex_opts.group_by = null;
+            var stop: segment_mod.Stop = undefined;
+            if (options.query.deadline) |deadline| {
+                stop = .{ .context = deadline.context, .expired = deadline.expired };
+                lex_opts.search.stop = &stop;
+            }
+            if (views.items.len == 1) {
+                lex_opts.deleted = views.items[0].deleted;
+                const qr = try query.run(arena, views.items[0].segment, text, lex_opts);
+                try lex_docs.ensureTotalCapacity(arena, qr.docs.len);
+                for (qr.docs) |doc| lex_docs.appendAssumeCapacity(.{ .view = 0, .doc = doc });
+            } else {
+                var partial = false;
+                const results = try staged(arena, views.items, text, lex_opts, pool, &partial);
+                const cands = try gatherCandidates(arena, views.items, results, lex_opts);
+                const take = @min(pool, cands.len);
+                try lex_docs.ensureTotalCapacity(arena, take);
+                for (cands[0..take]) |c| lex_docs.appendAssumeCapacity(.{ .view = c.view, .doc = c.doc });
+            }
         }
-        var vec_ranked: std.ArrayList(vector.RankedDoc) = .empty;
-        for (vec_res.hits) |h| {
-            const id = (try document.idOf(arena, self.schema, h.document)) orelse continue;
-            try vec_ranked.append(arena, .{ .id = id, .document = h.document, .distance = h.distance });
+
+        // 3. Reciprocal Rank Fusion keyed by unique live `(view, doc)` u64 pair.
+        const alpha = std.math.clamp(options.fusion.alpha, 0.0, 1.0);
+        const lex_w = 1.0 - alpha;
+        const vec_w = alpha;
+        const rrf_k = @max(1.0, options.fusion.rrf_k);
+
+        const RawFused = struct {
+            view: u32,
+            doc: u32,
+            score: f32,
+            vector_distance: ?f32 = null,
+            lexical_rank: ?usize = null,
+            vector_rank: ?usize = null,
+        };
+        const est_cap = lex_docs.items.len + vec_slice.len;
+        var by_key: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        var entries: std.ArrayList(RawFused) = .empty;
+        try by_key.ensureTotalCapacity(arena, @intCast(est_cap));
+        try entries.ensureTotalCapacity(arena, est_cap);
+
+        for (lex_docs.items, 0..) |d, rank| {
+            const key: u64 = (@as(u64, d.view) << 32) | d.doc;
+            const contrib = lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+            const gop = by_key.getOrPutAssumeCapacity(key);
+            if (gop.found_existing) {
+                const idx = gop.value_ptr.*;
+                entries.items[idx].score += contrib;
+                if (entries.items[idx].lexical_rank == null) entries.items[idx].lexical_rank = rank;
+            } else {
+                gop.value_ptr.* = entries.items.len;
+                entries.appendAssumeCapacity(.{
+                    .view = d.view,
+                    .doc = d.doc,
+                    .score = contrib,
+                    .lexical_rank = rank,
+                });
+            }
         }
 
-        const fused = try vector.hybridFuse(arena, lex_ranked.items, vec_ranked.items, options.fusion, options.query.offset, options.query.limit);
-        return .{ .hits = fused.hits, .found = fused.total };
+        for (vec_slice, 0..) |d, rank| {
+            const key: u64 = (@as(u64, d.view) << 32) | d.doc;
+            const contrib = vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+            const gop = by_key.getOrPutAssumeCapacity(key);
+            if (gop.found_existing) {
+                const idx = gop.value_ptr.*;
+                entries.items[idx].score += contrib;
+                entries.items[idx].vector_distance = d.distance;
+                if (entries.items[idx].vector_rank == null) entries.items[idx].vector_rank = rank;
+            } else {
+                gop.value_ptr.* = entries.items.len;
+                entries.appendAssumeCapacity(.{
+                    .view = d.view,
+                    .doc = d.doc,
+                    .score = contrib,
+                    .vector_distance = d.distance,
+                    .vector_rank = rank,
+                });
+            }
+        }
+
+        std.sort.pdq(RawFused, entries.items, {}, struct {
+            fn better(_: void, a: RawFused, b: RawFused) bool {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.view != b.view) return a.view < b.view;
+                return a.doc < b.doc;
+            }
+        }.better);
+
+        const total = entries.items.len;
+        const start = @min(options.query.offset, total);
+        const end = @min(start +| options.query.limit, total);
+        const winners = entries.items[start..end];
+
+        // 4. Only now LZ4-decompress the final `limit` winning documents!
+        const caches = try arena.alloc(Segment.DocCache, views.items.len);
+        @memset(caches, .{});
+        const out = try arena.alloc(vector.FusedEntry, winners.len);
+        for (out, winners) |*slot, w| {
+            const doc_bytes = try views.items[w.view].segment.documentCached(arena, w.doc, &caches[w.view]);
+            const id = (try document.idOf(arena, self.schema, doc_bytes)) orelse "";
+            slot.* = .{
+                .id = id,
+                .document = doc_bytes,
+                .score = w.score,
+                .vector_distance = w.vector_distance,
+                .lexical_rank = w.lexical_rank,
+                .vector_rank = w.vector_rank,
+            };
+        }
+        return .{ .hits = out, .found = total };
     }
 };
 
@@ -1561,9 +1768,9 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
         // Every group of every segment: a group may be in several of them.
         each.limit = std.math.maxInt(usize);
     }
-    // Every value of every segment, for the same reason.
+    // Every value of every segment, unsorted: `gather` merges them into a hash map and selects top-K.
     const facets = try arena.alloc(query.FacetRequest, options.facets.len);
-    for (facets, options.facets) |*slot, request| slot.* = .{ .column = request.column, .limit = std.math.maxInt(usize) };
+    for (facets, options.facets) |*slot, request| slot.* = .{ .column = request.column, .limit = std.math.maxInt(usize), .sort_values = false };
     each.facets = facets;
     const results = try arena.alloc(query.Result, views.len);
     for (results, views) |*slot, view| {
@@ -1574,15 +1781,37 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
 }
 
 /// How the words of one step are to be looked for: as typed when enough match that way in all
-/// segments together, and every way otherwise.
+/// segments together, and every way otherwise. Counts matches without scoring or sorting.
 fn wayFor(arena: Allocator, views: []const View, text: []const u8, options: query.Options, part: @FieldType(segment_mod.Stage, "part"), may_have_typos: bool, enough: usize) !segment_mod.Way {
     if (enough == 0 or !(may_have_typos or options.search.split_join)) return .as_typed;
-    var each = query.Options{ .search = options.search, .filter = options.filter, .filter_lists = options.filter_lists, .limit = enough };
-    each.search.stage = .{ .part = part, .ways = &.{.as_typed} };
+    var search_opts = options.search;
+    search_opts.stage = .{ .part = part, .ways = &.{.as_typed} };
     var matched: usize = 0;
+    const Gate = struct {
+        deleted: ?query.Deleted,
+        filter: ?filter_mod.Filter,
+        fn passes(context: *const anyopaque, doc: u32) bool {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            if (self.deleted) |d| {
+                if (d.has(doc)) return false;
+            }
+            if (self.filter) |*f| return f.passes(doc);
+            return true;
+        }
+    };
     for (views) |view| {
-        each.deleted = view.deleted;
-        matched += (try query.run(arena, view.segment, text, each)).docs.len;
+        const compiled: ?filter_mod.Filter = if (options.filter) |expr|
+            try filter_mod.Filter.initWith(arena, expr, view.segment, options.filter_lists)
+        else
+            null;
+        const has_del = view.deleted.count > 0;
+        const gate = Gate{ .deleted = if (has_del) view.deleted else null, .filter = compiled };
+        search_opts.allow = if (has_del or compiled != null) .{
+            .context = &gate,
+            .passes = Gate.passes,
+            .required = if (compiled) |f| f.required else &.{},
+        } else null;
+        matched += try view.segment.countAsTypedUpTo(arena, text, search_opts, enough - matched);
         if (matched >= enough) return .as_typed;
     }
     return .every_way;
@@ -1603,10 +1832,31 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
     const typos = outline.typos;
     const n = typos.len;
     const enough = @min(options.search.typos_below, @max(page_end, 1));
+    const may_expand = enough > 0 and (any(typos) or options.search.split_join);
 
-    const one = try arena.alloc(segment_mod.Way, 1);
-    one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
-    var results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
+    var results: []query.Result = undefined;
+    if (page_end >= enough or !may_expand) {
+        // Optimistically run `.as_typed` once instead of probing with `wayFor()` + re-running `runAll()`.
+        // When >= `enough` documents match as typed (the vast majority of queries), this eliminates
+        // the entire redundant `wayFor()` search pass!
+        const as_typed = [_]segment_mod.Way{.as_typed};
+        results = try runAll(arena, views, text, options, .{ .part = .all, .ways = &as_typed }, page_end);
+        if (may_expand) {
+            var total_matched: usize = 0;
+            for (results) |r| {
+                total_matched +|= r.found;
+                if (total_matched >= enough) break;
+            }
+            if (total_matched < enough) {
+                const every_way = [_]segment_mod.Way{.every_way};
+                results = try runAll(arena, views, text, options, .{ .part = .all, .ways = &every_way }, page_end);
+            }
+        }
+    } else {
+        const one = try arena.alloc(segment_mod.Way, 1);
+        one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
+        results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
+    }
     if (anyFound(results) or n == 1 or !options.search.drop_words) return results;
     if (late(options, partial)) return results;
 
@@ -1640,32 +1890,39 @@ fn late(options: query.Options, partial: *bool) bool {
     return true;
 }
 
-fn keyOf(by: query.SortBy, view: View, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
-    switch (by) {
+const ResolvedSort = struct {
+    by: query.SortBy,
+    lat1_rad: f64 = 0,
+    cos_lat1: f64 = 0,
+    lng1_rad: f64 = 0,
+};
+
+fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
+    switch (rs.by) {
         .relevance => return .{ .number = score.keyBy(rules) },
         .column => |it| {
-            const column = view.segment.column(it.name).?;
-            if (!column.has(doc)) return .{ .missing = true };
-            switch (column.kind) {
+            const col = column.?;
+            if (!col.has(doc)) return .{ .missing = true };
+            switch (col.kind) {
                 .int => {
-                    const key: u64 = @as(u64, @bitCast(column.int(doc).?)) ^ (1 << 63);
+                    const key: u64 = @as(u64, @bitCast(col.int(doc).?)) ^ (1 << 63);
                     return .{ .number = if (it.descending) ~key else key };
                 },
                 .float => {
-                    const key = columns.floatKey(column.float(doc).?);
+                    const key = columns.floatKey(col.float(doc).?);
                     return .{ .number = if (it.descending) ~key else key };
                 },
                 .keyword => {
-                    var numbers = column.numbers(doc);
+                    var numbers = col.numbers(doc);
                     const first = numbers.next() orelse return .{ .missing = true };
-                    return .{ .text = column.text(first), .text_descending = it.descending };
+                    return .{ .text = col.text(first), .text_descending = it.descending };
                 },
                 .geo => unreachable,
             }
         },
         .distance => |it| {
-            const point = view.segment.column(it.column).?.geo(doc) orelse return .{ .missing = true };
-            const key = columns.floatKey(columns.distance(it.from, point));
+            const point = column.?.geo(doc) orelse return .{ .missing = true };
+            const key = columns.floatKey(columns.haversineA(rs.lat1_rad, rs.cos_lat1, rs.lng1_rad, point));
             return .{ .number = if (it.descending) ~key else key };
         },
     }
@@ -1690,31 +1947,69 @@ fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32) ![]const 
     return key.items;
 }
 
-/// Puts the answers of the segments together into one.
-fn gather(arena: Allocator, views: []const View, results: []const query.Result, options: query.Options, page_end: usize) !Result {
+fn gatherCandidates(arena: Allocator, views: []const View, results: []const query.Result, options: query.Options) ![]Candidate {
     const implied = [_]query.SortBy{.relevance};
     const sorts: []const query.SortBy = if (options.sort.len == 0) &implied else options.sort;
 
-    var out = Result{ .hits = &.{}, .found = 0, .found_exact = true };
-    var candidates: std.ArrayList(Candidate) = .empty;
-    for (results, views, 0..) |result, view, at| {
-        out.found += result.found;
-        out.found_exact = out.found_exact and result.found_exact;
-        for (result.docs, result.scores) |doc, score| {
-            const keys = try arena.alloc(Key, sorts.len);
-            for (keys, sorts) |*slot, by| slot.* = keyOf(by, view, doc, score, options.search.rules);
-            try candidates.append(arena, .{ .view = @intCast(at), .doc = doc, .score = score, .keys = keys });
+    const resolved = try arena.alloc(ResolvedSort, sorts.len);
+    for (resolved, sorts) |*slot, by| {
+        if (by == .distance) {
+            const lat1 = by.distance.from[0] * std.math.rad_per_deg;
+            slot.* = .{ .by = by, .lat1_rad = lat1, .cos_lat1 = @cos(lat1), .lng1_rad = by.distance.from[1] * std.math.rad_per_deg };
+        } else {
+            slot.* = .{ .by = by };
         }
     }
-    std.mem.sort(Candidate, candidates.items, {}, Candidate.before);
+
+    var total_candidates: usize = 0;
+    for (results) |result| total_candidates += result.docs.len;
+
+    const all_keys = try arena.alloc(Key, total_candidates * sorts.len);
+    const candidates = try arena.alloc(Candidate, total_candidates);
+    const view_cols = try arena.alloc(?*const columns.Column, sorts.len);
+
+    var cursor: usize = 0;
+    for (results, views, 0..) |result, view, at| {
+        if (result.docs.len == 0) continue;
+        for (view_cols, sorts) |*cslot, by| {
+            cslot.* = switch (by) {
+                .relevance => null,
+                .column => |it| view.segment.column(it.name),
+                .distance => |it| view.segment.column(it.column),
+            };
+        }
+        for (result.docs, result.scores) |doc, score| {
+            const keys = all_keys[cursor * sorts.len ..][0..sorts.len];
+            for (keys, resolved, view_cols) |*slot, rs, col| {
+                slot.* = keyOfResolved(rs, col, doc, score, options.search.rules);
+            }
+            candidates[cursor] = .{ .view = @intCast(at), .doc = doc, .score = score, .keys = keys };
+            cursor += 1;
+        }
+    }
+    std.sort.pdq(Candidate, candidates, {}, Candidate.before);
+    return candidates;
+}
+
+/// Puts the answers of the segments together into one.
+fn gather(arena: Allocator, views: []const View, results: []const query.Result, options: query.Options, page_end: usize) !Result {
+    var out = Result{ .hits = &.{}, .found = 0, .found_exact = true };
+    for (results) |result| {
+        out.found += result.found;
+        out.found_exact = out.found_exact and result.found_exact;
+    }
+
+    const candidates = try gatherCandidates(arena, views, results, options);
 
     var page: std.ArrayList(Candidate) = .empty;
     if (options.group_by) |name| {
+        const group_cols = try arena.alloc(*const columns.Column, views.len);
+        for (group_cols, views) |*slot, view| slot.* = view.segment.column(name).?;
         const Members = struct { all: std.ArrayList(Candidate) = .empty };
         var groups: std.ArrayList(Members) = .empty;
         var by_value: std.StringHashMapUnmanaged(u32) = .empty;
-        for (candidates.items) |candidate| {
-            const key = try groupKey(arena, views[candidate.view].segment.column(name).?, candidate.doc);
+        for (candidates) |candidate| {
+            const key = try groupKey(arena, group_cols[candidate.view], candidate.doc);
             if (key.len == 0) {
                 try groups.append(arena, .{});
                 try groups.items[groups.items.len - 1].all.append(arena, candidate);
@@ -1738,55 +2033,84 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
         }
         out.groups = shown.items;
     } else {
-        const first = @min(options.offset, candidates.items.len);
-        const end = @min(page_end, candidates.items.len);
-        try page.appendSlice(arena, candidates.items[first..end]);
+        const first = @min(options.offset, candidates.len);
+        const end = @min(page_end, candidates.len);
+        try page.appendSlice(arena, candidates[first..end]);
     }
 
+    const caches = try arena.alloc(Segment.DocCache, views.len);
+    @memset(caches, .{});
     const hits = try arena.alloc(Hit, page.items.len);
     for (hits, page.items) |*hit, candidate| {
-        hit.* = .{ .document = try views[candidate.view].segment.document(arena, candidate.doc), .score = candidate.score };
+        hit.* = .{ .document = try views[candidate.view].segment.documentCached(arena, candidate.doc, &caches[candidate.view]), .score = candidate.score };
     }
     out.hits = hits;
 
     const facets = try arena.alloc(query.Facet, options.facets.len);
     for (facets, options.facets, 0..) |*slot, request, at| {
-        var values: std.ArrayList(query.FacetValue) = .empty;
-        var places: std.StringHashMapUnmanaged(u32) = .empty;
-        var stats: ?query.Stats = null;
+        var est: usize = 0;
+        var sample_kind: ?std.meta.Tag(@FieldType(query.FacetValue, "value")) = null;
         for (results) |result| {
-            const part = result.facets[at];
-            for (part.values) |value| {
-                const key: []const u8 = switch (value.value) {
-                    .keyword => |text| text,
-                    .int => |*number| std.mem.asBytes(number),
-                    .float => |*number| std.mem.asBytes(number),
-                };
-                const entry = try places.getOrPut(arena, key);
-                if (entry.found_existing) {
-                    values.items[entry.value_ptr.*].count += value.count;
-                } else {
-                    entry.key_ptr.* = try arena.dupe(u8, key);
-                    entry.value_ptr.* = @intCast(values.items.len);
-                    try values.append(arena, value);
+            const len = result.facets[at].values.len;
+            if (len > est) est = len;
+            if (sample_kind == null and len > 0) sample_kind = std.meta.activeTag(result.facets[at].values[0].value);
+        }
+        var values: std.ArrayList(query.FacetValue) = .empty;
+        try values.ensureTotalCapacity(arena, est);
+        var stats: ?query.Stats = null;
+        if (sample_kind == .keyword or sample_kind == null) {
+            var places: std.StringHashMapUnmanaged(u32) = .empty;
+            if (est > 0) try places.ensureTotalCapacity(arena, @intCast(est));
+            for (results) |result| {
+                const part = result.facets[at];
+                for (part.values) |value| {
+                    // Keyword slices point into immutable mmap'd segment strings; no arena.dupe needed.
+                    const entry = try places.getOrPut(arena, value.value.keyword);
+                    if (entry.found_existing) {
+                        values.items[entry.value_ptr.*].count += value.count;
+                    } else {
+                        entry.value_ptr.* = @intCast(values.items.len);
+                        try values.append(arena, value);
+                    }
                 }
             }
-            if (part.stats) |more| {
-                if (stats) |*all| {
-                    if (more.count > 0) {
-                        all.min = if (all.count == 0) more.min else @min(all.min, more.min);
-                        all.max = if (all.count == 0) more.max else @max(all.max, more.max);
-                        all.sum += more.sum;
-                        all.count += more.count;
+        } else {
+            var places: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+            if (est > 0) try places.ensureTotalCapacity(arena, @intCast(est));
+            for (results) |result| {
+                const part = result.facets[at];
+                for (part.values) |value| {
+                    const bits: u64 = switch (value.value) {
+                        .int => |n| @bitCast(n),
+                        .float => |f| @bitCast(f),
+                        .keyword => unreachable,
+                    };
+                    const entry = try places.getOrPut(arena, bits);
+                    if (entry.found_existing) {
+                        values.items[entry.value_ptr.*].count += value.count;
+                    } else {
+                        entry.value_ptr.* = @intCast(values.items.len);
+                        try values.append(arena, value);
                     }
-                } else stats = more;
+                }
+                if (part.stats) |more| {
+                    if (stats) |*all| {
+                        if (more.count > 0) {
+                            all.min = if (all.count == 0) more.min else @min(all.min, more.min);
+                            all.max = if (all.count == 0) more.max else @max(all.max, more.max);
+                            all.sum += more.sum;
+                            all.count += more.count;
+                        }
+                    } else stats = more;
+                }
             }
         }
-        std.mem.sort(query.FacetValue, values.items, {}, query.facetBefore);
+        const distinct = values.items.len;
+        const top = try query.topFacetValues(arena, values.items, request.limit);
         slot.* = .{
             .column = request.column,
-            .values = values.items[0..@min(request.limit, values.items.len)],
-            .distinct = values.items.len,
+            .values = top,
+            .distinct = distinct,
             .stats = stats,
         };
     }
@@ -2083,9 +2407,10 @@ test "a search out of time in the middle of a step returns what it had found" {
     try std.testing.expect(all.found_exact and !all.partial);
 
     // The clock is looked at every few hundred documents, and says no the third time: the
-    // one step this search has is cut short, not waited for.
+    // one step this search has is cut short, not waited for. (Two words force posting-list
+    // intersection rather than single-term O(1) length lookup.)
     var clock = LateAfter{ .asks_left = 2 };
-    const cut = try collection.search(arena, "main", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    const cut = try collection.search(arena, "main street", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
     try std.testing.expect(cut.partial);
     try std.testing.expect(!cut.found_exact);
     try std.testing.expect(cut.found > 0 and cut.found < 3000);
@@ -2094,12 +2419,12 @@ test "a search out of time in the middle of a step returns what it had found" {
 
     // With a filter and no words, and in the order of a column, the same.
     clock = .{ .asks_left = 2 };
-    const filtered = try collection.search(arena, "main", .{ .count = true, .sort = &.{.{ .relevance = {} }}, .limit = 5, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    const filtered = try collection.search(arena, "main street", .{ .count = true, .sort = &.{.{ .relevance = {} }}, .limit = 5, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
     try std.testing.expect(filtered.partial and filtered.found < 3000);
 
     // Time enough: nothing is cut.
     clock = .{ .asks_left = 1_000_000 };
-    const whole = try collection.search(arena, "main", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
+    const whole = try collection.search(arena, "main street", .{ .count = true, .deadline = .{ .context = &clock, .expired = LateAfter.expired } });
     try std.testing.expectEqual(@as(usize, 3000), whole.found);
     try std.testing.expect(whole.found_exact and !whole.partial);
 }

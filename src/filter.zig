@@ -362,7 +362,17 @@ pub const Filter = struct {
         number: struct { column: *const columns.Column, op: Op, value: f64 },
         /// A keyword column with a value whose number is from `low` up to, not including, `high`.
         keyword: struct { column: *const columns.Column, low: u32, high: u32 },
-        geo_radius: struct { column: *const columns.Column, centre: [2]f64, metres: f64 },
+        geo_radius: struct {
+            column: *const columns.Column,
+            centre: [2]f64,
+            metres: f64,
+            box: [2][2]f64,
+            lat1_rad: f64,
+            cos_lat1: f64,
+            lng1_rad: f64,
+            a_min: f64,
+            a_max: f64,
+        },
         geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
         /// The documents that pass, smallest first: read once from the words' own lists.
         /// `groups` are those lists, one group for each word: a document that passes is in a
@@ -387,7 +397,26 @@ pub const Filter = struct {
         var tests: std.ArrayList(Test) = .empty;
         const root = try build(arena, &tests, expr, expr.root, index);
         var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root, lists)) orelse &.{};
-        if (required.len > most_groups) required = required[0..most_groups];
+        if (required.len > most_groups) {
+            // Pick the `most_groups` most selective groups (fewest total docs) rather than the first 4.
+            const Ranked = struct {
+                group: []const []const u8,
+                docs: u64,
+                fn lt(_: void, a: @This(), b: @This()) bool {
+                    return a.docs < b.docs;
+                }
+            };
+            const ranked = try arena.alloc(Ranked, required.len);
+            for (ranked, required) |*slot, group| {
+                var total: u64 = 0;
+                for (group) |list| total += @import("postings.zig").Iterator.init(list).len();
+                slot.* = .{ .group = group, .docs = total };
+            }
+            std.mem.sort(Ranked, ranked, {}, Ranked.lt);
+            const picked = try arena.alloc([]const []const u8, most_groups);
+            for (picked, ranked[0..most_groups]) |*slot, item| slot.* = item.group;
+            required = picked;
+        }
         return .{ .tests = tests.items, .root = root, .required = required };
     }
 
@@ -423,7 +452,9 @@ pub const Filter = struct {
                 }
                 return try arena.dupe([]const []const u8, &.{lists.items});
             },
-            .int, .number, .geo_radius, .geo_box => return bucketLists(arena, tests[at], most),
+            .int => |it| return if (it.op == .ne) null else bucketLists(arena, tests[at], most),
+            .number => |it| return if (it.op == .ne) null else bucketLists(arena, tests[at], most),
+            .geo_radius, .geo_box => return bucketLists(arena, tests[at], most),
             else => return null,
         }
     }
@@ -437,7 +468,7 @@ pub const Filter = struct {
             else => unreachable,
         };
         const area: [2][2]f64 = switch (made) {
-            .geo_radius => |it| columns.boxAround(it.centre, it.metres),
+            .geo_radius => |it| it.box,
             .geo_box => |it| .{ .{ @min(it.from[0], it.to[0]), it.from[1] }, .{ @max(it.from[0], it.to[0]), it.to[1] } },
             else => undefined,
         };
@@ -452,11 +483,13 @@ pub const Filter = struct {
             };
             if (may) try can.append(arena, bucket);
         }
+        // If more than a quarter of all buckets can match (and more than 4 buckets),
+        // scanning buckets is rarely narrower than evaluating the column directly.
+        if (can.items.len > 4 and can.items.len * 4 > column.buckets) return null;
         var lists: std.ArrayList([]const u8) = .empty;
         if (can.items.len <= most) {
             for (can.items) |bucket| try lists.append(arena, column.bucketDocs(bucket));
         } else {
-            if (can.items.len * 4 > column.buckets) return null;
             var last: ?u32 = null;
             for (can.items) |bucket| {
                 const group = bucket / column.bucket_fan;
@@ -575,7 +608,30 @@ pub const Filter = struct {
             .geo_radius => |geo| {
                 const column = try find(index, geo.column);
                 if (column.kind != .geo) return error.WrongType;
-                return put(arena, tests, .{ .geo_radius = .{ .column = column, .centre = geo.centre, .metres = geo.metres } });
+                const lat1_rad = geo.centre[0] * std.math.rad_per_deg;
+                const lng1_rad = geo.centre[1] * std.math.rad_per_deg;
+                const a_min: f64, const a_max: f64 = if (geo.metres < 0)
+                    .{ -1.0, -1.0 }
+                else if (geo.metres == 0)
+                    .{ -1.0, 1e-11 }
+                else if (geo.metres >= std.math.pi * columns.earth_radius)
+                    .{ 2.0, 2.0 }
+                else blk: {
+                    const s = @sin(geo.metres / (2.0 * columns.earth_radius));
+                    const a_t = s * s;
+                    break :blk .{ a_t - 1e-11, a_t + 1e-11 };
+                };
+                return put(arena, tests, .{ .geo_radius = .{
+                    .column = column,
+                    .centre = geo.centre,
+                    .metres = geo.metres,
+                    .box = columns.boxAround(geo.centre, geo.metres),
+                    .lat1_rad = lat1_rad,
+                    .cos_lat1 = @cos(lat1_rad),
+                    .lng1_rad = lng1_rad,
+                    .a_min = a_min,
+                    .a_max = a_max,
+                } });
             },
             .geo_box => |geo| {
                 const column = try find(index, geo.column);
@@ -586,22 +642,24 @@ pub const Filter = struct {
     }
 
     fn comparison(arena: Allocator, tests: *std.ArrayList(Test), column: *const columns.Column, op: Op, value: Literal) (Error || Allocator.Error)!u32 {
-        // `!=` is the opposite of `=`, whatever the column.
-        if (op == .ne) return put(arena, tests, .{ .not = try comparison(arena, tests, column, .eq, value) });
+        // For keyword columns `!=` is the opposite of `=` (multi-value semantics).
+        if (op == .ne and column.kind == .keyword) return put(arena, tests, .{ .not = try comparison(arena, tests, column, .eq, value) });
         switch (column.kind) {
             .geo => return error.WrongType,
             .keyword => {
                 const lower = column.lowerBound(value.text);
                 const exact = lower < column.count and std.mem.eql(u8, column.text(lower), value.text);
                 const after = lower + @intFromBool(exact);
-                return put(arena, tests, .{ .keyword = switch (op) {
-                    .eq => .{ .column = column, .low = lower, .high = after },
-                    .lt => .{ .column = column, .low = 0, .high = lower },
-                    .le => .{ .column = column, .low = 0, .high = after },
-                    .gt => .{ .column = column, .low = after, .high = column.count },
-                    .ge => .{ .column = column, .low = lower, .high = column.count },
+                const low, const high = switch (op) {
+                    .eq => .{ lower, after },
+                    .lt => .{ @as(u32, 0), lower },
+                    .le => .{ @as(u32, 0), after },
+                    .gt => .{ after, column.count },
+                    .ge => .{ lower, column.count },
                     .ne => unreachable,
-                } });
+                };
+                if (low >= high) return put(arena, tests, .none);
+                return put(arena, tests, .{ .keyword = .{ .column = column, .low = low, .high = high } });
             },
             .int, .float => {
                 if (value.quoted) return error.WrongType;
@@ -646,8 +704,14 @@ pub const Filter = struct {
                     return std.math.order(wanted, have);
                 }
             }.order) != null,
-            .int => |it| return holds(i64, it.column.int(doc) orelse return false, it.op, it.value),
-            .number => |it| return holds(f64, it.column.number(doc) orelse return false, it.op, it.value),
+            .int => |it| {
+                const v = it.column.int(doc) orelse return it.op == .ne;
+                return holds(i64, v, it.op, it.value);
+            },
+            .number => |it| {
+                const v = it.column.number(doc) orelse return it.op == .ne;
+                return holds(f64, v, it.op, it.value);
+            },
             .keyword => |it| {
                 var numbers = it.column.numbers(doc);
                 // Smallest first, so the first one that is not too small decides.
@@ -658,6 +722,10 @@ pub const Filter = struct {
             },
             .geo_radius => |it| {
                 const point = it.column.geo(doc) orelse return false;
+                if (!inBox(point, it.box[0], it.box[1])) return false;
+                const a = columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_rad, point);
+                if (a <= it.a_min) return true;
+                if (a > it.a_max) return false;
                 return columns.distance(it.centre, point) <= it.metres;
             },
             .geo_box => |it| {

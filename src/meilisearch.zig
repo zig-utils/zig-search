@@ -1259,10 +1259,328 @@ fn ensureIndexForWrite(call: *Call, uid: []const u8, primary_key: ?[]const u8, r
     return entry;
 }
 
+/// Fast zero-DOM JSON array/object scanner for `addOrUpdateDocuments` when `!partial_merge`.
+/// Slices out each raw `{...}` JSON object verbatim from `body`, discovers field kinds in
+/// O(1) via a hash map, and checks primary key presence without building `std.json.Value` DOMs
+/// or re-serializing with `Stringify.valueAlloc`. Returns `null` on any edge case to fall back
+/// to the full DOM path.
+const FastMeiliScan = struct {
+    s: []const u8,
+    pos: usize = 0,
+
+    inline fn ws(self: *FastMeiliScan) void {
+        while (self.pos < self.s.len) : (self.pos += 1) {
+            switch (self.s[self.pos]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            }
+        }
+    }
+
+    inline fn take(self: *FastMeiliScan, c: u8) bool {
+        if (self.pos >= self.s.len or self.s[self.pos] != c) return false;
+        self.pos += 1;
+        return true;
+    }
+
+    fn plainString(self: *FastMeiliScan) ?[]const u8 {
+        if (!self.take('"')) return null;
+        const start = self.pos;
+        while (self.pos < self.s.len) : (self.pos += 1) {
+            const c = self.s[self.pos];
+            if (c == '"') {
+                const slice = self.s[start..self.pos];
+                self.pos += 1;
+                return slice;
+            }
+            if (c == '\\' or c < 0x20) return null;
+        }
+        return null;
+    }
+
+    fn skipString(self: *FastMeiliScan) bool {
+        if (!self.take('"')) return false;
+        while (self.pos < self.s.len) {
+            const c = self.s[self.pos];
+            if (c == '"') {
+                self.pos += 1;
+                return true;
+            }
+            if (c == '\\') {
+                self.pos += 1;
+                if (self.pos >= self.s.len) return false;
+                const esc = self.s[self.pos];
+                switch (esc) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => self.pos += 1,
+                    'u' => {
+                        if (self.pos + 5 > self.s.len) return false;
+                        for (self.s[self.pos + 1 .. self.pos + 5]) |h| {
+                            if (!std.ascii.isHex(h)) return false;
+                        }
+                        self.pos += 5;
+                    },
+                    else => return false,
+                }
+                continue;
+            }
+            if (c < 0x20) return false;
+            self.pos += 1;
+        }
+        return false;
+    }
+
+    fn skipNumber(self: *FastMeiliScan) ?enum { int, float } {
+        const start = self.pos;
+        if (self.pos < self.s.len and self.s[self.pos] == '-') self.pos += 1;
+        if (self.pos >= self.s.len) return null;
+        if (self.s[self.pos] == '0') {
+            self.pos += 1;
+        } else if (self.s[self.pos] >= '1' and self.s[self.pos] <= '9') {
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+        } else return null;
+        var is_float = false;
+        if (self.pos < self.s.len and self.s[self.pos] == '.') {
+            is_float = true;
+            self.pos += 1;
+            const fstart = self.pos;
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+            if (self.pos == fstart) return null;
+        }
+        if (self.pos < self.s.len and (self.s[self.pos] == 'e' or self.s[self.pos] == 'E')) {
+            is_float = true;
+            self.pos += 1;
+            if (self.pos < self.s.len and (self.s[self.pos] == '+' or self.s[self.pos] == '-')) self.pos += 1;
+            const estart = self.pos;
+            while (self.pos < self.s.len and self.s[self.pos] >= '0' and self.s[self.pos] <= '9') self.pos += 1;
+            if (self.pos == estart) return null;
+        }
+        if (!is_float and self.pos - start >= 19) {
+            _ = std.fmt.parseInt(i64, self.s[start..self.pos], 10) catch return null;
+        }
+        return if (is_float) .float else .int;
+    }
+
+    fn skipLiteral(self: *FastMeiliScan, lit: []const u8) bool {
+        if (self.pos + lit.len > self.s.len) return false;
+        if (!std.mem.eql(u8, self.s[self.pos..][0..lit.len], lit)) return false;
+        self.pos += lit.len;
+        return true;
+    }
+
+    /// Skips a JSON value and returns its inferred `FieldKind` (or `null` for JSON null),
+    /// or `error.Fallback` if invalid/too deep.
+    fn scanValueKind(self: *FastMeiliScan, name: []const u8, depth: u8) error{Fallback}!?FieldKind {
+        if (depth > 32) return error.Fallback;
+        self.ws();
+        if (self.pos >= self.s.len) return error.Fallback;
+        const c = self.s[self.pos];
+        switch (c) {
+            '"' => {
+                if (!self.skipString()) return error.Fallback;
+                return if (eql(u8, name, "_geo")) .geo else .text;
+            },
+            't' => {
+                if (!self.skipLiteral("true")) return error.Fallback;
+                return if (eql(u8, name, "_geo")) .geo else .bool;
+            },
+            'f' => {
+                if (!self.skipLiteral("false")) return error.Fallback;
+                return if (eql(u8, name, "_geo")) .geo else .bool;
+            },
+            'n' => {
+                if (!self.skipLiteral("null")) return error.Fallback;
+                return if (eql(u8, name, "_geo")) .geo else null;
+            },
+            '-', '0'...'9' => {
+                const nk = self.skipNumber() orelse return error.Fallback;
+                return if (eql(u8, name, "_geo")) .geo else if (nk == .int) .int else .float;
+            },
+            '[' => {
+                self.pos += 1;
+                self.ws();
+                if (self.take(']')) return if (eql(u8, name, "_geo")) .geo else .text;
+                var first_kind: ?FieldKind = null;
+                while (true) {
+                    const elem_kind = try self.scanValueKind("", depth + 1);
+                    if (first_kind == null and elem_kind != null and elem_kind.? != .bool) {
+                        first_kind = elem_kind;
+                    }
+                    self.ws();
+                    if (self.take(']')) break;
+                    if (!self.take(',')) return error.Fallback;
+                }
+                if (eql(u8, name, "_geo")) return .geo;
+                return first_kind orelse .text;
+            },
+            '{' => {
+                self.pos += 1;
+                self.ws();
+                if (self.take('}')) return if (eql(u8, name, "_geo")) .geo else .text;
+                var has_lat = false;
+                var has_lng = false;
+                while (true) {
+                    self.ws();
+                    const k = self.plainString() orelse {
+                        // Fall back on escaped key inside nested object.
+                        return error.Fallback;
+                    };
+                    if (eql(u8, k, "lat")) has_lat = true else if (eql(u8, k, "lng")) has_lng = true;
+                    self.ws();
+                    if (!self.take(':')) return error.Fallback;
+                    _ = try self.scanValueKind("", depth + 1);
+                    self.ws();
+                    if (self.take('}')) break;
+                    if (!self.take(',')) return error.Fallback;
+                }
+                if (eql(u8, name, "_geo") or (has_lat and has_lng)) return .geo;
+                return .text;
+            },
+            else => return error.Fallback,
+        }
+    }
+};
+
+fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started_ns: u64, now_s: i64) !bool {
+    const a = call.arena;
+    var p = FastMeiliScan{ .s = call.req.body };
+    p.ws();
+    if (p.pos >= p.s.len) return false;
+    const is_array = p.s[p.pos] == '[';
+    if (!is_array and p.s[p.pos] != '{') return false;
+
+    var room: u64 = 0;
+    var entry = try ensureIndexForWrite(call, uid, pk_param, &room);
+    defer entry.release();
+    try call.lockWriter(entry);
+    var writer_locked = true;
+    defer if (writer_locked) entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
+
+    var dec = try declaredOf(a, entry);
+    var changed_meta = false;
+
+    // Build O(1) lookup table of discovered fields.
+    var disc: std.ArrayList(DiscoveredField) = .empty;
+    try disc.appendSlice(a, dec.discovered);
+    var disc_idx: std.StringHashMapUnmanaged(usize) = .empty;
+    try disc_idx.ensureTotalCapacity(a, @intCast(disc.items.len + 16));
+    for (disc.items, 0..) |d, i| disc_idx.putAssumeCapacity(d.name, i);
+
+    const pk: []const u8 = dec.primary_key orelse pk_param orelse return false;
+    if (dec.primary_key == null and pk_param != null) {
+        dec.primary_key = pk_param;
+        changed_meta = true;
+    }
+
+    // Pass 1: slice every raw JSON object, validate structure, verify PK, and discover fields.
+    var raw_docs: std.ArrayList([]const u8) = .empty;
+    if (is_array) {
+        p.pos += 1;
+        p.ws();
+        if (p.take(']')) {
+            p.ws();
+            if (p.pos != p.s.len) return false;
+        } else {
+            while (true) {
+                p.ws();
+                const obj_start = p.pos;
+                if (!p.take('{')) return false;
+                p.ws();
+                var has_pk = false;
+                if (!p.take('}')) {
+                    while (true) {
+                        p.ws();
+                        const fname = p.plainString() orelse return false;
+                        p.ws();
+                        if (!p.take(':')) return false;
+                        p.ws();
+                        const val_start = p.pos;
+                        const fkind = p.scanValueKind(fname, 0) catch return false;
+                        if (eql(u8, fname, pk)) {
+                            // Must be non-empty string or integer.
+                            const vc = p.s[val_start];
+                            if (vc == '"') {
+                                if (p.pos - val_start <= 2) return false; // empty string id
+                                has_pk = true;
+                            } else if (vc == '-' or (vc >= '0' and vc <= '9')) {
+                                if (fkind != .int) return false;
+                                has_pk = true;
+                            } else return false;
+                        }
+                        if (fkind) |fk| {
+                            if (disc_idx.get(fname)) |idx| {
+                                const merged = mergeFieldKind(disc.items[idx].kind, fk);
+                                if (merged != disc.items[idx].kind) {
+                                    disc.items[idx].kind = merged;
+                                    changed_meta = true;
+                                }
+                            } else {
+                                try disc_idx.put(a, fname, disc.items.len);
+                                try disc.append(a, .{ .name = fname, .kind = fk });
+                                changed_meta = true;
+                            }
+                        }
+                        p.ws();
+                        if (p.take('}')) break;
+                        if (!p.take(',')) return false;
+                    }
+                }
+                if (!has_pk) return false;
+                try raw_docs.append(a, p.s[obj_start..p.pos]);
+                p.ws();
+                if (p.take(']')) break;
+                if (!p.take(',')) return false;
+            }
+            p.ws();
+            if (p.pos != p.s.len) return false;
+        }
+    } else {
+        // Single object: fall back to DOM path (trivial cost for 1 doc).
+        return false;
+    }
+
+    if (raw_docs.items.len > room) return error.QuotaExceeded;
+
+    dec.discovered = disc.items;
+    dec.updated_at = now_s;
+    if (changed_meta) {
+        const next_entry = try applyDeclared(call, entry, dec);
+        if (next_entry != entry) {
+            entry.writer.unlock(call.node.io);
+            writer_locked = false;
+            entry.release();
+            entry = next_entry;
+            try call.lockWriter(entry);
+            writer_locked = true;
+        }
+    }
+
+    var indexed: u64 = 0;
+    for (raw_docs.items) |raw_doc| {
+        try entry.collection.put(raw_doc);
+        indexed += 1;
+    }
+    if (indexed > 0) {
+        try entry.collection.commit();
+        try entry.collection.refresh();
+        server.add(&entry.generation, 1);
+        call.counted(entry.namespace, indexed, 0);
+    }
+
+    const details = try std.fmt.allocPrint(a, "{{\"receivedDocuments\":{d},\"indexedDocuments\":{d}}}", .{ raw_docs.items.len, indexed });
+    const task_uid = try recordNsTask(call, uid, "documentAdditionOrUpdate", details, now_s, started_ns, null);
+    try writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
+    return true;
+}
+
 fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void {
     const started_ns = http.io.monotonicNs();
     const now_s = nowSeconds(call.node);
     const pk_param = param(call, "primaryKey");
+
+    if (!partial_merge) {
+        if (try addDocumentsFast(call, uid, pk_param, started_ns, now_s)) return;
+    }
 
     const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
         return refuse(call, error.InvalidBody, "malformed_payload", "Document payload must be valid JSON.", .{});
@@ -1468,7 +1786,7 @@ fn emitDocumentList(call: *Call, entry: *Entry, offset: usize, limit: usize, fie
         if (fv != .null) {
             const dec = try declaredOf(call.arena, entry);
             const expr = try translateFilterValue(call, fv, dec);
-            const res = try entry.collection.search(call.arena, "", .{
+            const res = try entry.collection.find(call.arena, "", .{
                 .filter = expr,
                 .offset = offset,
                 .limit = limit,
@@ -2494,9 +2812,13 @@ const SearchExecution = struct {
 };
 
 fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
-    const started_ns = http.io.monotonicNs();
     const entry = call.enter(uid, .search, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
+    return executeSearchEntry(call, entry, uid, req, override_limit, override_offset);
+}
+
+fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
+    const started_ns = http.io.monotonicNs();
     const tenant_filter = try tenantRuleFor(call, uid);
 
     const dec = try declaredOf(call.arena, entry);
@@ -2617,7 +2939,7 @@ fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?
         opts.deadline = null;
     }
 
-    const res = entry.collection.search(call.arena, effective_q, opts) catch |err| switch (err) {
+    const res = entry.collection.find(call.arena, effective_q, opts) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownColumn => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Unknown filter or sort attribute.", .{}),
         error.WrongType => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Filter value has wrong type for attribute.", .{}),
@@ -2686,17 +3008,81 @@ fn tokenizeQuery(arena: Allocator, q: []const u8) ![]const []const u8 {
     return out.items;
 }
 
+/// Fast zero-DOM extraction of `_geo` coordinates (`{"lat":f,"lng":f}` or `[f,f]`) from raw JSON.
+fn extractGeoFast(raw: []const u8) ?[2]f64 {
+    const marker = std.mem.indexOf(u8, raw, "\"_geo\"") orelse return null;
+    var i = marker + 6;
+    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\n' or raw[i] == '\r')) i += 1;
+    if (i >= raw.len or raw[i] != ':') return null;
+    i += 1;
+    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\n' or raw[i] == '\r')) i += 1;
+    if (i >= raw.len) return null;
+    const parseNum = struct {
+        fn next(s: []const u8, pos: *usize) ?f64 {
+            while (pos.* < s.len and (s[pos.*] == ' ' or s[pos.*] == '\t' or s[pos.*] == '\n' or s[pos.*] == '\r')) pos.* += 1;
+            const start = pos.*;
+            while (pos.* < s.len) {
+                const c = s[pos.*];
+                if ((c >= '0' and c <= '9') or c == '-' or c == '+' or c == '.' or c == 'e' or c == 'E') {
+                    pos.* += 1;
+                } else break;
+            }
+            if (pos.* == start) return null;
+            return std.fmt.parseFloat(f64, s[start..pos.*]) catch null;
+        }
+    }.next;
+    if (raw[i] == '[') {
+        i += 1;
+        const lat = parseNum(raw, &i) orelse return null;
+        while (i < raw.len and raw[i] != ',') i += 1;
+        if (i >= raw.len) return null;
+        i += 1;
+        const lng = parseNum(raw, &i) orelse return null;
+        return .{ lat, lng };
+    }
+    if (raw[i] == '{') {
+        const close = std.mem.indexOfScalarPos(u8, raw, i, '}') orelse return null;
+        const sub = raw[i..close];
+        const lat_k = std.mem.indexOf(u8, sub, "\"lat\"") orelse return null;
+        const lng_k = std.mem.indexOf(u8, sub, "\"lng\"") orelse return null;
+        var p_lat = lat_k + 5;
+        while (p_lat < sub.len and sub[p_lat] != ':') p_lat += 1;
+        if (p_lat >= sub.len) return null;
+        p_lat += 1;
+        const lat = parseNum(sub, &p_lat) orelse return null;
+        var p_lng = lng_k + 5;
+        while (p_lng < sub.len and sub[p_lng] != ':') p_lng += 1;
+        if (p_lng >= sub.len) return null;
+        p_lng += 1;
+        const lng = parseNum(sub, &p_lng) orelse return null;
+        return .{ lat, lng };
+    }
+    return null;
+}
+
 fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: []const []const u8, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
     const a = call.arena;
     const use_disp = !isStar(exec.declared.displayed_attributes);
     const use_ret = !isStar(req.attributes_to_retrieve);
-    // Zero-copy fast path when no projection, geo distance, highlight, score, or federation metadata is needed.
-    if (!use_disp and !use_ret and exec.geo_point == null and !req.show_ranking_score and
+    // Zero-copy fast path when no projection, highlight, score, or federation metadata is needed.
+    if (!use_disp and !use_ret and !req.show_ranking_score and
         req.attributes_to_highlight.len == 0 and req.attributes_to_crop.len == 0 and
         !req.show_matches_position and fed_meta == null)
     {
-        try out.appendSlice(a, hit.document);
-        return;
+        if (exec.geo_point) |gp| {
+            if (extractGeoFast(hit.document)) |doc_pt| {
+                const trimmed = std.mem.trimEnd(u8, hit.document, " \t\r\n");
+                if (trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}') {
+                    const dist = haversineMeters(gp[0], gp[1], doc_pt[0], doc_pt[1]);
+                    try out.appendSlice(a, trimmed[0 .. trimmed.len - 1]);
+                    try out.print(a, ",\"_geoDistance\":{d}}}", .{dist});
+                    return;
+                }
+            }
+        } else {
+            try out.appendSlice(a, hit.document);
+            return;
+        }
     }
 
     const parsed = std.json.parseFromSliceLeaky(Value, a, hit.document, .{}) catch {
@@ -2834,6 +3220,24 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
 }
 
 fn searchOne(call: *Call, uid: []const u8) !void {
+    const node = call.node;
+    const use_cache = node.options.cache_bytes > 0;
+    const entry = call.enter(uid, .search, null) catch |err| return noIndex(call, uid, err);
+    defer entry.release();
+    var generation: u64 = 0;
+    var question: []const u8 = "";
+    var hash: u64 = 0;
+    if (use_cache) {
+        generation = entry.generation.load(.monotonic);
+        const asked_for = if (call.req.method == .POST) call.req.body else call.req.target[call.req.path.len..];
+        const narrowed: []const u8 = if (call.scope) |scope| scope.embedded else "";
+        question = try std.fmt.allocPrint(call.arena, "meili\x00{s}\x00{s}", .{ narrowed, asked_for });
+        hash = std.hash.Wyhash.hash(@backingInt(call.req.method), question);
+        if (try entry.cache.getInto(node.io, call.res.gpa, &call.res.body, hash, question, generation)) {
+            server.add(&node.metrics.cache_hits, 1);
+            return;
+        }
+    }
     const req = if (call.req.method == .GET) try parseSearchReqFromQuery(call) else blk: {
         if (call.req.body.len == 0) break :blk SearchReq{};
         const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
@@ -2842,10 +3246,12 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Search body must be a JSON object.", .{});
         break :blk try parseSearchReq(call, parsed.object);
     };
-    const exec = try executeSearch(call, uid, req, null, null);
-    var out: std.ArrayList(u8) = .empty;
-    try writeSearchResponse(call, &out, null, req, exec);
-    return server.text(call.res, out.items);
+    const exec = try executeSearchEntry(call, entry, uid, req, null, null);
+    var body_est: usize = 160;
+    for (exec.result.hits) |hit| body_est += hit.document.len + 32;
+    try call.res.body.ensureUnusedCapacity(call.res.gpa, body_est);
+    try writeSearchResponse(call, &call.res.body, null, req, exec);
+    if (use_cache) entry.cache.put(node, hash, question, generation, call.res.body.items);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

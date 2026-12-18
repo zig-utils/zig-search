@@ -1343,9 +1343,20 @@ pub const Segment = struct {
         return null;
     }
 
+    /// Per-segment single-block LZ4 decompression cache for multi-hit page reads.
+    /// Safe to reuse across calls sharing the same `arena` and `Segment`.
+    pub const DocCache = struct {
+        block_idx: usize = std.math.maxInt(usize),
+        unpacked: []const u8 = &.{},
+    };
+
     /// The bytes stored for a document. They are unpacked into memory from `arena`, or, when
     /// the document's block was not worth packing, are the segment's own bytes.
     pub fn document(self: *const Segment, arena: Allocator, doc: u32) ![]const u8 {
+        return self.documentCached(arena, doc, null);
+    }
+
+    pub fn documentCached(self: *const Segment, arena: Allocator, doc: u32, cache: ?*DocCache) ![]const u8 {
         if (doc >= self.doc_count) return error.InvalidSegment;
         // The last block that starts at or before the document.
         var low: usize = 0;
@@ -1378,10 +1389,19 @@ pub const Segment = struct {
             if (payload.len != total) return error.InvalidSegment;
             return payload[@intCast(before)..][0..@intCast(len)];
         }
+        if (cache) |c| {
+            if (c.block_idx == low and c.unpacked.len == total) {
+                return c.unpacked[@intCast(before)..][0..@intCast(len)];
+            }
+        }
         // A packed block is at most 255 times smaller than what it holds.
         if (total > @as(u64, payload.len) * 255 + 64) return error.InvalidSegment;
         const whole = try arena.alloc(u8, @intCast(total));
         lz4.decompress(payload, whole) catch return error.InvalidSegment;
+        if (cache) |c| {
+            c.block_idx = low;
+            c.unpacked = whole;
+        }
         return whole[@intCast(before)..][0..@intCast(len)];
     }
 
@@ -1482,7 +1502,7 @@ pub const Segment = struct {
         var docs: std.ArrayList(u32) = .empty;
         var doc = main.advance(0);
         while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
-            if (searcher.allows(doc)) try docs.append(arena, doc);
+            try docs.append(arena, doc);
         }
         if (docs.items.len == 0) return null;
         if (more_ways and docs.items.len < options.typos_below) return null;
@@ -1556,19 +1576,156 @@ pub const Segment = struct {
         return .{ .typos = typos };
     }
 
+    /// Counts documents matching the query as typed without allocating a doc-ID array.
+    /// Populates `memo` when provided so a subsequent `searchWithMemo` reuses FST lookups.
+    /// Returns null in the same cases as `matching` (fewer matches than `typos_below`, or
+    /// non-plain stage, or empty required group).
+    pub fn countMatching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: ?*Memo) !?usize {
+        const ready = (try self.prepare(arena, query, options)) orelse return null;
+        var more_ways = options.split_join;
+        for (ready.words) |word| more_ways = more_ways or word.typos > 0;
+        if (options.stage) |stage| {
+            if (stage.part != .all or stage.ways[0] != .as_typed) return null;
+            more_ways = false;
+        }
+        if (options.allow) |allow| {
+            for (allow.required) |group| {
+                if (group.len == 0) return null;
+            }
+        }
+
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms };
+        const found = try arena.alloc([]const Source, ready.words.len);
+        for (found, ready.words) |*slot, word| {
+            slot.* = try searcher.sources(word, .without_typos);
+            if (slot.len == 0) return null;
+        }
+
+        // O(1) fast path: single word with pairwise-disjoint posting lists and no filter/deletions.
+        if (found.len == 1 and options.allow == null and (found[0].len == 1 or (ready.fields.len == 1 and !ready.words[0].as_prefix and options.synonyms == null))) {
+            var total: usize = 0;
+            for (found[0]) |src| total += postings.Iterator.init(src.list).len();
+            if (total == 0) return null;
+            if (more_ways and total < options.typos_below) return null;
+            return total;
+        }
+
+        var main = try Intersection.init(arena, found, null, false);
+        var fewest: u64 = std.math.maxInt(u64);
+        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
+        const narrow = (try searcher.narrowing(arena, fewest)) orelse return null;
+        if (narrow.len > 0) {
+            const together = try arena.alloc(Union, main.unions.len + narrow.len);
+            @memcpy(together[0..main.unions.len], main.unions);
+            @memcpy(together[main.unions.len..], narrow);
+            main = try Intersection.of(arena, together);
+        }
+        var count: usize = 0;
+        if (main.unions.len == 1 and main.unions[0].heap_len == 1 and options.stop == null) {
+            // Direct single posting-list scan without Union/Intersection dispatch overhead.
+            const list = &main.unions[0].lists[main.unions[0].heap[0].idx];
+            var doc = list.doc;
+            if (options.allow) |allow| {
+                while (doc != postings.no_more) : (doc = list.next()) {
+                    count += @intFromBool(allow.passes(allow.context, doc));
+                }
+            } else {
+                // Already handled above for found.len == 1, but covers general single-list cases.
+                while (doc != postings.no_more) : (doc = list.next()) count += 1;
+            }
+        } else {
+            main.allow = options.allow;
+            main.stop = options.stop;
+            var doc = main.advance(0);
+            while (doc != postings.no_more) : (doc = main.advance(doc + 1)) {
+                count += 1;
+            }
+        }
+        if (options.stop) |stop| {
+            if (stop.hit) return count;
+        }
+        if (count == 0) return null;
+        if (more_ways and count < options.typos_below) return null;
+        return count;
+    }
+
+    /// Counts up to `target` documents matching the query's stage as typed, without scoring.
+    /// Used by multi-segment `wayFor` to decide whether typos are needed.
+    pub fn countAsTypedUpTo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, target: usize) !usize {
+        if (target == 0) return 0;
+        const ready = (try self.prepare(arena, query, options)) orelse return 0;
+        if (options.allow) |allow| {
+            for (allow.required) |group| {
+                if (group.len == 0) return 0;
+            }
+        }
+        var words: []const Word = ready.words;
+        if (options.stage) |stage| switch (stage.part) {
+            .all => {},
+            .first => |kept| {
+                if (kept == 0 or kept >= words.len) return 0;
+                words = words[0..kept];
+            },
+            .without => |left_out| {
+                if (words.len <= 1 or left_out >= words.len) return 0;
+                const rest = try arena.alloc(Word, words.len - 1);
+                @memcpy(rest[0..left_out], words[0..left_out]);
+                @memcpy(rest[left_out..], words[left_out + 1 ..]);
+                words = rest;
+            },
+            .one_out => return 0,
+        };
+
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = @constCast(words), .limit = target, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .synonyms = options.synonyms };
+        const found = try arena.alloc([]const Source, words.len);
+        for (found, words) |*slot, word| {
+            slot.* = try searcher.sources(word, .without_typos);
+            if (slot.len == 0) return 0;
+        }
+
+        if (found.len == 1 and options.allow == null and (found[0].len == 1 or (ready.fields.len == 1 and !words[0].as_prefix and options.synonyms == null))) {
+            var total: usize = 0;
+            for (found[0]) |src| total += postings.Iterator.init(src.list).len();
+            return @min(target, total);
+        }
+
+        var main = try Intersection.init(arena, found, null, false);
+        var fewest: u64 = std.math.maxInt(u64);
+        for (main.unions) |word_union| fewest = @min(fewest, word_union.cost);
+        const narrow = (try searcher.narrowing(arena, fewest)) orelse return 0;
+        if (narrow.len > 0) {
+            const together = try arena.alloc(Union, main.unions.len + narrow.len);
+            @memcpy(together[0..main.unions.len], main.unions);
+            @memcpy(together[main.unions.len..], narrow);
+            main = try Intersection.of(arena, together);
+        }
+        main.allow = options.allow;
+        main.stop = options.stop;
+        var count: usize = 0;
+        var doc = main.advance(0);
+        while (doc != postings.no_more and count < target) : (doc = main.advance(doc + 1)) {
+            count += 1;
+        }
+        return count;
+    }
+
     pub fn search(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !SearchResult {
+        var memo = Memo{};
+        return self.searchWithMemo(arena, query, options, &memo);
+    }
+
+    pub fn searchWithMemo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: *Memo) !SearchResult {
         const none = SearchResult{ .docs = &.{}, .scores = &.{}, .exhaustive = true };
         const prepared = try self.prepare(arena, query, options);
         if (options.limit == 0) return .{ .docs = &.{}, .scores = &.{}, .exhaustive = false };
         const ready = prepared orelse return none;
         const searched = ready.fields;
         const all = ready.words;
-        var memo = Memo{};
         if (options.stage) |stage| switch (stage.part) {
-            .all => return searchWay(arena, searched, all, options, &memo, stage.ways[0]),
+            .all => return searchWay(arena, searched, all, options, memo, stage.ways[0]),
             .first => |kept| {
                 std.debug.assert(kept > 0 and kept < all.len);
-                const result = try searchWay(arena, searched, all[0..kept], options, &memo, stage.ways[0]);
+                const result = try searchWay(arena, searched, all[0..kept], options, memo, stage.ways[0]);
                 for (result.scores) |*score| score.missing += @intCast(all.len - kept);
                 return result;
             },
@@ -1577,7 +1734,7 @@ pub const Segment = struct {
                 const rest = try arena.alloc(Word, all.len - 1);
                 @memcpy(rest[0..left_out], all[0..left_out]);
                 @memcpy(rest[left_out..], all[left_out + 1 ..]);
-                const result = try searchWay(arena, searched, rest, options, &memo, stage.ways[0]);
+                const result = try searchWay(arena, searched, rest, options, memo, stage.ways[0]);
                 for (result.scores) |*score| score.missing += 1;
                 return result;
             },
@@ -1589,7 +1746,7 @@ pub const Segment = struct {
                     const rest = try arena.alloc(Word, all.len - 1);
                     @memcpy(rest[0..left_out], all[0..left_out]);
                     @memcpy(rest[left_out..], all[left_out + 1 ..]);
-                    const result = try searchWay(arena, searched, rest, options, &memo, stage.ways[left_out]);
+                    const result = try searchWay(arena, searched, rest, options, memo, stage.ways[left_out]);
                     for (result.docs, result.scores) |doc, score| {
                         var charged = score;
                         charged.missing += 1;
@@ -1601,8 +1758,9 @@ pub const Segment = struct {
                 return bestOf(arena, found.items, options.limit, complete, options.tie);
             },
         };
-        const whole = try searchWords(arena, searched, all, options, &memo);
+        const whole = try searchWords(arena, searched, all, options, memo);
         if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
+        if (options.stop) |stop| if (stop.look()) return whole;
 
         // Nothing has every word. First try leaving out any one of them.
         var found: std.ArrayList(Found) = .empty;
@@ -1611,7 +1769,7 @@ pub const Segment = struct {
             const rest = try arena.alloc(Word, all.len - 1);
             @memcpy(rest[0..left_out], all[0..left_out]);
             @memcpy(rest[left_out..], all[left_out + 1 ..]);
-            const result = try searchWords(arena, searched, rest, options, &memo);
+            const result = try searchWords(arena, searched, rest, options, memo);
             for (result.docs, result.scores) |doc, score| {
                 var charged = score;
                 charged.missing += 1;
@@ -1625,8 +1783,9 @@ pub const Segment = struct {
         // whole word: only the last word typed can be the start of one.
         var kept = all.len - 1;
         while (kept > 1) {
+            if (options.stop) |stop| if (stop.look()) return none;
             kept -= 1;
-            const result = try searchWords(arena, searched, all[0..kept], options, &memo);
+            const result = try searchWords(arena, searched, all[0..kept], options, memo);
             if (result.docs.len == 0 and kept > 1) continue;
             for (result.scores) |*score| score.missing += @intCast(all.len - kept);
             return result;
@@ -1815,7 +1974,7 @@ pub const Typed = struct {
 
 /// The lists each word of one query was found to match through. A query that matches nothing
 /// is tried again in other ways, mostly with the same words: each is looked up once.
-const Memo = struct {
+pub const Memo = struct {
     entries: std.ArrayList(Entry) = .empty,
 
     const Entry = struct {
@@ -2103,7 +2262,7 @@ const Searcher = struct {
             var seen: usize = 0;
             var doc = both.advance(0);
             while (doc != postings.no_more and seen < self.limit) : (doc = both.advance(doc + 1)) {
-                seen += @intFromBool(self.allows(doc));
+                seen += 1;
             }
             if (seen < self.limit) return null;
         }
@@ -2331,8 +2490,8 @@ const Searcher = struct {
     /// Offers a document with a score it is known to reach. It is kept if that is among the
     /// best `limit`, and a document offered twice keeps its better score. Returns true when
     /// a matching document was left out for it: this one, or the worst one kept.
+    /// Caller's `Intersection` already enforced `self.allow`.
     fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !bool {
-        if (!self.allows(doc)) return false;
         const key = score.keyBy(self.rules);
         var left_out = false;
         if (kept.contains(doc)) {
@@ -2400,6 +2559,8 @@ const Searcher = struct {
             lists.allow = self.allow;
             lists.stop = self.stop;
             var doc = lists.advance(0);
+            const first_class = first == 0;
+            const has_more_classes = end < found.len;
             if (self.tie) |tie| {
                 // Keep only the best `room` documents of this class in a streaming max-heap,
                 // avoiding O(N log N) sorting of the entire posting class.
@@ -2407,7 +2568,7 @@ const Searcher = struct {
                 var more = false;
                 if (room == 0) {
                     while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        if (!first_class and taken.contains(doc)) continue;
                         return false;
                     }
                     first = end;
@@ -2424,7 +2585,7 @@ const Searcher = struct {
                     var heap: std.ArrayList(Keyed) = .empty;
                     if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
                     while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        if (!first_class and taken.contains(doc)) continue;
                         const k = key_fn(tie.context, doc);
                         const item = Keyed{ .key = k, .doc = doc };
                         if (heap.items.len < room) {
@@ -2460,7 +2621,7 @@ const Searcher = struct {
                         }
                     }.lt);
                     for (heap.items) |member| {
-                        try taken.put(self.arena, member.doc, {});
+                        if (has_more_classes) try taken.put(self.arena, member.doc, {});
                         try docs.append(self.arena, member.doc);
                         try scores.append(self.arena, score);
                     }
@@ -2468,7 +2629,7 @@ const Searcher = struct {
                     var heap: std.ArrayList(u32) = .empty;
                     if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
                     while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                        if (taken.contains(doc) or !self.allows(doc)) continue;
+                        if (!first_class and taken.contains(doc)) continue;
                         if (heap.items.len < room) {
                             try heap.append(self.arena, doc);
                             var at = heap.items.len - 1;
@@ -2501,7 +2662,7 @@ const Searcher = struct {
                         }
                     }.before);
                     for (heap.items) |member| {
-                        try taken.put(self.arena, member, {});
+                        if (has_more_classes) try taken.put(self.arena, member, {});
                         try docs.append(self.arena, member);
                         try scores.append(self.arena, score);
                     }
@@ -2511,9 +2672,9 @@ const Searcher = struct {
                 continue;
             }
             while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
-                if (taken.contains(doc) or !self.allows(doc)) continue;
+                if (!first_class and taken.contains(doc)) continue;
                 if (docs.items.len == self.limit) return false;
-                try taken.put(self.arena, doc, {});
+                if (has_more_classes) try taken.put(self.arena, doc, {});
                 try docs.append(self.arena, doc);
                 try scores.append(self.arena, score);
             }
@@ -2630,27 +2791,69 @@ const Searcher = struct {
         scorer.rules = self.rules;
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
+        // Use a max-heap when limit > 32 (and bounded) or append+sort when unbounded,
+        // avoiding O(N^2) `hits.insert` shifts on large limits / faceted / grouped queries.
+        const use_unbounded = self.limit == std.math.maxInt(usize);
+        const use_heap = !use_unbounded and self.limit > 32;
+        const hitBefore = struct {
+            fn lt(tie: ?Tie, a: Hit, b: Hit) bool {
+                if (a.key != b.key) return a.key < b.key;
+                if (tie != null) return a.doc != b.doc and Tie.first(tie, a.doc, b.doc);
+                return a.doc < b.doc;
+            }
+        }.lt;
+
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
-            if (self.allows(candidate)) {
-                pass.matched += 1;
-                const score = try scorer.score(candidate);
-                const key = score.keyBy(self.rules);
+            // `main.advance` already enforced `self.allow`.
+            pass.matched += 1;
+            const score = try scorer.score(candidate);
+            const key = score.keyBy(self.rules);
+            const item = Hit{ .key = key, .doc = candidate, .score = score };
+            if (use_unbounded) {
+                try hits.append(self.arena, item);
+            } else if (use_heap) {
+                if (hits.items.len < self.limit) {
+                    try hits.append(self.arena, item);
+                    var at = hits.items.len - 1;
+                    while (at > 0) {
+                        const parent = (at - 1) / 2;
+                        if (!hitBefore(self.tie, hits.items[parent], hits.items[at])) break;
+                        std.mem.swap(Hit, &hits.items[parent], &hits.items[at]);
+                        at = parent;
+                    }
+                } else if (hitBefore(self.tie, item, hits.items[0])) {
+                    hits.items[0] = item;
+                    var at: usize = 0;
+                    while (true) {
+                        var worst_idx = at;
+                        const l = 2 * at + 1;
+                        const r = 2 * at + 2;
+                        if (l < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[l])) worst_idx = l;
+                        if (r < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[r])) worst_idx = r;
+                        if (worst_idx == at) break;
+                        std.mem.swap(Hit, &hits.items[at], &hits.items[worst_idx]);
+                        at = worst_idx;
+                    }
+                }
+            } else {
                 const beats_worst = hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key or
                     (self.tie != null and key == hits.items[hits.items.len - 1].key and Tie.first(self.tie, candidate, hits.items[hits.items.len - 1].doc));
                 if (beats_worst) {
                     if (hits.items.len == self.limit) hits.items.len -= 1;
-                    // After every hit that is at least as good: without an order of the
-                    // caller's those have lower ids.
                     var at = hits.items.len;
                     while (at > 0 and (hits.items[at - 1].key > key or (self.tie != null and hits.items[at - 1].key == key and Tie.first(self.tie, candidate, hits.items[at - 1].doc)))) at -= 1;
-                    try hits.insert(self.arena, at, .{ .key = key, .doc = candidate, .score = score });
+                    try hits.insert(self.arena, at, item);
                 }
             }
 
             // With an order of the caller's a later document that matches as well as the worst
             // may still come before it, so a stream is left only when it cannot even do that.
-            const worst = if (hits.items.len == self.limit) hits.items[hits.items.len - 1].key +| @intFromBool(self.tie != null) else std.math.maxInt(u64);
+            const worst_hit_key = if (hits.items.len == self.limit)
+                (if (use_heap) hits.items[0].key else hits.items[hits.items.len - 1].key)
+            else
+                std.math.maxInt(u64);
+            const worst = if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null) else std.math.maxInt(u64);
             if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;
@@ -2673,6 +2876,10 @@ const Searcher = struct {
             candidate = main.advance(next);
             // A filter narrows `main` and not the streams, so it may land further on.
             std.debug.assert(candidate == next or self.allow != null);
+        }
+
+        if (use_unbounded or use_heap) {
+            std.sort.pdq(Hit, hits.items, self.tie, hitBefore);
         }
 
         pass.docs = try self.arena.alloc(u32, hits.items.len);
@@ -2920,23 +3127,26 @@ fn pairDistance(first: []const u32, second: []const u32) u16 {
 /// The documents in any of several posting lists, in order, without duplicates. A min-heap keeps
 /// the list with the smallest current document on top.
 const Union = struct {
+    const Entry = struct { doc: u32, idx: u32 };
+
     sources: []const Source,
     lists: []postings.Iterator,
-    /// Indexes into `lists`, ordered as a heap on each list's current document.
-    heap: []u32,
+    /// Inline `(doc, idx)` heap entries so `siftDown` / `collect` never chase ~600-byte `Iterator` strides.
+    heap: []Entry,
     heap_len: usize,
     /// Total length of the lists: an upper bound on how many documents the union holds.
     cost: u64,
 
     fn init(arena: Allocator, sources: []const Source) !Union {
         const lists = try arena.alloc(postings.Iterator, sources.len);
-        const heap = try arena.alloc(u32, sources.len);
+        const heap = try arena.alloc(Entry, sources.len);
         var self = Union{ .sources = sources, .lists = lists, .heap = heap, .heap_len = 0, .cost = 0 };
         for (lists, sources, 0..) |*list, source, i| {
             list.* = postings.Iterator.init(source.list);
             self.cost += list.len();
-            if (list.next() == postings.no_more) continue;
-            heap[self.heap_len] = @intCast(i);
+            const first_doc = list.next();
+            if (first_doc == postings.no_more) continue;
+            heap[self.heap_len] = .{ .doc = first_doc, .idx = @intCast(i) };
             self.heap_len += 1;
         }
         var i = self.heap_len / 2;
@@ -2951,35 +3161,52 @@ const Union = struct {
         return unions[a].cost < unions[b].cost;
     }
 
-    fn docAt(self: *const Union, slot: usize) u32 {
-        return self.lists[self.heap[slot]].doc;
+    inline fn docAt(self: *const Union, slot: usize) u32 {
+        return self.heap[slot].doc;
     }
 
     fn siftDown(self: *Union, start: usize) void {
         var parent = start;
+        const item = self.heap[parent];
+        const n = self.heap_len;
         while (true) {
-            var smallest = parent;
             const left = 2 * parent + 1;
+            if (left >= n) break;
             const right = left + 1;
-            if (left < self.heap_len and self.docAt(left) < self.docAt(smallest)) smallest = left;
-            if (right < self.heap_len and self.docAt(right) < self.docAt(smallest)) smallest = right;
-            if (smallest == parent) return;
-            std.mem.swap(u32, &self.heap[parent], &self.heap[smallest]);
+            const smallest = if (right < n and self.heap[right].doc < self.heap[left].doc) right else left;
+            if (item.doc <= self.heap[smallest].doc) break;
+            self.heap[parent] = self.heap[smallest];
             parent = smallest;
         }
+        self.heap[parent] = item;
     }
 
     /// The document the union is on, or `no_more`.
-    fn current(self: *const Union) u32 {
-        return if (self.heap_len == 0) postings.no_more else self.docAt(0);
+    inline fn current(self: *const Union) u32 {
+        return if (self.heap_len == 0) postings.no_more else self.heap[0].doc;
     }
 
     /// Moves to the first document at or after `target`.
     fn advance(self: *Union, target: u32) u32 {
-        while (self.heap_len > 0 and self.docAt(0) < target) {
-            if (self.lists[self.heap[0]].advance(target) == postings.no_more) {
+        if (self.heap_len == 1) {
+            if (self.heap[0].doc < target) {
+                const next_doc = self.lists[self.heap[0].idx].advance(target);
+                if (next_doc == postings.no_more) {
+                    self.heap_len = 0;
+                    return postings.no_more;
+                }
+                self.heap[0].doc = next_doc;
+            }
+            return self.heap[0].doc;
+        }
+        while (self.heap_len > 0 and self.heap[0].doc < target) {
+            const next_doc = self.lists[self.heap[0].idx].advance(target);
+            if (next_doc == postings.no_more) {
                 self.heap_len -= 1;
+                if (self.heap_len == 0) return postings.no_more;
                 self.heap[0] = self.heap[self.heap_len];
+            } else {
+                self.heap[0].doc = next_doc;
             }
             self.siftDown(0);
         }
@@ -2989,8 +3216,8 @@ const Union = struct {
     /// Appends the index of every list that is on `doc`. They sit together at the top of the
     /// heap, so only that corner of it is visited.
     fn collect(self: *const Union, doc: u32, slot: usize, out: *std.ArrayList(u32), arena: Allocator) Allocator.Error!void {
-        if (slot >= self.heap_len or self.docAt(slot) != doc) return;
-        try out.append(arena, self.heap[slot]);
+        if (slot >= self.heap_len or self.heap[slot].doc != doc) return;
+        try out.append(arena, self.heap[slot].idx);
         try self.collect(doc, 2 * slot + 1, out, arena);
         try self.collect(doc, 2 * slot + 2, out, arena);
     }

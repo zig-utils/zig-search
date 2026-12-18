@@ -207,6 +207,7 @@ pub const Cache = struct {
     const Slot = struct { hash: u64 = 0, generation: u64 = 0, used: u64 = 0, key: []u8 = &.{}, body: []u8 = &.{} };
 
     mutex: Io.Mutex = .init,
+    has_table: std.atomic.Value(bool) = .init(false),
     table: []Slot = &.{},
     clock: u64 = 0,
 
@@ -215,6 +216,7 @@ pub const Cache = struct {
     }
 
     pub fn get(self: *Cache, io: Io, arena: Allocator, hash: u64, key: []const u8, generation: u64) ?[]const u8 {
+        if (!self.has_table.load(.acquire)) return null;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.table.len == 0) return null;
@@ -227,6 +229,22 @@ pub const Cache = struct {
         return null;
     }
 
+    /// Appends a cached body directly into `out`, avoiding an intermediate `arena.dupe` copy.
+    pub fn getInto(self: *Cache, io: Io, out_gpa: Allocator, out: *std.ArrayList(u8), hash: u64, key: []const u8, generation: u64) !bool {
+        if (!self.has_table.load(.acquire)) return false;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.table.len == 0) return false;
+        for (self.row(hash)) |*slot| {
+            if (slot.hash != hash or slot.generation != generation or !std.mem.eql(u8, slot.key, key)) continue;
+            self.clock += 1;
+            slot.used = self.clock;
+            try out.appendSlice(out_gpa, slot.body);
+            return true;
+        }
+        return false;
+    }
+
     pub fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
         if (key.len + body.len > largest or node.options.cache_bytes == 0) return;
         const gpa = node.gpa;
@@ -235,6 +253,7 @@ pub const Cache = struct {
         if (self.table.len == 0) {
             self.table = gpa.alloc(Slot, rows * places) catch return;
             @memset(self.table, .{});
+            self.has_table.store(true, .release);
         }
         const candidates = self.row(hash);
         var slot = &candidates[0];
@@ -411,17 +430,23 @@ pub fn print(res: *http.Response, comptime fmt: []const u8, args: anytype) !void
 pub fn string(res: *http.Response, bytes: []const u8) !void {
     try res.body.ensureUnusedCapacity(res.gpa, bytes.len + 2);
     res.body.appendAssumeCapacity('"');
-    for (bytes) |byte| {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const byte = bytes[i];
+        if (byte >= 0x20 and byte != '"' and byte != '\\') continue;
+        if (i > start) try res.body.appendSlice(res.gpa, bytes[start..i]);
         switch (byte) {
             '"' => try text(res, "\\\""),
             '\\' => try text(res, "\\\\"),
             '\n' => try text(res, "\\n"),
             '\r' => try text(res, "\\r"),
             '\t' => try text(res, "\\t"),
-            0...8, 11, 12, 14...0x1f => try print(res, "\\u{x:0>4}", .{byte}),
-            else => try res.body.append(res.gpa, byte),
+            else => try print(res, "\\u{x:0>4}", .{byte}),
         }
+        start = i + 1;
     }
+    if (start < bytes.len) try res.body.appendSlice(res.gpa, bytes[start..]);
     try res.body.append(res.gpa, '"');
 }
 
@@ -1033,9 +1058,13 @@ pub const Call = struct {
         const given = self.bearer() orelse return error.Unauthorized;
         var hash: [32]u8 = undefined;
         Sha256.hash(given, &hash, .{});
+        return self.accessLockedHashed(given, hash, key_out, true);
+    }
+
+    fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
         if (std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
             const namespace = self.req.header("X-Namespace") orelse default_namespace;
-            return .{ .root = true, .role = .admin, .namespace = try self.arena.dupe(u8, namespace), .collections = "*" };
+            return .{ .root = true, .role = .admin, .namespace = if (dupe_slices and namespace.ptr != default_namespace.ptr) try self.arena.dupe(u8, namespace) else namespace, .collections = "*" };
         }
         if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
         const key = self.node.keys.get(hash) orelse {
@@ -1045,7 +1074,12 @@ pub const Call = struct {
         };
         if (key.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= key.expires) return error.Unauthorized;
         if (key_out) |slot| slot.* = key;
-        return .{ .root = false, .role = key.role, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
+        return .{
+            .root = false,
+            .role = key.role,
+            .namespace = if (dupe_slices) try self.arena.dupe(u8, key.namespace) else key.namespace,
+            .collections = if (dupe_slices) try self.arena.dupe(u8, key.collections) else key.collections,
+        };
     }
 
     /// A scoped key: its key's namespace, collections and rate, for searches only, with what
@@ -1089,12 +1123,17 @@ pub const Call = struct {
     /// Finds a collection for a request that reads or writes it, and counts the request. The
     /// caller releases what it is given.
     pub fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
+        // Hash the API key before acquiring `node.lock` to keep crypto out of the critical section.
+        const given = self.bearer() orelse return error.Unauthorized;
+        var hash: [32]u8 = undefined;
+        Sha256.hash(given, &hash, .{});
+
         const node = self.node;
         const io = node.io;
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
         var key: ?*Key = null;
-        const access = try self.accessLocked(&key);
+        const access = try self.accessLockedHashed(given, hash, &key, false);
         if (use == .write and access.role == .search) return error.Forbidden;
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
         if (!allows(access.collections, name)) return error.Forbidden;
@@ -1572,18 +1611,22 @@ pub const Call = struct {
         defer entry.release();
 
         // The same question of an unchanged collection has the same answer.
-        const generation = entry.generation.load(.monotonic);
-        const asked_for = if (self.req.method == .POST) self.req.body else self.req.target[self.req.path.len..];
-        // With a scoped key, the same words are another question.
+        const use_cache = node.options.cache_bytes > 0;
+        const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
         const narrowed: []const u8 = if (self.scope) |scope| scope.filter else "";
-        const question = if (narrowed.len == 0) asked_for else try std.fmt.allocPrint(self.arena, "{s}\x00{s}", .{ narrowed, asked_for });
-        const hash = std.hash.Wyhash.hash(@backingInt(self.req.method), question);
-        if (entry.cache.get(node.io, self.arena, hash, question, generation)) |kept| {
-            try text(res, kept);
-            try res.addHeader("X-Cache: hit");
-            add(&node.metrics.cache_hits, 1);
-            node.metrics.searched(http.io.monotonicNs() - started);
-            return;
+        var question: []const u8 = "";
+        var hash: u64 = 0;
+        if (use_cache) {
+            const asked_for = if (self.req.method == .POST) self.req.body else self.req.target[self.req.path.len..];
+            // With a scoped key, the same words are another question.
+            question = if (narrowed.len == 0) asked_for else try std.fmt.allocPrint(self.arena, "{s}\x00{s}", .{ narrowed, asked_for });
+            hash = std.hash.Wyhash.hash(@backingInt(self.req.method), question);
+            if (try entry.cache.getInto(node.io, res.gpa, &res.body, hash, question, generation)) {
+                try res.addHeader("X-Cache: hit");
+                add(&node.metrics.cache_hits, 1);
+                node.metrics.searched(http.io.monotonicNs() - started);
+                return;
+            }
         }
 
         var from = try self.asked();
@@ -1641,6 +1684,9 @@ pub const Call = struct {
 
         const result = try entry.collection.find(self.arena, from.q, options);
 
+        var body_est: usize = 128;
+        for (result.hits) |hit| body_est += hit.document.len + 96;
+        try res.body.ensureUnusedCapacity(res.gpa, body_est);
         try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ result.found, result.found_exact, result.partial });
         for (result.hits, 0..) |hit, at| {
             if (at > 0) try text(res, ",");
@@ -1692,10 +1738,11 @@ pub const Call = struct {
             try text(res, "]");
         }
         try text(res, "}\n");
-        if (result.partial) add(&node.metrics.partial, 1) else entry.cache.put(node, hash, question, generation, res.body.items);
+        if (result.partial) add(&node.metrics.partial, 1) else if (use_cache) entry.cache.put(node, hash, question, generation, res.body.items);
         const took = http.io.monotonicNs() - started;
         node.metrics.searched(took);
-        try res.addHeader(try std.fmt.allocPrint(self.arena, "Server-Timing: search;dur={d:.3}", .{@as(f64, @floatFromInt(took)) / std.time.ns_per_ms}));
+        const us = took / 1000;
+        try res.addHeader(try std.fmt.allocPrint(self.arena, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }));
     }
 
     // ---- Aliases ----

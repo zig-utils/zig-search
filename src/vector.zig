@@ -84,28 +84,50 @@ pub fn vectorStride(dims: u16, quant: Quantization) usize {
 /// Quantizes an `f32` vector into `out` (length `vectorStride(dims, quant)`).
 pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: []u8) void {
     @memset(out, 0);
-    var norm_sq: f32 = 0;
-    for (values) |v| norm_sq += v * v;
+    // Single-pass SIMD norm_sq + max_abs (avoids loading `values` twice).
+    var v_norm: @Vector(8, f32) = @splat(0.0);
+    var v_max: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= values.len) : (i += 8) {
+        const v: @Vector(8, f32) = values[i..][0..8].*;
+        v_norm = @mulAdd(@Vector(8, f32), v, v, v_norm);
+        v_max = @max(v_max, @abs(v));
+    }
+    var norm_sq: f32 = @reduce(.Add, v_norm);
+    var raw_max_abs: f32 = @reduce(.Max, v_max);
+    while (i < values.len) : (i += 1) {
+        const v = values[i];
+        norm_sq += v * v;
+        const a = @abs(v);
+        if (a > raw_max_abs) raw_max_abs = a;
+    }
     const inv_norm: f32 = if (metric == .cosine and norm_sq > 0) 1.0 / @sqrt(norm_sq) else 1.0;
 
     switch (quant) {
         .int8 => {
-            var max_abs: f32 = 0;
-            for (values) |v| {
-                const a = @abs(v * inv_norm);
-                if (a > max_abs) max_abs = a;
-            }
+            const max_abs = raw_max_abs * inv_norm;
             const scale: f32 = if (max_abs > 0) max_abs / 127.0 else 1.0;
-            const inv_scale: f32 = if (max_abs > 0) 127.0 / max_abs else 0.0;
+            const factor: f32 = if (max_abs > 0) inv_norm * (127.0 / max_abs) else 0.0;
             const q = out[8..][0..values.len];
             var q_norm_sq: f32 = 0;
-            for (values, 0..) |v, i| {
-                const scaled = @round(v * inv_norm * inv_scale);
-                const clamped = std.math.clamp(scaled, -127.0, 127.0);
+            var j: usize = 0;
+            const v_fac: @Vector(8, f32) = @splat(factor);
+            const v_lo: @Vector(8, f32) = @splat(-127.0);
+            const v_hi: @Vector(8, f32) = @splat(127.0);
+            var v_qnorm: @Vector(8, f32) = @splat(0.0);
+            while (j + 8 <= values.len) : (j += 8) {
+                const v: @Vector(8, f32) = values[j..][0..8].*;
+                const clamped = std.math.clamp(@round(v * v_fac), v_lo, v_hi);
+                const qi: @Vector(8, i8) = @intFromFloat(clamped);
+                q[j..][0..8].* = @bitCast(qi);
+                v_qnorm = @mulAdd(@Vector(8, f32), clamped, clamped, v_qnorm);
+            }
+            q_norm_sq = @reduce(.Add, v_qnorm);
+            while (j < values.len) : (j += 1) {
+                const clamped = std.math.clamp(@round(values[j] * factor), -127.0, 127.0);
                 const qi: i8 = @intFromFloat(clamped);
-                q[i] = @bitCast(qi);
-                const qf: f32 = @floatFromInt(qi);
-                q_norm_sq += qf * qf;
+                q[j] = @bitCast(qi);
+                q_norm_sq += clamped * clamped;
             }
             // For cosine, normalize by the quantized vector's exact L2 norm so ||q * scale|| == 1.0 exactly,
             // eliminating norm-drift rounding bias with zero extra storage or query cost.
@@ -115,9 +137,17 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
             std.mem.writeInt(u32, out[4..8], @bitCast(stored_norm_sq), .little);
         },
         .binary => {
-            for (values, 0..) |v, i| {
-                if (v >= 0) {
-                    out[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+            var j: usize = 0;
+            while (j + 8 <= values.len) : (j += 8) {
+                var byte: u8 = 0;
+                inline for (0..8) |b| {
+                    if (values[j + b] >= 0) byte |= @as(u8, 1) << b;
+                }
+                out[j / 8] = byte;
+            }
+            while (j < values.len) : (j += 1) {
+                if (values[j] >= 0) {
+                    out[j / 8] |= @as(u8, 1) << @intCast(j % 8);
                 }
             }
         },
@@ -297,7 +327,29 @@ const Candidate = struct {
         if (a.dist < b.dist) return .gt;
         return std.math.order(b.node, a.node);
     }
+
+    inline fn worseThan(a: Candidate, b: Candidate) bool {
+        return if (a.dist != b.dist) a.dist > b.dist else a.node > b.node;
+    }
 };
+
+/// Replaces the root (worst element) of a max-heap (`Candidate.orderMax`) with `item`
+/// in a single downward sift, avoiding separate `pop()` + `push()`.
+inline fn replaceMaxTop(heap: *std.PriorityQueue(Candidate, void, Candidate.orderMax), item: Candidate) void {
+    const items = heap.items;
+    const n = items.len;
+    var at: usize = 0;
+    while (true) {
+        const l = 2 * at + 1;
+        if (l >= n) break;
+        const r = l + 1;
+        const child = if (r < n and Candidate.worseThan(items[r], items[l])) r else l;
+        if (!Candidate.worseThan(items[child], item)) break;
+        items[at] = items[child];
+        at = child;
+    }
+    items[at] = item;
+}
 
 pub const Builder = struct {
     allocator: Allocator,
@@ -306,6 +358,7 @@ pub const Builder = struct {
     quantization: Quantization,
     m: u16,
     m0: u16,
+    l0_stride: usize,
     ef_construction: u16,
     stride: usize,
     prng: std.Random.DefaultPrng,
@@ -314,8 +367,11 @@ pub const Builder = struct {
     node_to_doc: std.ArrayList(u32) = .empty,
     vectors: std.ArrayList(u8) = .empty,
     levels: std.ArrayList(u8) = .empty,
-    /// Per node, per layer (0..=level): neighbor node ids.
-    neighbors: std.ArrayList(std.ArrayList(std.ArrayList(u32))) = .empty,
+    /// Flat contiguous layer-0 adjacency (`count * (m0 + 1)`), eliminating N heap allocs & pointer chasing.
+    layer0: std.ArrayList(u32) = .empty,
+    layer0_len: std.ArrayList(u16) = .empty,
+    /// Upper-layer adjacency (layers 1..=level), stored only for the ~6% of nodes with `level > 0`.
+    upper: std.AutoHashMapUnmanaged(u32, std.ArrayList(std.ArrayList(u32))) = .empty,
     entry_point: u32 = 0,
     max_level: u8 = 0,
 
@@ -332,14 +388,16 @@ pub const Builder = struct {
 
     pub fn init(allocator: Allocator, spec: Spec) Builder {
         const m: u16 = @max(4, spec.m);
+        const m0: u16 = m * 2;
         return .{
             .allocator = allocator,
             .dims = spec.dims,
             .metric = spec.metric,
             .quantization = spec.quantization,
             .m = m,
-            .m0 = m * 2,
-            .ef_construction = @max(m * 2, spec.ef_construction),
+            .m0 = m0,
+            .l0_stride = @as(usize, m0) + 1,
+            .ef_construction = @max(m0, spec.ef_construction),
             .stride = vectorStride(spec.dims, spec.quantization),
             .prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15),
             .ml = 1.0 / @log(@as(f64, @floatFromInt(m))),
@@ -350,11 +408,14 @@ pub const Builder = struct {
         self.node_to_doc.deinit(self.allocator);
         self.vectors.deinit(self.allocator);
         self.levels.deinit(self.allocator);
-        for (self.neighbors.items) |*layers| {
+        self.layer0.deinit(self.allocator);
+        self.layer0_len.deinit(self.allocator);
+        var it = self.upper.valueIterator();
+        while (it.next()) |layers| {
             for (layers.items) |*list| list.deinit(self.allocator);
             layers.deinit(self.allocator);
         }
-        self.neighbors.deinit(self.allocator);
+        self.upper.deinit(self.allocator);
         self.visited.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.selected.deinit(self.allocator);
@@ -372,6 +433,15 @@ pub const Builder = struct {
     inline fn vecAt(self: *const Builder, node: u32) []const u8 {
         const start = @as(usize, node) * self.stride;
         return self.vectors.items[start..][0..self.stride];
+    }
+
+    inline fn layer0Slice(self: *const Builder, node: u32) []const u32 {
+        const base = @as(usize, node) * self.l0_stride;
+        return self.layer0.items[base..][0..self.layer0_len.items[node]];
+    }
+
+    inline fn upperSlice(self: *const Builder, node: u32, layer: usize) []const u32 {
+        return self.upper.get(node).?.items[layer - 1].items;
     }
 
     inline fn distNodes(self: *const Builder, a: u32, b: u32) f32 {
@@ -416,12 +486,14 @@ pub const Builder = struct {
         quantize(values, self.metric, self.quantization, self.vectors.items[vec_start..][0..self.stride]);
         try self.levels.append(a, level);
 
-        var layers: std.ArrayList(std.ArrayList(u32)) = .empty;
-        try layers.ensureTotalCapacity(a, @as(usize, level) + 1);
-        for (0..@as(usize, level) + 1) |_| {
-            layers.appendAssumeCapacity(.empty);
+        try self.layer0.resize(a, (@as(usize, node_id) + 1) * self.l0_stride);
+        try self.layer0_len.append(a, 0);
+        if (level > 0) {
+            var layers: std.ArrayList(std.ArrayList(u32)) = .empty;
+            try layers.ensureTotalCapacity(a, level);
+            for (0..level) |_| layers.appendAssumeCapacity(.empty);
+            try self.upper.put(a, node_id, layers);
         }
-        try self.neighbors.append(a, layers);
 
         if (node_id == 0) {
             self.entry_point = 0;
@@ -440,7 +512,8 @@ pub const Builder = struct {
             var improved = true;
             while (improved) {
                 improved = false;
-                for (self.neighbors.items[curr].items[layer].items) |nb| {
+                const nbs = if (layer == 0) self.layer0Slice(curr) else self.upperSlice(curr, layer);
+                for (nbs) |nb| {
                     const d = self.distQuery(q, nb);
                     if (d < curr_dist) {
                         curr_dist = d;
@@ -465,15 +538,31 @@ pub const Builder = struct {
             self.selected.clearRetainingCapacity();
             try self.selectNeighborsHeuristic(self.scratch.items, max_m, &self.selected);
 
-            // Set node_id's neighbors on this layer.
-            try self.neighbors.items[node_id].items[layer].appendSlice(a, self.selected.items);
+            if (layer == 0) {
+                // Write node_id's layer-0 neighbors directly into flat buffer.
+                const dst = self.layer0.items[@as(usize, node_id) * self.l0_stride ..];
+                @memcpy(dst[0..self.selected.items.len], self.selected.items);
+                self.layer0_len.items[node_id] = @intCast(self.selected.items.len);
 
-            // Add bidirectional links and shrink if needed.
-            for (self.selected.items) |nb| {
-                const nb_list = &self.neighbors.items[nb].items[layer];
-                try nb_list.append(a, node_id);
-                if (nb_list.items.len > max_m) {
-                    try self.shrinkNeighbors(nb, layer, max_m);
+                // Bidirectional links on layer 0: inline append into pre-sized `m0 + 1` slot.
+                for (self.selected.items) |nb| {
+                    const nb_base = @as(usize, nb) * self.l0_stride;
+                    const nb_len = self.layer0_len.items[nb];
+                    self.layer0.items[nb_base + nb_len] = node_id;
+                    const new_len = nb_len + 1;
+                    self.layer0_len.items[nb] = new_len;
+                    if (new_len > max_m) {
+                        try self.shrinkLayer0(nb, max_m);
+                    }
+                }
+            } else {
+                try self.upper.getPtr(node_id).?.items[layer - 1].appendSlice(a, self.selected.items);
+                for (self.selected.items) |nb| {
+                    const nb_list = &self.upper.getPtr(nb).?.items[layer - 1];
+                    try nb_list.append(a, node_id);
+                    if (nb_list.items.len > max_m) {
+                        try self.shrinkUpper(nb, layer, max_m);
+                    }
                 }
             }
         }
@@ -496,18 +585,47 @@ pub const Builder = struct {
         try self.cand_q.push(a, .{ .node = entry, .dist = entry_dist });
         try self.res_q.push(a, .{ .node = entry, .dist = entry_dist });
 
-        while (self.cand_q.pop()) |c| {
-            const worst = self.res_q.peek().?;
-            if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
+        if (layer == 0) {
+            const l0 = self.layer0.items;
+            const l0_len = self.layer0_len.items;
+            const l0_stride = self.l0_stride;
+            const visited = self.visited.items;
+            while (self.cand_q.pop()) |c| {
+                const worst = self.res_q.peek().?;
+                if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
 
-            for (self.neighbors.items[c.node].items[layer].items) |nb| {
-                if (self.visited.items[nb] == mark) continue;
-                self.visited.items[nb] = mark;
-                const d = self.distQuery(q, nb);
-                if (self.res_q.items.len < ef or d < self.res_q.peek().?.dist) {
-                    try self.cand_q.push(a, .{ .node = nb, .dist = d });
-                    try self.res_q.push(a, .{ .node = nb, .dist = d });
-                    if (self.res_q.items.len > ef) _ = self.res_q.pop();
+                const base = @as(usize, c.node) * l0_stride;
+                const nbs = l0[base..][0..l0_len[c.node]];
+                for (nbs) |nb| {
+                    if (visited[nb] == mark) continue;
+                    visited[nb] = mark;
+                    const d = self.distQuery(q, nb);
+                    if (self.res_q.items.len < ef) {
+                        try self.cand_q.push(a, .{ .node = nb, .dist = d });
+                        try self.res_q.push(a, .{ .node = nb, .dist = d });
+                    } else if (d < self.res_q.peek().?.dist) {
+                        try self.cand_q.push(a, .{ .node = nb, .dist = d });
+                        replaceMaxTop(&self.res_q, .{ .node = nb, .dist = d });
+                    }
+                }
+            }
+        } else {
+            const visited = self.visited.items;
+            while (self.cand_q.pop()) |c| {
+                const worst = self.res_q.peek().?;
+                if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
+
+                for (self.upperSlice(c.node, layer)) |nb| {
+                    if (visited[nb] == mark) continue;
+                    visited[nb] = mark;
+                    const d = self.distQuery(q, nb);
+                    if (self.res_q.items.len < ef) {
+                        try self.cand_q.push(a, .{ .node = nb, .dist = d });
+                        try self.res_q.push(a, .{ .node = nb, .dist = d });
+                    } else if (d < self.res_q.peek().?.dist) {
+                        try self.cand_q.push(a, .{ .node = nb, .dist = d });
+                        replaceMaxTop(&self.res_q, .{ .node = nb, .dist = d });
+                    }
                 }
             }
         }
@@ -549,9 +667,26 @@ pub const Builder = struct {
         }
     }
 
-    fn shrinkNeighbors(self: *Builder, node: u32, layer: usize, max_m: usize) !void {
+    fn shrinkLayer0(self: *Builder, node: u32, max_m: usize) !void {
         const a = self.allocator;
-        const list = &self.neighbors.items[node].items[layer];
+        const base = @as(usize, node) * self.l0_stride;
+        const nbs = self.layer0.items[base..][0..self.layer0_len.items[node]];
+        self.shrink_cands.clearRetainingCapacity();
+        try self.shrink_cands.ensureTotalCapacity(a, nbs.len);
+        for (nbs) |nb| {
+            self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
+        }
+        std.mem.sort(Candidate, self.shrink_cands.items, {}, Candidate.closer);
+
+        self.shrink_kept.clearRetainingCapacity();
+        try self.selectNeighborsHeuristic(self.shrink_cands.items, max_m, &self.shrink_kept);
+        @memcpy(self.layer0.items[base..][0..self.shrink_kept.items.len], self.shrink_kept.items);
+        self.layer0_len.items[node] = @intCast(self.shrink_kept.items.len);
+    }
+
+    fn shrinkUpper(self: *Builder, node: u32, layer: usize, max_m: usize) !void {
+        const a = self.allocator;
+        const list = &self.upper.getPtr(node).?.items[layer - 1];
         self.shrink_cands.clearRetainingCapacity();
         try self.shrink_cands.ensureTotalCapacity(a, list.items.len);
         for (list.items) |nb| {
@@ -570,9 +705,14 @@ pub const Builder = struct {
         const n: usize = self.node_to_doc.items.len;
         var total_slots: usize = 0;
         var total_edges: usize = 0;
-        for (self.neighbors.items) |layers| {
-            total_slots += layers.items.len;
-            for (layers.items) |list| total_edges += list.items.len;
+        for (0..n) |i| {
+            const node: u32 = @intCast(i);
+            const lvl = self.levels.items[i];
+            total_slots += @as(usize, lvl) + 1;
+            total_edges += self.layer0_len.items[i];
+            if (lvl > 0) {
+                for (self.upper.get(node).?.items) |list| total_edges += list.items.len;
+            }
         }
 
         const header_len: usize = 24;
@@ -615,32 +755,45 @@ pub const Builder = struct {
 
         // level_offsets
         var slot_cursor: u32 = 0;
-        for (self.neighbors.items) |layers| {
+        for (self.levels.items) |lvl| {
             std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
             pos += 4;
-            slot_cursor += @intCast(layers.items.len);
+            slot_cursor += @as(u32, lvl) + 1;
         }
         std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
         pos += 4;
 
         // adj_offsets
         var edge_cursor: u32 = 0;
-        for (self.neighbors.items) |layers| {
-            for (layers.items) |list| {
-                std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
-                pos += 4;
-                edge_cursor += @intCast(list.items.len);
+        for (0..n) |i| {
+            const node: u32 = @intCast(i);
+            std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
+            pos += 4;
+            edge_cursor += self.layer0_len.items[i];
+            if (self.levels.items[i] > 0) {
+                for (self.upper.get(node).?.items) |list| {
+                    std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
+                    pos += 4;
+                    edge_cursor += @intCast(list.items.len);
+                }
             }
         }
         std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
         pos += 4;
 
         // adj_nodes
-        for (self.neighbors.items) |layers| {
-            for (layers.items) |list| {
-                for (list.items) |nb| {
-                    std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
-                    pos += 4;
+        for (0..n) |i| {
+            const node: u32 = @intCast(i);
+            for (self.layer0Slice(node)) |nb| {
+                std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
+                pos += 4;
+            }
+            if (self.levels.items[i] > 0) {
+                for (self.upper.get(node).?.items) |list| {
+                    for (list.items) |nb| {
+                        std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
+                        pos += 4;
+                    }
                 }
             }
         }
@@ -737,17 +890,29 @@ pub const Index = struct {
     };
 
     fn prepareQuery(self: *const Index, arena: Allocator, query: []const f32) Allocator.Error!PreparedQuery {
-        var norm_sq: f32 = 0;
-        for (query) |v| norm_sq += v * v;
         if (self.quantization == .binary) {
             const q_buf = try arena.alloc(u8, self.stride);
             quantize(query, self.metric, .binary, q_buf);
-            return .{ .f32_vec = query, .norm_sq = norm_sq, .bin_bytes = q_buf };
+            return .{ .f32_vec = query, .norm_sq = 0, .bin_bytes = q_buf };
         }
+        var v_norm: @Vector(8, f32) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= query.len) : (i += 8) {
+            const v: @Vector(8, f32) = query[i..][0..8].*;
+            v_norm = @mulAdd(@Vector(8, f32), v, v, v_norm);
+        }
+        var norm_sq: f32 = @reduce(.Add, v_norm);
+        while (i < query.len) : (i += 1) norm_sq += query[i] * query[i];
         if (self.metric == .cosine and norm_sq > 0) {
             const inv_norm = 1.0 / @sqrt(norm_sq);
+            const v_inv: @Vector(8, f32) = @splat(inv_norm);
             const normed = try arena.alloc(f32, query.len);
-            for (query, normed) |v, *dst| dst.* = v * inv_norm;
+            var j: usize = 0;
+            while (j + 8 <= query.len) : (j += 8) {
+                const v: @Vector(8, f32) = query[j..][0..8].*;
+                normed[j..][0..8].* = v * v_inv;
+            }
+            while (j < query.len) : (j += 1) normed[j] = query[j] * inv_norm;
             return .{ .f32_vec = normed, .norm_sq = 1.0, .bin_bytes = &.{} };
         }
         return .{ .f32_vec = query, .norm_sq = norm_sq, .bin_bytes = &.{} };
@@ -839,8 +1004,7 @@ pub const Index = struct {
                         try beam.push(arena, .{ .node = nb, .dist = d });
                     } else if (d < beam.peek().?.dist) {
                         try candidates.push(arena, .{ .node = nb, .dist = d });
-                        _ = beam.pop();
-                        try beam.push(arena, .{ .node = nb, .dist = d });
+                        replaceMaxTop(&beam, .{ .node = nb, .dist = d });
                     }
                 }
             }
@@ -880,15 +1044,18 @@ pub const Index = struct {
                 visited[w] |= bit;
 
                 const d = self.distPrepared(pq, nb);
-                if (beam.items.len < effective_ef or d < beam.peek().?.dist) {
+                if (beam.items.len < effective_ef) {
                     try candidates.push(arena, .{ .node = nb, .dist = d });
                     try beam.push(arena, .{ .node = nb, .dist = d });
-                    if (beam.items.len > effective_ef) _ = beam.pop();
+                } else if (d < beam.peek().?.dist) {
+                    try candidates.push(arena, .{ .node = nb, .dist = d });
+                    replaceMaxTop(&beam, .{ .node = nb, .dist = d });
                 }
                 if (Allow.ok(options.allow, self.docOf(nb))) {
-                    if (allowed_hits.items.len < k or d < allowed_hits.peek().?.dist) {
+                    if (allowed_hits.items.len < k) {
                         try allowed_hits.push(arena, .{ .node = nb, .dist = d });
-                        if (allowed_hits.items.len > k) _ = allowed_hits.pop();
+                    } else if (d < allowed_hits.peek().?.dist) {
+                        replaceMaxTop(&allowed_hits, .{ .node = nb, .dist = d });
                     }
                 }
             }
@@ -922,9 +1089,10 @@ pub const Index = struct {
             const doc = self.docOf(node);
             if (!Allow.ok(allow, doc)) continue;
             const d = self.distPrepared(pq, node);
-            if (top.items.len < k or d < top.peek().?.dist) {
+            if (top.items.len < k) {
                 try top.push(arena, .{ .node = node, .dist = d });
-                if (top.items.len > k) _ = top.pop();
+            } else if (d < top.peek().?.dist) {
+                replaceMaxTop(&top, .{ .node = node, .dist = d });
             }
         }
         const out = try arena.alloc(Hit, top.items.len);

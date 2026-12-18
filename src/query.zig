@@ -35,6 +35,10 @@ pub const FacetRequest = struct {
     column: []const u8,
     /// How many of the most common values to return.
     limit: usize = 10,
+    /// Whether to sort facet values before slicing to `limit`. Multi-segment callers that
+    /// merge every segment's facet values into a hash map set this to `false` to skip
+    /// redundant per-segment O(N log N) sorting.
+    sort_values: bool = true,
 };
 
 /// A time after which a search should stop looking further, asked of whoever keeps the clock.
@@ -268,7 +272,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // Worth it when the words are common: with rare ones, reading every match is
             // little work and most buckets would be read for nothing.
             if (as_typed.fewest >= index.doc_count / 64) {
-                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop);
+                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop, options.sort.len == 1);
             }
         }
     }
@@ -280,33 +284,66 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         // When enough match as typed, which documents match is known without working out
         // how well each does.
         const page_by_search = (by_relevance or then_other) and group_column == null;
-        const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
-        // Out of time while those were read: the ones read are the answer, as they come.
-        const cut = if (search.stop) |stop| stop.hit else false;
-        if (all != null and cut) {
-            docs = all.?;
-        } else if (all != null and page_by_search) {
-            // The page is the best few, which a search finds without reading the rest.
-            search.limit = page_end;
-            const result = try index.search(arena, text, search);
-            docs = result.docs;
-            scores = result.scores;
-            counted = all;
-            known = all.?.len;
-        } else if (all != null and !by_score) {
-            docs = all.?;
+        if (everything and page_by_search and options.facets.len == 0) {
+            // Count-only fast path: zero doc-ID array allocation, O(1) on single unfiltered word,
+            // and shared Memo so `searchWithMemo` skips redundant FST lookups.
+            var memo = segment.Memo{};
+            const total = try index.countMatching(arena, text, search, &memo);
+            const cut = if (search.stop) |stop| stop.hit else false;
+            if (total) |matched_count| {
+                search.limit = page_end;
+                if (cut) {
+                    // Counting ran out of time mid-step: fetch the top page without `stop`
+                    // while leaving `stop.hit == true` so the caller marks `partial = true`.
+                    var page_search = search;
+                    page_search.stop = null;
+                    const result = try index.searchWithMemo(arena, text, page_search, &memo);
+                    docs = result.docs;
+                    scores = result.scores;
+                    known = @max(matched_count, result.docs.len);
+                    exact = false;
+                } else {
+                    const result = try index.searchWithMemo(arena, text, search, &memo);
+                    docs = result.docs;
+                    scores = result.scores;
+                    known = matched_count;
+                }
+            } else {
+                search.limit = std.math.maxInt(usize);
+                const result = try index.searchWithMemo(arena, text, search, &memo);
+                docs = result.docs;
+                scores = result.scores;
+                exact = result.exhaustive;
+            }
         } else {
-            search.limit = if (everything) std.math.maxInt(usize) else page_end;
-            const result = try index.search(arena, text, search);
-            docs = result.docs;
-            scores = result.scores;
-            exact = result.exhaustive;
+            const all: ?[]u32 = if (everything and (page_by_search or !by_score)) try index.matching(arena, text, search) else null;
+            // Out of time while those were read: the ones read are the answer, as they come.
+            const cut = if (search.stop) |stop| stop.hit else false;
+            if (all != null and cut) {
+                docs = all.?;
+            } else if (all != null and page_by_search) {
+                // The page is the best few, which a search finds without reading the rest.
+                search.limit = page_end;
+                const result = try index.search(arena, text, search);
+                docs = result.docs;
+                scores = result.scores;
+                counted = all;
+                known = all.?.len;
+            } else if (all != null and !by_score) {
+                docs = all.?;
+            } else {
+                search.limit = if (everything) std.math.maxInt(usize) else page_end;
+                const result = try index.search(arena, text, search);
+                docs = result.docs;
+                scores = result.scores;
+                exact = result.exhaustive;
+            }
         }
     } else {
         // When there are no words and no filter, the exact count is known in O(1) so
         // bucket-ordered reads (`readInOrder`) can always run even with `count: true`.
         const can_read_in_order = !by_relevance and options.facets.len == 0 and group_column == null and page_end > 0 and (compiled == null or !options.count);
-        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop);
+        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1);
         if (read) |in_order| {
             docs = in_order.docs;
             if (compiled == null) {
@@ -350,7 +387,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     // The place in `docs` of each document of the page.
     var out_places: std.ArrayList(u32) = .empty;
 
-    const already_ordered = by_relevance or (then_other and scores != null);
+    const already_ordered = by_relevance or (then_other and scores != null) or (if (read) |r| r.ordered else false);
     if (already_ordered and group_column == null) {
         // Fast path: `docs` is already in final order, no `order` array allocation needed.
         const first = @min(options.offset, docs.len);
@@ -531,6 +568,8 @@ const InOrder = struct {
     docs: []const u32,
     /// Whether these are all the documents that match.
     all: bool,
+    /// Whether `docs` is already truncated to the exact top `wanted` in final sorted order.
+    ordered: bool = false,
 };
 
 /// The first `wanted` documents by a number or by distance can be read from the column's
@@ -551,6 +590,7 @@ fn readInOrder(
     typed: ?*const segment.Typed,
     most: usize,
     stop: ?*segment.Stop,
+    single_sort: bool,
 ) !?InOrder {
     const from = column orelse return null;
     if (from.buckets == 0) return null;
@@ -565,6 +605,10 @@ fn readInOrder(
             if (group.docs < index.doc_count / 64) return null;
         }
     }
+
+    const lat1_rad: f64 = if (by == .distance) by.distance.from[0] * std.math.rad_per_deg else 0;
+    const cos_lat1: f64 = if (by == .distance) @cos(lat1_rad) else 0;
+    const lng1_rad: f64 = if (by == .distance) by.distance.from[1] * std.math.rad_per_deg else 0;
 
     // Each bucket with the least any of its documents can be in this order.
     const Bucket = struct {
@@ -590,10 +634,85 @@ fn readInOrder(
                 };
                 break :least if (it.descending) ~ends[1] else ends[0];
             },
-            .distance => |it| columns.floatKey(columns.atLeast(it.from, from.bucketBox(bucket))),
+            .distance => |it| columns.floatKey(columns.atLeastA(it.from, from.bucketBox(bucket))),
         } };
     }
     std.mem.sort(Bucket, buckets, {}, Bucket.before);
+
+    // Direct top-K path for single-column/distance sort with no text words:
+    // tracks `(key, doc)` directly in a bounded max-heap and returns `docs` already sorted,
+    // avoiding allocating all visited bucket docs and computing `haversineA` a second time.
+    if (typed == null and single_sort) {
+        const Entry = struct {
+            key: u64,
+            doc: u32,
+            inline fn better(a: @This(), b: @This()) bool {
+                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+            }
+        };
+        var heap: std.ArrayList(Entry) = .empty;
+        try heap.ensureTotalCapacity(arena, wanted);
+        var stopped = false;
+        var looked_at: usize = 0;
+        for (buckets) |bucket| {
+            // Strict `>` ensures any bucket that could tie `heap[0].key` with a smaller `doc` is still visited.
+            if (heap.items.len == wanted and bucket.least > heap.items[0].key) {
+                stopped = true;
+                break;
+            }
+            if (looked_at >= most) return null;
+            var list = postings.Iterator.init(from.bucketDocs(bucket.at));
+            var doc = list.next();
+            while (doc != postings.no_more) : (doc = list.next()) {
+                looked_at += 1;
+                if (stop) |out_of_time| {
+                    if (out_of_time.now()) return null;
+                }
+                if (allow) |it| {
+                    if (!it.passes(it.context, doc)) continue;
+                }
+                const key: u64 = switch (by) {
+                    .relevance => unreachable,
+                    .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
+                    .distance => columns.floatKey(columns.haversineA(lat1_rad, cos_lat1, lng1_rad, from.geo(doc).?)),
+                };
+                const item = Entry{ .key = key, .doc = doc };
+                if (heap.items.len < wanted) {
+                    heap.appendAssumeCapacity(item);
+                    var at = heap.items.len - 1;
+                    while (at > 0) {
+                        const parent = (at - 1) / 2;
+                        if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                        std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
+                        at = parent;
+                    }
+                } else if (Entry.better(item, heap.items[0])) {
+                    heap.items[0] = item;
+                    var at: usize = 0;
+                    while (true) {
+                        var worst = at;
+                        const l = 2 * at + 1;
+                        const r = 2 * at + 2;
+                        if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                        if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                        if (worst == at) break;
+                        std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                        at = worst;
+                    }
+                }
+            }
+        }
+        const others = from.present.len > 0 or from.outside > 0;
+        if (heap.items.len < wanted and others) return null;
+        std.sort.pdq(Entry, heap.items, {}, struct {
+            fn lt(_: void, a: Entry, b: Entry) bool {
+                return Entry.better(a, b);
+            }
+        }.lt);
+        const out_docs = try arena.alloc(u32, heap.items.len);
+        for (out_docs, heap.items) |*slot, item| slot.* = item.doc;
+        return .{ .docs = out_docs, .all = !stopped and !others, .ordered = true };
+    }
 
     var docs: std.ArrayList(u32) = .empty;
     // The `wanted` least keys read so far, with the greatest of them on top.
@@ -632,7 +751,7 @@ fn readInOrder(
             const key: u64 = switch (by) {
                 .relevance => unreachable,
                 .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
-                .distance => |it| columns.floatKey(columns.distance(it.from, from.geo(doc).?)),
+                .distance => columns.floatKey(columns.haversineA(lat1_rad, cos_lat1, lng1_rad, from.geo(doc).?)),
             };
             if (heap.items.len < wanted) {
                 try heap.append(arena, key);
@@ -690,7 +809,8 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
         },
         .distance => |it| {
             const point = column.?.geo(doc) orelse return missing;
-            const key = columns.floatKey(columns.distance(it.from, point));
+            const lat1 = it.from[0] * std.math.rad_per_deg;
+            const key = columns.floatKey(columns.haversineA(lat1, @cos(lat1), it.from[1] * std.math.rad_per_deg, point));
             return if (it.descending) ~key else key;
         },
     }
@@ -768,13 +888,66 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
         },
         .geo => unreachable,
     }
-    std.mem.sort(FacetValue, values.items, {}, facetBefore);
+    const distinct = values.items.len;
+    const take = @min(request.limit, distinct);
+    if (!request.sort_values or take == 0) {
+        return .{
+            .column = request.column,
+            .values = values.items[0..take],
+            .distinct = distinct,
+            .stats = stats,
+        };
+    }
+    const top_slice = try topFacetValues(arena, values.items, take);
     return .{
         .column = request.column,
-        .values = values.items[0..@min(request.limit, values.items.len)],
-        .distinct = values.items.len,
+        .values = top_slice,
+        .distinct = distinct,
         .stats = stats,
     };
+}
+
+/// Returns the best `limit` facet values in `facetBefore` order. Uses an O(N log K) max-heap
+/// when `limit` is small relative to `values.len`, avoiding sorting tens of thousands of strings.
+pub fn topFacetValues(arena: Allocator, values: []FacetValue, limit: usize) ![]FacetValue {
+    const k = @min(limit, values.len);
+    if (k == 0) return values[0..0];
+    if (k * 4 >= values.len) {
+        std.sort.pdq(FacetValue, values, {}, facetBefore);
+        return values[0..k];
+    }
+    const heap = try arena.alloc(FacetValue, k);
+    @memcpy(heap, values[0..k]);
+    // Max-heap by `facetBefore` so the worst (comes last) sits at index 0.
+    var i: usize = k / 2;
+    while (i > 0) {
+        i -= 1;
+        siftDownFacet(heap, i);
+    }
+    for (values[k..]) |item| {
+        if (facetBefore({}, item, heap[0])) {
+            heap[0] = item;
+            siftDownFacet(heap, 0);
+        }
+    }
+    std.sort.pdq(FacetValue, heap, {}, facetBefore);
+    return heap;
+}
+
+fn siftDownFacet(heap: []FacetValue, start: usize) void {
+    var at = start;
+    const item = heap[at];
+    const n = heap.len;
+    while (true) {
+        const l = 2 * at + 1;
+        if (l >= n) break;
+        const r = l + 1;
+        const worst = if (r < n and facetBefore({}, heap[l], heap[r])) r else l;
+        if (!facetBefore({}, item, heap[worst])) break;
+        heap[at] = heap[worst];
+        at = worst;
+    }
+    heap[at] = item;
 }
 
 pub fn facetBefore(_: void, a: FacetValue, b: FacetValue) bool {
