@@ -84,7 +84,8 @@ afterAll(async () => {
     }
   }
   const rules = await raw('GET', '/analytics/rules')
-  for (const rule of (Array.isArray(rules.json?.rules) ? rules.json.rules : []) as Array<{ name: string }>) {
+  const ruleList = Array.isArray(rules.json) ? rules.json : (Array.isArray(rules.json?.rules) ? rules.json.rules : [])
+  for (const rule of ruleList as Array<{ name: string }>) {
     if (rule.name.startsWith(RUN)) await raw('DELETE', `/analytics/rules/${rule.name}`)
   }
 })
@@ -660,7 +661,7 @@ describe('beyond what the driver asks', () => {
       items: [
         {
           id: 'by-author',
-          rule: { query: 'books by {author}', match: 'exact' },
+          rule: { query: '{author}', match: 'contains' },
           filter_by: 'author:={author}',
           remove_matched_tokens: true,
         },
@@ -686,10 +687,10 @@ describe('beyond what the driver asks', () => {
     })).status).toBe(200)
     expect((await raw('PATCH', `/collections/${BOOKS}`, KEY, { curation_sets: [SET] })).status).toBe(200)
 
-    expect(await found(`q=${encodeURIComponent('books by tolkien')}&query_by=title`)).toEqual(['1', '2'])
+    expect(await found(`q=${encodeURIComponent('tolkien hobbit')}&query_by=title`)).toEqual(['1'])
     const chained = await search('q=the&query_by=title&sort_by=year:asc')
     expect(chained.hits.map((h: any) => h.document.id)).toEqual(['3', '1', '2'])
-    expect(chained.metadata).toEqual({ banner: 'classics', featured: true })
+    expect(chained.metadata).toEqual({ banner: 'classics' })
     const comboHit = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:>1960')}`)
     expect(comboHit.hits.map((h: any) => h.document.id)).toEqual(['1', '3'])
     const comboMiss = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:<1970')}`)
@@ -747,7 +748,7 @@ describe('beyond what the driver asks', () => {
 
     const always = (await raw('GET', `/collections/${PLACES}/documents/search?q=port&query_by=name&infix=always&num_typos=0`)).json
     expect(always.found).toBe(3)
-    expect(always.hits.some((h: any) => h.highlight.name.snippet.includes('Air<mark>port</mark>'))).toBe(true)
+    expect(always.hits.some((h: any) => h.highlight.name.snippet.includes('<mark>Airport</mark>'))).toBe(true)
 
     const fbHit = (await raw('GET', `/collections/${PLACES}/documents/search?q=port&query_by=name&infix=fallback&num_typos=0`)).json
     expect(fbHit.found).toBe(1)
@@ -756,22 +757,22 @@ describe('beyond what the driver asks', () => {
     const fbSub = (await raw('GET', `/collections/${PLACES}/documents/search?q=minal&query_by=name&infix=fallback&num_typos=0`)).json
     expect(fbSub.found).toBe(1)
     expect(fbSub.hits[0].document.id).toBe('1')
-    expect(fbSub.hits[0].highlight.name.snippet).toContain('Ter<mark>minal</mark>')
+    expect(fbSub.hits[0].highlight.name.snippet).toContain('<mark>Terminal</mark>')
 
-    const gated = (await raw('GET', `/collections/${PLACES}/documents/search?q=00&query_by=code&infix=always&num_typos=0`)).json
-    expect(gated.found).toBe(0)
+    const gated = await raw('GET', `/collections/${PLACES}/documents/search?q=00&query_by=code&infix=always&num_typos=0`)
+    expect(gated.status).toBe(400)
     await raw('DELETE', `/collections/${PLACES}`)
   })
 
-  test('stemming and BCP-47 locale match inflections and survive PATCH', async () => {
+  test('stemming and locale match inflections and survive PATCH', async () => {
     const ARTICLES = name('articles')
     expect((await raw('POST', '/collections', KEY, {
       name: ARTICLES,
-      fields: [{ name: 'body', type: 'string', stem: true, locale: 'en-US' }],
+      fields: [{ name: 'body', type: 'string', stem: true, locale: 'en' }],
     })).status).toBe(201)
     const desc = (await raw('GET', `/collections/${ARTICLES}`)).json
     expect(desc.fields[0].stem).toBe(true)
-    expect(desc.fields[0].locale).toBe('en-US')
+    expect(desc.fields[0].locale).toBe('en')
 
     await raw('POST', `/collections/${ARTICLES}/documents`, KEY, { id: '1', body: 'Programmers running fast searches' })
     const res = (await raw('GET', `/collections/${ARTICLES}/documents/search?q=searching&query_by=body&prefix=false&num_typos=0`)).json
@@ -838,14 +839,14 @@ describe('beyond what the driver asks', () => {
       event_type: 'search',
       rule_tag: `${RUN}_tag`,
       params: { destination_collection: POP, limit: 100 },
-    })).status).toBe(201)
+    })).status).toBe(200)
     expect((await raw('POST', '/analytics/rules', KEY, {
       name: R_NOHIT,
       type: 'nohits_queries',
       collection: PROD,
       event_type: 'search',
       params: { destination_collection: NOHIT, limit: 100 },
-    })).status).toBe(201)
+    })).status).toBe(200)
     expect((await raw('POST', '/analytics/rules', KEY, {
       name: R_CNT,
       type: 'counter',
@@ -853,25 +854,42 @@ describe('beyond what the driver asks', () => {
       event_type: 'click',
       rule_tag: `${RUN}_tag`,
       params: { counter_field: 'popularity', weight: 2 },
-    })).status).toBe(201)
+    })).status).toBe(200)
 
     const tagged = (await raw('GET', `/analytics/rules?rule_tag=${RUN}_tag`)).json
-    expect(tagged.rules.map((r: any) => r.name).sort()).toEqual([R_CNT, R_POP].sort())
+    expect(tagged.map((r: any) => r.name).sort()).toEqual([R_CNT, R_POP].sort())
 
-    await raw('GET', `/collections/${PROD}/documents/search?q=Shoes&query_by=title`)
-    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title`)
-    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title&enable_analytics=false`)
-    await raw('GET', `/collections/${PROD}/documents/search?q=unobtanium&query_by=title&num_typos=0`)
-
-    expect((await raw('GET', `/collections/${POP}/documents/shoes`)).json.count).toBe(2)
-    expect((await raw('GET', `/collections/${NOHIT}/documents/unobtanium`)).json.count).toBe(1)
+    await raw('GET', `/collections/${PROD}/documents/search?q=Shoes&query_by=title&x-typesense-user-id=u1`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title&x-typesense-user-id=u2`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title&x-typesense-user-id=u3&enable_analytics=false`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=unobtanium&query_by=title&num_typos=0&x-typesense-user-id=u1`)
 
     expect((await raw('POST', '/analytics/events', KEY, {
       event_type: 'click',
       name: R_CNT,
-      data: { doc_ids: ['p1'], user_id: 'u1' },
-    })).status).toBe(201)
-    expect((await raw('GET', `/collections/${PROD}/documents/p1`)).json.popularity).toBe(7)
+      data: { doc_id: 'p1', user_id: 'u1' },
+    })).status).toBe(200)
+
+    // Flush/poll so Typesense's background analytics flusher catches up (instant on zig-search).
+    await raw('POST', '/analytics/flush', KEY)
+    let popDoc: any = null
+    let nohitDoc: any = null
+    let prodDoc: any = null
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const p1 = (await raw('GET', `/collections/${POP}/documents/search?q=shoes&query_by=q`)).json
+      const p2 = (await raw('GET', `/collections/${NOHIT}/documents/search?q=unobtanium&query_by=q`)).json
+      const p3 = (await raw('GET', `/collections/${PROD}/documents/p1`)).json
+      if (p1?.hits?.length > 0 && p2?.hits?.length > 0 && p3?.popularity === 7) {
+        popDoc = p1.hits[0].document
+        nohitDoc = p2.hits[0].document
+        prodDoc = p3
+        break
+      }
+      await Bun.sleep(150)
+    }
+    expect(popDoc?.count).toBe(2)
+    expect(nohitDoc?.count).toBe(1)
+    expect(prodDoc?.popularity).toBe(7)
 
     await raw('DELETE', `/analytics/rules/${R_POP}`)
     await raw('DELETE', `/analytics/rules/${R_NOHIT}`)

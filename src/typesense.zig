@@ -2555,11 +2555,9 @@ const Marks = struct {
             if (word.prefix and std.mem.startsWith(u8, token, word.text)) {
                 prefix_len = @max(prefix_len orelse 0, word.chars);
             } else if (self.infix and word.text.len > 0) {
-                if (std.mem.indexOf(u8, token, word.text)) |byte_pos| {
-                    const from_chars = std.unicode.utf8CountCodepoints(token[0..byte_pos]) catch byte_pos;
-                    if (infix_hit == null or word.chars > infix_hit.?.len_chars) {
-                        infix_hit = .{ .from_chars = from_chars, .len_chars = word.chars };
-                    }
+                if (std.mem.indexOf(u8, token, word.text) != null) {
+                    // Typesense 30.2 highlights the entire token matched via infix.
+                    infix_hit = .{ .from_chars = 0, .len_chars = whole };
                 }
             }
         }
@@ -3291,10 +3289,11 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     const asked_mode = if (modes.items.len == 1) modes.items[0] else modes.items[idx];
                     if (asked_mode != .off) {
                         const field = declared.field(fname).?;
-                        if (field.infix) {
-                            slot.* = asked_mode;
-                            any_infix = true;
+                        if (!field.infix) {
+                            return problem(trouble, arena, 400, "Could not find `{s}` in the infix index. Make sure to enable infix search on this field.", .{fname});
                         }
+                        slot.* = asked_mode;
+                        any_infix = true;
                     }
                 }
             }
@@ -3935,23 +3934,15 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         }
     };
     try buf.appendSlice(arena, "],");
-    // Include custom curation `metadata` when any matched curation rule provides it.
-    var merged_meta: ?Value = null;
+    // Include custom curation `metadata` from the first matched curation rule that provides it (matching Typesense 30.2).
+    var first_meta: ?Value = null;
     for (curated.items) |hit| {
         const meta = hit.rule.metadata orelse continue;
         if (meta == .null) continue;
-        if (merged_meta == null) {
-            merged_meta = meta;
-        } else if (merged_meta.? == .object and meta == .object) {
-            var combined = std.json.ObjectMap.empty;
-            var it1 = merged_meta.?.object.iterator();
-            while (it1.next()) |kv| try combined.put(arena, kv.key_ptr.*, kv.value_ptr.*);
-            var it2 = meta.object.iterator();
-            while (it2.next()) |kv| try combined.put(arena, kv.key_ptr.*, kv.value_ptr.*);
-            merged_meta = .{ .object = combined };
-        }
+        first_meta = meta;
+        break;
     }
-    if (merged_meta) |meta| {
+    if (first_meta) |meta| {
         try buf.appendSlice(arena, "\"metadata\":");
         try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, meta, .{}));
         try buf.append(arena, ',');
@@ -4113,6 +4104,14 @@ fn analytics(call: *Call, rest: []const []const u8) !void {
     if (eql(u8, rest[0], "events") and rest.len == 1) {
         return if (call.req.method == .POST) analyticsEvents(call) else error.MethodNotAllowed;
     }
+    if (eql(u8, rest[0], "flush") and rest.len == 1) {
+        if (call.req.method != .POST) return error.MethodNotAllowed;
+        call.node.lock.lockSharedUncancelable(call.node.io);
+        defer call.node.lock.unlockShared(call.node.io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        return server.text(call.res, "{\"ok\":true}");
+    }
     return error.NotFound;
 }
 
@@ -4133,7 +4132,7 @@ fn analyticsRules(call: *Call, rest: []const []const u8) !void {
         }
         const params = Params{ .base = call.req.query };
         const want_tag = params.get("rule_tag") orelse "";
-        try server.text(call.res, "{\"rules\":[");
+        try server.text(call.res, "[");
         if (section) |all| {
             var each = all.iterator();
             var first = true;
@@ -4147,7 +4146,7 @@ fn analyticsRules(call: *Call, rest: []const []const u8) !void {
                 try writeValue(call, one.value_ptr.*);
             }
         }
-        return server.text(call.res, "]}");
+        return server.text(call.res, "]");
     }
 
     const a = call.arena;
@@ -4189,7 +4188,6 @@ fn analyticsRules(call: *Call, rest: []const []const u8) !void {
         if (section.contains(rule_name)) return refuse(call, error.Exists, "Analytics rule `{s}` already exists.", .{rule_name});
         try section.put(a, rule_name, given);
         try keepExtras(node, namespace, a, tree);
-        call.res.status = 201;
         return writeValue(call, given);
     }
     if (method == .PUT) {
@@ -4273,7 +4271,6 @@ fn analyticsEvents(call: *Call) !void {
         }
     }
     if (!matched) return refuse(call, error.NotFound, "No analytics rule found for event `{s}`.", .{ev_name});
-    call.res.status = 201;
     try server.text(call.res, "{\"ok\":true}");
 }
 
@@ -5090,7 +5087,7 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     // Curation stop_processing=false chains multiple matching rules, and combined query + filter_by requires both.
     try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"drop-4\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"excludes\":[{\"id\":\"4\"}],\"stop_processing\":false,\"metadata\":{\"banner\":\"classic\"}},{\"id\":\"pin-2\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"includes\":[{\"id\":\"2\",\"position\":1}],\"metadata\":{\"promo\":true}},{\"id\":\"both\",\"rule\":{\"query\":\"samurai\",\"match\":\"exact\",\"filter_by\":\"year:>1950\"},\"includes\":[{\"id\":\"2\",\"position\":1}]}]}"), &t);
     try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=the&query_by=title&prefix=false&num_typos=0", "root-key", ""), &t);
-    try testing.expect(t.has("\"metadata\":{\"banner\":\"classic\",\"promo\":true}"));
+    try testing.expect(t.has("\"metadata\":{\"banner\":\"classic\"}"));
     try found(&t, "q=the&query_by=title&prefix=false&num_typos=0", &.{ "2", "1" });
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:>1950", &.{ "2", "3" });
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:<1960", &.{"3"});
@@ -5143,22 +5140,21 @@ test "infix search: always, fallback, off, schema gating, and highlighting" {
     try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&num_typos=0", "root-key", ""), &t);
     try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\""));
 
-    // infix=always finds prefix + substring matches ("Airport", "Portable", "Passport") and highlights the infix substring.
+    // infix=always finds prefix + substring matches ("Airport", "Portable", "Passport") and highlights matched tokens.
     try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=always&num_typos=0", "root-key", ""), &t);
-    try testing.expect(t.has("\"found\":3,") and t.has("Air<mark>port</mark>") and t.has("Pass<mark>port</mark>"));
+    try testing.expect(t.has("\"found\":3,") and t.has("<mark>Airport</mark>") and t.has("<mark>Passport</mark>"));
 
     // infix=fallback does NOT expand when a prefix hit exists ("port" -> only doc 2),
     // and DOES expand when nothing matches as prefix/exact ("minal" -> "Terminal", doc 1).
     try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=fallback&num_typos=0", "root-key", ""), &t);
     try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\""));
     try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=minal&query_by=name&infix=fallback&num_typos=0", "root-key", ""), &t);
-    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("Ter<mark>minal</mark>"));
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("<mark>Terminal</mark>"));
 
-    // Fields with infix=false in schema do not run infix search.
-    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=100&query_by=code&infix=always&num_typos=0&prefix=false", "root-key", ""), &t);
+    // Fields with infix=false in schema reject explicit infix=always/fallback with 400 (matching Typesense 30.2).
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=100&query_by=code&infix=off&num_typos=0&prefix=false", "root-key", ""), &t);
     try testing.expect(t.has("\"found\":1,"));
-    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=00&query_by=code&infix=always&num_typos=0", "root-key", ""), &t);
-    try testing.expect(t.has("\"found\":0,"));
+    try expectStatus(400, try t.call(.GET, "/collections/places/documents/search?q=00&query_by=code&infix=always&num_typos=0", "root-key", ""), &t);
 
     // Invalid infix mode returns 400.
     try expectStatus(400, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=bogus", "root-key", ""), &t);
@@ -5449,16 +5445,16 @@ test "analytics rules and events: popular_queries, nohits_queries, counter, and 
         try expectStatus(201, try t.call(.POST, "/collections/products/documents", "root-key", "{\"id\":\"p1\",\"title\":\"Running Shoes\",\"popularity\":5}"), &t);
 
         // Create popular_queries, nohits_queries, and counter analytics rules.
-        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+        try expectStatus(200, try t.call(.POST, "/analytics/rules", "root-key",
             \\{"name":"pop_products","type":"popular_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"popular_qs"},"limit":100}}
         ), &t);
         try expectStatus(409, try t.call(.POST, "/analytics/rules", "root-key",
             \\{"name":"pop_products","type":"popular_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"popular_qs"}}}
         ), &t);
-        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+        try expectStatus(200, try t.call(.POST, "/analytics/rules", "root-key",
             \\{"name":"nohit_products","type":"nohits_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"nohit_qs"}}}
         ), &t);
-        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+        try expectStatus(200, try t.call(.POST, "/analytics/rules", "root-key",
             \\{"name":"click_counter","type":"counter","params":{"source":{"collections":["products"],"events":[{"type":"click","weight":1,"name":"prod_click"},{"type":"conversion","weight":3,"name":"prod_buy"}]},"destination":{"collection":"products","counter_field":"popularity"}}}
         ), &t);
 
@@ -5483,19 +5479,19 @@ test "analytics rules and events: popular_queries, nohits_queries, counter, and 
         try expectStatus(404, try t.call(.GET, "/collections/nohit_qs/documents/shoes", "root-key", ""), &t);
 
         // Counter events increment `popularity`: 5 + 1 (click) + 3 (conversion) = 9.
-        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"click\",\"name\":\"prod_click\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
-        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"conversion\",\"name\":\"prod_buy\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
+        try expectStatus(200, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"click\",\"name\":\"prod_click\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
+        try expectStatus(200, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"conversion\",\"name\":\"prod_buy\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
         try expectStatus(200, try t.call(.GET, "/collections/products/documents/p1", "root-key", ""), &t);
         try testing.expect(t.has("\"popularity\":9"));
 
         // Typesense 30.2 flat rule schema (`collection`, `event_type`, `rule_tag`, `params.weight`), `rule_tag` filtering, and `event_type`/`doc_ids` payloads.
         try expectStatus(201, try t.call(.POST, "/collections/products/documents", "root-key", "{\"id\":\"p2\",\"title\":\"Trail Boots\",\"popularity\":1}"), &t);
-        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+        try expectStatus(200, try t.call(.POST, "/analytics/rules", "root-key",
             \\{"name":"v30_clicks","type":"counter","collection":"products","event_type":"click","rule_tag":"ecommerce","params":{"counter_field":"popularity","weight":2}}
         ), &t);
         try expectStatus(200, try t.call(.GET, "/analytics/rules?rule_tag=ecommerce", "root-key", ""), &t);
         try testing.expect(t.has("\"v30_clicks\"") and !t.has("\"pop_products\""));
-        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"event_type\":\"click\",\"name\":\"v30_clicks\",\"data\":{\"doc_ids\":[\"p1\",\"p2\"],\"user_id\":\"u2\"}}"), &t);
+        try expectStatus(200, try t.call(.POST, "/analytics/events", "root-key", "{\"event_type\":\"click\",\"name\":\"v30_clicks\",\"data\":{\"doc_ids\":[\"p1\",\"p2\"],\"user_id\":\"u2\"}}"), &t);
         try expectStatus(200, try t.call(.GET, "/collections/products/documents/p1", "root-key", ""), &t);
         try testing.expect(t.has("\"popularity\":11"));
         try expectStatus(200, try t.call(.GET, "/collections/products/documents/p2", "root-key", ""), &t);
