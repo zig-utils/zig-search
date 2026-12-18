@@ -166,6 +166,35 @@ fn idHash(id: []const u8) u64 {
 /// Notes in a table of ids that the document `doc` has an id whose hash ends in `tag`. A
 /// slot is the tag and the document's number plus one, and is looked for from the place the
 /// tag gives: the whole hash is not needed again, so tables can be merged as they are.
+const WritableIds = struct {
+    file: Io.File,
+    map: Io.File.MemoryMap,
+
+    fn open(io: Io, dir: Io.Dir, ids_name: []const u8, slots: u64, tracker: ?*power.Tracker) !WritableIds {
+        try power.creating(tracker, ids_name);
+        const file = try dir.createFile(io, ids_name, .{ .read = true, .truncate = true });
+        errdefer file.close(io);
+        const table_len: usize = ids_head + @as(usize, @intCast(slots)) * 8;
+        try file.setLength(io, table_len);
+        var map = try file.createMemoryMap(io, .{ .len = table_len, .protection = .{ .read = true, .write = true }, .populate = false });
+        @memcpy(map.memory[0..ids_magic.len], ids_magic);
+        std.mem.writeInt(u64, map.memory[8..16], slots, .little);
+        return .{ .file = file, .map = map };
+    }
+
+    fn finish(self: *WritableIds, io: Io, tracker: ?*power.Tracker, ids_name: []const u8) !void {
+        try self.map.write(io);
+        self.map.destroy(io);
+        try power.sync(tracker, io, self.file, ids_name);
+        self.file.close(io);
+    }
+
+    fn abort(self: *WritableIds, io: Io) void {
+        self.map.destroy(io);
+        self.file.close(io);
+    }
+};
+
 fn idsPut(table: []u8, slots: u64, tag: u64, doc: u32) void {
     var at = tag & (slots - 1);
     while (std.mem.readInt(u64, table[ids_head + at * 8 ..][0..8], .little) != 0) at = (at + 1) & (slots - 1);
@@ -310,11 +339,9 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
     }
     {
         const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
-        const table = try allocator.alloc(u8, ids_head + slots * 8);
-        defer allocator.free(table);
-        @memset(table, 0);
-        @memcpy(table[0..ids_magic.len], ids_magic);
-        std.mem.writeInt(u64, table[8..16], slots, .little);
+        var ids_out = try WritableIds.open(io, dir, ids_name, slots, tracker);
+        var finished = false;
+        defer if (!finished) ids_out.abort(io);
         for (old, maps) |disk, map| {
             const ids = disk.ids_map.memory;
             var at: usize = ids_head;
@@ -323,14 +350,11 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
                 if (slot == 0) continue;
                 const doc: u32 = @intCast((slot & 0xffff_ffff) - 1);
                 if (doc >= disk.segment.doc_count) return error.CorruptCollection;
-                idsPut(table, slots, slot >> 32, map.of(doc) orelse continue);
+                idsPut(ids_out.map.memory, slots, slot >> 32, map.of(doc) orelse continue);
             }
         }
-        try power.creating(tracker, ids_name);
-        const file = try dir.createFile(io, ids_name, .{});
-        defer file.close(io);
-        try file.writePositionalAll(io, table, 0);
-        try power.sync(tracker, io, file, ids_name);
+        try ids_out.finish(io, tracker, ids_name);
+        finished = true;
     }
     return true;
 }
@@ -950,19 +974,14 @@ pub const Collection = struct {
         {
             // At most half full, so a search for an id that is not there soon ends.
             const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.items.len * 2, 2));
-            const table = try allocator.alloc(u8, ids_head + slots * 8);
-            defer allocator.free(table);
-            @memset(table, 0);
-            @memcpy(table[0..ids_magic.len], ids_magic);
-            std.mem.writeInt(u64, table[8..16], slots, .little);
+            var ids_out = try WritableIds.open(io, self.dir, ids_name, slots, self.options.power);
+            var finished = false;
+            defer if (!finished) ids_out.abort(io);
             for (hashes.items, 0..) |hash, doc| {
-                idsPut(table, slots, hash & 0xffff_ffff, @intCast(doc));
+                idsPut(ids_out.map.memory, slots, hash & 0xffff_ffff, @intCast(doc));
             }
-            try power.creating(self.options.power, ids_name);
-            const file = try self.dir.createFile(io, ids_name, .{});
-            defer file.close(io);
-            try file.writePositionalAll(io, table, 0);
-            try power.sync(self.options.power, io, file, ids_name);
+            try ids_out.finish(io, self.options.power, ids_name);
+            finished = true;
         }
         return try Disk.open(allocator, io, self.dir, id);
     }
@@ -987,19 +1006,14 @@ pub const Collection = struct {
         var ids_buf: [32]u8 = undefined;
         const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
         const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.len * 2, 2));
-        const table = try self.allocator.alloc(u8, ids_head + slots * 8);
-        defer self.allocator.free(table);
-        @memset(table, 0);
-        @memcpy(table[0..ids_magic.len], ids_magic);
-        std.mem.writeInt(u64, table[8..16], slots, .little);
+        var ids_out = try WritableIds.open(self.io, self.dir, ids_name, slots, self.options.power);
+        var finished = false;
+        defer if (!finished) ids_out.abort(self.io);
         for (hashes, 0..) |hash, doc| {
-            idsPut(table, slots, hash & 0xffff_ffff, @intCast(doc));
+            idsPut(ids_out.map.memory, slots, hash & 0xffff_ffff, @intCast(doc));
         }
-        try power.creating(self.options.power, ids_name);
-        const file = try self.dir.createFile(self.io, ids_name, .{});
-        defer file.close(self.io);
-        try file.writePositionalAll(self.io, table, 0);
-        try power.sync(self.options.power, self.io, file, ids_name);
+        try ids_out.finish(self.io, self.options.power, ids_name);
+        finished = true;
     }
 
     /// Writes `fresh` as a disk segment, reusing already-built `fresh.parts` when clean.
