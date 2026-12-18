@@ -111,11 +111,12 @@ pub const Stats = struct {
 
 /// Where a reading of every document has got to: see `Collection.page`.
 pub const Cursor = union(enum) {
-    /// The next document of the segment with this id.
-    disk: struct { id: u64, doc: u32 },
+    /// The next document of the segment with this id, plus optional hex-encoded id of the
+    /// last returned document so pagination resumes seamlessly across flushes and merges.
+    disk: struct { id: u64, doc: u32, anchor: []const u8 = "" },
     /// The next of the documents not yet in a segment on disk, which come after the segment
     /// with the id `after` (`none` when there is no segment).
-    fresh: struct { after: u64, doc: u32 },
+    fresh: struct { after: u64, doc: u32, anchor: []const u8 = "" },
 
     pub const none = std.math.maxInt(u64);
 
@@ -123,18 +124,34 @@ pub const Cursor = union(enum) {
         if (text.len < 4) return null;
         const dot = std.mem.indexOfScalar(u8, text, '.') orelse return null;
         const first = std.fmt.parseInt(u64, text[1..dot], 10) catch return null;
-        const doc = std.fmt.parseInt(u32, text[dot + 1 ..], 10) catch return null;
+        const rest = text[dot + 1 ..];
+        const colon = std.mem.indexOfScalar(u8, rest, ':');
+        const doc_str = if (colon) |c| rest[0..c] else rest;
+        const anchor = if (colon) |c| rest[c + 1 ..] else "";
+        if (anchor.len > 0) {
+            if (anchor.len % 2 != 0) return null;
+            for (anchor) |ch| {
+                if (!std.ascii.isHex(ch)) return null;
+            }
+        }
+        const doc = std.fmt.parseInt(u32, doc_str, 10) catch return null;
         return switch (text[0]) {
-            's' => .{ .disk = .{ .id = first, .doc = doc } },
-            'f' => .{ .fresh = .{ .after = first, .doc = doc } },
+            's' => .{ .disk = .{ .id = first, .doc = doc, .anchor = anchor } },
+            'f' => .{ .fresh = .{ .after = first, .doc = doc, .anchor = anchor } },
             else => null,
         };
     }
 
     pub fn format(self: Cursor, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .disk => |it| try writer.print("s{d}.{d}", .{ it.id, it.doc }),
-            .fresh => |it| try writer.print("f{d}.{d}", .{ it.after, it.doc }),
+            .disk => |it| {
+                try writer.print("s{d}.{d}", .{ it.id, it.doc });
+                if (it.anchor.len > 0) try writer.print(":{s}", .{it.anchor});
+            },
+            .fresh => |it| {
+                try writer.print("f{d}.{d}", .{ it.after, it.doc });
+                if (it.anchor.len > 0) try writer.print(":{s}", .{it.anchor});
+            },
         }
     }
 };
@@ -842,11 +859,51 @@ pub const Collection = struct {
     /// after the first, `max_bytes`. A page starts where `from` says, which is the `next` of
     /// the page before. Segments are read in their order, so a document written while the
     /// pages are read is in them or not; when the segments themselves have changed since
-    /// (a flush or a merge), `error.Moved`: the reading starts again.
+    fn encodeAnchor(self: *const Collection, arena: Allocator, docs: []const []const u8) ![]const u8 {
+        if (docs.len == 0) return "";
+        const id = (try document.idOf(arena, self.schema, docs[docs.len - 1])) orelse return "";
+        if (id.len == 0 or id.len > 256) return "";
+        const hex = try arena.alloc(u8, id.len * 2);
+        const chars = "0123456789abcdef";
+        for (id, 0..) |b, i| {
+            hex[i * 2] = chars[b >> 4];
+            hex[i * 2 + 1] = chars[b & 0x0f];
+        }
+        return hex;
+    }
+
+    fn locateAnchor(self: *const Collection, arena: Allocator, anchor_hex: []const u8, shown: usize) !?struct { at: usize, doc: u32 } {
+        if (anchor_hex.len == 0 or anchor_hex.len % 2 != 0) return null;
+        const raw = try arena.alloc(u8, anchor_hex.len / 2);
+        _ = std.fmt.hexToBytes(raw, anchor_hex) catch return null;
+        const disks = self.disks.items;
+        const fresh = &self.fresh;
+        if (fresh.by_id.get(raw)) |fdoc| {
+            if (fdoc < shown and (fdoc / 64 >= fresh.seen.items.len or !bitHas(fresh.seen.items, fdoc))) {
+                return .{ .at = disks.len, .doc = fdoc + 1 };
+            }
+        }
+        const hash = idHash(raw);
+        var i = disks.len;
+        while (i > 0) {
+            i -= 1;
+            if (try disks[i].findHashed(arena, self.schema, raw, hash, disks[i].seen)) |found| {
+                return .{ .at = i, .doc = found.doc + 1 };
+            }
+        }
+        return null;
+    }
+
+    /// Reads up to `limit` published documents (and at most `max_bytes`, always at least one
+    /// document) starting at `from`. When segments have flushed or merged since `from` was
+    /// issued, the cursor's anchor document id is located so pagination resumes seamlessly;
+    /// returns `error.Moved` only when no anchor is present or the anchor was deleted.
     pub fn page(self: *Collection, arena: Allocator, from: ?Cursor, limit: usize, max_bytes: usize) !Page {
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
         const disks = self.disks.items;
+        const fresh = &self.fresh;
+        const shown = fresh.parts_docs + (if (fresh.tail != null) fresh.tail_docs else 0);
         const last: u64 = if (disks.len > 0) disks[disks.len - 1].id else Cursor.none;
         var documents: std.ArrayList([]const u8) = .empty;
         var bytes: usize = 0;
@@ -854,16 +911,30 @@ pub const Collection = struct {
         var doc: u32 = 0;
         if (from) |cursor| switch (cursor) {
             .disk => |it| {
-                at = for (disks, 0..) |disk, i| {
+                const found_disk: ?usize = for (disks, 0..) |disk, i| {
                     if (disk.id == it.id) break i;
+                } else null;
+                if (found_disk) |disk_idx| {
+                    if (it.doc <= disks[disk_idx].segment.doc_count) {
+                        at = disk_idx;
+                        doc = it.doc;
+                    } else if (try self.locateAnchor(arena, it.anchor, shown)) |pos| {
+                        at = pos.at;
+                        doc = pos.doc;
+                    } else return error.Moved;
+                } else if (try self.locateAnchor(arena, it.anchor, shown)) |pos| {
+                    at = pos.at;
+                    doc = pos.doc;
                 } else return error.Moved;
-                if (it.doc > disks[at].segment.doc_count) return error.Moved;
-                doc = it.doc;
             },
             .fresh => |it| {
-                if (it.after != last) return error.Moved;
-                at = disks.len;
-                doc = it.doc;
+                if (it.after == last and it.doc <= shown) {
+                    at = disks.len;
+                    doc = it.doc;
+                } else if (try self.locateAnchor(arena, it.anchor, shown)) |pos| {
+                    at = pos.at;
+                    doc = pos.doc;
+                } else return error.Moved;
             },
         };
         while (at < disks.len) : ({
@@ -875,20 +946,20 @@ pub const Collection = struct {
             while (doc < disk.segment.doc_count) : (doc += 1) {
                 if (bitHas(disk.seen, doc)) continue;
                 if (documents.items.len >= limit or (documents.items.len > 0 and bytes >= max_bytes)) {
-                    return .{ .documents = documents.items, .next = .{ .disk = .{ .id = disk.id, .doc = doc } } };
+                    const anchor = try self.encodeAnchor(arena, documents.items);
+                    return .{ .documents = documents.items, .next = .{ .disk = .{ .id = disk.id, .doc = doc, .anchor = anchor } } };
                 }
                 const one = try disk.segment.documentCached(arena, doc, &doc_cache);
                 try documents.append(arena, one);
                 bytes += one.len;
             }
         }
-        const fresh = &self.fresh;
-        const shown = fresh.parts_docs + (if (fresh.tail != null) fresh.tail_docs else 0);
         if (doc > shown) return error.Moved;
         while (doc < shown) : (doc += 1) {
             if (doc / 64 < fresh.seen.items.len and bitHas(fresh.seen.items, doc)) continue;
             if (documents.items.len >= limit or (documents.items.len > 0 and bytes >= max_bytes)) {
-                return .{ .documents = documents.items, .next = .{ .fresh = .{ .after = last, .doc = doc } } };
+                const anchor = try self.encodeAnchor(arena, documents.items);
+                return .{ .documents = documents.items, .next = .{ .fresh = .{ .after = last, .doc = doc, .anchor = anchor } } };
             }
             const one = try arena.dupe(u8, fresh.docs.items[doc]);
             try documents.append(arena, one);
@@ -3049,13 +3120,30 @@ test "every document is read a page at a time, over segments and what is not in 
     const small = try collection.page(arena, null, 100, 1);
     try std.testing.expectEqual(@as(usize, 1), small.documents.len);
 
-    // Half way, the segments change: the reading has to start again.
+    // Half way, the segments change (optimize merges everything): anchored cursors resume
+    // seamlessly across the merge, returning every remaining document once; unanchored stale
+    // cursors still report `error.Moved`.
     const half = (try collection.page(arena, null, 60, 1 << 20)).next.?;
     const in_fresh = (try collection.page(arena, null, 100, 1 << 20)).next.?;
     try std.testing.expect(in_fresh == .fresh);
     try collection.optimize();
-    try std.testing.expectError(error.Moved, collection.page(arena, half, 7, 1 << 20));
-    try std.testing.expectError(error.Moved, collection.page(arena, in_fresh, 7, 1 << 20));
+    var rest_half: usize = 0;
+    var cur_half: ?Cursor = half;
+    while (cur_half) |c| {
+        const p = try collection.page(arena, c, 7, 1 << 20);
+        rest_half += p.documents.len;
+        cur_half = p.next;
+    }
+    try std.testing.expectEqual(@as(usize, 57), rest_half);
+    var rest_fresh: usize = 0;
+    var cur_fresh: ?Cursor = in_fresh;
+    while (cur_fresh) |c| {
+        const p = try collection.page(arena, c, 7, 1 << 20);
+        rest_fresh += p.documents.len;
+        cur_fresh = p.next;
+    }
+    try std.testing.expectEqual(@as(usize, 17), rest_fresh);
+    try std.testing.expectError(error.Moved, collection.page(arena, Cursor.parse("s999.0").?, 7, 1 << 20));
     const again = try collection.page(arena, null, 1000, 1 << 20);
     try std.testing.expectEqual(@as(usize, 117), again.documents.len);
     try std.testing.expect(again.next == null);
