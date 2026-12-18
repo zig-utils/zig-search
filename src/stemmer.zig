@@ -26,13 +26,15 @@ pub const Language = enum(u8) {
 
     pub fn parse(raw: []const u8) ?Language {
         if (raw.len == 0 or eqIgnoreCase(raw, "none") or eqIgnoreCase(raw, "off")) return .none;
-        if (eqIgnoreCase(raw, "en") or eqIgnoreCase(raw, "english") or eqIgnoreCase(raw, "en-us") or eqIgnoreCase(raw, "en-gb")) return .english;
-        if (eqIgnoreCase(raw, "fr") or eqIgnoreCase(raw, "french")) return .french;
-        if (eqIgnoreCase(raw, "de") or eqIgnoreCase(raw, "german")) return .german;
-        if (eqIgnoreCase(raw, "es") or eqIgnoreCase(raw, "spanish")) return .spanish;
-        if (eqIgnoreCase(raw, "pt") or eqIgnoreCase(raw, "portuguese")) return .portuguese;
-        if (eqIgnoreCase(raw, "it") or eqIgnoreCase(raw, "italian")) return .italian;
-        if (eqIgnoreCase(raw, "nl") or eqIgnoreCase(raw, "dutch")) return .dutch;
+        // Strip optional BCP-47 region/script subtag (`en-US`, `fr_CA`, `pt-BR`, etc.).
+        const base = if (std.mem.indexOfAny(u8, raw, "-_")) |sep| raw[0..sep] else raw;
+        if (eqIgnoreCase(base, "en") or eqIgnoreCase(base, "english")) return .english;
+        if (eqIgnoreCase(base, "fr") or eqIgnoreCase(base, "french")) return .french;
+        if (eqIgnoreCase(base, "de") or eqIgnoreCase(base, "german")) return .german;
+        if (eqIgnoreCase(base, "es") or eqIgnoreCase(base, "spanish")) return .spanish;
+        if (eqIgnoreCase(base, "pt") or eqIgnoreCase(base, "portuguese")) return .portuguese;
+        if (eqIgnoreCase(base, "it") or eqIgnoreCase(base, "italian")) return .italian;
+        if (eqIgnoreCase(base, "nl") or eqIgnoreCase(base, "dutch")) return .dutch;
         return null;
     }
 

@@ -400,7 +400,7 @@ fn describe(call: *Call, entry: *Entry) !void {
         try server.string(res, field.locale);
         try server.text(res, ",\"name\":");
         try server.string(res, field.name);
-        try out(call, ",\"optional\":{},\"sort\":{},\"stem\":false,\"store\":{},\"type\":", .{ field.optional, field.sort orelse (field.isNumber() or eql(u8, field.type, "bool") or eql(u8, field.type, "geopoint")), field.store });
+        try out(call, ",\"optional\":{},\"sort\":{},\"stem\":{},\"store\":{},\"type\":", .{ field.optional, field.sort orelse (field.isNumber() or eql(u8, field.type, "bool") or eql(u8, field.type, "geopoint")), field.stem, field.store });
         try server.string(res, field.type);
         try server.text(res, "}");
     }
@@ -1153,6 +1153,8 @@ const Patch = struct {
 
 fn sameSchema(a: search.collection.Schema, b: search.collection.Schema) bool {
     if (a.fields.len != b.fields.len or a.columns.len != b.columns.len) return false;
+    if (a.text.stem != b.text.stem or a.text.split != b.text.split) return false;
+    if (!eql(u8, a.text.separators, b.text.separators) or !eql(u8, a.text.index_symbols, b.text.index_symbols)) return false;
     for (a.fields, b.fields) |x, y| if (!eql(u8, x, y)) return false;
     for (a.columns, b.columns) |x, y| if (x.kind != y.kind or !eql(u8, x.name, y.name)) return false;
     return true;
@@ -1195,7 +1197,7 @@ fn patchCollection(call: *Call, name: []const u8) !void {
             continue;
         }
         if (at != null) return refuse(call, error.InvalidBody, "Field `{s}` is already part of the schema: To change this field, drop it first before adding it back to the schema.", .{change.name});
-        try fields.append(call.arena, .{ .name = change.name, .type = change.type, .facet = change.facet, .optional = change.optional, .index = change.index, .sort = change.sort, .infix = change.infix, .locale = change.locale, .store = change.store });
+        try fields.append(call.arena, .{ .name = change.name, .type = change.type, .facet = change.facet, .optional = change.optional, .index = change.index, .sort = change.sort, .infix = change.infix, .locale = change.locale, .stem = change.stem, .store = change.store });
     }
     declared.fields = fields.items;
     if (patch.synonym_sets) |sets| declared.synonym_sets = sets;
@@ -4145,4 +4147,34 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try found(&t, "q=drama%20sacrifice&query_by=title", &.{"1"});
     try found(&t, "q=science%20fiction%20solaris&query_by=title", &.{"2"});
     try found(&t, "q=watch%20akira%20kurosawa&query_by=maker", &.{"3"});
+}
+
+test "stemming and locale in Typesense schema, search, highlight, and PATCH" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"articles\",\"fields\":[{\"name\":\"body\",\"type\":\"string\",\"stem\":true,\"locale\":\"en-US\"}]}"), &t);
+    try testing.expect(t.has("\"stem\":true") and t.has("\"locale\":\"en-US\""));
+    try expectStatus(200, try t.call(.GET, "/collections/articles", "root-key", ""), &t);
+    try testing.expect(t.has("\"stem\":true"));
+
+    try expectStatus(201, try t.call(.POST, "/collections/articles/documents", "root-key", "{\"id\":\"1\",\"body\":\"The programmers are running fast searches\"}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/articles/documents", "root-key", "{\"id\":\"2\",\"body\":\"Quiet mountain lake\"}"), &t);
+
+    // Stemmed search matches inflections even with exact matching (no prefix, no typos).
+    try expectStatus(200, try t.call(.GET, "/collections/articles/documents/search?q=searching&query_by=body&prefix=false&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("<mark>searches</mark>"));
+
+    // PATCH enabling stem on a non-stemmed collection triggers rebuild and starts matching inflections.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"notes\",\"fields\":[{\"name\":\"text\",\"type\":\"string\"}]}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/notes/documents", "root-key", "{\"id\":\"1\",\"text\":\"searching databases\"}"), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/notes/documents/search?q=searches&query_by=text&prefix=false&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":0,"));
+    try expectStatus(200, try t.call(.PATCH, "/collections/notes", "root-key", "{\"fields\":[{\"name\":\"text\",\"drop\":true},{\"name\":\"text\",\"type\":\"string\",\"stem\":true,\"locale\":\"en\"}]}"), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/notes/documents/search?q=searches&query_by=text&prefix=false&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\""));
 }
