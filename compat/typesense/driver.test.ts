@@ -83,6 +83,10 @@ afterAll(async () => {
       if (set.name.startsWith(RUN)) await raw('DELETE', `/${kind}/${set.name}`)
     }
   }
+  const rules = await raw('GET', '/analytics/rules')
+  for (const rule of (Array.isArray(rules.json?.rules) ? rules.json.rules : []) as Array<{ name: string }>) {
+    if (rule.name.startsWith(RUN)) await raw('DELETE', `/analytics/rules/${rule.name}`)
+  }
 })
 
 describe('a declared collection', () => {
@@ -633,5 +637,224 @@ describe('beyond what the driver asks', () => {
     expect((await raw('PUT', `/curation_sets/${set}/items/timed`, KEY, { ...item, effective_to_ts: past })).status).toBe(200)
     expect(await found('q=dune&query_by=title')).toEqual(['3'])
     await typesense.deleteCuration(BOOKS, 'timed')
+  })
+
+  test('multi-word synonyms keep exact counts, facets, group_by, and highlights', async () => {
+    await typesense.updateSynonyms(BOOKS, { 'middle earth': ['hobbit', 'rings'] } as any)
+    const paged = await search('q=middle+earth&query_by=title&per_page=1&facet_by=author')
+    expect(paged.found).toBe(2)
+    expect(paged.hits.length).toBe(1)
+    expect(paged.facet_counts[0].counts).toEqual([{ count: 2, highlighted: 'Tolkien', value: 'Tolkien' }])
+    expect(paged.hits[0].highlight.title.snippet).toContain('<mark>')
+
+    const grouped = await search('q=middle+earth&query_by=title&group_by=author&group_limit=1')
+    expect(grouped.found).toBe(1)
+    expect(grouped.found_docs).toBe(2)
+    expect(grouped.grouped_hits[0].found).toBe(2)
+    expect(grouped.grouped_hits[0].group_key).toEqual(['Tolkien'])
+    await typesense.resetSynonyms(BOOKS)
+  })
+
+  test('curation placeholders, stop_processing=false, and combined query + filter_by', async () => {
+    const SET = name('cur_extra')
+    expect((await raw('PUT', `/curation_sets/${SET}`, KEY, {
+      items: [
+        {
+          id: 'by-author',
+          rule: { query: 'books by {author}', match: 'exact' },
+          filter_by: 'author:={author}',
+          remove_matched_tokens: true,
+        },
+        {
+          id: 'drop-five',
+          rule: { query: 'the', match: 'exact' },
+          excludes: [{ id: '5' }],
+          stop_processing: false,
+        },
+        {
+          id: 'pin-three',
+          rule: { query: 'the', match: 'exact' },
+          includes: [{ id: '3', position: 1 }],
+        },
+        {
+          id: 'combo',
+          rule: { query: 'dune', match: 'exact', filter_by: 'year:>1960' },
+          includes: [{ id: '1', position: 1 }],
+        },
+      ],
+    })).status).toBe(200)
+    expect((await raw('PATCH', `/collections/${BOOKS}`, KEY, { curation_sets: [SET] })).status).toBe(200)
+
+    expect(await found(`q=${encodeURIComponent('books by tolkien')}&query_by=title`)).toEqual(['1', '2'])
+    const chained = await search('q=the&query_by=title&sort_by=year:asc')
+    expect(chained.hits.map((h: any) => h.document.id)).toEqual(['3', '1', '2'])
+    const comboHit = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:>1960')}`)
+    expect(comboHit.hits.map((h: any) => h.document.id)).toEqual(['1', '3'])
+    const comboMiss = await search(`q=dune&query_by=title&filter_by=${encodeURIComponent('year:<1970')}`)
+    expect(comboMiss.hits.map((h: any) => h.document.id)).toEqual(['3'])
+
+    await raw('PATCH', `/collections/${BOOKS}`, KEY, { curation_sets: [] })
+    await raw('DELETE', `/curation_sets/${SET}`)
+  })
+
+  test('multi-field group_by returns tuple keys and exact per-group counts', async () => {
+    const res = await search('q=*&group_by=author,in_print&group_limit=1&sort_by=year:desc')
+    expect(res.found_docs).toBe(6)
+    expect(res.found).toBe(5)
+    const byKey = Object.fromEntries(res.grouped_hits.map((g: any) => [JSON.stringify(g.group_key), { found: g.found, top: g.hits[0].document.id }]))
+    expect(byKey['["Tolkien",true]']).toEqual({ found: 2, top: '2' })
+    expect(byKey['["Le Guin",true]']).toEqual({ found: 1, top: '5' })
+    expect(byKey['["Le Guin",false]']).toEqual({ found: 1, top: '6' })
+  })
+
+  test('infix search supports always, fallback, schema gating, and highlighting', async () => {
+    const PLACES = name('places')
+    expect((await raw('POST', '/collections', KEY, {
+      name: PLACES,
+      fields: [
+        { name: 'name', type: 'string', infix: true },
+        { name: 'code', type: 'string', infix: false },
+      ],
+    })).status).toBe(201)
+    for (const doc of [
+      { id: '1', name: 'Airport Terminal', code: 'AP-100' },
+      { id: '2', name: 'Portable Harbor', code: 'PT-200' },
+      { id: '3', name: 'Passport Control', code: 'PP-300' },
+    ]) await raw('POST', `/collections/${PLACES}/documents`, KEY, doc)
+
+    const always = (await raw('GET', `/collections/${PLACES}/documents/search?q=port&query_by=name&infix=always&num_typos=0`)).json
+    expect(always.found).toBe(3)
+    expect(always.hits.some((h: any) => h.highlight.name.snippet.includes('Air<mark>port</mark>'))).toBe(true)
+
+    const fbHit = (await raw('GET', `/collections/${PLACES}/documents/search?q=port&query_by=name&infix=fallback&num_typos=0`)).json
+    expect(fbHit.found).toBe(1)
+    expect(fbHit.hits[0].document.id).toBe('2')
+
+    const fbSub = (await raw('GET', `/collections/${PLACES}/documents/search?q=minal&query_by=name&infix=fallback&num_typos=0`)).json
+    expect(fbSub.found).toBe(1)
+    expect(fbSub.hits[0].document.id).toBe('1')
+    expect(fbSub.hits[0].highlight.name.snippet).toContain('Ter<mark>minal</mark>')
+
+    const gated = (await raw('GET', `/collections/${PLACES}/documents/search?q=00&query_by=code&infix=always&num_typos=0`)).json
+    expect(gated.found).toBe(0)
+    await raw('DELETE', `/collections/${PLACES}`)
+  })
+
+  test('stemming and BCP-47 locale match inflections and survive PATCH', async () => {
+    const ARTICLES = name('articles')
+    expect((await raw('POST', '/collections', KEY, {
+      name: ARTICLES,
+      fields: [{ name: 'body', type: 'string', stem: true, locale: 'en-US' }],
+    })).status).toBe(201)
+    const desc = (await raw('GET', `/collections/${ARTICLES}`)).json
+    expect(desc.fields[0].stem).toBe(true)
+    expect(desc.fields[0].locale).toBe('en-US')
+
+    await raw('POST', `/collections/${ARTICLES}/documents`, KEY, { id: '1', body: 'Programmers running fast searches' })
+    const res = (await raw('GET', `/collections/${ARTICLES}/documents/search?q=searching&query_by=body&prefix=false&num_typos=0`)).json
+    expect(res.found).toBe(1)
+    expect(res.hits[0].highlight.body.snippet).toContain('<mark>searches</mark>')
+    await raw('DELETE', `/collections/${ARTICLES}`)
+  })
+
+  test('nested fields support object, object[], and dotted subfield auto-discovery', async () => {
+    const NESTED = name('nested')
+    expect((await raw('POST', '/collections', KEY, {
+      name: NESTED,
+      enable_nested_fields: true,
+      fields: [
+        { name: 'title', type: 'string' },
+        { name: 'author', type: 'object', facet: true },
+        { name: 'chapters', type: 'object[]', optional: true },
+      ],
+    })).status).toBe(201)
+    await raw('POST', `/collections/${NESTED}/documents`, KEY, {
+      id: '1',
+      title: 'Sculpting in Time',
+      author: { name: 'Andrei Tarkovsky', age: 54, country: 'USSR' },
+      chapters: [{ title: 'The Beginning', tag: 'theory' }, { title: 'Cinema Image', tag: 'art' }],
+    })
+    await raw('POST', `/collections/${NESTED}/documents`, KEY, {
+      id: '2',
+      title: 'Something Like an Autobiography',
+      author: { name: 'Akira Kurosawa', age: 72, country: 'Japan' },
+      chapters: [{ title: 'Rashomon Gate', tag: 'memoir' }],
+    })
+
+    const byName = (await raw('GET', `/collections/${NESTED}/documents/search?q=tarkovsky&query_by=author.name`)).json
+    expect(byName.found).toBe(1)
+    expect(byName.hits[0].document.id).toBe('1')
+
+    const filtered = (await raw('GET', `/collections/${NESTED}/documents/search?q=*&filter_by=${encodeURIComponent('author.age:>60')}&facet_by=author.country`)).json
+    expect(filtered.found).toBe(1)
+    expect(filtered.hits[0].document.id).toBe('2')
+    expect(filtered.facet_counts[0].counts).toEqual([{ count: 1, highlighted: 'Japan', value: 'Japan' }])
+
+    const chapter = (await raw('GET', `/collections/${NESTED}/documents/search?q=rashomon&query_by=chapters.title`)).json
+    expect(chapter.found).toBe(1)
+    expect(chapter.hits[0].document.id).toBe('2')
+    await raw('DELETE', `/collections/${NESTED}`)
+  })
+
+  test('analytics rules and events record popular queries, no-hits, and v30 counters', async () => {
+    const PROD = name('aprod')
+    const POP = name('apop')
+    const NOHIT = name('anohit')
+    const R_POP = name('rpop')
+    const R_NOHIT = name('rnohit')
+    const R_CNT = name('rcnt')
+    expect((await raw('POST', '/collections', KEY, { name: PROD, fields: [{ name: 'title', type: 'string' }, { name: 'popularity', type: 'int32', optional: true }] })).status).toBe(201)
+    expect((await raw('POST', '/collections', KEY, { name: POP, fields: [{ name: 'q', type: 'string' }, { name: 'count', type: 'int32' }] })).status).toBe(201)
+    expect((await raw('POST', '/collections', KEY, { name: NOHIT, fields: [{ name: 'q', type: 'string' }, { name: 'count', type: 'int32' }] })).status).toBe(201)
+    await raw('POST', `/collections/${PROD}/documents`, KEY, { id: 'p1', title: 'Running Shoes', popularity: 5 })
+
+    expect((await raw('POST', '/analytics/rules', KEY, {
+      name: R_POP,
+      type: 'popular_queries',
+      collection: PROD,
+      event_type: 'search',
+      rule_tag: `${RUN}_tag`,
+      params: { destination_collection: POP, limit: 100 },
+    })).status).toBe(201)
+    expect((await raw('POST', '/analytics/rules', KEY, {
+      name: R_NOHIT,
+      type: 'nohits_queries',
+      collection: PROD,
+      event_type: 'search',
+      params: { destination_collection: NOHIT, limit: 100 },
+    })).status).toBe(201)
+    expect((await raw('POST', '/analytics/rules', KEY, {
+      name: R_CNT,
+      type: 'counter',
+      collection: PROD,
+      event_type: 'click',
+      rule_tag: `${RUN}_tag`,
+      params: { counter_field: 'popularity', weight: 2 },
+    })).status).toBe(201)
+
+    const tagged = (await raw('GET', `/analytics/rules?rule_tag=${RUN}_tag`)).json
+    expect(tagged.rules.map((r: any) => r.name).sort()).toEqual([R_CNT, R_POP].sort())
+
+    await raw('GET', `/collections/${PROD}/documents/search?q=Shoes&query_by=title`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=shoes&query_by=title&enable_analytics=false`)
+    await raw('GET', `/collections/${PROD}/documents/search?q=unobtanium&query_by=title&num_typos=0`)
+
+    expect((await raw('GET', `/collections/${POP}/documents/shoes`)).json.count).toBe(2)
+    expect((await raw('GET', `/collections/${NOHIT}/documents/unobtanium`)).json.count).toBe(1)
+
+    expect((await raw('POST', '/analytics/events', KEY, {
+      event_type: 'click',
+      name: R_CNT,
+      data: { doc_ids: ['p1'], user_id: 'u1' },
+    })).status).toBe(201)
+    expect((await raw('GET', `/collections/${PROD}/documents/p1`)).json.popularity).toBe(7)
+
+    await raw('DELETE', `/analytics/rules/${R_POP}`)
+    await raw('DELETE', `/analytics/rules/${R_NOHIT}`)
+    await raw('DELETE', `/analytics/rules/${R_CNT}`)
+    await raw('DELETE', `/collections/${PROD}`)
+    await raw('DELETE', `/collections/${POP}`)
+    await raw('DELETE', `/collections/${NOHIT}`)
   })
 })
