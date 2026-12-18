@@ -1213,12 +1213,41 @@ pub const Synonyms = struct {
     of: *const fn (context: *const anyopaque, word: []const u8) []const []const u8,
 };
 
+pub const Infix = enum {
+    off,
+    always,
+    fallback,
+};
+
+pub fn hasInfix(options: SearchOptions, mode: Infix) bool {
+    if (options.infix_modes.len > 0) {
+        for (options.infix_modes) |m| if (m == mode) return true;
+        return false;
+    }
+    return options.infix == mode;
+}
+
+pub fn promoteInfixFallback(arena: Allocator, options: SearchOptions) !SearchOptions {
+    var out = options;
+    if (out.infix == .fallback) out.infix = .always;
+    if (out.infix_modes.len > 0) {
+        const modes = try arena.alloc(Infix, out.infix_modes.len);
+        for (out.infix_modes, modes) |m, *slot| slot.* = if (m == .fallback) .always else m;
+        out.infix_modes = modes;
+    }
+    return out;
+}
+
 pub const SearchOptions = struct {
     /// Fields to search, most important first. Empty means every indexed field, in the order
     /// the segment was built with.
     fields: []const []const u8 = &.{},
     /// Treat the last word of the query as the start of a word, as someone still typing it.
     prefix: bool = true,
+    /// Substring (infix) matching mode applied to searched fields when `infix_modes` is empty.
+    infix: Infix = .off,
+    /// Optional per-field infix modes parallel to `fields` (overrides `infix` when non-empty).
+    infix_modes: []const Infix = &.{},
     limit: usize = 10,
     /// Most typos allowed in one word: 0, 1 or 2.
     typos: u8 = 2,
@@ -1874,7 +1903,7 @@ pub const Segment = struct {
             }
         }
 
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, ready.words.len);
         const word_docs_arr = try arena.alloc(u64, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
@@ -1901,7 +1930,7 @@ pub const Segment = struct {
         // filter required group, stream decoded 128-doc blocks straight to `visitor` with zero
         // bitset allocation/scatter and zero `Union`/`Intersection` min-heap overhead!
         const unordered_visitor = @hasDecl(@TypeOf(visitor.*), "unordered");
-        const single_entry_disjoint = found.len == 1 and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms);
+        const single_entry_disjoint = found.len == 1 and !hasInfix(options, .always) and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms);
         const single_disjoint = found.len == 1 and
             (found[0].len == 1 or (unordered_visitor and single_entry_disjoint));
         const no_narrower_req = smallest_req == std.math.maxInt(u64) or smallest_req * 2 >= fewest;
@@ -2288,7 +2317,7 @@ pub const Segment = struct {
     /// comes to the documents in an order of its own. Null when no document can match it so.
     pub fn typed(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Typed {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
         var more_ways = options.split_join;
@@ -2314,7 +2343,7 @@ pub const Segment = struct {
         if (docs.len == 0) return scores;
         const ready = (try self.prepare(arena, query, options)).?;
         const n = ready.words.len;
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = docs.len, .rules = options.rules, .tuning = options.tuning };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = docs.len, .rules = options.rules, .tuning = options.tuning, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, n);
         for (found, ready.words) |*slot, word| slot.* = try searcher.sources(word, .without_typos);
         const main = try Intersection.init(arena, found, null, false);
@@ -2380,7 +2409,7 @@ pub const Segment = struct {
                     if (stage.part != .all or stage.ways[0] != .as_typed) return null;
                     more_ways = false;
                 }
-                var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo };
+                var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo, .infix = options.infix, .infix_modes = options.infix_modes };
                 const found0 = try searcher.sources(ready.words[0], .without_typos);
                 if (found0.len == 0) return null;
                 if (sourcesAreSingleEntry(found0, ready.words[0], null)) {
@@ -2435,7 +2464,7 @@ pub const Segment = struct {
             .one_out => return 0,
         };
 
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = @constCast(words), .limit = target, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .synonyms = options.synonyms };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = @constCast(words), .limit = target, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, words.len);
         for (found, words) |*slot, word| {
             slot.* = try searcher.sources(word, .without_typos);
@@ -2518,7 +2547,14 @@ pub const Segment = struct {
             },
         };
         const whole = try searchWords(arena, searched, all, options, memo);
-        if (whole.docs.len > 0 or all.len == 1 or !options.drop_words) return whole;
+        if (whole.docs.len > 0) return whole;
+        if (hasInfix(options, .fallback)) {
+            const promoted = try promoteInfixFallback(arena, options);
+            var infix_memo = Memo{};
+            const infix_whole = try searchWords(arena, searched, all, promoted, &infix_memo);
+            if (infix_whole.docs.len > 0) return infix_whole;
+        }
+        if (all.len == 1 or !options.drop_words) return whole;
         if (options.stop) |stop| if (stop.look()) return whole;
 
         // Nothing has every word. First try leaving out any one of them.
@@ -2584,7 +2620,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -2598,7 +2634,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -2682,7 +2718,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -2794,6 +2830,15 @@ const Searcher = struct {
     tie: ?Tie = null,
     known_matches: usize = 0,
     max_score_key: u64 = std.math.maxInt(u64),
+    infix: Infix = .off,
+    infix_modes: []const Infix = &.{},
+
+    inline fn infixFor(self: *const Searcher, field_idx: usize) Infix {
+        if (self.infix_modes.len > 0) {
+            return if (field_idx < self.infix_modes.len) self.infix_modes[field_idx] else .off;
+        }
+        return self.infix;
+    }
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -2858,6 +2903,15 @@ const Searcher = struct {
                     var stream = candidate.dictionary.search(&automaton);
                     while (stream.next()) |entry| {
                         if (entry.key.len == word.text.len) continue;
+                        try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = 0, .exact = false });
+                    }
+                }
+                if (self.infixFor(i) == .always and word.text.len > 0) {
+                    const sub = fst.Substring.init(word.text);
+                    var stream = candidate.dictionary.search(&sub);
+                    while (stream.next()) |entry| {
+                        if (entry.key.len == word.text.len) continue;
+                        if (word.as_prefix and std.mem.startsWith(u8, entry.key, word.text)) continue;
                         try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = 0, .exact = false });
                     }
                 }

@@ -2252,6 +2252,7 @@ const Marks = struct {
     threshold: usize,
     config: search.analysis.Config,
     same: ?*const Same,
+    infix: bool = false,
 
     const Asked = struct {
         text: []const u8,
@@ -2264,23 +2265,36 @@ const Marks = struct {
 
     const whole = std.math.maxInt(usize);
 
-    /// How many characters of a word are marked: all of it (`whole`), the start that was
-    /// asked for, or null for none.
-    fn matches(self: *const Marks, token: []const u8) ?usize {
-        var start: ?usize = null;
+    const MatchSpan = struct {
+        from_chars: usize = 0,
+        len_chars: usize = whole,
+    };
+
+    /// Which character span of a word is marked, or null for none.
+    fn matches(self: *const Marks, token: []const u8) ?MatchSpan {
+        var prefix_len: ?usize = null;
+        var infix_hit: ?MatchSpan = null;
         for (self.words) |*word| {
-            if (eql(u8, word.text, token)) return whole;
+            if (eql(u8, word.text, token)) return .{ .from_chars = 0, .len_chars = whole };
             if (word.automaton) |*automaton| {
-                if (automaton.distanceOf(token) <= word.typos) return whole;
+                if (automaton.distanceOf(token) <= word.typos) return .{ .from_chars = 0, .len_chars = whole };
             }
             for (word.synonyms) |other| {
-                if (eql(u8, other, token)) return whole;
+                if (eql(u8, other, token)) return .{ .from_chars = 0, .len_chars = whole };
             }
             if (word.prefix and std.mem.startsWith(u8, token, word.text)) {
-                start = @max(start orelse 0, word.chars);
+                prefix_len = @max(prefix_len orelse 0, word.chars);
+            } else if (self.infix and word.text.len > 0) {
+                if (std.mem.indexOf(u8, token, word.text)) |byte_pos| {
+                    const from_chars = std.unicode.utf8CountCodepoints(token[0..byte_pos]) catch byte_pos;
+                    if (infix_hit == null or word.chars > infix_hit.?.len_chars) {
+                        infix_hit = .{ .from_chars = from_chars, .len_chars = word.chars };
+                    }
+                }
             }
         }
-        return start;
+        if (prefix_len) |len| return .{ .from_chars = 0, .len_chars = len };
+        return infix_hit;
     }
 
     const Marked = struct { snippet: []const u8, value: []const u8, matched: []const []const u8 };
@@ -2288,28 +2302,30 @@ const Marks = struct {
     /// One string with the words that match marked: all of it, and the part around the
     /// first of them when it is long.
     fn mark(self: *const Marks, a: Allocator, raw: []const u8) !Marked {
-        // `until` is where the mark ends, which is before the word does when only its
-        // start was asked for.
-        const Span = struct { start: u32, end: u32, until: u32, hit: bool };
+        const Span = struct { start: u32, end: u32, from: u32, until: u32, hit: bool };
         var spans: std.ArrayList(Span) = .empty;
         var matched: std.ArrayList([]const u8) = .empty;
         var tokens = search.analysis.Tokenizer.init(raw, self.config);
         var buf: [search.analysis.max_token_len]u8 = undefined;
         var first: ?usize = null;
         while (tokens.next(&buf)) |token| {
-            const chars = self.matches(token.text);
+            const m = self.matches(token.text);
+            var from = token.start;
             var until = token.end;
-            if (chars) |count| {
-                if (count != whole) {
+            if (m) |span| {
+                if (span.len_chars != whole) {
                     var at: usize = token.start;
-                    var left = count;
+                    var skip = span.from_chars;
+                    while (skip > 0 and at < token.end) : (skip -= 1) at += std.unicode.utf8ByteSequenceLength(raw[at]) catch 1;
+                    from = @intCast(@min(at, token.end));
+                    var left = span.len_chars;
                     while (left > 0 and at < token.end) : (left -= 1) at += std.unicode.utf8ByteSequenceLength(raw[at]) catch 1;
                     until = @intCast(@min(at, token.end));
                 }
                 if (first == null) first = spans.items.len;
-                try matched.append(a, raw[token.start..until]);
+                try matched.append(a, raw[from..until]);
             }
-            try spans.append(a, .{ .start = token.start, .end = token.end, .until = until, .hit = chars != null });
+            try spans.append(a, .{ .start = token.start, .end = token.end, .from = from, .until = until, .hit = m != null });
         }
         if (matched.items.len == 0) return .{ .snippet = raw, .value = raw, .matched = &.{} };
         const write = struct {
@@ -2320,9 +2336,9 @@ const Marks = struct {
                 var made: std.ArrayList(u8) = .empty;
                 var at = begin;
                 for (all[from..until]) |span| {
-                    try made.appendSlice(to, text[at..span.start]);
+                    try made.appendSlice(to, text[at..span.from]);
                     if (span.hit) try made.appendSlice(to, marks.open);
-                    try made.appendSlice(to, text[span.start..span.until]);
+                    try made.appendSlice(to, text[span.from..span.until]);
                     if (span.hit) try made.appendSlice(to, marks.close);
                     try made.appendSlice(to, text[span.until..span.end]);
                     at = span.end;
@@ -2959,13 +2975,46 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 
     // Which fields, most important first: with weights, the heaviest first.
     var fields: std.ArrayList([]const u8) = .empty;
+    var infix_modes: std.ArrayList(search.segment.Infix) = .empty;
+    var any_infix = false;
     if (params.get("query_by")) |list| {
         var parts = std.mem.tokenizeAny(u8, list, ", ");
         while (parts.next()) |name| {
             const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
             if (!field.isText()) return problem(trouble, arena, 400, "Field `{s}` should be a string or a string array.", .{name});
             try fields.append(arena, name);
+            try infix_modes.append(arena, .off);
         }
+        if (params.get("infix")) |infix_list| if (infix_list.len > 0) {
+            var modes: std.ArrayList(search.segment.Infix) = .empty;
+            var iparts = std.mem.tokenizeAny(u8, infix_list, ", ");
+            while (iparts.next()) |raw_mode| {
+                const mode: search.segment.Infix = if (std.ascii.eqlIgnoreCase(raw_mode, "off"))
+                    .off
+                else if (std.ascii.eqlIgnoreCase(raw_mode, "always"))
+                    .always
+                else if (std.ascii.eqlIgnoreCase(raw_mode, "fallback"))
+                    .fallback
+                else
+                    return problem(trouble, arena, 400, "Parameter `infix` must be one of `off`, `always`, or `fallback`.", .{});
+                try modes.append(arena, mode);
+            }
+            if (modes.items.len > 1 and modes.items.len != fields.items.len) {
+                return problem(trouble, arena, 400, "Number of values in `infix` does not match number of `query_by` fields.", .{});
+            }
+            if (modes.items.len > 0) {
+                for (fields.items, infix_modes.items, 0..) |fname, *slot, idx| {
+                    const asked_mode = if (modes.items.len == 1) modes.items[0] else modes.items[idx];
+                    if (asked_mode != .off) {
+                        const field = declared.field(fname).?;
+                        if (field.infix) {
+                            slot.* = asked_mode;
+                            any_infix = true;
+                        }
+                    }
+                }
+            }
+        };
         if (params.get("query_by_weights")) |weights_text| {
             var weights: std.ArrayList(i64) = .empty;
             var weight_parts = std.mem.tokenizeAny(u8, weights_text, ", ");
@@ -2977,12 +3026,14 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 while (j > 0 and weights.items[j - 1] < weights.items[j]) : (j -= 1) {
                     std.mem.swap(i64, &weights.items[j - 1], &weights.items[j]);
                     std.mem.swap([]const u8, &fields.items[j - 1], &fields.items[j]);
+                    std.mem.swap(search.segment.Infix, &infix_modes.items[j - 1], &infix_modes.items[j]);
                 }
             }
         }
     }
     if (q.len > 0 and fields.items.len == 0) return problem(trouble, arena, 400, "No search fields specified for the query.", .{});
     options.search.fields = fields.items;
+    if (any_infix) options.search.infix_modes = infix_modes.items;
 
     // The page.
     const per_page = @min(params.number("per_page", 10) catch return problem(trouble, arena, 400, "Parameter `per_page` must be an unsigned integer.", .{}), 250);
@@ -3295,6 +3346,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             .threshold = params.number("snippet_threshold", 30) catch 30,
             .config = config,
             .same = if (with_synonyms) &same else null,
+            .infix = any_infix,
         };
     }
     const marks_ptr: ?*const Marks = if (marks) |*it| it else null;
@@ -4177,4 +4229,42 @@ test "stemming and locale in Typesense schema, search, highlight, and PATCH" {
     try expectStatus(200, try t.call(.PATCH, "/collections/notes", "root-key", "{\"fields\":[{\"name\":\"text\",\"drop\":true},{\"name\":\"text\",\"type\":\"string\",\"stem\":true,\"locale\":\"en\"}]}"), &t);
     try expectStatus(200, try t.call(.GET, "/collections/notes/documents/search?q=searches&query_by=text&prefix=false&num_typos=0", "root-key", ""), &t);
     try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\""));
+}
+
+test "infix search: always, fallback, off, schema gating, and highlighting" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"places\",\"fields\":[{\"name\":\"name\",\"type\":\"string\",\"infix\":true},{\"name\":\"code\",\"type\":\"string\",\"infix\":false}]}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/places/documents", "root-key", "{\"id\":\"1\",\"name\":\"Airport Terminal\",\"code\":\"AP-100\"}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/places/documents", "root-key", "{\"id\":\"2\",\"name\":\"Portable Harbor\",\"code\":\"PT-200\"}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/places/documents", "root-key", "{\"id\":\"3\",\"name\":\"Passport Control\",\"code\":\"PP-300\"}"), &t);
+
+    // Default infix=off only matches prefix ("Portable").
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\""));
+
+    // infix=always finds prefix + substring matches ("Airport", "Portable", "Passport") and highlights the infix substring.
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=always&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":3,") and t.has("Air<mark>port</mark>") and t.has("Pass<mark>port</mark>"));
+
+    // infix=fallback does NOT expand when a prefix hit exists ("port" -> only doc 2),
+    // and DOES expand when nothing matches as prefix/exact ("minal" -> "Terminal", doc 1).
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=fallback&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"2\""));
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=minal&query_by=name&infix=fallback&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,") and t.has("\"id\":\"1\"") and t.has("Ter<mark>minal</mark>"));
+
+    // Fields with infix=false in schema do not run infix search.
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=100&query_by=code&infix=always&num_typos=0&prefix=false", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1,"));
+    try expectStatus(200, try t.call(.GET, "/collections/places/documents/search?q=00&query_by=code&infix=always&num_typos=0", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":0,"));
+
+    // Invalid infix mode returns 400.
+    try expectStatus(400, try t.call(.GET, "/collections/places/documents/search?q=port&query_by=name&infix=bogus", "root-key", ""), &t);
 }

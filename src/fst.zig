@@ -329,6 +329,47 @@ pub const Prefix = struct {
     }
 };
 
+/// Accepts every key that contains `needle` as a contiguous substring (KMP automaton).
+pub const Substring = struct {
+    needle: []const u8,
+    lps: [max_key_len]u8 = @splat(0),
+
+    pub const State = usize;
+
+    pub fn init(needle: []const u8) Substring {
+        var self = Substring{ .needle = needle };
+        if (needle.len > 1 and needle.len <= max_key_len) {
+            var k: usize = 0;
+            for (1..needle.len) |i| {
+                while (k > 0 and needle[k] != needle[i]) k = self.lps[k - 1];
+                if (needle[k] == needle[i]) k += 1;
+                self.lps[i] = @intCast(k);
+            }
+        }
+        return self;
+    }
+
+    pub fn start(_: *const Substring) State {
+        return 0;
+    }
+
+    pub fn accept(self: *const Substring, state: State, byte: u8) State {
+        if (state >= self.needle.len) return self.needle.len;
+        var k = state;
+        while (k > 0 and self.needle[k] != byte) k = self.lps[k - 1];
+        if (self.needle[k] == byte) k += 1;
+        return k;
+    }
+
+    pub fn isMatch(self: *const Substring, state: State) bool {
+        return state >= self.needle.len;
+    }
+
+    pub fn canMatch(_: *const Substring, _: State) bool {
+        return true;
+    }
+};
+
 pub const Entry = struct {
     /// The key: valid until the next call to `next`.
     key: []const u8,

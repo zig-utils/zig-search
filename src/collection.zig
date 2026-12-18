@@ -2230,7 +2230,14 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
         one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
         results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
     }
-    if (anyFound(results) or n == 1 or !options.search.drop_words) return results;
+    if (anyFound(results)) return results;
+    if (segment_mod.hasInfix(options.search, .fallback) and !late(options, partial)) {
+        var promoted = options;
+        promoted.search = try segment_mod.promoteInfixFallback(arena, options.search);
+        const infix_results = try staged(arena, views, text, promoted, page_end, partial);
+        if (anyFound(infix_results)) return infix_results;
+    }
+    if (n == 1 or !options.search.drop_words) return results;
     if (late(options, partial)) return results;
 
     const ways = try arena.alloc(segment_mod.Way, n);
