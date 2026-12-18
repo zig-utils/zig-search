@@ -2073,7 +2073,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     // score key is `K`, later segments cannot contribute any doc with `score.keyBy(rules) >= K`.
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     const full_words_stage = if (stage) |st| st.part == .all else true;
-    const track_score_cutoff = full_words_stage and by_relevance and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
+    const track_score_cutoff = full_words_stage and by_relevance and options.facets.len == 0 and !options.count and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
     var score_heap_stack: [64]u64 = undefined;
     var score_heap: []u64 = if (track_score_cutoff)
         (if (page_end <= score_heap_stack.len) score_heap_stack[0..page_end] else try arena.alloc(u64, page_end))
@@ -2545,6 +2545,16 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                         entry.value_ptr.* = @intCast(values.items.len);
                         try values.append(arena, value);
                     }
+                }
+                if (part.stats) |more| {
+                    if (stats) |*all| {
+                        if (more.count > 0) {
+                            all.min = if (all.count == 0) more.min else @min(all.min, more.min);
+                            all.max = if (all.count == 0) more.max else @max(all.max, more.max);
+                            all.sum += more.sum;
+                            all.count += more.count;
+                        }
+                    } else stats = more;
                 }
             }
         } else {
