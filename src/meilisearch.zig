@@ -636,6 +636,7 @@ fn sameSchema(a: search.document.Schema, b: search.document.Schema) bool {
     for (a.columns, b.columns) |x, y| if (!eql(u8, x.name, y.name) or x.kind != y.kind) return false;
     if (!eql(u8, a.text.separators, b.text.separators)) return false;
     if (!eql(u8, a.text.index_symbols, b.text.index_symbols)) return false;
+    if (a.text.stem != b.text.stem) return false;
     return true;
 }
 
@@ -1473,7 +1474,8 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
     }
 
     // Pass 1: slice every raw JSON object, validate structure, verify PK, and discover fields.
-    var raw_docs: std.ArrayList([]const u8) = .empty;
+    const RawDoc = struct { json: []const u8, id: ?[]const u8 };
+    var raw_docs: std.ArrayList(RawDoc) = .empty;
     if (is_array) {
         p.pos += 1;
         p.ws();
@@ -1487,6 +1489,7 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                 if (!p.take('{')) return false;
                 p.ws();
                 var has_pk = false;
+                var pk_slice: ?[]const u8 = null;
                 if (!p.take('}')) {
                     while (true) {
                         p.ws();
@@ -1502,9 +1505,12 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                             if (vc == '"') {
                                 if (p.pos - val_start <= 2) return false; // empty string id
                                 has_pk = true;
+                                const inner = p.s[val_start + 1 .. p.pos - 1];
+                                if (std.mem.indexOfScalar(u8, inner, '\\') == null) pk_slice = inner;
                             } else if (vc == '-' or (vc >= '0' and vc <= '9')) {
                                 if (fkind != .int) return false;
                                 has_pk = true;
+                                pk_slice = p.s[val_start..p.pos];
                             } else return false;
                         }
                         if (fkind) |fk| {
@@ -1526,7 +1532,7 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                     }
                 }
                 if (!has_pk) return false;
-                try raw_docs.append(a, p.s[obj_start..p.pos]);
+                try raw_docs.append(a, .{ .json = p.s[obj_start..p.pos], .id = pk_slice });
                 p.ws();
                 if (p.take(']')) break;
                 if (!p.take(',')) return false;
@@ -1556,9 +1562,18 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
     }
 
     var indexed: u64 = 0;
-    for (raw_docs.items) |raw_doc| {
-        try entry.collection.put(raw_doc);
-        indexed += 1;
+    {
+        var batch = entry.collection.beginBatch();
+        defer batch.end();
+        for (raw_docs.items) |raw_doc| {
+            if (raw_doc.id) |id| {
+                try batch.putValidated(id, raw_doc.json);
+            } else {
+                try batch.put(raw_doc.json);
+            }
+            indexed += 1;
+        }
+        batch.end();
     }
     if (indexed > 0) {
         try entry.collection.commit();

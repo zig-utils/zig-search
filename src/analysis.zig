@@ -7,6 +7,9 @@
 //!
 //! Nothing here allocates. The tokenizer writes each token into a buffer the caller owns.
 const std = @import("std");
+const stemmer = @import("stemmer.zig");
+
+pub const StemLanguage = stemmer.Language;
 
 /// Longest token kept, in bytes after folding. The rest of a longer word is read and dropped.
 pub const max_token_len = 128;
@@ -25,6 +28,8 @@ pub const Config = struct {
     separators: []const u8 = "",
     /// ASCII characters kept as part of a token in either mode, such as "+#" for "c++" and "c#".
     index_symbols: []const u8 = "",
+    /// Optional in-place morphological stemmer language (`.none` disables stemming).
+    stem: StemLanguage = .none,
 };
 
 pub const Token = struct {
@@ -104,8 +109,9 @@ pub const Tokenizer = struct {
                     if (m == 0) {
                         off += 1;
                         self.offset = off;
+                        const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
                         const tok = Token{
-                            .text = buf[0..len],
+                            .text = buf[0..out_len],
                             .position = self.position,
                             .start = @intCast(start),
                             .end = @intCast(end),
@@ -126,8 +132,9 @@ pub const Tokenizer = struct {
                 }
                 self.offset = off;
                 if (off == inp.len) {
+                    const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
                     const tok = Token{
-                        .text = buf[0..len],
+                        .text = buf[0..out_len],
                         .position = self.position,
                         .start = @intCast(start),
                         .end = @intCast(end),
@@ -186,8 +193,9 @@ pub const Tokenizer = struct {
         }
 
         if (!started) return null;
+        const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
         const token = Token{
-            .text = buf[0..len],
+            .text = buf[0..out_len],
             .position = self.position,
             .start = @intCast(start),
             .end = @intCast(end),

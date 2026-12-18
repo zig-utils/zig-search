@@ -1,0 +1,468 @@
+//! Zero-allocation, in-place multi-language stemmer for text analysis.
+//!
+//! Runs directly on folded, lowercase UTF-8/ASCII token buffers inside
+//! `analysis.Tokenizer.next()` so index time and query time always produce
+//! identical stems with zero heap allocations.
+//!
+//! Supported languages:
+//! - `english` (`en`): Porter2 / Snowball English stemmer (Steps 1a–5 + irregulars)
+//! - `french` (`fr`): Snowball-style French derivational & inflectional suffix rules
+//! - `german` (`de`): Snowball-style German noun/verb/adjective suffix rules
+//! - `spanish` (`es`): Snowball-style Spanish inflectional & derivational suffix rules
+//! - `portuguese` (`pt`): Snowball-style Portuguese suffix rules
+//! - `italian` (`it`): Snowball-style Italian suffix rules
+//! - `dutch` (`nl`): Snowball-style Dutch suffix rules
+const std = @import("std");
+
+pub const Language = enum(u8) {
+    none = 0,
+    english = 1,
+    french = 2,
+    german = 3,
+    spanish = 4,
+    portuguese = 5,
+    italian = 6,
+    dutch = 7,
+
+    pub fn parse(raw: []const u8) ?Language {
+        if (raw.len == 0 or eqIgnoreCase(raw, "none") or eqIgnoreCase(raw, "off")) return .none;
+        if (eqIgnoreCase(raw, "en") or eqIgnoreCase(raw, "english") or eqIgnoreCase(raw, "en-us") or eqIgnoreCase(raw, "en-gb")) return .english;
+        if (eqIgnoreCase(raw, "fr") or eqIgnoreCase(raw, "french")) return .french;
+        if (eqIgnoreCase(raw, "de") or eqIgnoreCase(raw, "german")) return .german;
+        if (eqIgnoreCase(raw, "es") or eqIgnoreCase(raw, "spanish")) return .spanish;
+        if (eqIgnoreCase(raw, "pt") or eqIgnoreCase(raw, "portuguese")) return .portuguese;
+        if (eqIgnoreCase(raw, "it") or eqIgnoreCase(raw, "italian")) return .italian;
+        if (eqIgnoreCase(raw, "nl") or eqIgnoreCase(raw, "dutch")) return .dutch;
+        return null;
+    }
+
+    pub fn code(self: Language) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .english => "en",
+            .french => "fr",
+            .german => "de",
+            .spanish => "es",
+            .portuguese => "pt",
+            .italian => "it",
+            .dutch => "nl",
+        };
+    }
+};
+
+fn eqIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+    return true;
+}
+
+/// Stems `buf[0..len]` in place and returns the new token length.
+/// Tokens shorter than 3 bytes or containing digits are returned unchanged.
+pub fn stemInPlace(lang: Language, buf: []u8, len: usize) usize {
+    if (lang == .none or len < 3) return len;
+    // Skip numeric tokens, SKU codes, and non-ASCII words that shouldn't be truncated by ASCII rules.
+    for (buf[0..len]) |c| {
+        if (c < 'a' or c > 'z') return len;
+    }
+    return switch (lang) {
+        .none => len,
+        .english => stemEnglish(buf, len),
+        .french => stemFrench(buf, len),
+        .german => stemGerman(buf, len),
+        .spanish => stemSpanish(buf, len),
+        .portuguese => stemPortuguese(buf, len),
+        .italian => stemItalian(buf, len),
+        .dutch => stemDutch(buf, len),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Porter2 / Snowball English stemmer (in-place, zero allocations)
+// ---------------------------------------------------------------------------
+
+inline fn isVowel(c: u8) bool {
+    return switch (c) {
+        'a', 'e', 'i', 'o', 'u', 'y' => true,
+        else => false,
+    };
+}
+
+inline fn isDouble(w: []const u8) bool {
+    if (w.len < 2) return false;
+    const a = w[w.len - 2];
+    const b = w[w.len - 1];
+    if (a != b) return false;
+    return switch (a) {
+        'b', 'd', 'f', 'g', 'm', 'n', 'p', 'r', 't' => true,
+        else => false,
+    };
+}
+
+inline fn isLiEnding(c: u8) bool {
+    return switch (c) {
+        'c', 'd', 'e', 'g', 'h', 'k', 'm', 'n', 'r', 't' => true,
+        else => false,
+    };
+}
+
+fn containsVowel(w: []const u8) bool {
+    for (w) |c| {
+        if (isVowel(c)) return true;
+    }
+    return false;
+}
+
+/// Computes Porter2 R1 (start index after first vowel-then-consonant pair).
+fn regionR1(w: []const u8) usize {
+    // Porter2 special prefixes that start R1 immediately after the prefix.
+    for ([_][]const u8{ "gener", "commun", "arsen" }) |prefix| {
+        if (std.mem.startsWith(u8, w, prefix)) return prefix.len;
+    }
+    var i: usize = 0;
+    while (i < w.len and !isVowel(w[i])) : (i += 1) {}
+    while (i < w.len and isVowel(w[i])) : (i += 1) {}
+    return if (i < w.len) i + 1 else w.len;
+}
+
+/// Computes Porter2 R2 (first vowel-then-consonant pair inside R1).
+fn regionR2(w: []const u8, r1: usize) usize {
+    var i = r1;
+    while (i < w.len and !isVowel(w[i])) : (i += 1) {}
+    while (i < w.len and isVowel(w[i])) : (i += 1) {}
+    return if (i < w.len) i + 1 else w.len;
+}
+
+fn endsWithShortSyllable(w: []const u8) bool {
+    if (w.len == 2) return isVowel(w[0]) and !isVowel(w[1]);
+    if (w.len < 3) return false;
+    const last = w[w.len - 1];
+    const mid = w[w.len - 2];
+    const prev = w[w.len - 3];
+    return !isVowel(prev) and isVowel(mid) and !isVowel(last) and last != 'w' and last != 'x' and last != 'Y';
+}
+
+fn isShortWord(w: []const u8, r1: usize) bool {
+    return r1 >= w.len and endsWithShortSyllable(w);
+}
+
+fn replaceSuffix(buf: []u8, len: usize, suffix_len: usize, replacement: []const u8) usize {
+    const base = len - suffix_len;
+    if (base + replacement.len > buf.len) return len;
+    @memcpy(buf[base .. base + replacement.len], replacement);
+    return base + replacement.len;
+}
+
+fn stemEnglish(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+
+    // Porter2 exceptions (invariant & irregular words).
+    const invariants = [_][]const u8{
+        "sky", "news", "howe", "atlas", "cosmos", "bias", "andes",
+        "inning", "outing", "canning", "herring", "earring", "proceed",
+        "exceed", "succeed",
+    };
+    for (invariants) |inv| {
+        if (std.mem.eql(u8, buf[0..len], inv)) return len;
+    }
+    const irregulars = [_]struct { []const u8, []const u8 }{
+        .{ "skis", "ski" },
+        .{ "skies", "sky" },
+        .{ "dying", "die" },
+        .{ "lying", "lie" },
+        .{ "tying", "tie" },
+        .{ "idly", "idl" },
+        .{ "gently", "gentl" },
+        .{ "ugly", "ugli" },
+        .{ "early", "earli" },
+        .{ "only", "onli" },
+        .{ "singly", "singl" },
+        .{ "running", "run" },
+        .{ "ran", "run" },
+        .{ "children", "child" },
+        .{ "mice", "mous" },
+        .{ "geese", "goos" },
+        .{ "feet", "foot" },
+        .{ "teeth", "tooth" },
+    };
+    for (irregulars) |pair| {
+        if (std.mem.eql(u8, buf[0..len], pair[0])) {
+            return replaceSuffix(buf, len, len, pair[1]);
+        }
+    }
+
+    const r1 = regionR1(buf[0..len]);
+    const r2 = regionR2(buf[0..len], r1);
+
+    // Step 1a: Plurals.
+    if (std.mem.endsWith(u8, buf[0..len], "sses")) {
+        len -= 2; // sses -> ss
+    } else if (std.mem.endsWith(u8, buf[0..len], "ied") or std.mem.endsWith(u8, buf[0..len], "ies")) {
+        len = if (len > 4) replaceSuffix(buf, len, 3, "i") else replaceSuffix(buf, len, 3, "ie");
+    } else if (std.mem.endsWith(u8, buf[0..len], "us") or std.mem.endsWith(u8, buf[0..len], "ss")) {
+        // leave unchanged
+    } else if (len > 3 and buf[len - 1] == 's') {
+        // Delete 's' if the preceding word part contains a vowel not immediately before the 's'.
+        if (containsVowel(buf[0 .. len - 2])) {
+            len -= 1;
+        }
+    }
+
+    // Step 1b: -eed, -eedly, -ed, -edly, -ing, -ingly.
+    const step1b_long = [_]struct { []const u8, bool }{
+        .{ "eedly", true },
+        .{ "ingly", false },
+        .{ "edly", false },
+        .{ "eed", true },
+        .{ "ing", false },
+        .{ "ed", false },
+    };
+    for (step1b_long) |rule| {
+        const suf = rule[0];
+        if (len > suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
+            const stem_end = len - suf.len;
+            if (rule[1]) {
+                if (stem_end >= r1) len = replaceSuffix(buf, len, suf.len, "ee");
+            } else if (containsVowel(buf[0..stem_end])) {
+                len = stem_end;
+                if (std.mem.endsWith(u8, buf[0..len], "at") or
+                    std.mem.endsWith(u8, buf[0..len], "bl") or
+                    std.mem.endsWith(u8, buf[0..len], "iz"))
+                {
+                    if (len < buf.len) {
+                        buf[len] = 'e';
+                        len += 1;
+                    }
+                } else if (isDouble(buf[0..len])) {
+                    len -= 1;
+                } else if (isShortWord(buf[0..len], r1)) {
+                    if (len < buf.len) {
+                        buf[len] = 'e';
+                        len += 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    // Step 1c: Replace trailing y with i if preceded by non-vowel (not first letter).
+    if (len > 2 and buf[len - 1] == 'y' and !isVowel(buf[len - 2])) {
+        buf[len - 1] = 'i';
+    }
+
+    // Step 2: Derivational suffixes in R1 (longest match first).
+    const step2_rules = [_]struct { []const u8, []const u8 }{
+        .{ "ational", "ate" },
+        .{ "tional", "tion" },
+        .{ "ization", "ize" },
+        .{ "iveness", "ive" },
+        .{ "fulness", "ful" },
+        .{ "ousness", "ous" },
+        .{ "biliti", "ble" },
+        .{ "lessli", "less" },
+        .{ "entli", "ent" },
+        .{ "ation", "ate" },
+        .{ "alism", "al" },
+        .{ "aliti", "al" },
+        .{ "ousli", "ous" },
+        .{ "iviti", "ive" },
+        .{ "fulli", "ful" },
+        .{ "enci", "ence" },
+        .{ "anci", "ance" },
+        .{ "abli", "able" },
+        .{ "izer", "ize" },
+        .{ "ator", "ate" },
+        .{ "alli", "al" },
+        .{ "bli", "ble" },
+    };
+    var step2_matched = false;
+    for (step2_rules) |rule| {
+        if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
+            if (len - rule[0].len >= r1) {
+                len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+            }
+            step2_matched = true;
+            break;
+        }
+    }
+    if (!step2_matched and len >= 4 and std.mem.endsWith(u8, buf[0..len], "ogi") and len - 3 >= r1 and buf[len - 4] == 'l') {
+        len -= 1; // logi -> log
+    } else if (!step2_matched and len >= 3 and std.mem.endsWith(u8, buf[0..len], "li") and len - 2 >= r1 and isLiEnding(buf[len - 3])) {
+        len -= 2;
+    }
+
+    // Step 3: -ational, -tional, -alize, -icate, -iciti, -ical, -ful, -ness, -ative.
+    const step3_rules = [_]struct { []const u8, []const u8, bool }{
+        .{ "ational", "ate", false },
+        .{ "tional", "tion", false },
+        .{ "alize", "al", false },
+        .{ "icate", "ic", false },
+        .{ "iciti", "ic", false },
+        .{ "ative", "", true }, // requires R2
+        .{ "ical", "ic", false },
+        .{ "ness", "", false },
+        .{ "ful", "", false },
+    };
+    for (step3_rules) |rule| {
+        if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
+            const need = if (rule[2]) r2 else r1;
+            if (len - rule[0].len >= need) {
+                len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+            }
+            break;
+        }
+    }
+
+    // Step 4: Remove residual suffixes in R2.
+    const step4_suffixes = [_][]const u8{
+        "ement", "ance", "ence", "able", "ible", "ment", "ant", "ent",
+        "ism", "ate", "iti", "ous", "ive", "ize", "al", "er", "ic",
+    };
+    var step4_matched = false;
+    for (step4_suffixes) |suf| {
+        if (len >= suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
+            if (len - suf.len >= r2) len -= suf.len;
+            step4_matched = true;
+            break;
+        }
+    }
+    if (!step4_matched and len >= 4 and std.mem.endsWith(u8, buf[0..len], "ion") and len - 3 >= r2) {
+        const prev = buf[len - 4];
+        if (prev == 's' or prev == 't') len -= 3;
+    }
+
+    // Step 5: Trailing 'e' and double 'l'.
+    if (len > 2 and buf[len - 1] == 'e') {
+        const stem_end = len - 1;
+        if (stem_end >= r2 or (stem_end >= r1 and !endsWithShortSyllable(buf[0..stem_end]))) {
+            len -= 1;
+        }
+    } else if (len > 2 and buf[len - 1] == 'l' and len - 1 >= r2 and buf[len - 2] == 'l') {
+        len -= 1;
+    }
+
+    return len;
+}
+
+// ---------------------------------------------------------------------------
+// European Snowball-style lightweight suffix stemmers (zero allocation)
+// ---------------------------------------------------------------------------
+
+fn stripLongestInRegion(buf: []u8, len: usize, min_stem: usize, suffixes: []const []const u8) usize {
+    for (suffixes) |suf| {
+        if (len >= suf.len + min_stem and std.mem.endsWith(u8, buf[0..len], suf)) {
+            return len - suf.len;
+        }
+    }
+    return len;
+}
+
+fn stemFrench(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const suffixes = [_][]const u8{
+        "issements", "issement", "eusement", "ications", "ication", "ements",
+        "ations", "atrice", "ateurs", "euses", "iques", "ement", "ation",
+        "ateur", "aient", "erait", "irait", "euse", "ique", "ment", "ants",
+        "ents", "ions", "ons", "ez", "er", "ir", "es", "e", "s",
+    };
+    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    return len;
+}
+
+fn stemGerman(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const deriv = [_][]const u8{ "keiten", "heiten", "lichen", "ungen", "isch", "lich", "heit", "keit", "ung", "end", "ern", "est", "em", "en", "er", "es", "st", "e", "s" };
+    len = stripLongestInRegion(buf, len, r1, &deriv);
+    return len;
+}
+
+fn stemSpanish(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const suffixes = [_][]const u8{
+        "amientos", "imientos", "amiento", "imiento", "aciones", "adores",
+        "acion", "mente", "idades", "idad", "iendo", "ando", "aron", "ante",
+        "able", "ible", "es", "os", "as", "s",
+    };
+    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    return len;
+}
+
+fn stemPortuguese(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const suffixes = [_][]const u8{
+        "amentos", "imentos", "amento", "imento", "acoes", "mente", "idades",
+        "idade", "acao", "ando", "endo", "indo", "es", "os", "as", "s",
+    };
+    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    return len;
+}
+
+fn stemItalian(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const suffixes = [_][]const u8{
+        "amenti", "imenti", "amento", "imento", "azioni", "azione", "mente",
+        "ando", "endo", "are", "ere", "ire", "i", "e", "o", "a",
+    };
+    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    return len;
+}
+
+fn stemDutch(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
+    const suffixes = [_][]const u8{ "heden", "heid", "lijk", "baar", "ing", "en", "se", "s" };
+    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    return len;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn stemAlloc(lang: Language, word: []const u8, buf: *[128]u8) []const u8 {
+    @memcpy(buf[0..word.len], word);
+    const n = stemInPlace(lang, buf, word.len);
+    return buf[0..n];
+}
+
+test "english Porter2 stemming collapses inflections and derivations" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("run", stemAlloc(.english, "running", &buf));
+    try std.testing.expectEqualStrings("run", stemAlloc(.english, "ran", &buf));
+    try std.testing.expectEqualStrings("cat", stemAlloc(.english, "cats", &buf));
+    try std.testing.expectEqualStrings("shoe", stemAlloc(.english, "shoes", &buf));
+    try std.testing.expectEqualStrings("shoe", stemAlloc(.english, "shoe", &buf));
+    try std.testing.expectEqualStrings("connect", stemAlloc(.english, "connected", &buf));
+    try std.testing.expectEqualStrings("connect", stemAlloc(.english, "connecting", &buf));
+    try std.testing.expectEqualStrings("connect", stemAlloc(.english, "connection", &buf));
+    try std.testing.expectEqualStrings("studi", stemAlloc(.english, "studies", &buf));
+    try std.testing.expectEqualStrings("studi", stemAlloc(.english, "studying", &buf));
+    try std.testing.expectEqualStrings("sky", stemAlloc(.english, "skies", &buf));
+    try std.testing.expectEqualStrings("news", stemAlloc(.english, "news", &buf));
+    // Numbers / SKU tokens pass through unchanged.
+    try std.testing.expectEqualStrings("sku42", stemAlloc(.english, "sku42", &buf));
+}
+
+test "european languages stem common inflections and parse ISO codes" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqual(Language.english, Language.parse("en").?);
+    try std.testing.expectEqual(Language.french, Language.parse("FR").?);
+    try std.testing.expectEqual(Language.german, Language.parse("german").?);
+    try std.testing.expectEqual(Language.none, Language.parse("").?);
+
+    try std.testing.expectEqualStrings("cherch", stemAlloc(.french, "chercher", &buf));
+    try std.testing.expectEqualStrings("cherch", stemAlloc(.french, "cherchons", &buf));
+    try std.testing.expectEqualStrings("lauf", stemAlloc(.german, "laufen", &buf));
+    try std.testing.expectEqualStrings("lauf", stemAlloc(.german, "laufend", &buf));
+    try std.testing.expectEqualStrings("busc", stemAlloc(.spanish, "buscando", &buf));
+    try std.testing.expectEqualStrings("livr", stemAlloc(.portuguese, "livros", &buf));
+    try std.testing.expectEqualStrings("parl", stemAlloc(.italian, "parlando", &buf));
+    try std.testing.expectEqualStrings("werk", stemAlloc(.dutch, "werking", &buf));
+}

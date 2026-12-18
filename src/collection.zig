@@ -340,45 +340,53 @@ fn syncDir(io: Io, dir: Io.Dir) void {
     power.syncFile(io, file) catch {};
 }
 
+const FreshPart = struct {
+    segment: Segment,
+    bytes: []u8,
+    first: usize,
+    docs: usize,
+    seen_deleted: u32 = 0,
+};
+
 /// Documents not yet in a segment on disk.
 const Fresh = struct {
     arena: std.heap.ArenaAllocator,
     docs: std.ArrayList([]const u8) = .empty,
+    id_hashes: std.ArrayList(u64) = .empty,
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     deleted: std.ArrayList(u64) = .empty,
     deleted_count: u32 = 0,
-    /// `deleted` as searches see it, and how many of the documents of each of the two
-    /// segments below it removes.
+    /// `deleted` as searches see it, and how many of the documents of the tail it removes.
     seen: std.ArrayList(u64) = .empty,
-    seen_built: u32 = 0,
     seen_tail: u32 = 0,
     bytes: usize = 0,
-    /// A segment of the first `built_docs` documents, when one has been built.
-    built: ?Segment = null,
-    built_bytes: []u8 = &.{},
-    built_docs: usize = 0,
-    /// A segment of the `tail_docs` documents after those.
+    /// Immutable segments covering the first `parts_docs` documents without quadratic rebuilds.
+    parts: std.ArrayList(FreshPart) = .empty,
+    parts_docs: usize = 0,
+    /// A small segment of the `tail_docs` documents after `parts_docs`.
     tail: ?Segment = null,
     tail_bytes: []u8 = &.{},
     tail_docs: usize = 0,
 
     fn deinit(self: *Fresh, allocator: Allocator) void {
-        self.dropBuilt(allocator);
+        self.dropParts(allocator);
+        self.parts.deinit(allocator);
         self.docs.deinit(allocator);
+        self.id_hashes.deinit(allocator);
         self.by_id.deinit(allocator);
         self.deleted.deinit(allocator);
         self.seen.deinit(allocator);
         self.arena.deinit();
     }
 
-    fn dropBuilt(self: *Fresh, allocator: Allocator) void {
+    fn dropParts(self: *Fresh, allocator: Allocator) void {
         self.dropTail(allocator);
-        if (self.built) |*built| {
-            built.deinit(allocator);
-            allocator.free(self.built_bytes);
-            self.built = null;
+        for (self.parts.items) |*part| {
+            part.segment.deinit(allocator);
+            allocator.free(part.bytes);
         }
-        self.built_docs = 0;
+        self.parts.clearRetainingCapacity();
+        self.parts_docs = 0;
     }
 
     fn dropTail(self: *Fresh, allocator: Allocator) void {
@@ -392,19 +400,20 @@ const Fresh = struct {
 
     /// How many of the documents from `from` up to `to` are removed.
     fn removedIn(self: *const Fresh, from: usize, to: usize) u32 {
+        if (self.deleted_count == 0 or from >= to) return 0;
         var count: u32 = 0;
         for (from..to) |doc| count += @intFromBool(bitHas(self.deleted.items, @intCast(doc)));
         return count;
     }
 
     fn clear(self: *Fresh, allocator: Allocator) void {
-        self.dropBuilt(allocator);
+        self.dropParts(allocator);
         self.docs.clearRetainingCapacity();
+        self.id_hashes.clearRetainingCapacity();
         self.by_id.clearRetainingCapacity();
         self.deleted.clearRetainingCapacity();
         self.deleted_count = 0;
         self.seen.clearRetainingCapacity();
-        self.seen_built = 0;
         self.seen_tail = 0;
         self.bytes = 0;
         _ = self.arena.reset(.retain_capacity);
@@ -414,15 +423,17 @@ const Fresh = struct {
         return self.docs.items.len - self.deleted_count;
     }
 
-    fn add(self: *Fresh, allocator: Allocator, id: []const u8, json: []const u8) !void {
+    fn add(self: *Fresh, allocator: Allocator, id: []const u8, hash: u64, json: []const u8) !void {
         const a = self.arena.allocator();
         const doc: u32 = @intCast(self.docs.items.len);
         try self.docs.ensureUnusedCapacity(allocator, 1);
+        try self.id_hashes.ensureUnusedCapacity(allocator, 1);
         try self.by_id.ensureUnusedCapacity(allocator, 1);
         try self.seen.ensureTotalCapacity(allocator, self.deleted.items.len + 1);
         if (doc / 64 == self.deleted.items.len) try self.deleted.append(allocator, 0);
         const kept_id = try a.dupe(u8, id);
         self.docs.appendAssumeCapacity(try a.dupe(u8, json));
+        self.id_hashes.appendAssumeCapacity(hash);
         self.by_id.putAssumeCapacity(kept_id, doc);
         self.bytes += json.len;
     }
@@ -649,11 +660,49 @@ pub const Collection = struct {
     pub fn put(self: *Collection, json: []const u8) !void {
         _ = self.scratch.reset(.retain_capacity);
         const line = std.mem.trim(u8, json, " \t\r\n");
-        // Read whole, so that what is logged can always be played back.
-        const read = try document.read(self.scratch.allocator(), self.schema, line);
-        const id = read.id orelse return error.NoId;
+        const id = try document.validateId(self.scratch.allocator(), self.schema, line) orelse return error.NoId;
         try self.log.append(.put, line);
         try self.applyPut(id, line);
+    }
+
+    /// Holds `self.guard` across a sequence of `put` / `putValidated` calls to eliminate
+    /// per-document RwLock overhead during bulk imports.
+    pub const Batch = struct {
+        collection: *Collection,
+        locked: bool = false,
+
+        pub fn put(self: *Batch, json: []const u8) !void {
+            const col = self.collection;
+            _ = col.scratch.reset(.retain_capacity);
+            const line = std.mem.trim(u8, json, " \t\r\n");
+            const id = try document.validateId(col.scratch.allocator(), col.schema, line) orelse return error.NoId;
+            try self.putValidated(id, line);
+        }
+
+        /// Fast path when the caller has already validated JSON object syntax and extracted `id`.
+        pub fn putValidated(self: *Batch, id: []const u8, line: []const u8) !void {
+            const col = self.collection;
+            try col.log.append(.put, line);
+            if (!self.locked) {
+                col.guard.lockUncancelable(col.io);
+                self.locked = true;
+            }
+            const hash = idHash(id);
+            _ = try col.removeOneHashed(id, hash);
+            try col.fresh.add(col.allocator, id, hash, line);
+            col.dirty = true;
+        }
+
+        pub fn end(self: *Batch) void {
+            if (self.locked) {
+                self.collection.guard.unlock(self.collection.io);
+                self.locked = false;
+            }
+        }
+    };
+
+    pub fn beginBatch(self: *Collection) Batch {
+        return .{ .collection = self };
     }
 
     /// Removes the document with this id. Returns whether there was one.
@@ -673,24 +722,25 @@ pub const Collection = struct {
     }
 
     fn applyPut(self: *Collection, id: []const u8, json: []const u8) !void {
+        const hash = idHash(id);
         self.guard.lockUncancelable(self.io);
         defer self.guard.unlock(self.io);
-        _ = try self.removeOne(id);
-        try self.fresh.add(self.allocator, id, json);
+        _ = try self.removeOneHashed(id, hash);
+        try self.fresh.add(self.allocator, id, hash, json);
         self.dirty = true;
     }
 
     fn applyDelete(self: *Collection, id: []const u8) !bool {
         self.guard.lockUncancelable(self.io);
         defer self.guard.unlock(self.io);
-        return self.removeOne(id);
+        return self.removeOneHashed(id, idHash(id));
     }
 
-    fn removeOne(self: *Collection, id: []const u8) !bool {
+    fn removeOneHashed(self: *Collection, id: []const u8, hash: u64) !bool {
         self.dirty = true;
         if (self.fresh.remove(id)) return true;
+        if (self.disks.items.len == 0) return false;
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
-        const hash = idHash(id);
         // At most one segment has it and not removed.
         var at = self.disks.items.len;
         while (at > 0) {
@@ -768,7 +818,7 @@ pub const Collection = struct {
             }
         }
         const fresh = &self.fresh;
-        const shown = (if (fresh.built != null) fresh.built_docs else 0) + (if (fresh.tail != null) fresh.tail_docs else 0);
+        const shown = fresh.parts_docs + (if (fresh.tail != null) fresh.tail_docs else 0);
         if (doc > shown) return error.Moved;
         while (doc < shown) : (doc += 1) {
             if (doc / 64 < fresh.seen.items.len and bitHas(fresh.seen.items, doc)) continue;
@@ -892,14 +942,116 @@ pub const Collection = struct {
         if (self.options.background and self.options.power == null) try self.startMerge() else try self.merge();
     }
 
+    fn writeIdsFromHashes(self: *Collection, id: u64, hashes: []const u64) !void {
+        var ids_buf: [32]u8 = undefined;
+        const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
+        const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.len * 2, 2));
+        const table = try self.allocator.alloc(u8, ids_head + slots * 8);
+        defer self.allocator.free(table);
+        @memset(table, 0);
+        @memcpy(table[0..ids_magic.len], ids_magic);
+        std.mem.writeInt(u64, table[8..16], slots, .little);
+        for (hashes, 0..) |hash, doc| {
+            idsPut(table, slots, hash & 0xffff_ffff, @intCast(doc));
+        }
+        try power.creating(self.options.power, ids_name);
+        const file = try self.dir.createFile(self.io, ids_name, .{});
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, table, 0);
+        try power.sync(self.options.power, self.io, file, ids_name);
+    }
+
+    /// Writes `fresh` as a disk segment, reusing already-built `fresh.parts` when clean.
+    fn writeFreshSegment(self: *Collection) !?*Disk {
+        const fresh = &self.fresh;
+        const count = fresh.docs.items.len;
+        if (count == 0 or count == fresh.deleted_count) return null;
+
+        // Fast Path A: a single clean FreshPart already covers all fresh documents verbatim.
+        if (fresh.deleted_count == 0 and fresh.parts.items.len == 1 and fresh.parts_docs == count) {
+            const id = self.next_segment;
+            self.next_segment += 1;
+            var name_buf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
+            errdefer self.removeFiles(id);
+            {
+                try power.creating(self.options.power, name);
+                const file = try self.dir.createFile(self.io, name, .{});
+                defer file.close(self.io);
+                try file.writePositionalAll(self.io, fresh.parts.items[0].bytes, 0);
+                try power.sync(self.options.power, self.io, file, name);
+            }
+            try self.writeIdsFromHashes(id, fresh.id_hashes.items);
+            return try Disk.open(self.allocator, self.io, self.dir, id);
+        }
+
+        // Fast Path B: non-vector clean fresh docs where at least half are already indexed in
+        // `fresh.parts`. Build only the new delta and merge without re-parsing/re-tokenizing/re-LZ4.
+        if (self.schema.vectors.len == 0 and fresh.deleted_count == 0 and fresh.parts.items.len > 0 and fresh.parts_docs * 2 >= count) {
+            const allocator = self.allocator;
+            var delta_bytes: ?[]u8 = null;
+            var delta_seg: ?Segment = null;
+            defer {
+                if (delta_seg) |*s| s.deinit(allocator);
+                if (delta_bytes) |b| allocator.free(b);
+            }
+            if (count > fresh.parts_docs) {
+                delta_bytes = try self.buildFrom(fresh.parts_docs, count);
+                delta_seg = try Segment.init(allocator, delta_bytes.?);
+            }
+            const src_count = fresh.parts.items.len + @intFromBool(delta_seg != null);
+            const sources = try allocator.alloc(merge_mod.Source, src_count);
+            defer allocator.free(sources);
+            for (fresh.parts.items, 0..) |*part, i| sources[i] = .{ .segment = &part.segment, .deleted = null };
+            if (delta_seg) |*seg| sources[fresh.parts.items.len] = .{ .segment = seg, .deleted = null };
+            const maps = try merge_mod.remaps(allocator, sources);
+            defer merge_mod.freeRemaps(allocator, maps, maps);
+
+            const id = self.next_segment;
+            self.next_segment += 1;
+            var name_buf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
+            var ok = true;
+            {
+                try power.creating(self.options.power, name);
+                const file = try self.dir.createFile(self.io, name, .{});
+                defer file.close(self.io);
+                const buffer = try allocator.alloc(u8, 256 * 1024);
+                defer allocator.free(buffer);
+                var writer = file.writer(self.io, buffer);
+                _ = merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false }) catch |err| switch (err) {
+                    error.KeyOutOfOrder => {
+                        ok = false;
+                    },
+                    else => {
+                        self.removeFiles(id);
+                        return err;
+                    },
+                };
+                if (ok) {
+                    try writer.interface.flush();
+                    try power.sync(self.options.power, self.io, file, name);
+                }
+            }
+            if (ok) {
+                errdefer self.removeFiles(id);
+                try self.writeIdsFromHashes(id, fresh.id_hashes.items);
+                return try Disk.open(allocator, self.io, self.dir, id);
+            }
+            self.removeFiles(id);
+        }
+
+        var feed = Feed{ .fresh = fresh };
+        return self.writeSegment(&feed);
+    }
+
     /// The fresh documents become a segment, and the log starts again. All of it or none:
     /// when it fails the collection is as it was.
     fn writeFresh(self: *Collection) !void {
         // Nothing has changed since the last flush.
         if (self.log.written == wal.magic.len) return;
 
-        var feed = Feed{ .fresh = &self.fresh };
-        const made = try self.writeSegment(&feed);
+        const made = try self.writeFreshSegment();
         errdefer if (made) |disk| {
             const id = disk.id;
             disk.close(self.allocator, self.io);
@@ -1147,7 +1299,8 @@ pub const Collection = struct {
             try putText(allocator, &out, spec.name);
             try out.append(allocator, @backingInt(spec.kind));
         }
-        try out.append(allocator, @backingInt(self.schema.text.split));
+        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) | (@as(u8, @intFromEnum(self.schema.text.stem)) << 2);
+        try out.append(allocator, text_flags);
         try putText(allocator, &out, self.schema.text.separators);
         try putText(allocator, &out, self.schema.text.index_symbols);
         try putInt(allocator, &out, u32, @intCast(disks.len));
@@ -1203,11 +1356,13 @@ pub const Collection = struct {
             slot.* = .{ .name = name, .kind = kind };
         }
         if (pos >= bytes.len) return error.CorruptCollection;
-        const split = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "split"), bytes[pos]) orelse return error.CorruptCollection;
+        const text_flags = bytes[pos];
+        const split = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "split"), text_flags & 0x03) orelse return error.CorruptCollection;
+        const stem = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "stem"), text_flags >> 2) orelse return error.CorruptCollection;
         pos += 1;
         const separators = try a.dupe(u8, try takeText(bytes, &pos));
         const index_symbols = try a.dupe(u8, try takeText(bytes, &pos));
-        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols } };
+        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem } };
         const count = try takeInt(bytes, &pos, u32);
         for (0..count) |_| {
             const disk_id = try takeInt(bytes, &pos, u64);
@@ -1297,37 +1452,79 @@ pub const Collection = struct {
         const allocator = self.allocator;
         const fresh = &self.fresh;
         const count = fresh.docs.items.len;
-        const whole = fresh.built == null or count - fresh.built_docs > @max(self.options.fresh_tail, fresh.built_docs / 4);
-        const from = if (whole) 0 else fresh.built_docs;
+        const covered = fresh.parts_docs;
+        const delta = count - covered;
+
+        const Mode = enum { none, coalesce, append_part, build_tail };
+        const mode: Mode = if (count == 0)
+            .none
+        else if (fresh.parts.items.len == 0 or (delta > self.options.fresh_tail and fresh.parts.items.len >= 8))
+            .coalesce
+        else if (delta == 0 or delta == fresh.tail_docs)
+            .none
+        else if (delta > self.options.fresh_tail)
+            .append_part
+        else
+            .build_tail;
+
+        const from: usize = switch (mode) {
+            .none => count,
+            .coalesce => 0,
+            .append_part, .build_tail => covered,
+        };
         var bytes: []u8 = &.{};
         var made: ?Segment = null;
-        if (count > from) {
+        if (mode != .none and count > from) {
             bytes = try self.buildFrom(from, count);
             errdefer allocator.free(bytes);
             made = try Segment.init(allocator, bytes);
         }
+        errdefer if (made) |*s| s.deinit(allocator);
+
+        if (mode == .coalesce or mode == .append_part) {
+            try fresh.parts.ensureUnusedCapacity(allocator, 1);
+        }
 
         self.guard.lockUncancelable(self.io);
         defer self.guard.unlock(self.io);
-        if (whole) {
-            fresh.dropBuilt(allocator);
-            if (made) |segment| {
-                fresh.built = segment;
-                fresh.built_bytes = bytes;
-                fresh.built_docs = count;
-            }
-        } else {
-            fresh.dropTail(allocator);
-            if (made) |segment| {
-                fresh.tail = segment;
-                fresh.tail_bytes = bytes;
-                fresh.tail_docs = count - fresh.built_docs;
-            }
+        switch (mode) {
+            .none => {
+                if (count == 0) fresh.dropParts(allocator);
+            },
+            .coalesce => {
+                fresh.dropParts(allocator);
+                if (made) |seg| {
+                    fresh.parts.appendAssumeCapacity(.{ .segment = seg, .bytes = bytes, .first = 0, .docs = count });
+                    fresh.parts_docs = count;
+                }
+            },
+            .append_part => {
+                fresh.dropTail(allocator);
+                if (made) |seg| {
+                    fresh.parts.appendAssumeCapacity(.{ .segment = seg, .bytes = bytes, .first = covered, .docs = delta });
+                    fresh.parts_docs = count;
+                }
+            },
+            .build_tail => {
+                fresh.dropTail(allocator);
+                if (made) |seg| {
+                    fresh.tail = seg;
+                    fresh.tail_bytes = bytes;
+                    fresh.tail_docs = delta;
+                }
+            },
         }
         fresh.seen.clearRetainingCapacity();
         fresh.seen.appendSliceAssumeCapacity(fresh.deleted.items);
-        fresh.seen_tail = fresh.removedIn(fresh.built_docs, count);
-        fresh.seen_built = fresh.deleted_count - fresh.seen_tail;
+        if (fresh.deleted_count == 0) {
+            for (fresh.parts.items) |*part| part.seen_deleted = 0;
+            fresh.seen_tail = 0;
+        } else {
+            for (fresh.parts.items) |*part| {
+                part.seen_deleted = fresh.removedIn(part.first, part.first + part.docs);
+            }
+            fresh.seen_tail = fresh.removedIn(fresh.parts_docs, count);
+        }
         self.showRemoved();
         self.dirty = false;
     }
@@ -1363,14 +1560,14 @@ pub const Collection = struct {
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
         const fresh = &self.fresh;
-        if (fresh.built) |*built| {
-            if (fresh.built_docs > fresh.seen_built) {
-                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_built } });
+        for (fresh.parts.items) |*part| {
+            if (part.docs > part.seen_deleted) {
+                try views.append(arena, .{ .segment = &part.segment, .deleted = .{ .bits = fresh.seen.items, .count = part.seen_deleted, .offset = @intCast(part.first) } });
             }
         }
         if (fresh.tail) |*tail| {
             if (fresh.tail_docs > fresh.seen_tail) {
-                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
+                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.parts_docs) } });
             }
         }
         if (options.only) |ids| {
@@ -1473,14 +1670,14 @@ pub const Collection = struct {
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
         const fresh = &self.fresh;
-        if (fresh.built) |*built| {
-            if (fresh.built_docs > fresh.seen_built) {
-                try views.append(arena, .{ .segment = built, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_built } });
+        for (fresh.parts.items) |*part| {
+            if (part.docs > part.seen_deleted) {
+                try views.append(arena, .{ .segment = &part.segment, .deleted = .{ .bits = fresh.seen.items, .count = part.seen_deleted, .offset = @intCast(part.first) } });
             }
         }
         if (fresh.tail) |*tail| {
             if (fresh.tail_docs > fresh.seen_tail) {
-                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.built_docs) } });
+                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.parts_docs) } });
             }
         }
         return views;
@@ -2629,4 +2826,26 @@ test "documents put after a search are found by the next, and counted once" {
     // Replacing one of the first five moves it behind the others.
     try collection.put("{\"id\":\"a\",\"name\":\"Main Gate\"}");
     try expectIds(&collection, "main", .{}, &.{ "c", "d", "e", "f", "a" });
+}
+
+test "stemming persists in manifest and segments and matches inflections across reopen" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var schema = test_schema;
+    schema.text = .{ .stem = .english };
+    {
+        var collection = try Collection.create(allocator, io, tmp.dir, "stemmed", schema, .{});
+        defer collection.close();
+        try collection.put("{\"id\":\"1\",\"name\":\"Running shoes for trails\"}");
+        try collection.flush();
+        try collection.put("{\"id\":\"2\",\"name\":\"Connected devices studying networks\"}");
+        try collection.commit();
+    }
+    var collection = try Collection.open(allocator, io, tmp.dir, "stemmed", .{});
+    defer collection.close();
+    try std.testing.expectEqual(@as(@FieldType(@FieldType(Schema, "text"), "stem"), .english), collection.schema.text.stem);
+    try expectIds(&collection, "run shoe", .{}, &.{"1"});
+    try expectIds(&collection, "connection study", .{}, &.{"2"});
 }

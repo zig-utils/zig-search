@@ -17,6 +17,7 @@ test "the version comes from build.zig.zon" {
     try std.testing.expectEqualStrings(build_options.version, std.fmt.comptimePrint("{d}.{d}.{d}", .{ version.major, version.minor, version.patch }));
 }
 
+pub const stemmer = @import("stemmer.zig");
 pub const analysis = @import("analysis.zig");
 pub const fst = @import("fst.zig");
 pub const levenshtein = @import("levenshtein.zig");
@@ -33,6 +34,7 @@ pub const merge = @import("merge.zig");
 pub const power = @import("power.zig");
 pub const vector = @import("vector.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const raft = @import("raft.zig");
 
 test {
     std.testing.refAllDecls(@This());

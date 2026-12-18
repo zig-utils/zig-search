@@ -44,6 +44,7 @@ pub const Schema = struct {
                 .split = self.text.split,
                 .separators = try arena.dupe(u8, self.text.separators),
                 .index_symbols = try arena.dupe(u8, self.text.index_symbols),
+                .stem = self.text.stem,
             },
         };
     }
@@ -169,6 +170,19 @@ pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Erro
     var members = [1]?std.json.Value{null};
     if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{})) return idText(scratch, members[0]);
     return idOfSlow(scratch, schema, json);
+}
+
+/// Validates that `json` is a JSON object and returns its id (or null when it has none).
+/// Avoids parsing fields, columns, and dense vectors while preserving `read`'s exact error semantics.
+pub fn validateId(scratch: Allocator, schema: Schema, json: []const u8) Error!?[]const u8 {
+    var members = [1]?std.json.Value{null};
+    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{})) return idText(scratch, members[0]);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotAnObject,
+    };
+    if (parsed != .object) return error.NotAnObject;
+    return idText(scratch, parsed.object.get(schema.id));
 }
 
 pub fn idOfSlow(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!?[]const u8 {

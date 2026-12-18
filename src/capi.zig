@@ -78,6 +78,7 @@ const SchemaTextJson = struct {
     split: []const u8 = "punctuation",
     separators: []const u8 = "",
     symbols: []const u8 = "",
+    stem: []const u8 = "none",
 };
 const SchemaJson = struct {
     id: []const u8 = "id",
@@ -161,6 +162,10 @@ export fn zig_search_open_v1(
                 setError("unknown split mode");
                 return @intFromEnum(Status.invalid_argument);
             };
+            const stem = search.stemmer.Language.parse(parsed.text.stem) orelse {
+                setError("unknown stem language");
+                return @intFromEnum(Status.invalid_argument);
+            };
             parsed_schema = .{
                 .id = parsed.id,
                 .fields = parsed.fields,
@@ -170,6 +175,7 @@ export fn zig_search_open_v1(
                     .split = split,
                     .separators = parsed.text.separators,
                     .index_symbols = parsed.text.symbols,
+                    .stem = stem,
                 },
             };
         }

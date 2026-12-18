@@ -50,6 +50,7 @@ pub const Field = struct {
     sort: ?bool = null,
     infix: bool = false,
     locale: []const u8 = "",
+    stem: bool = false,
     store: bool = true,
 
     fn isText(self: Field) bool {
@@ -275,7 +276,14 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.collection.Schema {
     for (declared.token_separators) |one| try separators.appendSlice(arena, one);
     var symbols: std.ArrayList(u8) = .empty;
     for (declared.symbols_to_index) |one| try symbols.appendSlice(arena, one);
-    return .{ .id = "id", .fields = fields.items, .columns = specs.items, .text = .{ .separators = separators.items, .index_symbols = symbols.items } };
+    var stem_lang: search.stemmer.Language = .none;
+    for (declared.fields) |field| {
+        if (field.stem) {
+            stem_lang = search.stemmer.Language.parse(if (field.locale.len > 0) field.locale else "en") orelse .english;
+            break;
+        }
+    }
+    return .{ .id = "id", .fields = fields.items, .columns = specs.items, .text = .{ .separators = separators.items, .index_symbols = symbols.items, .stem = stem_lang } };
 }
 
 const known_types = [_][]const u8{ "string", "string[]", "string*", "int32", "int32[]", "int64", "int64[]", "float", "float[]", "bool", "bool[]", "geopoint", "geopoint[]", "object", "object[]", "auto", "image" };
@@ -914,6 +922,9 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         defer entry.writer.unlock(call.node.io);
         var scratch = std.heap.ArenaAllocator.init(call.node.gpa);
         defer scratch.deinit();
+        var batch = entry.collection.beginBatch();
+        defer batch.end();
+        const use_batch = action == .upsert;
         var lines = std.mem.splitScalar(u8, call.req.body, '\n');
         var first = true;
         while (lines.next()) |raw| {
@@ -928,7 +939,8 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                 try ready(scratch.allocator(), entry, declared, line, action, null);
             switch (one) {
                 .document => |doc| {
-                    if (entry.collection.put(doc.json)) {
+                    const put_res = if (use_batch) batch.putValidated(doc.id, doc.json) else entry.collection.put(doc.json);
+                    if (put_res) {
                         put += 1;
                         try server.text(res, "{\"success\":true}");
                         continue;
@@ -948,6 +960,7 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                 },
             }
         }
+        batch.end();
         try entry.collection.commit();
         try entry.collection.refresh();
         server.add(&entry.generation, 1);
@@ -1101,6 +1114,7 @@ const FieldChange = struct {
     sort: ?bool = null,
     infix: bool = false,
     locale: []const u8 = "",
+    stem: bool = false,
     store: bool = true,
 };
 

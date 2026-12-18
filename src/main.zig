@@ -139,6 +139,8 @@ const Args = struct {
                 self.text.separators = value;
             } else if (std.mem.eql(u8, name, "--symbols")) {
                 self.text.index_symbols = value;
+            } else if (std.mem.eql(u8, name, "--stem")) {
+                self.text.stem = search.stemmer.Language.parse(value) orelse return error.InvalidArguments;
             } else return error.InvalidArguments;
         }
         return self;
@@ -308,6 +310,10 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
             options.cache_bytes = (std.fmt.parseInt(usize, value, 10) catch return usageExit(out)) * 1024 * 1024;
         } else if (std.mem.eql(u8, arg, "--timeout-ms")) {
             options.search_timeout_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--raft-node-id")) {
+            options.raft.node_id = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--raft-peers")) {
+            options.raft.peers = search.raft.parsePeers(init.arena.allocator(), value) catch return usageExit(out);
         } else return usageExit(out);
     }
     if (options.admin_key.len == 0) {

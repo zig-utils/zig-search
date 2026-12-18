@@ -69,6 +69,8 @@ pub const Options = struct {
     write_wait_ms: u64 = 5000,
     /// Threads that do what changes something. With none, the worker that read it does.
     writers: usize = 4,
+    /// Optional multi-writer Raft consensus configuration (disabled when `node_id == 0`).
+    raft: search.raft.Config = .{},
 };
 
 pub const default_namespace = "default";
@@ -576,6 +578,8 @@ pub const Node = struct {
     metrics: Metrics = .{},
     started_ns: u64,
     writers: Writers = .{},
+    raft_lock: Io.Mutex = .init,
+    raft_node: search.raft.Node,
 
     /// Opens the node kept in `path` under `parent`, or makes one there.
     pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
@@ -584,10 +588,22 @@ pub const Node = struct {
         errdefer dir.close(io);
         const self = try gpa.create(Node);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .dir = dir, .options = options, .admin_hash = undefined, .started_ns = http.io.monotonicNs() };
+        const raft_node = try search.raft.Node.init(gpa, options.raft);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .dir = dir,
+            .options = options,
+            .admin_hash = undefined,
+            .started_ns = http.io.monotonicNs(),
+            .raft_node = raft_node,
+        };
         Sha256.hash(options.admin_key, &self.admin_hash, .{});
         self.options.admin_key = "";
         errdefer self.free();
+        if (self.raft_node.enabled()) {
+            try self.raft_node.load(io, dir);
+        }
 
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
@@ -666,6 +682,7 @@ pub const Node = struct {
         var keys = self.keys.valueIterator();
         while (keys.next()) |slot| freeKey(gpa, slot.*);
         self.keys.deinit(gpa);
+        self.raft_node.deinit();
     }
 
     pub fn freeKey(gpa: Allocator, key: *Key) void {
@@ -1007,6 +1024,7 @@ pub const Call = struct {
         if (std.mem.eql(u8, what, "namespaces")) return self.namespaces(rest);
         if (std.mem.eql(u8, what, "keys")) return self.keys(rest);
         if (std.mem.eql(u8, what, "aliases")) return self.aliases(rest);
+        if (std.mem.eql(u8, what, "raft")) return self.raftRoutes(rest);
         if (!std.mem.eql(u8, what, "collections")) return error.NotFound;
         if (rest.len == 0) return self.listCollections();
         const name = rest[0];
@@ -1192,7 +1210,7 @@ pub const Call = struct {
         m: u16 = 16,
         ef_construction: u16 = 128,
     };
-    const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "" };
+    const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "", stem: []const u8 = "none" };
     const NewCollection = struct {
         id: []const u8 = "id",
         fields: []const []const u8,
@@ -1235,12 +1253,13 @@ pub const Call = struct {
             };
         }
         const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return error.InvalidBody;
+        const stem = search.stemmer.Language.parse(new.text.stem) orelse return error.InvalidBody;
         const schema = search.collection.Schema{
             .id = new.id,
             .fields = new.fields,
             .columns = specs,
             .vectors = vec_specs,
-            .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols },
+            .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem },
         };
 
         const node = self.node;
@@ -1292,7 +1311,7 @@ pub const Call = struct {
         try string(res, schema.text.separators);
         try text(res, ",\"symbols\":");
         try string(res, schema.text.index_symbols);
-        try text(res, "}}");
+        try print(res, ",\"stem\":\"{s}\"}}}}", .{schema.text.stem.code()});
     }
 
     fn describeCollection(self: *Call, name: []const u8) !void {
@@ -1300,6 +1319,130 @@ pub const Call = struct {
         defer entry.release();
         try self.describe(entry);
         try text(self.res, "\n");
+    }
+
+    // ---- Multi-Writer Raft Consensus (/v1/raft/*) ----
+
+    fn raftRoutes(self: *Call, rest: []const []const u8) !void {
+        if (rest.len != 1) return error.NotFound;
+        const action = rest[0];
+        const node = self.node;
+        const io = node.io;
+        {
+            node.lock.lockSharedUncancelable(io);
+            defer node.lock.unlockShared(io);
+            try self.rootOnly();
+        }
+        node.raft_lock.lockUncancelable(io);
+        defer node.raft_lock.unlock(io);
+
+        if (std.mem.eql(u8, action, "status")) {
+            if (self.req.method != .GET) return error.MethodNotAllowed;
+            const st = node.raft_node.status();
+            try print(self.res, "{{\"enabled\":{},\"node_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":", .{
+                st.enabled, st.node_id, @tagName(st.role), st.term,
+            });
+            if (st.leader_id) |lid| try print(self.res, "{d}", .{lid}) else try text(self.res, "null");
+            try text(self.res, ",\"leader_url\":");
+            if (st.leader_url) |lurl| try string(self.res, lurl) else try text(self.res, "null");
+            try print(self.res, ",\"commit_index\":{d},\"last_applied\":{d},\"log_len\":{d},\"quorum_size\":{d},\"peer_count\":{d}}}\n", .{
+                st.commit_index, st.last_applied, st.log_len, st.quorum_size, st.peer_count,
+            });
+            return;
+        }
+        if (self.req.method != .POST) return error.MethodNotAllowed;
+
+        if (std.mem.eql(u8, action, "vote")) {
+            const Body = struct { term: u64, candidate_id: u64, last_log_index: u64 = 0, last_log_term: u64 = 0 };
+            const b = try self.body(Body);
+            const reply = node.raft_node.handleRequestVote(.{
+                .term = b.term,
+                .candidate_id = b.candidate_id,
+                .last_log_index = b.last_log_index,
+                .last_log_term = b.last_log_term,
+            });
+            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try print(self.res, "{{\"term\":{d},\"vote_granted\":{}}}\n", .{ reply.term, reply.vote_granted });
+            return;
+        }
+        if (std.mem.eql(u8, action, "append")) {
+            const EntryBody = struct {
+                term: u64,
+                index: u64,
+                kind: []const u8 = "upsert_doc",
+                namespace: []const u8 = default_namespace,
+                collection: []const u8 = "",
+                payload: []const u8 = "",
+            };
+            const Body = struct {
+                term: u64,
+                leader_id: u64,
+                prev_log_index: u64 = 0,
+                prev_log_term: u64 = 0,
+                leader_commit: u64 = 0,
+                entries: []const EntryBody = &.{},
+            };
+            const b = try self.body(Body);
+            const entries = try self.arena.alloc(search.raft.LogEntry, b.entries.len);
+            for (entries, b.entries) |*dst, src| {
+                const kind = std.meta.stringToEnum(search.raft.CommandKind, src.kind) orelse return error.InvalidBody;
+                dst.* = .{
+                    .term = src.term,
+                    .index = src.index,
+                    .kind = kind,
+                    .namespace = src.namespace,
+                    .collection = src.collection,
+                    .payload = src.payload,
+                };
+            }
+            const reply = try node.raft_node.handleAppendEntries(.{
+                .term = b.term,
+                .leader_id = b.leader_id,
+                .prev_log_index = b.prev_log_index,
+                .prev_log_term = b.prev_log_term,
+                .entries = entries,
+                .leader_commit = b.leader_commit,
+            });
+            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try print(self.res, "{{\"term\":{d},\"success\":{},\"match_index\":{d},\"conflict_index\":{d}}}\n", .{
+                reply.term, reply.success, reply.match_index, reply.conflict_index,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, action, "election")) {
+            const req_vote = node.raft_node.startElection();
+            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try print(self.res, "{{\"term\":{d},\"candidate_id\":{d},\"role\":\"{s}\",\"last_log_index\":{d},\"last_log_term\":{d}}}\n", .{
+                req_vote.term, req_vote.candidate_id, @tagName(node.raft_node.role), req_vote.last_log_index, req_vote.last_log_term,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, action, "propose")) {
+            const Body = struct {
+                kind: []const u8 = "upsert_doc",
+                namespace: []const u8 = default_namespace,
+                collection: []const u8,
+                payload: []const u8,
+            };
+            const b = try self.body(Body);
+            const kind = std.meta.stringToEnum(search.raft.CommandKind, b.kind) orelse return error.InvalidBody;
+            const index = node.raft_node.propose(kind, b.namespace, b.collection, b.payload) catch |err| switch (err) {
+                error.NotLeader => {
+                    self.res.status = 409;
+                    try text(self.res, "{\"error\":\"not_leader\",\"leader_url\":");
+                    if (node.raft_node.leaderUrl()) |lurl| try string(self.res, lurl) else try text(self.res, "null");
+                    try text(self.res, "}\n");
+                    return;
+                },
+                else => return err,
+            };
+            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try print(self.res, "{{\"index\":{d},\"term\":{d},\"commit_index\":{d},\"role\":\"{s}\"}}\n", .{
+                index, node.raft_node.current_term, node.raft_node.commit_index, @tagName(node.raft_node.role),
+            });
+            return;
+        }
+        return error.NotFound;
     }
 
     fn snapshotCollection(self: *Call, name: []const u8) !void {
@@ -1420,6 +1563,8 @@ pub const Call = struct {
         {
             try self.lockWriter(entry);
             defer entry.writer.unlock(self.node.io);
+            var batch = entry.collection.beginBatch();
+            defer batch.end();
             var lines = std.mem.splitScalar(u8, self.req.body, '\n');
             var number: usize = 0;
             while (lines.next()) |raw| {
@@ -1430,7 +1575,7 @@ pub const Call = struct {
                     refused += 1;
                     continue;
                 }
-                if (entry.collection.put(line)) {
+                if (batch.put(line)) {
                     put += 1;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
@@ -1441,6 +1586,7 @@ pub const Call = struct {
                     }
                 }
             }
+            batch.end();
             try entry.collection.commit();
             try entry.collection.refresh();
             add(&entry.generation, 1);

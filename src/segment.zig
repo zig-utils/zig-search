@@ -129,6 +129,10 @@ pub const Builder = struct {
     column_writers: []columns.Writer = &.{},
     vector_names: [][]const u8 = &.{},
     vector_builders: []vector.Builder = &.{},
+    /// Reusable scratch buffers across `closeBlock` and `writeEntry`, avoiding per-block/per-term heap churn.
+    block_scratch: std.ArrayList(u8) = .empty,
+    entry_parts: [3]Lists = .{ .{}, .{}, .{} },
+    entry_lists: std.ArrayList(u8) = .empty,
 
     const Field = struct {
         name: []const u8,
@@ -210,6 +214,7 @@ pub const Builder = struct {
             .split = config.split,
             .separators = try a.dupe(u8, config.separators),
             .index_symbols = try a.dupe(u8, config.index_symbols),
+            .stem = config.stem,
         };
         // The arena is copied into the result last, once nothing more is allocated through `a`.
         return .{ .allocator = allocator, .arena = arena, .config = kept, .fields = fields };
@@ -277,6 +282,9 @@ pub const Builder = struct {
         self.pending_lens.deinit(self.allocator);
         self.block_firsts.deinit(self.allocator);
         self.block_starts.deinit(self.allocator);
+        self.block_scratch.deinit(self.allocator);
+        for (&self.entry_parts) |*entry_part| entry_part.deinit(self.allocator);
+        self.entry_lists.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -289,13 +297,13 @@ pub const Builder = struct {
     fn closeBlock(self: *Builder) !void {
         if (self.pending_lens.items.len == 0) return;
         const allocator = self.allocator;
-        var block: std.ArrayList(u8) = .empty;
-        defer block.deinit(allocator);
+        const block = &self.block_scratch;
+        block.clearRetainingCapacity();
         try block.append(allocator, 1);
-        try putVarint(allocator, &block, self.pending_lens.items.len);
-        for (self.pending_lens.items) |len| try putVarint(allocator, &block, len);
+        try putVarint(allocator, block, self.pending_lens.items.len);
+        for (self.pending_lens.items) |len| try putVarint(allocator, block, len);
         const head = block.items.len;
-        try lz4.compress(allocator, self.pending.items, &block);
+        try lz4.compress(allocator, self.pending.items, block);
         if (block.items.len - head >= self.pending.items.len) {
             // Packing did not help: kept as it is, and read in place.
             block.items.len = head;
@@ -392,26 +400,25 @@ pub const Builder = struct {
     /// value there (a whole value, at one end, in the middle), as the byte length of each of
     /// the three posting lists and then the lists. A length of 0 means no documents.
     fn writeEntry(self: *Builder, term: *const Lists, out: *std.ArrayList(u8)) !void {
-        var parts = [_]Lists{ .{}, .{}, .{} };
-        defer for (&parts) |*piece| piece.deinit(self.allocator);
+        for (&self.entry_parts) |*piece| piece.clear();
         var used: usize = 0;
         for (term.docs.items, term.counts.items) |doc, n| {
             const here = term.positions.items[used..][0..n];
             used += n;
             var edges: u32 = 2;
             for (here) |position| edges = @min(edges, 2 - (position >> 1 & 1) - (position & 1));
-            const piece = &parts[edges];
+            const piece = &self.entry_parts[edges];
             try piece.docs.append(self.allocator, doc);
             try piece.counts.append(self.allocator, n);
             for (here) |position| try piece.positions.append(self.allocator, position >> 2);
         }
-        var lists: std.ArrayList(u8) = .empty;
-        defer lists.deinit(self.allocator);
+        const lists = &self.entry_lists;
+        lists.clearRetainingCapacity();
         var lens: [3]usize = undefined;
-        for (&parts, &lens) |*piece, *len| {
+        for (&self.entry_parts, &lens) |*piece, *len| {
             const before = lists.items.len;
             if (piece.docs.items.len > 0) {
-                try postings.encodeWithPositions(self.allocator, piece.docs.items, piece.counts.items, piece.positions.items, &lists);
+                try postings.encodeWithPositions(self.allocator, piece.docs.items, piece.counts.items, piece.positions.items, lists);
             }
             len.* = lists.items.len - before;
         }
@@ -444,7 +451,8 @@ pub const Builder = struct {
         defer footer.deinit(self.allocator);
         var pos: u64 = magic.len + self.stored_len;
 
-        try putInt(self.allocator, &footer, u8, @backingInt(self.config.split));
+        const text_flags: u8 = (@as(u8, @backingInt(self.config.split)) & 0x03) | (@as(u8, @intFromEnum(self.config.stem)) << 2);
+        try putInt(self.allocator, &footer, u8, text_flags);
         try putBytes(self.allocator, &footer, self.config.separators);
         try putBytes(self.allocator, &footer, self.config.index_symbols);
         try putInt(self.allocator, &footer, u32, self.count());
@@ -460,8 +468,19 @@ pub const Builder = struct {
         pos += self.block_firsts.items.len * 4 + (self.block_starts.items.len + 1) * 8;
 
         try putInt(self.allocator, &footer, u32, @intCast(self.fields.len));
+        const TermRef = struct {
+            text: []const u8,
+            term: *Term,
+            fn lt(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.text, b.text);
+            }
+        };
+        var term_refs: std.ArrayList(TermRef) = .empty;
+        defer term_refs.deinit(self.allocator);
         var terms: std.ArrayList([]const u8) = .empty;
         defer terms.deinit(self.allocator);
+        var term_ptrs: std.ArrayList(*Term) = .empty;
+        defer term_ptrs.deinit(self.allocator);
         var term_offsets: std.ArrayList(u64) = .empty;
         defer term_offsets.deinit(self.allocator);
         // One field's posting lists at a time are held in memory.
@@ -472,24 +491,34 @@ pub const Builder = struct {
         var forward: std.ArrayList(u8) = .empty;
         defer forward.deinit(self.allocator);
         for (self.fields) |*field| {
+            term_refs.clearRetainingCapacity();
             terms.clearRetainingCapacity();
+            term_ptrs.clearRetainingCapacity();
             term_offsets.clearRetainingCapacity();
             area.clearRetainingCapacity();
-            var keys = field.terms.keyIterator();
-            while (keys.next()) |key| try terms.append(self.allocator, key.*);
-            std.mem.sort([]const u8, terms.items, {}, lessThan);
+            try term_refs.ensureTotalCapacity(self.allocator, field.terms.count());
+            var it = field.terms.iterator();
+            while (it.next()) |kv| term_refs.appendAssumeCapacity(.{ .text = kv.key_ptr.*, .term = kv.value_ptr });
+            std.sort.pdq(TermRef, term_refs.items, {}, TermRef.lt);
+            try terms.ensureTotalCapacity(self.allocator, term_refs.items.len);
+            try term_ptrs.ensureTotalCapacity(self.allocator, term_refs.items.len);
+            try term_offsets.ensureTotalCapacity(self.allocator, term_refs.items.len);
+            for (term_refs.items) |ref| {
+                terms.appendAssumeCapacity(ref.text);
+                term_ptrs.appendAssumeCapacity(ref.term);
+            }
 
             var dictionary = try fst.Builder.init(self.allocator, .{});
             defer dictionary.deinit();
-            for (terms.items) |text| {
-                try term_offsets.append(self.allocator, area.items.len);
+            for (terms.items, term_ptrs.items) |text, term_ptr| {
+                term_offsets.appendAssumeCapacity(area.items.len);
                 try dictionary.insert(text, area.items.len);
-                try field.terms.getPtr(text).?.expand(self.allocator, &lists);
+                try term_ptr.expand(self.allocator, &lists);
                 try self.writeEntry(&lists, &area);
             }
-            const prefixes_bytes = try self.writePrefixes(field, terms.items, term_offsets.items, 0, &area);
+            const prefixes_bytes = try self.writePrefixes(terms.items, term_ptrs.items, term_offsets.items, 0, &area);
             defer self.allocator.free(prefixes_bytes);
-            const pairs_bytes = try self.writePairs(field, terms.items, 0, &area);
+            const pairs_bytes = try self.writePairs(field, terms.items, term_ptrs.items, 0, &area);
             defer self.allocator.free(pairs_bytes);
             const dictionary_bytes = try dictionary.finish();
             defer self.allocator.free(dictionary_bytes);
@@ -552,8 +581,8 @@ pub const Builder = struct {
     /// terms, and returns the dictionary from those starts to their entries.
     fn writePrefixes(
         self: *Builder,
-        field: *Field,
         terms: []const []const u8,
+        term_ptrs: []const *Term,
         term_offsets: []const u64,
         postings_start: usize,
         out: *std.ArrayList(u8),
@@ -591,8 +620,8 @@ pub const Builder = struct {
                 continue;
             }
             pairs.clearRetainingCapacity();
-            for (terms[group.first..group.end]) |text| {
-                try field.terms.getPtr(text).?.expand(self.allocator, &term);
+            for (term_ptrs[group.first..group.end]) |term_ptr| {
+                try term_ptr.expand(self.allocator, &term);
                 var used: usize = 0;
                 for (term.docs.items, term.counts.items) |doc, n| {
                     for (term.positions.items[used..][0..n]) |position| {
@@ -648,7 +677,7 @@ pub const Builder = struct {
     /// them. A key is the term, a zero byte, the start of the other word and the distance; its
     /// value points at a length and a posting list of documents. The term and a zero byte alone
     /// is also a key, to say that the term has lists at all.
-    fn writePairs(self: *Builder, field: *Field, sorted: []const []const u8, postings_start: usize, out: *std.ArrayList(u8)) ![]u8 {
+    fn writePairs(self: *Builder, field: *Field, sorted: []const []const u8, sorted_ptrs: []const *Term, postings_start: usize, out: *std.ArrayList(u8)) ![]u8 {
         var dictionary = try fst.Builder.init(self.allocator, .{});
         defer dictionary.deinit();
 
@@ -656,14 +685,14 @@ pub const Builder = struct {
         // is one that a merge of segments can keep to.
         const rank = try self.allocator.alloc(u32, field.texts.items.len);
         defer self.allocator.free(rank);
-        for (sorted, 0..) |text, place| rank[field.terms.getPtr(text).?.id] = @intCast(place);
-
         const common = try self.allocator.alloc(bool, field.texts.items.len);
         defer self.allocator.free(common);
         var any = false;
-        for (common, field.texts.items) |*slot, text| {
-            slot.* = field.terms.getPtr(text).?.docs >= self.pair_min_docs;
-            any = any or slot.*;
+        for (sorted_ptrs, 0..) |term_ptr, place| {
+            rank[term_ptr.id] = @intCast(place);
+            const is_common = term_ptr.docs >= self.pair_min_docs;
+            common[term_ptr.id] = is_common;
+            any = any or is_common;
         }
         if (!any) return dictionary.finish();
 
@@ -1261,7 +1290,9 @@ pub const Segment = struct {
         if (footer_len > data.len - tail - magic.len) return error.InvalidSegment;
         var footer = Cursor{ .data = data[data.len - tail - footer_len ..][0..footer_len] };
 
-        const split = std.enums.fromInt(analysis.Split, try footer.int(u8)) orelse return error.InvalidSegment;
+        const text_flags = try footer.int(u8);
+        const split = std.enums.fromInt(analysis.Split, text_flags & 0x03) orelse return error.InvalidSegment;
+        const stem = std.enums.fromInt(analysis.StemLanguage, text_flags >> 2) orelse return error.InvalidSegment;
         const separators = try footer.bytes();
         const index_symbols = try footer.bytes();
         const doc_count = try footer.int(u32);
@@ -1310,7 +1341,7 @@ pub const Segment = struct {
         } else &.{};
         return .{
             .data = data,
-            .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols },
+            .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem },
             .doc_count = doc_count,
             .stored = stored,
             .blocks = blocks,
