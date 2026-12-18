@@ -3596,6 +3596,25 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             });
         }
         if (asked.items.len > 0 and options.search.prefix) asked.items[asked.items.len - 1].prefix = true;
+        // Include tokens from multi-word synonym expansions so synonym hits are highlighted too.
+        for (variants) |variant| {
+            var vtokens = search.analysis.Tokenizer.init(variant, config);
+            while (vtokens.next(&token_buf)) |token| {
+                const seen = for (asked.items) |prev| {
+                    if (eql(u8, prev.text, token.text)) break true;
+                } else false;
+                if (seen) continue;
+                const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
+                const word = try arena.dupe(u8, token.text);
+                try asked.append(arena, .{
+                    .text = word,
+                    .chars = chars,
+                    .typos = 0,
+                    .automaton = null,
+                    .synonyms = &.{},
+                });
+            }
+        }
         var shown: std.ArrayList([]const u8) = .empty;
         if (params.get("highlight_fields")) |list| {
             var parts = std.mem.tokenizeAny(u8, list, ", ");
@@ -4939,6 +4958,8 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try expectStatus(200, try t.call(.PUT, "/synonym_sets/films-same", "root-key", "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"sci fi\",\"solaris\"]},{\"id\":\"b\",\"root\":\"sword film\",\"synonyms\":[\"samurai\",\"seal\"]},{\"id\":\"c\",\"root\":\"seven wonders\",\"synonyms\":[\"solaris\"]}]}"), &t);
     try expectStatus(200, try t.call(.PATCH, "/collections/films", "root-key", "{\"synonym_sets\":[\"films-same\"]}"), &t);
     try found(&t, "q=sci%20fi&query_by=title", &.{"2"});
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=sci%20fi&query_by=title", "root-key", ""), &t);
+    try testing.expect(t.has("<mark>Solaris</mark>"));
     try found(&t, "q=sword%20film&query_by=title", &.{ "3", "4" });
     // No word is left out of one wording while another finds something with all of its own.
     try found(&t, "q=seven%20wonders&query_by=title", &.{"2"});
