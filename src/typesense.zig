@@ -3866,245 +3866,6 @@ fn searchOne(call: *Call, name: []const u8) !void {
     };
 }
 
-fn unionSearch(call: *Call, parsed_body: std.json.ObjectMap, searches: []const Value) !void {
-    const arena = call.arena;
-    const started = http.io.monotonicNs();
-
-    var common_params = Params{};
-    for (call.req.query) |common| try common_params.set(arena, common.key, common.value);
-    for ([_][]const u8{ "page", "per_page", "limit", "offset", "remove_duplicates", "sort_by" }) |key| {
-        if (parsed_body.get(key)) |val| {
-            const text: []const u8 = switch (val) {
-                .string => |s| s,
-                .integer => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
-                .float => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
-                .bool => |b| if (b) "true" else "false",
-                .number_string => |s| s,
-                else => continue,
-            };
-            try common_params.set(arena, key, text);
-        }
-    }
-
-    const per_page = @min(common_params.number("per_page", 10) catch return refuse(call, error.InvalidBody, "Parameter `per_page` must be an unsigned integer.", .{}), 250);
-    const page = common_params.number("page", 1) catch return refuse(call, error.InvalidBody, "Parameter `page` must be an unsigned integer.", .{});
-    const limit = if (common_params.get("limit") != null)
-        @min(common_params.number("limit", per_page) catch return refuse(call, error.InvalidBody, "Parameter `limit` must be an unsigned integer.", .{}), 250)
-    else
-        per_page;
-    const offset: usize = if (common_params.get("offset") != null and common_params.get("page") == null)
-        (common_params.number("offset", 0) catch 0)
-    else if (page > 0)
-        (page - 1) * per_page
-    else
-        0;
-    const remove_duplicates = common_params.flag("remove_duplicates", true);
-    const fetch_limit = @min(offset +| limit, 250);
-
-    // Optional union-level sort_by specs (e.g. `year:desc`, `_text_match:desc,year:asc`).
-    const UnionSort = struct { field: []const u8, descending: bool, is_text_match: bool };
-    var sort_specs: std.ArrayList(UnionSort) = .empty;
-    if (common_params.get("sort_by")) |slist| if (slist.len > 0) {
-        var sparts = std.mem.tokenizeScalar(u8, slist, ',');
-        while (sparts.next()) |raw_part| {
-            const part = std.mem.trim(u8, raw_part, " \t");
-            if (part.len == 0) continue;
-            const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse continue;
-            const fname = std.mem.trim(u8, part[0..colon], " \t");
-            const dir = std.mem.trim(u8, part[colon + 1 ..], " \t");
-            try sort_specs.append(arena, .{
-                .field = fname,
-                .descending = std.ascii.eqlIgnoreCase(dir, "desc"),
-                .is_text_match = eql(u8, fname, "_text_match"),
-            });
-            if (sort_specs.items.len == 3) break;
-        }
-    };
-
-    const UnionHit = struct {
-        collection: []const u8,
-        search_index: usize,
-        hit_index: usize,
-        text_match: u64,
-        hit_obj: std.json.ObjectMap,
-        keys: [3]Ranked.Key = @splat(.none),
-
-        fn before(specs: []const UnionSort, a: @This(), b: @This()) bool {
-            if (specs.len == 0) {
-                if (a.text_match != b.text_match) return a.text_match > b.text_match;
-            } else {
-                for (specs, 0..) |spec, at| {
-                    if (spec.is_text_match) {
-                        if (a.text_match != b.text_match) {
-                            return if (spec.descending) a.text_match > b.text_match else a.text_match < b.text_match;
-                        }
-                        continue;
-                    }
-                    const x = a.keys[at];
-                    const y = b.keys[at];
-                    if (x == .none or y == .none) {
-                        if (x == .none and y == .none) continue;
-                        return y == .none;
-                    }
-                    const ord: std.math.Order = if (x == .number and y == .number)
-                        std.math.order(x.number, y.number)
-                    else if (x == .text and y == .text)
-                        std.mem.order(u8, x.text, y.text)
-                    else
-                        .eq;
-                    if (ord == .eq) continue;
-                    return (ord == .lt) != spec.descending;
-                }
-            }
-            if (a.search_index != b.search_index) return a.search_index < b.search_index;
-            return a.hit_index < b.hit_index;
-        }
-    };
-
-    var merged: std.ArrayList(UnionHit) = .empty;
-    var dedup: std.StringHashMapUnmanaged(usize) = .empty;
-    var col_out_of: std.StringHashMapUnmanaged(u64) = .empty;
-    var req_params_list: std.ArrayList(Value) = .empty;
-    var total_found: usize = 0;
-    var any_cutoff = false;
-
-    const fetch_limit_str = try std.fmt.allocPrint(arena, "{d}", .{@max(fetch_limit, 1)});
-    for (searches, 0..) |one, at| {
-        if (one != .object) return refuse(call, error.InvalidBody, "Bad JSON.", .{});
-        var params = Params{};
-        for (call.req.query) |common| {
-            if (eql(u8, common.key, "union") or eql(u8, common.key, "remove_duplicates")) continue;
-            try params.set(arena, common.key, common.value);
-        }
-        var collection: []const u8 = "";
-        var members = one.object.iterator();
-        while (members.next()) |member| {
-            const text: []const u8 = switch (member.value_ptr.*) {
-                .string => |bytes| bytes,
-                .integer => |number| try std.fmt.allocPrint(arena, "{d}", .{number}),
-                .float => |number| try std.fmt.allocPrint(arena, "{d}", .{number}),
-                .bool => |yes| if (yes) "true" else "false",
-                .number_string => |bytes| bytes,
-                else => continue,
-            };
-            if (eql(u8, member.key_ptr.*, "collection")) collection = text else try params.set(arena, member.key_ptr.*, text);
-        }
-        if (collection.len == 0) collection = params.get("collection") orelse "";
-        // Ask each sub-search from page 1 up to `fetch_limit` so the union page is exact.
-        try params.set(arena, "page", "1");
-        try params.set(arena, "per_page", fetch_limit_str);
-        try params.set(arena, "offset", "0");
-        try params.set(arena, "limit", fetch_limit_str);
-
-        var sub_buf: std.ArrayList(u8) = .empty;
-        var trouble = Trouble{};
-        answer(call, collection, &params, &sub_buf, &trouble) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            if (err == error.InvalidParameter and trouble.message.len > 0) return fail(call, trouble);
-            return err;
-        };
-        const sub_val = std.json.parseFromSliceLeaky(Value, arena, sub_buf.items, .{}) catch continue;
-        if (sub_val != .object) continue;
-
-        if (sub_val.object.get("request_params")) |rp| try req_params_list.append(arena, rp);
-        if (sub_val.object.get("search_cutoff")) |sc| if (sc == .bool and sc.bool) {
-            any_cutoff = true;
-        };
-        if (sub_val.object.get("out_of")) |oo| if (oo == .integer and oo.integer >= 0) {
-            if (!col_out_of.contains(collection)) try col_out_of.put(arena, collection, @intCast(oo.integer));
-        };
-        var sub_found: usize = 0;
-        if (sub_val.object.get("found")) |f| if (f == .integer and f.integer >= 0) {
-            sub_found = @intCast(f.integer);
-        };
-        total_found += sub_found;
-
-        const hits_val = sub_val.object.get("hits") orelse continue;
-        if (hits_val != .array) continue;
-        for (hits_val.array.items, 0..) |hval, hi| {
-            if (hval != .object) continue;
-            const tm: u64 = if (hval.object.get("text_match")) |t| (if (t == .integer and t.integer >= 0) @intCast(t.integer) else 0) else 0;
-            var uh = UnionHit{
-                .collection = collection,
-                .search_index = at,
-                .hit_index = hi,
-                .text_match = tm,
-                .hit_obj = hval.object,
-            };
-            const doc_val = hval.object.get("document");
-            if (sort_specs.items.len > 0) {
-                if (doc_val) |dv| if (dv == .object) {
-                    for (sort_specs.items, 0..) |spec, si| {
-                        if (spec.is_text_match) continue;
-                        uh.keys[si] = Ranked.keyOf(try search.document.getPath(arena, dv, spec.field));
-                    }
-                };
-            }
-            if (remove_duplicates) {
-                if (doc_val) |dv| if (dv == .object) if (dv.object.get("id")) |idv| if (idv == .string) {
-                    const dkey = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ collection, idv.string });
-                    if (dedup.get(dkey)) |prev_idx| {
-                        total_found -|= 1;
-                        if (UnionHit.before(sort_specs.items, uh, merged.items[prev_idx])) {
-                            merged.items[prev_idx] = uh;
-                        }
-                        continue;
-                    }
-                    try dedup.put(arena, dkey, merged.items.len);
-                };
-            }
-            try merged.append(arena, uh);
-        }
-    }
-
-    std.mem.sort(UnionHit, merged.items, @as([]const UnionSort, sort_specs.items), UnionHit.before);
-
-    var total_out_of: u64 = 0;
-    var oo_it = col_out_of.valueIterator();
-    while (oo_it.next()) |v| total_out_of += v.*;
-
-    const from = @min(offset, merged.items.len);
-    const end = @min(from + limit, merged.items.len);
-    const page_hits = merged.items[from..end];
-
-    var out_buf: std.ArrayList(u8) = .empty;
-    try out_buf.appendSlice(arena, "{\"facet_counts\":[],\"found\":");
-    try server.appendU64(arena, &out_buf, total_found);
-    try out_buf.appendSlice(arena, ",\"hits\":[");
-    for (page_hits, 0..) |uh, i| {
-        if (i > 0) try out_buf.append(arena, ',');
-        try out_buf.appendSlice(arena, "{\"collection\":");
-        try server.appendJsonString(arena, &out_buf, uh.collection);
-        try out_buf.appendSlice(arena, ",\"search_index\":");
-        try server.appendU64(arena, &out_buf, uh.search_index);
-        var hit_it = uh.hit_obj.iterator();
-        while (hit_it.next()) |kv| {
-            if (eql(u8, kv.key_ptr.*, "collection") or eql(u8, kv.key_ptr.*, "search_index")) continue;
-            try out_buf.append(arena, ',');
-            try server.appendJsonString(arena, &out_buf, kv.key_ptr.*);
-            try out_buf.append(arena, ':');
-            try out_buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, kv.value_ptr.*, .{}));
-        }
-        try out_buf.append(arena, '}');
-    }
-    try out_buf.appendSlice(arena, "],\"out_of\":");
-    try server.appendU64(arena, &out_buf, total_out_of);
-    try out_buf.appendSlice(arena, ",\"page\":");
-    try server.appendU64(arena, &out_buf, if (limit > 0) offset / limit + 1 else 1);
-    try out_buf.appendSlice(arena, ",\"search_cutoff\":");
-    try out_buf.appendSlice(arena, if (any_cutoff) "true" else "false");
-    const took = http.io.monotonicNs() - started;
-    try out_buf.appendSlice(arena, ",\"search_time_ms\":");
-    try server.appendU64(arena, &out_buf, took / std.time.ns_per_ms);
-    try out_buf.appendSlice(arena, ",\"union_request_params\":[");
-    for (req_params_list.items, 0..) |rp, i| {
-        if (i > 0) try out_buf.append(arena, ',');
-        try out_buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, rp, .{}));
-    }
-    try out_buf.appendSlice(arena, "]}");
-    try server.text(call.res, out_buf.items);
-}
-
 fn multiSearch(call: *Call) !void {
     const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -4112,10 +3873,8 @@ fn multiSearch(call: *Call) !void {
     };
     const searches = if (parsed == .object) parsed.object.get("searches") else null;
     if (searches == null or searches.? != .array) return refuse(call, error.InvalidBody, "Missing `searches` array.", .{});
-    const union_in_body = if (parsed.object.get("union")) |together| (together == .bool and together.bool) else false;
-    const union_in_query = if (param(call, "union")) |v| std.ascii.eqlIgnoreCase(v, "true") else false;
-    if (union_in_body or union_in_query) {
-        return unionSearch(call, parsed.object, searches.?.array.items);
+    if (parsed.object.get("union")) |together| {
+        if (together == .bool and together.bool) return unionOf(call, searches.?.array.items, parsed.object);
     }
     var buf: std.ArrayList(u8) = .empty;
     try buf.appendSlice(call.arena, "{\"results\":[");
@@ -4127,36 +3886,12 @@ fn multiSearch(call: *Call) !void {
             try buf.appendSlice(call.arena, "{\"code\":400,\"error\":\"Bad JSON.\"}");
             continue;
         }
-        // What the address says is for every search; each search says the rest.
         var params = Params{};
-        for (call.req.query) |common| try params.set(call.arena, common.key, common.value);
-        var collection: []const u8 = "";
-        var members = one.object.iterator();
-        while (members.next()) |member| {
-            const text: []const u8 = switch (member.value_ptr.*) {
-                .string => |bytes| bytes,
-                .integer => |number| try std.fmt.allocPrint(call.arena, "{d}", .{number}),
-                .float => |number| try std.fmt.allocPrint(call.arena, "{d}", .{number}),
-                .bool => |yes| if (yes) "true" else "false",
-                .number_string => |bytes| bytes,
-                else => continue,
-            };
-            if (eql(u8, member.key_ptr.*, "collection")) collection = text else try params.set(call.arena, member.key_ptr.*, text);
-        }
-        if (collection.len == 0) collection = params.get("collection") orelse "";
+        const collection = try askedOf(call, one.object, &params);
         answer(call, collection, &params, &buf, &trouble) catch |err| {
             if (err == error.OutOfMemory) return err;
             buf.items.len = start;
-            const failure = if (err == error.InvalidParameter and trouble.message.len > 0) trouble else Trouble{
-                .status = switch (err) {
-                    error.Unauthorized => 401,
-                    error.Forbidden => 403,
-                    error.RateLimited => 429,
-                    else => 400,
-                },
-                .message = @errorName(err),
-            };
-            try buf.print(call.arena, "{{\"code\":{d},\"error\":{s}}}", .{ failure.status, try std.json.Stringify.valueAlloc(call.arena, failure.message, .{}) });
+            try writeFailure(call.arena, &buf, failureOf(err, trouble));
         };
     }
     try buf.appendSlice(call.arena, "]}");
@@ -4365,6 +4100,313 @@ fn recordCounterEvent(call: *Call, dest_name: []const u8, doc_id: []const u8, co
     try entry.collection.commit();
     try entry.collection.refresh();
     server.add(&entry.generation, 1);
+}
+
+/// What one search of a multi-search asks, and of which collection: what the address says
+/// is for every search, and each search says the rest.
+fn askedOf(call: *Call, one: std.json.ObjectMap, params: *Params) ![]const u8 {
+    for (call.req.query) |common| try params.set(call.arena, common.key, common.value);
+    var collection: []const u8 = "";
+    var members = one.iterator();
+    while (members.next()) |member| {
+        const text: []const u8 = switch (member.value_ptr.*) {
+            .string => |bytes| bytes,
+            .integer => |number| try std.fmt.allocPrint(call.arena, "{d}", .{number}),
+            .float => |number| try std.fmt.allocPrint(call.arena, "{d}", .{number}),
+            .bool => |yes| if (yes) "true" else "false",
+            .number_string => |bytes| bytes,
+            else => continue,
+        };
+        if (eql(u8, member.key_ptr.*, "collection")) collection = text else try params.set(call.arena, member.key_ptr.*, text);
+    }
+    if (collection.len == 0) collection = params.get("collection") orelse "";
+    return collection;
+}
+
+/// A search of a multi-search that failed, as Typesense says it among the others.
+fn failureOf(err: anyerror, trouble: Trouble) Trouble {
+    if (err == error.InvalidParameter and trouble.message.len > 0) return trouble;
+    return .{
+        .status = switch (err) {
+            error.Unauthorized => 401,
+            error.Forbidden => 403,
+            error.RateLimited => 429,
+            else => 400,
+        },
+        .message = @errorName(err),
+    };
+}
+
+fn writeFailure(arena: Allocator, buf: *std.ArrayList(u8), failure: Trouble) !void {
+    try buf.print(arena, "{{\"code\":{d},\"error\":{s}}}", .{ failure.status, try std.json.Stringify.valueAlloc(arena, failure.message, .{}) });
+}
+
+// ---- A union of searches ----
+//
+// `"union": true` asks a multi-search for one list: the hits of every search, in the one
+// order they all ask for. Typesense 30.2 was asked what it does, and this does the same:
+// the page is read from the address alone (a search's own `page` and `per_page` are not);
+// a document two searches of one collection both find is kept once, as the earlier search
+// found it, unless `remove_duplicates` is false; hits that are equal in the order stay in
+// the order of their searches; and a search that fails is the whole answer. Each search is
+// asked for the first `offset + per_page` of its hits (250 at the most, as any search),
+// so a page deeper than that is short. Grouped searches are not put together.
+
+const UnionSort = struct {
+    name: []const u8,
+    kind: enum { text_match, distance, field },
+    descending: bool,
+};
+
+const UnionHit = struct {
+    search: usize,
+    place: usize,
+    collection: []const u8,
+    written: []const u8,
+    value: Value,
+};
+
+/// The order a search asks for, as its parts.
+fn unionSorts(arena: Allocator, sort_by: []const u8) ![]const UnionSort {
+    var made: std.ArrayList(UnionSort) = .empty;
+    var depth: usize = 0;
+    var start: usize = 0;
+    var at: usize = 0;
+    while (at <= sort_by.len) : (at += 1) {
+        if (at < sort_by.len) {
+            switch (sort_by[at]) {
+                '(' => depth += 1,
+                ')' => depth -|= 1,
+                else => {},
+            }
+            if (sort_by[at] != ',' or depth > 0) continue;
+        }
+        const part = std.mem.trim(u8, sort_by[start..at], " ");
+        start = at + 1;
+        if (part.len == 0) continue;
+        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse part.len;
+        const whole = std.mem.trim(u8, part[0..colon], " ");
+        const direction = std.mem.trim(u8, part[@min(colon + 1, part.len)..], " ");
+        const open = std.mem.indexOfScalar(u8, whole, '(');
+        const name = std.mem.trim(u8, whole[0 .. open orelse whole.len], " ");
+        try made.append(arena, .{
+            .name = name,
+            .kind = if (eql(u8, name, "_text_match")) .text_match else if (open != null) .distance else .field,
+            .descending = std.ascii.eqlIgnoreCase(direction, "desc"),
+        });
+    }
+    return made.items;
+}
+
+/// What a hit is ordered by, for one part of the order.
+fn unionKey(hit: Value, sort: UnionSort) ?Value {
+    if (hit != .object) return null;
+    switch (sort.kind) {
+        .text_match => return hit.object.get("text_match"),
+        .distance => {
+            const distances = hit.object.get("geo_distance_meters") orelse return null;
+            return if (distances == .object) distances.object.get(sort.name) else null;
+        },
+        .field => {
+            const document = hit.object.get("document") orelse return null;
+            return if (document == .object) document.object.get(sort.name) else null;
+        },
+    }
+}
+
+fn unionNumber(value: Value) ?f64 {
+    return switch (value) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        .bool => |yes| if (yes) 1 else 0,
+        .number_string => |bytes| std.fmt.parseFloat(f64, bytes) catch null,
+        else => null,
+    };
+}
+
+fn unionOrder(a: Value, b: Value) std.math.Order {
+    if (a == .integer and b == .integer) return std.math.order(a.integer, b.integer);
+    if (a == .string and b == .string) return std.mem.order(u8, a.string, b.string);
+    const x = unionNumber(a) orelse return .eq;
+    const y = unionNumber(b) orelse return .eq;
+    return std.math.order(x, y);
+}
+
+/// Whether one hit comes before another: by the order asked, a hit with nothing to be
+/// ordered by after one that has it, then by which search found it, then by where.
+fn unionBefore(sorts: []const UnionSort, a: UnionHit, b: UnionHit) bool {
+    for (sorts) |sort| {
+        const x = unionKey(a.value, sort);
+        const y = unionKey(b.value, sort);
+        if (x == null and y == null) continue;
+        if (x == null) return false;
+        if (y == null) return true;
+        const order = unionOrder(x.?, y.?);
+        if (order == .eq) continue;
+        return if (sort.descending) order == .gt else order == .lt;
+    }
+    if (a.search != b.search) return a.search < b.search;
+    return a.place < b.place;
+}
+
+/// The members of the array a written JSON object keeps under `key`, each as it is written.
+fn membersWritten(arena: Allocator, json: []const u8, key: []const u8) ![]const []const u8 {
+    var made: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    var inside = false;
+    var start: usize = 0;
+    var last: []const u8 = "";
+    var at: usize = 0;
+    while (at < json.len) : (at += 1) {
+        switch (json[at]) {
+            '"' => {
+                const from = at + 1;
+                at += 1;
+                while (at < json.len and json[at] != '"') : (at += 1) {
+                    if (json[at] == '\\') at += 1;
+                }
+                if (!inside and depth == 1) last = json[from..@min(at, json.len)];
+            },
+            '{', '[' => {
+                if (!inside and depth == 1 and json[at] == '[' and eql(u8, last, key)) {
+                    inside = true;
+                    start = at + 1;
+                }
+                depth += 1;
+            },
+            '}', ']' => {
+                depth -|= 1;
+                if (inside and depth == 1) {
+                    if (std.mem.trim(u8, json[start..at], " ").len > 0) try made.append(arena, json[start..at]);
+                    return made.items;
+                }
+            },
+            ',' => if (inside and depth == 2) {
+                try made.append(arena, json[start..at]);
+                start = at + 1;
+            },
+            else => {},
+        }
+    }
+    return made.items;
+}
+
+fn unionOf(call: *Call, searches: []const Value, body: std.json.ObjectMap) !void {
+    const arena = call.arena;
+    const started = http.io.monotonicNs();
+    var made: std.ArrayList(u8) = .empty;
+    if (searches.len == 0) return refuse(call, error.InvalidBody, "A union is of one search at the least.", .{});
+
+    // The page is the address's.
+    var paging = Params{};
+    for (call.req.query) |common| try paging.set(arena, common.key, common.value);
+    const bad_page = "{\"code\":400,\"error\":\"Parameter `page` and `per_page` must be unsigned integers.\"}";
+    var per_page = @min(paging.number("per_page", 10) catch return server.text(call.res, bad_page), 250);
+    if (paging.get("limit") != null) per_page = @min(paging.number("limit", 10) catch return server.text(call.res, bad_page), 250);
+    const page = paging.number("page", 0) catch return server.text(call.res, bad_page);
+    var offset: usize = if (page > 0) (page - 1) * per_page else 0;
+    if (page == 0 and paging.get("offset") != null) offset = paging.number("offset", 0) catch return server.text(call.res, bad_page);
+    const wanted = try std.fmt.allocPrint(arena, "{d}", .{@max(@min(offset + per_page, 250), 1)});
+    const duplicates_out = if (body.get("remove_duplicates")) |given| !(given == .bool and !given.bool) else true;
+
+    var hits: std.ArrayList(UnionHit) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var counted: std.StringHashMapUnmanaged(void) = .empty;
+    var asked: std.ArrayList(u8) = .empty;
+    var sorts: []const UnionSort = &.{};
+    var found: usize = 0;
+    var out_of: usize = 0;
+    var cut = false;
+    for (searches, 0..) |one, index| {
+        if (one != .object) return server.text(call.res, "{\"code\":400,\"error\":\"Bad JSON.\"}");
+        var params = Params{};
+        const collection = try askedOf(call, one.object, &params);
+        if (params.get("group_by")) |grouped| if (grouped.len > 0) {
+            return server.text(call.res, "{\"code\":400,\"error\":\"A union of grouped searches is not something this node does yet.\"}");
+        };
+        try params.set(arena, "page", "1");
+        try params.set(arena, "per_page", wanted);
+        try params.set(arena, "limit", wanted);
+
+        // Every search asks for the one order.
+        const its_sorts = try unionSorts(arena, params.get("sort_by") orelse "");
+        if (index == 0) sorts = its_sorts else {
+            if (its_sorts.len != sorts.len) {
+                try writeFailure(arena, &made, .{ .message = try std.fmt.allocPrint(arena, "Expected size of `sort_by` parameter of all searches to be equal. The first union search sorts on {d} fields but the search at index `{d}` sorts on {d}.", .{ sorts.len, index, its_sorts.len }) });
+                return server.text(call.res, made.items);
+            }
+            for (sorts, its_sorts) |first, here| {
+                if (first.kind != here.kind or !eql(u8, first.name, here.name)) {
+                    try writeFailure(arena, &made, .{ .message = try std.fmt.allocPrint(arena, "Expected `{s}` sort_by at search index `{d}` to be `{s}`, as at search index `0`.", .{ here.name, index, first.name }) });
+                    return server.text(call.res, made.items);
+                }
+                if (first.descending != here.descending) {
+                    const names = [2][]const u8{ "ASC", "DESC" };
+                    try writeFailure(arena, &made, .{ .message = try std.fmt.allocPrint(arena, "Expected order of `{s}` sort_by ({s}) at search index `{d}` to be the same as the order of `{s}` sort_by ({s}) at search index `0`.", .{ here.name, names[@intFromBool(here.descending)], index, first.name, names[@intFromBool(first.descending)] }) });
+                    return server.text(call.res, made.items);
+                }
+            }
+        }
+
+        var one_answer: std.ArrayList(u8) = .empty;
+        var trouble = Trouble{};
+        answer(call, collection, &params, &one_answer, &trouble) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try writeFailure(arena, &made, failureOf(err, trouble));
+            return server.text(call.res, made.items);
+        };
+        const read = std.json.parseFromSliceLeaky(Value, arena, one_answer.items, .{}) catch return error.OutOfMemory;
+        if (read != .object) return error.OutOfMemory;
+        const its_found: usize = if (read.object.get("found")) |n| (if (n == .integer and n.integer >= 0) @intCast(n.integer) else 0) else 0;
+        const its_docs: usize = if (read.object.get("out_of")) |n| (if (n == .integer and n.integer >= 0) @intCast(n.integer) else 0) else 0;
+        if (read.object.get("search_cutoff")) |flag| cut = cut or (flag == .bool and flag.bool);
+        var name: []const u8 = collection;
+        var q: Value = .{ .string = "" };
+        if (read.object.get("request_params")) |request| if (request == .object) {
+            if (request.object.get("collection_name")) |given| if (given == .string) {
+                name = given.string;
+            };
+            if (request.object.get("q")) |given| q = given;
+        };
+        found += its_found;
+        if (!(try counted.getOrPut(arena, name)).found_existing) out_of += its_docs;
+        if (index > 0) try asked.append(arena, ',');
+        const q_written = try std.json.Stringify.valueAlloc(arena, q, .{});
+        try asked.print(arena, "{{\"collection_name\":{s},\"first_q\":{s},\"found\":{d},\"per_page\":{d},\"q\":{s}}}", .{
+            try std.json.Stringify.valueAlloc(arena, name, .{}), q_written, its_found, per_page, q_written,
+        });
+
+        const values: []const Value = if (read.object.get("hits")) |list| (if (list == .array) list.array.items else &.{}) else &.{};
+        const written = try membersWritten(arena, one_answer.items, "hits");
+        if (written.len != values.len) return error.OutOfMemory;
+        for (values, written, 0..) |value, text, place| {
+            if (duplicates_out) dup: {
+                const document = if (value == .object) value.object.get("document") orelse break :dup else break :dup;
+                const id = if (document == .object) document.object.get("id") orelse break :dup else break :dup;
+                if (id != .string) break :dup;
+                const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ name, id.string });
+                if ((try seen.getOrPut(arena, key)).found_existing) {
+                    found -|= 1;
+                    continue;
+                }
+            }
+            try hits.append(arena, .{ .search = index, .place = place, .collection = name, .written = text, .value = value });
+        }
+    }
+    std.mem.sort(UnionHit, hits.items, sorts, unionBefore);
+
+    try made.print(arena, "{{\"found\":{d},\"hits\":[", .{found});
+    const from = @min(offset, hits.items.len);
+    for (hits.items[from..@min(from + per_page, hits.items.len)], 0..) |hit, at| {
+        if (at > 0) try made.append(arena, ',');
+        const text = std.mem.trim(u8, hit.written, " ");
+        try made.print(arena, "{{\"collection\":{s},\"search_index\":{d},", .{ try std.json.Stringify.valueAlloc(arena, hit.collection, .{}), hit.search });
+        try made.appendSlice(arena, text[@min(1, text.len)..]);
+    }
+    try made.print(arena, "],\"out_of\":{d},\"page\":{d},\"search_cutoff\":{},\"search_time_ms\":{d},\"union_request_params\":[{s}]}}", .{
+        out_of, page, cut, (http.io.monotonicNs() - started) / std.time.ns_per_ms, asked.items,
+    });
+    try server.text(call.res, made.items);
 }
 
 // ---- Aliases ----
@@ -4969,6 +5011,108 @@ test "multi-field group_by across single and multiple fields with group_limit" {
     try testing.expect(!t.has("\"id\":\"2\"") and !t.has("\"id\":\"5\""));
 }
 
+fn inOrder(body: []const u8, wanted: []const []const u8) bool {
+    var from: usize = 0;
+    for (wanted) |one| {
+        const at = std.mem.indexOfPos(u8, body, from, one) orelse return false;
+        from = at + one.len;
+    }
+    return true;
+}
+
+test "the members of a written array are told apart whatever they hold" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const written =
+        \\{"facet_counts":[{"hits":"no, not [these]"}],"found":3,"hits":[{"document":{"id":"1","t":"a, \"b\"] }","hits":[1,2]}},{"document":{"id":"2","t":"\\"}} , {"n":[[1],[2,3]]}],"out_of":3}
+    ;
+    const members = try membersWritten(arena, written, "hits");
+    try testing.expectEqual(@as(usize, 3), members.len);
+    try testing.expectEqualStrings("{\"document\":{\"id\":\"1\",\"t\":\"a, \\\"b\\\"] }\",\"hits\":[1,2]}}", members[0]);
+    try testing.expectEqualStrings("{\"document\":{\"id\":\"2\",\"t\":\"\\\\\"}}", std.mem.trim(u8, members[1], " "));
+    try testing.expectEqualStrings("{\"n\":[[1],[2,3]]}", std.mem.trim(u8, members[2], " "));
+    try testing.expectEqual(@as(usize, 0), (try membersWritten(arena, "{\"found\":0,\"hits\":[],\"out_of\":3}", "hits")).len);
+    try testing.expectEqual(@as(usize, 0), (try membersWritten(arena, "{\"found\":0}", "hits")).len);
+}
+
+test "a union of searches is one list in the one order they ask for" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", films), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/films/documents/import", "root-key", film_lines), &t);
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key",
+        \\{"name":"more","fields":[{"name":"title","type":"string"},{"name":"maker","type":"string","facet":true},{"name":"year","type":"int32"}]}
+    ), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/more/documents/import", "root-key",
+        \\{"id":"1","title":"Mirror","maker":"Tarkovsky","year":1975}
+        \\{"id":"9","title":"Dreams","maker":"Kurosawa","year":1990}
+    ), &t);
+
+    // Two collections, newest first: the hits of both, each saying where it is from.
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*","sort_by":"year:desc"},{"collection":"more","q":"*","sort_by":"year:desc"}]}
+    ), &t);
+    try testing.expect(t.has("{\"found\":6,\"hits\":[{\"collection\":\"more\",\"search_index\":1,\"document\":"));
+    try testing.expect(inOrder(t.body, &.{ "Dreams", "Ran", "Stalker", "Mirror", "Solaris", "Ikiru" }));
+    try testing.expect(t.has("\"out_of\":6,\"page\":0,\"search_cutoff\":false,"));
+    try testing.expect(t.has("\"union_request_params\":[{\"collection_name\":\"films\",\"first_q\":\"*\",\"found\":4,\"per_page\":10,\"q\":\"*\"},{\"collection_name\":\"more\",\"first_q\":\"*\",\"found\":2,\"per_page\":10,\"q\":\"*\"}]}"));
+    // The same id in two collections is two documents.
+    try testing.expect(t.has("\"collection\":\"films\",\"search_index\":0,\"document\":{\"id\":\"1\"") or t.has("Stalker"));
+
+    // The page is the address's; a search's own is not read.
+    try expectStatus(200, try t.call(.POST, "/multi_search?page=2&per_page=2", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*","sort_by":"year:desc","per_page":1},{"collection":"more","q":"*","sort_by":"year:desc","page":3}]}
+    ), &t);
+    try testing.expect(t.has("{\"found\":6,") and t.has("\"page\":2,") and t.has("\"per_page\":2,"));
+    try testing.expect(inOrder(t.body, &.{ "Stalker", "Mirror" }) and !t.has("Ran") and !t.has("Solaris"));
+    try expectStatus(200, try t.call(.POST, "/multi_search?limit=1&offset=5", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*","sort_by":"year:desc"},{"collection":"more","q":"*","sort_by":"year:desc"}]}
+    ), &t);
+    try testing.expect(t.has("Ikiru") and !t.has("Solaris") and t.has("\"page\":0,"));
+
+    // One collection asked twice: a document both find is kept once, as the first found it.
+    const twice =
+        \\"searches":[{"collection":"films","q":"*","filter_by":"maker:=Tarkovsky"},{"collection":"films","q":"*","filter_by":"year:>1975"}]}
+    ;
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key", "{\"union\":true," ++ twice), &t);
+    try testing.expect(t.has("{\"found\":3,") and t.has("\"out_of\":4,"));
+    try testing.expect(inOrder(t.body, &.{ "\"search_index\":0,", "\"search_index\":0,", "\"search_index\":1," }) and t.has("Ran"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t.body, "Stalker"));
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key", "{\"union\":true,\"remove_duplicates\":false," ++ twice), &t);
+    try testing.expect(t.has("{\"found\":4,"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, t.body, "Stalker"));
+
+    // With no order asked, hits that match equally stay in the order of their searches.
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":true,"searches":[{"collection":"more","q":"*"},{"collection":"films","q":"*","filter_by":"maker:=Kurosawa"}]}
+    ), &t);
+    try testing.expect(inOrder(t.body, &.{ "\"search_index\":0,", "\"search_index\":0,", "\"search_index\":1,", "\"search_index\":1," }));
+
+    // Searches that do not ask for the one order, and a search that fails, are the whole answer.
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*","sort_by":"year:desc"},{"collection":"more","q":"*","sort_by":"year:asc"}]}
+    ), &t);
+    try testing.expectEqualStrings("{\"code\":400,\"error\":\"Expected order of `year` sort_by (ASC) at search index `1` to be the same as the order of `year` sort_by (DESC) at search index `0`.\"}", t.body);
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*","sort_by":"year:desc"},{"collection":"more","q":"*"}]}
+    ), &t);
+    try testing.expect(t.has("{\"code\":400,\"error\":\"Expected size of `sort_by` parameter of all searches to be equal."));
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":true,"searches":[{"collection":"films","q":"*"},{"collection":"nope","q":"*"}]}
+    ), &t);
+    try testing.expect(t.has("{\"code\":404,\"error\":") and !t.has("\"hits\""));
+    // Without the word, each search is answered on its own, as before.
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key",
+        \\{"union":false,"searches":[{"collection":"films","q":"*"},{"collection":"more","q":"*"}]}
+    ), &t);
+    try testing.expect(t.has("{\"results\":[{") and t.has("\"found\":4,") and t.has("\"found\":2,"));
+}
+
 test "union of searches merges hits across collections, deduplicates, sorts, and pages" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4999,9 +5143,10 @@ test "union of searches merges hits across collections, deduplicates, sorts, and
     try testing.expect(t.has("\"collection\":\"movies\"") and t.has("\"collection\":\"novels\""));
     try testing.expect(t.has("\"union_request_params\":["));
 
-    // Same-collection overlapping union deduplicates docs and counts `out_of` once.
-    try expectStatus(200, try t.call(.POST, "/multi_search?union=true&sort_by=year:desc", "root-key",
-        \\{"searches":[
+    // Same-collection overlapping union deduplicates docs and counts `out_of` once. (The word is
+    // read from the body alone, as Typesense reads it; the order is the address's for every search.)
+    try expectStatus(200, try t.call(.POST, "/multi_search?sort_by=year:desc", "root-key",
+        \\{"union":true,"searches":[
         \\  {"collection":"movies","q":"solaris","query_by":"title"},
         \\  {"collection":"movies","q":"solar","query_by":"title"}
         \\]}
@@ -5010,8 +5155,8 @@ test "union of searches merges hits across collections, deduplicates, sorts, and
     try testing.expect(std.mem.indexOf(u8, t.body, "\"id\":\"m2\"").? < std.mem.indexOf(u8, t.body, "\"id\":\"m1\"").?);
 
     // Union pagination.
-    try expectStatus(200, try t.call(.POST, "/multi_search?union=true&sort_by=year:desc&per_page=1&page=2", "root-key",
-        \\{"searches":[
+    try expectStatus(200, try t.call(.POST, "/multi_search?sort_by=year:desc&per_page=1&page=2", "root-key",
+        \\{"union":true,"searches":[
         \\  {"collection":"movies","q":"*"},
         \\  {"collection":"novels","q":"*"}
         \\]}

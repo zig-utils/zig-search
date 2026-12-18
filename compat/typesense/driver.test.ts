@@ -485,6 +485,67 @@ describe('beyond what the driver asks', () => {
     await raw('DELETE', `/collections/${SHELF}`)
   })
 
+  test('a union of searches is one list in the one order they ask for', async () => {
+    const ONE = name('union_one')
+    const TWO = name('union_two')
+    const fields = [{ name: 'title', type: 'string' }, { name: 'year', type: 'int32', sort: true }, { name: 'tag', type: 'string', facet: true }]
+    expect((await raw('POST', '/collections', KEY, { name: ONE, fields })).status).toBe(201)
+    expect((await raw('POST', '/collections', KEY, { name: TWO, fields })).status).toBe(201)
+    for (const doc of [{ id: '1', title: 'red fox', year: 1990, tag: 'x' }, { id: '2', title: 'red hen', year: 2001, tag: 'y' }, { id: '3', title: 'blue fox', year: 1980, tag: 'x' }])
+      await raw('POST', `/collections/${ONE}/documents`, KEY, doc)
+    for (const doc of [{ id: '1', title: 'red deer', year: 1995, tag: 'x' }, { id: '9', title: 'red fox two', year: 2010, tag: 'z' }])
+      await raw('POST', `/collections/${TWO}/documents`, KEY, doc)
+    const union = async (searches: unknown[], query = '', more: Record<string, unknown> = {}) => (await raw('POST', `/multi_search${query}`, KEY, { union: true, ...more, searches })).json
+    const from = (answer: any) => answer.hits.map((h: any) => [h.collection, h.document.id, h.search_index])
+    const red = (collection: string, more: Record<string, unknown> = {}) => ({ collection, q: 'red', query_by: 'title', ...more })
+
+    // Two collections, newest first; the same id in two collections is two documents.
+    const both = await union([red(ONE, { sort_by: 'year:desc' }), red(TWO, { sort_by: 'year:desc' })])
+    expect(from(both)).toEqual([[TWO, '9', 1], [ONE, '2', 0], [TWO, '1', 1], [ONE, '1', 0]])
+    expect(both.found).toBe(4)
+    expect(both.out_of).toBe(5)
+    expect(both.page).toBe(0)
+    expect(both.results).toBeUndefined()
+    expect(both.hits[0].highlight.title.snippet).toBe('<mark>red</mark> fox two')
+    expect(both.union_request_params.map((p: any) => [p.collection_name, p.found, p.per_page, p.q])).toEqual([[ONE, 2, 10, 'red'], [TWO, 2, 10, 'red']])
+
+    // The page is the address's; a search's own is not read.
+    const paged = await union([red(ONE, { sort_by: 'year:desc', per_page: 1 }), red(TWO, { sort_by: 'year:desc', page: 3 })], '?page=2&per_page=3')
+    expect(from(paged)).toEqual([[ONE, '1', 0]])
+    expect(paged.page).toBe(2)
+    const newest = { sort_by: 'year:desc' }
+    expect(from(await union([red(ONE, newest), red(TWO, newest)], '?limit=1&offset=1'))).toEqual([[ONE, '2', 0]])
+    expect(from(await union([red(ONE), red(TWO)], '?page=3&per_page=3'))).toEqual([])
+
+    // With no order asked, hits that match equally stay in the order of their searches.
+    // (Which of one search's equal hits is first is not the same in the two servers.)
+    expect(from(await union([red(ONE), red(TWO)])).map((hit: any) => hit[2])).toEqual([0, 0, 1, 1])
+    const all = (collection: string) => ({ collection, q: '*', sort_by: 'year:asc' })
+    expect(from(await union([all(ONE), all(TWO)]))).toEqual([[ONE, '3', 0], [ONE, '1', 0], [TWO, '1', 1], [ONE, '2', 0], [TWO, '9', 1]])
+
+    // One collection asked twice: a document both find is kept once, as the first found it.
+    const fox = { collection: ONE, q: 'fox', query_by: 'title', ...newest }
+    const twice = await union([red(ONE, newest), fox])
+    expect(from(twice)).toEqual([[ONE, '2', 0], [ONE, '1', 0], [ONE, '3', 1]])
+    expect(twice.found).toBe(3)
+    expect(twice.out_of).toBe(3)
+    const kept = await union([red(ONE, newest), fox], '', { remove_duplicates: false })
+    expect(kept.found).toBe(4)
+    expect(from(kept)).toEqual([[ONE, '2', 0], [ONE, '1', 0], [ONE, '1', 1], [ONE, '3', 1]])
+
+    // Searches that do not ask for the one order, and a search that fails, are the whole answer.
+    const orders = await union([red(ONE, { sort_by: 'year:desc' }), red(TWO, { sort_by: 'year:asc' })])
+    expect(orders).toEqual({ code: 400, error: 'Expected order of `year` sort_by (ASC) at search index `1` to be the same as the order of `year` sort_by (DESC) at search index `0`.' })
+    const sizes = await union([red(ONE, { sort_by: 'year:desc' }), red(TWO)])
+    expect(sizes.code).toBe(400)
+    expect(sizes.error).toStartWith('Expected size of `sort_by` parameter of all searches to be equal.')
+    const missing = await union([red(ONE), red(name('union_none'))])
+    expect(missing.code).toBe(404)
+    expect(missing.hits).toBeUndefined()
+    await raw('DELETE', `/collections/${ONE}`)
+    await raw('DELETE', `/collections/${TWO}`)
+  })
+
   test('words a search is told to leave out', async () => {
     const SET = name('stops')
     const put = await raw('PUT', `/stopwords/${SET}`, KEY, { stopwords: ['the', 'of'] })
