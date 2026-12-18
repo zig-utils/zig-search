@@ -2072,7 +2072,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     // score key is `K`, later segments cannot contribute any doc with `score.keyBy(rules) >= K`.
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     const full_words_stage = if (stage) |st| st.part == .all else true;
-    const track_score_cutoff = full_words_stage and by_relevance and options.group_by == null and page_end > 0 and page_end <= 4096 and views.len > 1;
+    const track_score_cutoff = full_words_stage and by_relevance and options.group_by == null and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
     var score_heap_stack: [64]u64 = undefined;
     var score_heap: []u64 = if (track_score_cutoff)
         (if (page_end <= score_heap_stack.len) score_heap_stack[0..page_end] else try arena.alloc(u64, page_end))
@@ -2192,6 +2192,15 @@ fn any(flags: []const bool) bool {
 /// typed if enough match, else every way; and if nothing has every word, without one of them,
 /// and then with fewer and fewer from the start.
 fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
+    if (options.alternatives.len > 0) {
+        var no_drop = options;
+        no_drop.search.drop_words = false;
+        const results = try runAll(arena, views, text, no_drop, null, page_end);
+        if (anyFound(results) or !options.search.drop_words or late(options, partial)) return results;
+        var fallback = options;
+        fallback.alternatives = &.{};
+        return staged(arena, views, text, fallback, page_end, partial);
+    }
     const outline = try views[0].segment.outline(arena, text, options.search) orelse return runAll(arena, views, text, options, null, page_end);
     const typos = outline.typos;
     const n = typos.len;

@@ -2938,84 +2938,23 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         for (rule.includes) |one| try hidden.append(arena, one.id);
     };
     // The query again with words that mean the same, where those are more than one word.
-    const variants: []const []const u8 = if (with_synonyms and group_field == null and q.len > 0) try extras.?.variantsOf(arena, declared.synonym_sets, q) else &.{};
-    // Either way the page is cut here and not by the search, which is asked for all up to it.
+    // Passed straight to the engine so counts, facets, sorting, and `group_by` are exact
+    // over the deduplicated union of every wording.
+    const variants: []const []const u8 = if (with_synonyms and q.len > 0) try extras.?.variantsOf(arena, declared.synonym_sets, q) else &.{};
+    options.alternatives = variants;
     // What is put in a place or left out is not there for the search, which then counts
-    // without it.
+    // without it. With pins, the page is cut here after placing pinned documents.
     options.without = hidden.items;
     const pins = if (curated) |rule| hidden.items.len > 0 and rule.includes.len > 0 else false;
-    const from_start = pins or variants.len > 0;
+    const from_start = pins;
     if (from_start) {
         options.offset = 0;
         options.limit = offset + limit;
     }
-    // Words are left out only when no wording finds anything with all of its own.
-    const leaves_out = options.search.drop_words;
-    if (variants.len > 0) options.search.drop_words = false;
     var result = entry.collection.find(arena, q, options) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
     };
-    if (variants.len > 0) {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        var all: std.ArrayList(Ranked) = .empty;
-        const keyed = struct {
-            fn of(a: Allocator, by: []const search.query.SortBy, hit: search.collection.Hit, place: usize) !Ranked {
-                var one = Ranked{ .hit = hit, .place = place };
-                var needs = false;
-                for (by) |sort| needs = needs or sort != .relevance;
-                if (!needs) return one;
-                const parsed = std.json.parseFromSliceLeaky(Value, a, hit.document, .{}) catch return one;
-                if (parsed != .object) return one;
-                for (by, 0..) |sort, at| switch (sort) {
-                    .column => |it| one.keys[at] = Ranked.keyOf(parsed.object.get(it.name)),
-                    .distance => |it| {
-                        const point = parsed.object.get(it.column) orelse continue;
-                        if (point != .array or point.array.items.len != 2) continue;
-                        const lat = Ranked.keyOf(point.array.items[0]);
-                        const lng = Ranked.keyOf(point.array.items[1]);
-                        if (lat == .number and lng == .number) one.keys[at] = .{ .number = distance(it.from, .{ lat.number, lng.number }) };
-                    },
-                    else => {},
-                };
-                return one;
-            }
-        }.of;
-        for (result.hits) |hit| {
-            try seen.put(arena, try idOf(arena, hit.document) orelse "", {});
-            try all.append(arena, try keyed(arena, sorts.items, hit, all.items.len));
-        }
-        for (variants) |variant| {
-            const more = entry.collection.find(arena, variant, options) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            // What both found is counted once, as far as the pages show it.
-            var fresh = more.found;
-            for (more.hits) |hit| {
-                const id = try idOf(arena, hit.document) orelse "";
-                if (seen.contains(id)) {
-                    fresh -|= 1;
-                    continue;
-                }
-                try seen.put(arena, id, {});
-                try all.append(arena, try keyed(arena, sorts.items, hit, all.items.len));
-            }
-            result.found += fresh;
-            result.partial = result.partial or more.partial;
-        }
-        std.mem.sort(Ranked, all.items, @as([]const search.query.SortBy, sorts.items), Ranked.before);
-        const hits = try arena.alloc(search.collection.Hit, all.items.len);
-        for (hits, all.items) |*slot, one| slot.* = one.hit;
-        result.hits = hits;
-        if (hits.len == 0 and leaves_out) {
-            options.search.drop_words = true;
-            result = entry.collection.find(arena, q, options) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
-            };
-        }
-    }
     if (result.partial) server.add(&node.metrics.partial, 1);
     var pinned_ids: []const []const u8 = &.{};
     if (hidden.items.len > 0) {
@@ -3912,6 +3851,16 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     // One way only, with a root.
     try found(&t, "q=samurai&query_by=title&num_typos=0", &.{"3"});
     try found(&t, "q=sword%20film&query_by=title&enable_synonyms=false&drop_tokens_threshold=0", &.{});
+    // Exact counts, facets, and group_by across multi-word synonym variants (including overlap past per_page).
+    try expectStatus(200, try t.call(.PUT, "/synonym_sets/films-same", "root-key", "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"sci fi\",\"solaris\"]},{\"id\":\"b\",\"root\":\"sword film\",\"synonyms\":[\"samurai\",\"seal\"]},{\"id\":\"c\",\"root\":\"seven wonders\",\"synonyms\":[\"solaris\"]},{\"id\":\"d\",\"root\":\"classic cinema\",\"synonyms\":[\"the\",\"seven\",\"solaris\"]}]}"), &t);
+    // "classic cinema" expands to "the" (docs 1,4), "seven" (docs 3,4), "solaris" (doc 2) -> 4 unique docs even with per_page=1!
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=classic%20cinema&query_by=title&per_page=1&facet_by=maker", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":4,"));
+    try testing.expect(t.has("\"value\":\"Andrei Tarkovsky\"") and t.has("\"count\":2,"));
+    try testing.expect(t.has("\"value\":\"Akira Kurosawa\"") and t.has("\"value\":\"Ingmar Bergman\""));
+    // group_by works across multi-word synonym variants with exact group count!
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=classic%20cinema&query_by=title&group_by=maker&group_limit=1", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":3,") and t.has("\"found_docs\":4,") and t.has("\"grouped_hits\":["));
 
     // An alias may come before its collection.
     try expectStatus(200, try t.call(.PUT, "/aliases/soon", "root-key", "{\"collection_name\":\"later\"}"), &t);

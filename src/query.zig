@@ -82,6 +82,10 @@ pub const Options = struct {
     /// first few without reading every match. It is given up after this many documents, and
     /// a sixteenth as many again for each one wanted. 0 is: never try.
     read_ahead: usize = 4096,
+    /// Alternative query strings (e.g., multi-word synonym expansions) whose matches are
+    /// unioned with the primary query per segment, keeping each document's best score so
+    /// counts, facets, sorting, and grouping are exact across all variants.
+    alternatives: []const []const u8 = &.{},
     /// Optional cross-segment sort-key upper bound (`floatKey(a)` or numeric sortKey) shared
     /// across segments in `runAll()` so later segments immediately prune worse buckets/docs.
     cutoff_key: ?*u64 = null,
@@ -197,7 +201,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     // By how well they match and then by something else: the search is told the rest of the
     // order, finds the best page by all of it, and the others are not read for it.
-    var then_other = options.sort.len > 1 and options.sort[0] == .relevance and group_column == null;
+    var then_other = options.sort.len > 1 and options.sort[0] == .relevance and group_column == null and options.alternatives.len == 0;
     for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance;
     // With no words every document matches equally and they are read in the order asked for.
     if (then_other) {
@@ -290,7 +294,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
         };
     }
-    const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0;
+    const order_only = !by_relevance and options.facets.len == 0 and group_column == null and !options.count and page_end > 0 and options.alternatives.len == 0;
     var read: ?InOrder = null;
     if (has_words and order_only and !by_score and options.read_ahead > 0) {
         if (try index.typed(arena, text, search)) |as_typed| {
@@ -306,6 +310,75 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
     if (read) |in_order| {
         docs = in_order.docs;
         exact = in_order.all;
+    } else if (has_words and options.alternatives.len > 0) {
+        // Multi-word synonym / alternative-query union: run primary + each alternative
+        // exhaustively on this segment and deduplicate by doc id keeping the best score,
+        // so counts, facets, sorting, and group_by are 100% exact.
+        var alt_search = search;
+        alt_search.limit = std.math.maxInt(usize);
+        alt_search.drop_words = false;
+        alt_search.stage = null;
+        alt_search.tie = null;
+        alt_search.max_score_key = std.math.maxInt(u64);
+
+        const rules = options.search.rules;
+        var seen_map: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        var union_docs: std.ArrayList(u32) = .empty;
+        var union_scores: std.ArrayList(Score) = .empty;
+        var all_exhaustive = true;
+
+        // Run primary text first, then each alternative.
+        var pass: usize = 0;
+        while (pass <= options.alternatives.len) : (pass += 1) {
+            const qtext = if (pass == 0) text else options.alternatives[pass - 1];
+            const res = try index.search(arena, qtext, alt_search);
+            all_exhaustive = all_exhaustive and res.exhaustive;
+            for (res.docs, res.scores) |doc, sc| {
+                const gop = try seen_map.getOrPut(arena, doc);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = union_docs.items.len;
+                    try union_docs.append(arena, doc);
+                    try union_scores.append(arena, sc);
+                } else {
+                    const prev = union_scores.items[gop.value_ptr.*];
+                    if (sc.keyBy(rules) < prev.keyBy(rules)) {
+                        union_scores.items[gop.value_ptr.*] = sc;
+                    }
+                }
+            }
+            if (alt_search.stop) |stop| if (stop.hit) break;
+        }
+
+        if (union_docs.items.len == 0 and options.search.drop_words and options.search.stage == null) {
+            search.limit = if (everything) std.math.maxInt(usize) else page_end;
+            const res = try index.search(arena, text, search);
+            docs = res.docs;
+            scores = res.scores;
+            exact = res.exhaustive;
+        } else {
+            if (by_relevance and union_docs.items.len > 1) {
+                const Pair = struct {
+                    doc: u32,
+                    score: Score,
+                    key: u64,
+                    fn lt(_: void, a: @This(), b: @This()) bool {
+                        return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                    }
+                };
+                const pairs = try arena.alloc(Pair, union_docs.items.len);
+                for (pairs, union_docs.items, union_scores.items) |*p, d, sc| {
+                    p.* = .{ .doc = d, .score = sc, .key = sc.keyBy(rules) };
+                }
+                std.sort.pdq(Pair, pairs, {}, Pair.lt);
+                for (pairs, union_docs.items, union_scores.items) |p, *d, *sc| {
+                    d.* = p.doc;
+                    sc.* = p.score;
+                }
+            }
+            docs = union_docs.items;
+            scores = union_scores.items;
+            exact = all_exhaustive;
+        }
     } else if (has_words) {
         search.limit = std.math.maxInt(usize);
         // When enough match as typed, which documents match is known without working out
