@@ -3157,13 +3157,14 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
     var options = search.query.Options{};
 
-    // The first rule of the collection's curation sets that this search meets.
-    var curated: ?Curation = null;
-    var curated_match = CurationMatch{};
+    // Matching rules of the collection's curation sets (stopping at the first rule with
+    // `stop_processing: true`, which is the default).
+    const MatchedCuration = struct { rule: Curation, match: CurationMatch = .{} };
+    var curated: std.ArrayList(MatchedCuration) = .empty;
     var lasting = true;
     if (extras) |all| if (params.flag("enable_overrides", true)) {
-        const asked = std.mem.trim(u8, q, " \t");
         const tags_given = params.get("curation_tags") orelse params.get("override_tags") orelse "";
+        const given_filter = std.mem.trim(u8, params.get("filter_by") orelse "", " \t");
         const now = nowSeconds(node);
         find: for (declared.curation_sets) |set| {
             for (all.curations.get(set) orelse continue) |rule| {
@@ -3182,42 +3183,33 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     tagged = tagged and has;
                 }
                 if (rule.rule.tags.len > 0 and !tagged) continue;
-                if (tagged and rule.rule.query.len == 0 and rule.rule.filter_by.len == 0) {
-                    curated = rule;
-                    break :find;
-                }
                 const want = std.mem.trim(u8, rule.rule.query, " \t");
+                const want_filter = std.mem.trim(u8, rule.rule.filter_by, " \t");
+                if (want.len == 0 and want_filter.len == 0 and !tagged) continue;
+                if (want_filter.len > 0 and !eql(u8, given_filter, want_filter)) continue;
+                var matched = CurationMatch{};
+                const asked = std.mem.trim(u8, q, " \t");
                 if (want.len > 0) {
-                    if (try matchCurationQuery(arena, entry, declared, asked, want, rule.rule.match)) |matched| {
-                        curated = rule;
-                        curated_match = matched;
-                        break :find;
-                    }
-                    continue;
+                    matched = (try matchCurationQuery(arena, entry, declared, asked, want, rule.rule.match)) orelse continue;
                 }
-                const by_filter = rule.rule.filter_by.len > 0 and eql(u8, std.mem.trim(u8, params.get("filter_by") orelse "", " "), rule.rule.filter_by);
-                if (!by_filter) continue;
-                curated = rule;
-                break :find;
+                try curated.append(arena, .{ .rule = rule, .match = matched });
+                if (rule.replace_query.len > 0) {
+                    const replaced = try substitutePlaceholders(arena, rule.replace_query, matched.bindings, false);
+                    q = if (eql(u8, std.mem.trim(u8, replaced, " \t"), "*")) "" else replaced;
+                } else if (rule.remove_matched_tokens and want.len > 0 and matched.end > matched.start) {
+                    const before = std.mem.trim(u8, asked[0..matched.start], " \t");
+                    const after = std.mem.trim(u8, asked[matched.end..], " \t");
+                    q = if (before.len > 0 and after.len > 0)
+                        try std.mem.concat(arena, u8, &.{ before, " ", after })
+                    else if (before.len > 0)
+                        before
+                    else
+                        after;
+                }
+                if (rule.stop_processing) break :find;
             }
         }
     };
-    if (curated) |rule| {
-        if (rule.replace_query.len > 0) {
-            const replaced = try substitutePlaceholders(arena, rule.replace_query, curated_match.bindings, false);
-            q = if (eql(u8, std.mem.trim(u8, replaced, " \t"), "*")) "" else replaced;
-        } else if (rule.remove_matched_tokens and rule.rule.query.len > 0 and curated_match.end > curated_match.start) {
-            const asked = std.mem.trim(u8, q, " \t");
-            const before = std.mem.trim(u8, asked[0..curated_match.start], " \t");
-            const after = std.mem.trim(u8, asked[curated_match.end..], " \t");
-            q = if (before.len > 0 and after.len > 0)
-                try std.mem.concat(arena, u8, &.{ before, " ", after })
-            else if (before.len > 0)
-                before
-            else
-                after;
-        }
-    }
     if (params.get("stopwords")) |set_name| if (extras) |all| if (all.stops.get(set_name)) |stops| {
         var kept: std.ArrayList(u8) = .empty;
         var pieces = std.mem.tokenizeAny(u8, q, " \t");
@@ -3337,8 +3329,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 
     // The filter, with a curation's and a scoped key's own before it.
     var filter_text = params.get("filter_by") orelse "";
-    if (curated) |rule| if (rule.filter_by.len > 0) {
-        const eff_filter = try substitutePlaceholders(arena, rule.filter_by, curated_match.bindings, true);
+    for (curated.items) |hit| if (hit.rule.filter_by.len > 0) {
+        const eff_filter = try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true);
         filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ eff_filter, filter_text });
     };
     if (filter_text.len > 0) {
@@ -3367,7 +3359,10 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const sort_given = given: {
         const asked = params.get("sort_by") orelse "";
         if (asked.len > 0) break :given asked;
-        break :given if (curated) |rule| try substitutePlaceholders(arena, rule.sort_by, curated_match.bindings, false) else "";
+        for (curated.items) |hit| {
+            if (hit.rule.sort_by.len > 0) break :given try substitutePlaceholders(arena, hit.rule.sort_by, hit.match.bindings, false);
+        }
+        break :given "";
     };
     if (sort_given.len > 0) {
         const list = sort_given;
@@ -3508,11 +3503,23 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     options.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     // Documents a curation puts in a place or leaves out. The search is then asked for
     // enough from the start to fill the page without them.
+    const Pin = struct { id: []const u8, position: usize };
     var hidden: std.ArrayList([]const u8) = .empty;
-    if (curated) |rule| if (group_fields.items.len == 0 and (rule.includes.len > 0 or rule.excludes.len > 0)) {
-        for (rule.excludes) |one| try hidden.append(arena, one.id);
-        for (rule.includes) |one| try hidden.append(arena, one.id);
-    };
+    var all_includes: std.ArrayList(Pin) = .empty;
+    var any_filter_curated_hits = false;
+    if (group_fields.items.len == 0) {
+        for (curated.items) |hit| {
+            if (hit.rule.filter_curated_hits) any_filter_curated_hits = true;
+            for (hit.rule.excludes) |one| try hidden.append(arena, one.id);
+            for (hit.rule.includes) |one| {
+                const dup = for (all_includes.items) |prev| {
+                    if (eql(u8, prev.id, one.id)) break true;
+                } else false;
+                if (!dup) try all_includes.append(arena, .{ .id = one.id, .position = one.position });
+                try hidden.append(arena, one.id);
+            }
+        }
+    }
     // The query again with words that mean the same, where those are more than one word.
     // Passed straight to the engine so counts, facets, sorting, and `group_by` are exact
     // over the deduplicated union of every wording.
@@ -3521,8 +3528,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // What is put in a place or left out is not there for the search, which then counts
     // without it. With pins, the page is cut here after placing pinned documents.
     options.without = hidden.items;
-    const pins = if (curated) |rule| hidden.items.len > 0 and rule.includes.len > 0 else false;
-    const from_start = pins;
+    const from_start = all_includes.items.len > 0;
     if (from_start) {
         options.offset = 0;
         options.limit = offset + limit;
@@ -3533,20 +3539,18 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
     if (result.partial) server.add(&node.metrics.partial, 1);
     var pinned_ids: []const []const u8 = &.{};
-    if (hidden.items.len > 0) {
-        const rule = curated.?;
-        const filter_pins = params.flag("filter_curated_hits", rule.filter_curated_hits);
+    if (all_includes.items.len > 0) {
+        const filter_pins = params.flag("filter_curated_hits", any_filter_curated_hits);
         var list: std.ArrayList(search.collection.Hit) = .empty;
         try list.appendSlice(arena, result.hits);
         // Pins go in by place, the earliest place first.
-        const order = try arena.dupe(@TypeOf(rule.includes[0]), rule.includes);
-        std.mem.sort(@TypeOf(rule.includes[0]), order, {}, struct {
-            fn before(_: void, x: @TypeOf(rule.includes[0]), y: @TypeOf(rule.includes[0])) bool {
+        std.mem.sort(Pin, all_includes.items, {}, struct {
+            fn before(_: void, x: Pin, y: Pin) bool {
                 return x.position < y.position;
             }
         }.before);
         var placed: std.ArrayList([]const u8) = .empty;
-        for (order) |pin| {
+        for (all_includes.items) |pin| {
             const document = try entry.collection.get(arena, pin.id) orelse continue;
             // With `filter_curated_hits` a pin has to pass the filter like any other.
             if (filter_pins and options.filter != null) {
@@ -5007,6 +5011,12 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try found(&t, "q=drama%20sacrifice&query_by=title", &.{"1"});
     try found(&t, "q=science%20fiction%20solaris&query_by=title", &.{"2"});
     try found(&t, "q=watch%20akira%20kurosawa&query_by=maker", &.{"3"});
+
+    // Curation stop_processing=false chains multiple matching rules, and combined query + filter_by requires both.
+    try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"drop-4\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"excludes\":[{\"id\":\"4\"}],\"stop_processing\":false},{\"id\":\"pin-2\",\"rule\":{\"query\":\"the\",\"match\":\"exact\"},\"includes\":[{\"id\":\"2\",\"position\":1}]},{\"id\":\"both\",\"rule\":{\"query\":\"samurai\",\"match\":\"exact\",\"filter_by\":\"year:>1950\"},\"includes\":[{\"id\":\"2\",\"position\":1}]}]}"), &t);
+    try found(&t, "q=the&query_by=title&prefix=false&num_typos=0", &.{ "2", "1" });
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:>1950", &.{ "2", "3" });
+    try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:<1960", &.{"3"});
 }
 
 test "stemming and locale in Typesense schema, search, highlight, and PATCH" {
