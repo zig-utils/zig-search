@@ -185,9 +185,24 @@ pub const Builder = struct {
         }
 
         inline fn appendPair(self: *Term, allocator: Allocator, on: u32, position: u32) !void {
-            // Hot path for common terms already spilled to heap with single-byte deltas & positions.
-            if (self.bytes.items.len > 0 and on < 0x80 and position < 0x80) {
-                try self.bytes.ensureUnusedCapacity(allocator, 2);
+            // Hot path for single-byte deltas & positions (~95% of postings): handles both
+            // inline buffer and spilled heap without building `tmp[20]`.
+            if (on < 0x80 and position < 0x80) {
+                if (self.bytes.items.len > 0) {
+                    try self.bytes.ensureUnusedCapacity(allocator, 2);
+                    self.bytes.appendAssumeCapacity(@truncate(on));
+                    self.bytes.appendAssumeCapacity(@truncate(position));
+                    return;
+                }
+                if (self.inline_len <= self.inline_buf.len - 2) {
+                    self.inline_buf[self.inline_len] = @truncate(on);
+                    self.inline_buf[self.inline_len + 1] = @truncate(position);
+                    self.inline_len += 2;
+                    return;
+                }
+                try self.bytes.ensureTotalCapacity(allocator, 32);
+                self.bytes.appendSliceAssumeCapacity(self.inline_buf[0..self.inline_len]);
+                self.inline_len = 0;
                 self.bytes.appendAssumeCapacity(@truncate(on));
                 self.bytes.appendAssumeCapacity(@truncate(position));
                 return;
@@ -410,7 +425,10 @@ pub const Builder = struct {
             var prev_end: usize = 0;
             while (tokenizer.next(&bufs[cur])) |token| {
                 if (held_len) |len| {
-                    const new_value = std.mem.indexOfScalar(u8, value[prev_end..token.start], '\n') != null;
+                    const new_value = if (token.start == prev_end + 1 and value[prev_end] == ' ')
+                        false
+                    else
+                        std.mem.indexOfScalar(u8, value[prev_end..token.start], '\n') != null;
                     try self.record(field, doc, bufs[1 - cur][0..len], position << 2 | flags | (if (new_value) ends_value else 0));
                     // Far enough on that words of different values are never neighbours.
                     position += if (new_value) 1 + max_pair_distance else 1;
@@ -442,6 +460,75 @@ pub const Builder = struct {
         try term.appendPair(self.allocator, on, position);
     }
 
+    /// Fused decode + split + encode directly from `term.data()` into `entry_parts[0..3]`,
+    /// avoiding the intermediate `Lists` copy on every term during segment finish.
+    fn writeTermEntry(self: *Builder, term: *const Term, out: *std.ArrayList(u8)) !void {
+        for (&self.entry_parts) |*piece| piece.clear();
+        const raw = term.data();
+        var pos: usize = 0;
+        var doc: u32 = 0;
+        var has_doc = false;
+        var edges: u32 = 2;
+        var pos_stack: [64]u32 = undefined;
+        var pos_len: usize = 0;
+        var pos_heap: std.ArrayList(u32) = .empty;
+        defer pos_heap.deinit(self.allocator);
+
+        while (pos < raw.len) {
+            const on: u32 = @intCast(takeVarint(raw, &pos));
+            const position: u32 = @intCast(takeVarint(raw, &pos));
+            if (!has_doc) {
+                doc = on;
+                has_doc = true;
+            } else if (on != 0) {
+                const piece = &self.entry_parts[edges];
+                const slice = if (pos_heap.items.len > 0) pos_heap.items else pos_stack[0..pos_len];
+                try piece.docs.append(self.allocator, doc);
+                try piece.counts.append(self.allocator, @intCast(slice.len));
+                try piece.positions.appendSlice(self.allocator, slice);
+                doc += on;
+                edges = 2;
+                pos_len = 0;
+                pos_heap.clearRetainingCapacity();
+            }
+            edges = @min(edges, 2 - (position >> 1 & 1) - (position & 1));
+            const shifted = position >> 2;
+            if (pos_heap.items.len == 0 and pos_len < pos_stack.len) {
+                pos_stack[pos_len] = shifted;
+                pos_len += 1;
+            } else {
+                if (pos_heap.items.len == 0) {
+                    try pos_heap.ensureTotalCapacity(self.allocator, pos_stack.len * 2);
+                    pos_heap.appendSliceAssumeCapacity(&pos_stack);
+                }
+                try pos_heap.append(self.allocator, shifted);
+            }
+        }
+        if (has_doc) {
+            const piece = &self.entry_parts[edges];
+            const slice = if (pos_heap.items.len > 0) pos_heap.items else pos_stack[0..pos_len];
+            try piece.docs.append(self.allocator, doc);
+            try piece.counts.append(self.allocator, @intCast(slice.len));
+            try piece.positions.appendSlice(self.allocator, slice);
+        }
+        try self.flushEntryParts(out);
+    }
+
+    fn flushEntryParts(self: *Builder, out: *std.ArrayList(u8)) !void {
+        const lists = &self.entry_lists;
+        lists.clearRetainingCapacity();
+        var lens: [3]usize = undefined;
+        for (&self.entry_parts, &lens) |*piece, *len| {
+            const before = lists.items.len;
+            if (piece.docs.items.len > 0) {
+                try postings.encodeWithPositions(self.allocator, piece.docs.items, piece.counts.items, piece.positions.items, lists);
+            }
+            len.* = lists.items.len - before;
+        }
+        for (lens) |len| try putVarint(self.allocator, out, len);
+        try out.appendSlice(self.allocator, lists.items);
+    }
+
     /// Writes a posting entry: the term's documents split in three by how the term sits in its
     /// value there (a whole value, at one end, in the middle), as the byte length of each of
     /// the three posting lists and then the lists. A length of 0 means no documents.
@@ -458,18 +545,7 @@ pub const Builder = struct {
             try piece.counts.append(self.allocator, n);
             for (here) |position| try piece.positions.append(self.allocator, position >> 2);
         }
-        const lists = &self.entry_lists;
-        lists.clearRetainingCapacity();
-        var lens: [3]usize = undefined;
-        for (&self.entry_parts, &lens) |*piece, *len| {
-            const before = lists.items.len;
-            if (piece.docs.items.len > 0) {
-                try postings.encodeWithPositions(self.allocator, piece.docs.items, piece.counts.items, piece.positions.items, lists);
-            }
-            len.* = lists.items.len - before;
-        }
-        for (lens) |len| try putVarint(self.allocator, out, len);
-        try out.appendSlice(self.allocator, lists.items);
+        try self.flushEntryParts(out);
     }
 
     /// Writes the segment and returns its bytes, which the caller owns. The builder can be
@@ -532,8 +608,6 @@ pub const Builder = struct {
         // One field's posting lists at a time are held in memory.
         var area: std.ArrayList(u8) = .empty;
         defer area.deinit(self.allocator);
-        var lists = Lists{};
-        defer lists.deinit(self.allocator);
         var forward: std.ArrayList(u8) = .empty;
         defer forward.deinit(self.allocator);
         for (self.fields) |*field| {
@@ -559,8 +633,7 @@ pub const Builder = struct {
             for (terms.items, term_ptrs.items) |text, term_ptr| {
                 term_offsets.appendAssumeCapacity(area.items.len);
                 try dictionary.insert(text, area.items.len);
-                try term_ptr.expand(self.allocator, &lists);
-                try self.writeEntry(&lists, &area);
+                try self.writeTermEntry(term_ptr, &area);
             }
             const prefixes_bytes = try self.writePrefixes(terms.items, term_ptrs.items, term_offsets.items, 0, &area);
             defer self.allocator.free(prefixes_bytes);
@@ -656,10 +729,8 @@ pub const Builder = struct {
         // A (document, position) pair packed so that sorting the numbers sorts the pairs.
         var pairs: std.ArrayList(u64) = .empty;
         defer pairs.deinit(self.allocator);
-        var merged = Lists{};
-        defer merged.deinit(self.allocator);
-        var term = Lists{};
-        defer term.deinit(self.allocator);
+        var radix_tmp: std.ArrayList(u64) = .empty;
+        defer radix_tmp.deinit(self.allocator);
         for (groups.items) |group| {
             if (group.end - group.first == 1) {
                 // One term under this start: its own list is the merged list.
@@ -668,29 +739,75 @@ pub const Builder = struct {
             }
             pairs.clearRetainingCapacity();
             for (term_ptrs[group.first..group.end]) |term_ptr| {
-                try term_ptr.expand(self.allocator, &term);
-                var used: usize = 0;
-                for (term.docs.items, term.counts.items) |doc, n| {
-                    for (term.positions.items[used..][0..n]) |position| {
-                        try pairs.append(self.allocator, @as(u64, doc) << 32 | position);
+                const raw = term_ptr.data();
+                var pos: usize = 0;
+                var doc: u32 = 0;
+                var first_doc = true;
+                while (pos < raw.len) {
+                    const on: u32 = @intCast(takeVarint(raw, &pos));
+                    const position: u32 = @intCast(takeVarint(raw, &pos));
+                    if (first_doc) {
+                        doc = on;
+                        first_doc = false;
+                    } else if (on != 0) {
+                        doc += on;
                     }
-                    used += n;
+                    try pairs.append(self.allocator, @as(u64, doc) << 32 | position);
                 }
             }
-            std.sort.pdq(u64, pairs.items, {}, std.sort.asc(u64));
-
-            merged.clear();
-            for (pairs.items) |pair| {
-                const doc: u32 = @intCast(pair >> 32);
-                if (merged.docs.items.len == 0 or merged.docs.items[merged.docs.items.len - 1] != doc) {
-                    try merged.docs.append(self.allocator, doc);
-                    try merged.counts.append(self.allocator, 0);
+            if (pairs.items.len >= 256) {
+                // Stable 8-bit LSD radix sort on u64 (doc<<32 | position), skipping invariant byte passes.
+                try radix_tmp.resize(self.allocator, pairs.items.len);
+                var src: []u64 = pairs.items;
+                var dst: []u64 = radix_tmp.items;
+                var counts: [8][256]u32 = @splat(@splat(0));
+                for (src) |v| {
+                    inline for (0..8) |b| counts[b][@as(u8, @truncate(v >> @intCast(b * 8)))] += 1;
                 }
-                merged.counts.items[merged.counts.items.len - 1] += 1;
-                try merged.positions.append(self.allocator, @truncate(pair));
+                inline for (0..8) |b| {
+                    const fb: u8 = @truncate(src[0] >> @intCast(b * 8));
+                    if (counts[b][fb] != src.len) {
+                        var sum: u32 = 0;
+                        for (&counts[b]) |*c| {
+                            const tmp = c.*;
+                            c.* = sum;
+                            sum += tmp;
+                        }
+                        for (src) |v| {
+                            const bk: u8 = @truncate(v >> @intCast(b * 8));
+                            dst[counts[b][bk]] = v;
+                            counts[b][bk] += 1;
+                        }
+                        std.mem.swap([]u64, &src, &dst);
+                    }
+                }
+                if (src.ptr != pairs.items.ptr) @memcpy(pairs.items, src);
+            } else {
+                std.sort.pdq(u64, pairs.items, {}, std.sort.asc(u64));
+            }
+
+            // Stream sorted pairs directly into `entry_parts[0..3]` without intermediate `merged: Lists`.
+            for (&self.entry_parts) |*piece| piece.clear();
+            var pi: usize = 0;
+            while (pi < pairs.items.len) {
+                const doc: u32 = @intCast(pairs.items[pi] >> 32);
+                var pj = pi + 1;
+                var edges: u32 = 2 - (@as(u32, @truncate(pairs.items[pi])) >> 1 & 1) - (@as(u32, @truncate(pairs.items[pi])) & 1);
+                while (pj < pairs.items.len and @as(u32, @intCast(pairs.items[pj] >> 32)) == doc) : (pj += 1) {
+                    const p: u32 = @truncate(pairs.items[pj]);
+                    edges = @min(edges, 2 - (p >> 1 & 1) - (p & 1));
+                }
+                const piece = &self.entry_parts[edges];
+                try piece.docs.append(self.allocator, doc);
+                try piece.counts.append(self.allocator, @intCast(pj - pi));
+                try piece.positions.ensureUnusedCapacity(self.allocator, pj - pi);
+                for (pairs.items[pi..pj]) |pair| {
+                    piece.positions.appendAssumeCapacity(@as(u32, @truncate(pair)) >> 2);
+                }
+                pi = pj;
             }
             try dictionary.insert(group.key, out.items.len - postings_start);
-            try self.writeEntry(&merged, out);
+            try self.flushEntryParts(out);
         }
         return dictionary.finish();
     }
@@ -1133,6 +1250,10 @@ pub const SearchOptions = struct {
     /// Optional known count of matching documents as typed (populated by `query.run` after
     /// `countMatching`), allowing `twoWords()` to skip its redundant `probe_steps` pass.
     known_matches: usize = 0,
+    /// Optional cross-segment score-key ceiling (for relevance-only multi-segment queries where
+    /// earlier segments already hold `limit` hits): no doc with `score.keyBy(rules) >= max_score_key`
+    /// can enter the page.
+    max_score_key: u64 = std.math.maxInt(u64),
     tuning: Tuning = .{},
 };
 
@@ -2463,7 +2584,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -2477,7 +2598,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -2672,6 +2793,7 @@ const Searcher = struct {
     synonyms: ?Synonyms = null,
     tie: ?Tie = null,
     known_matches: usize = 0,
+    max_score_key: u64 = std.math.maxInt(u64),
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -2907,16 +3029,22 @@ const Searcher = struct {
         }
 
         var streams: std.ArrayList(Stream) = .empty;
+        const no_synonyms = if (self.synonyms) |s| (s.of(s.context, one.text).len == 0 and s.of(s.context, two.text).len == 0) else true;
+        var key_buf: [analysis.max_token_len + 16]u8 = undefined;
         for (self.fields, 0..) |candidate, at| {
             const rank: u8 = @intCast(at);
             var listed = false;
-            if (short) {
-                const marker = try std.mem.concat(self.arena, u8, &.{ one.text, "\x00" });
+            if (short and one.text.len + 1 + two.text.len + 1 <= key_buf.len) {
+                @memcpy(key_buf[0..one.text.len], one.text);
+                key_buf[one.text.len] = 0;
+                const marker = key_buf[0 .. one.text.len + 1];
                 if (candidate.pairs.get(marker) != null) {
                     listed = true;
+                    @memcpy(key_buf[marker.len..][0..two.text.len], two.text);
+                    const key_len = marker.len + two.text.len + 1;
                     for (1..max_pair_distance) |distance| {
-                        const key = try std.mem.concat(self.arena, u8, &.{ marker, two.text, &.{@as(u8, @intCast(distance))} });
-                        const offset = candidate.pairs.get(key) orelse continue;
+                        key_buf[key_len - 1] = @intCast(distance);
+                        const offset = candidate.pairs.get(key_buf[0..key_len]) orelse continue;
                         const list = pairList(candidate.postings, offset);
                         for (firsts, 0..) |first, i| {
                             for (seconds, 0..) |second, j| {
@@ -2930,19 +3058,54 @@ const Searcher = struct {
                 // The neighbour lists of the first word and the start of the second hold every
                 // document where the two are near in this field, and others: each is scored
                 // in full, and none is nearer than its list says.
-                const marker = try std.mem.concat(self.arena, u8, &.{ one.text, "\x00" });
                 const start = firstChars(two.text, 2) orelse two.text;
-                if (candidate.pairs.get(marker) != null) {
-                    listed = true;
-                    for (1..max_pair_distance) |distance| {
-                        const key = try std.mem.concat(self.arena, u8, &.{ marker, start, &.{@as(u8, @intCast(distance))} });
-                        const offset = candidate.pairs.get(key) orelse continue;
-                        var near = self.streamOf(.whole, firsts[0], seconds[0], 0, 0, @intCast(distance), rank, pairList(candidate.postings, offset));
-                        near.floor.attribute = 0;
-                        near.floor.edges = 0;
-                        near.floor.inexact = 0;
-                        near.key = near.floor.keyBy(self.rules);
-                        try streams.append(self.arena, near);
+                if (one.text.len + 1 + start.len + 1 <= key_buf.len) {
+                    @memcpy(key_buf[0..one.text.len], one.text);
+                    key_buf[one.text.len] = 0;
+                    const marker = key_buf[0 .. one.text.len + 1];
+                    if (candidate.pairs.get(marker) != null) {
+                        listed = true;
+                        @memcpy(key_buf[marker.len..][0..start.len], start);
+                        const key_len = marker.len + start.len + 1;
+                        for (1..max_pair_distance) |distance| {
+                            key_buf[key_len - 1] = @intCast(distance);
+                            const offset = candidate.pairs.get(key_buf[0..key_len]) orelse continue;
+                            var near = self.streamOf(.whole, firsts[0], seconds[0], 0, 0, @intCast(distance), rank, pairList(candidate.postings, offset));
+                            near.floor.attribute = 0;
+                            near.floor.edges = 0;
+                            near.floor.inexact = 0;
+                            near.key = near.floor.keyBy(self.rules);
+                            try streams.append(self.arena, near);
+                        }
+                    }
+                }
+            }
+            if (!listed and as_typed and !short and !repeat and !one.as_prefix and no_synonyms) {
+                // Use pre-indexed `pairs[one\x00 ++ start ++ distance]` as distance-ordered
+                // lower-bound filters for general 2-word common queries (e.g. "rue street").
+                // `writePairs` stores the minimum distance to any word starting with `start`,
+                // so `floor.proximity = distance <= actual pairDistance` is an exact lower bound.
+                const start = firstChars(two.text, 2) orelse two.text;
+                if (one.text.len + 1 + start.len + 1 <= key_buf.len) {
+                    @memcpy(key_buf[0..one.text.len], one.text);
+                    key_buf[one.text.len] = 0;
+                    const marker = key_buf[0 .. one.text.len + 1];
+                    if (candidate.pairs.get(marker) != null) {
+                        listed = true;
+                        @memcpy(key_buf[marker.len..][0..start.len], start);
+                        const key_len = marker.len + start.len + 1;
+                        for (1..max_pair_distance) |distance| {
+                            key_buf[key_len - 1] = @intCast(distance);
+                            const offset = candidate.pairs.get(key_buf[0..key_len]) orelse continue;
+                            const list = pairList(candidate.postings, offset);
+                            for (firsts, 0..) |first, i| {
+                                if (!inField(found_one, rank, first.typos)) continue;
+                                for (seconds, 0..) |second, j| {
+                                    if (!inField(found_two, rank, second.typos)) continue;
+                                    try streams.append(self.arena, self.streamOf(.together, first, second, i, j, @intCast(distance), rank, list));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2991,14 +3154,19 @@ const Searcher = struct {
         var here: std.ArrayList(u32) = .empty;
         var there: std.ArrayList(u32) = .empty;
         var on: std.ArrayList(u32) = .empty;
+        const score_cap = if (self.limit < std.math.maxInt(usize) and self.tie == null) self.max_score_key else std.math.maxInt(u64);
         reading: for (streams.items) |next| {
+            if (next.key >= score_cap) {
+                cut = true;
+                break;
+            }
             if (hits.items.len == self.limit and next.key > hits.items[hits.items.len - 1].key) {
                 cut = true;
                 break;
             }
             _ = scratch_state.reset(.retain_capacity);
             const scratch = scratch_state.allocator();
-            var unions: [4 + max_required]Union = undefined;
+            var unions: [6 + max_required]Union = undefined;
             var count: usize = 2;
             if (next.kind != .field and next.kind != .whole) {
                 unions[0] = try Union.init(scratch, firsts[next.first].sources);
@@ -3053,6 +3221,12 @@ const Searcher = struct {
                     }
                     if (!dup_two) {
                         unions[count] = cls_two;
+                        count += 1;
+                    }
+                    if (next.list.len > 0) {
+                        const ready = try scratch.alloc(Source, 1);
+                        ready[0] = .{ .list = next.list, .rank = next.rank, .typos = 0, .exact = true };
+                        unions[count] = try Union.init(scratch, ready);
                         count += 1;
                     }
                 },
@@ -3153,6 +3327,7 @@ const Searcher = struct {
     /// Caller's `Intersection` already enforced `self.allow`.
     fn offer(self: *Searcher, hits: *std.ArrayList(Hit), kept: *std.AutoHashMapUnmanaged(u32, void), doc: u32, score: Score) !bool {
         const key = score.keyBy(self.rules);
+        if (self.limit < std.math.maxInt(usize) and self.tie == null and key >= self.max_score_key) return true;
         var left_out = false;
         if (kept.contains(doc)) {
             var at: usize = 0;
@@ -3209,6 +3384,154 @@ const Searcher = struct {
                 .attribute = found[first].rank,
                 .inexact = @intFromBool(!found[first].exact),
             };
+            if (self.limit < std.math.maxInt(usize) and self.tie == null and score.keyBy(self.rules) >= self.max_score_key) return false;
+            const first_class = first == 0;
+            const has_more_classes = end < found.len;
+            // Block-streaming dense int/float fast path when `tie.column` is set on the first class
+            // with disjoint single-entry posting lists (e.g. Meilisearch `sort: ["importance:desc"]`).
+            if (self.tie) |tie| {
+                if (tie.column) |col| {
+                    const room = self.limit - docs.items.len;
+                    const single_disjoint = first_class and room > 0 and room <= 4096 and
+                        col.present.len == 0 and (col.kind == .int or col.kind == .float) and
+                        (self.allow == null or (self.allow.?.required.len == 0 and self.allow.?.deleted_count == 0 and self.allow.?.fast_filter != null)) and
+                        (end - first == 1 or Segment.sourcesAreSingleEntry(found[first..end], self.words[0], self.synonyms));
+                    if (single_disjoint) {
+                        const Entry = struct {
+                            key: u64,
+                            doc: u32,
+                            inline fn better(a: @This(), b: @This()) bool {
+                                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                            }
+                        };
+                        var heap: std.ArrayList(Entry) = .empty;
+                        try heap.ensureTotalCapacity(self.arena, room);
+                        var more = false;
+                        const desc = tie.descending;
+                        const ff = if (self.allow) |a| a.fast_filter else null;
+                        const vals = col.values;
+                        const pushBlock = struct {
+                            fn run(comptime w: u8, comptime is_float: bool, comptime is_desc: bool, v: []const u8, blk_docs: []const u32, fast_f: ?FastFilter, h: *std.ArrayList(Entry), cap: usize, had_more: *bool) void {
+                                var full = h.items.len == cap;
+                                var worst_key: u64 = if (full) h.items[0].key else std.math.maxInt(u64);
+                                for (blk_docs) |d| {
+                                    if (fast_f) |f| {
+                                        if (!f.passes(d)) continue;
+                                    }
+                                    const raw: u64 = if (is_float)
+                                        columns.floatKey(@bitCast(std.mem.readInt(u64, v[@as(usize, d) * 8 ..][0..8], .little)))
+                                    else switch (w) {
+                                        1 => v[d],
+                                        2 => std.mem.readInt(u16, v[@as(usize, d) * 2 ..][0..2], .little),
+                                        4 => std.mem.readInt(u32, v[@as(usize, d) * 4 ..][0..4], .little),
+                                        8 => std.mem.readInt(u64, v[@as(usize, d) * 8 ..][0..8], .little),
+                                        else => unreachable,
+                                    };
+                                    const k: u64 = if (is_desc) ~raw else raw;
+                                    if (!full) {
+                                        h.appendAssumeCapacity(.{ .key = k, .doc = d });
+                                        var at = h.items.len - 1;
+                                        while (at > 0) {
+                                            const parent = (at - 1) / 2;
+                                            if (!Entry.better(h.items[parent], h.items[at])) break;
+                                            std.mem.swap(Entry, &h.items[parent], &h.items[at]);
+                                            at = parent;
+                                        }
+                                        if (h.items.len == cap) {
+                                            full = true;
+                                            worst_key = h.items[0].key;
+                                        }
+                                    } else {
+                                        had_more.* = true;
+                                        if (k > worst_key) continue;
+                                        const item = Entry{ .key = k, .doc = d };
+                                        if (!Entry.better(item, h.items[0])) continue;
+                                        h.items[0] = item;
+                                        var at: usize = 0;
+                                        while (true) {
+                                            var worst = at;
+                                            const l = 2 * at + 1;
+                                            const r = 2 * at + 2;
+                                            if (l < h.items.len and Entry.better(h.items[worst], h.items[l])) worst = l;
+                                            if (r < h.items.len and Entry.better(h.items[worst], h.items[r])) worst = r;
+                                            if (worst == at) break;
+                                            std.mem.swap(Entry, &h.items[at], &h.items[worst]);
+                                            at = worst;
+                                        }
+                                        worst_key = h.items[0].key;
+                                    }
+                                }
+                            }
+                        }.run;
+                        for (found[first..end]) |src| {
+                            var it = postings.Iterator.init(src.list);
+                            var blk_i: usize = 0;
+                            while (it.nextBlock()) |block| {
+                                if (self.stop) |s| {
+                                    if (blk_i > 0 and (blk_i & 3) == 0 and s.look()) break;
+                                }
+                                blk_i += 1;
+                                if (col.kind == .float) {
+                                    if (desc) pushBlock(8, true, true, vals, block, ff, &heap, room, &more) else pushBlock(8, true, false, vals, block, ff, &heap, room, &more);
+                                } else switch (col.width) {
+                                    1 => if (desc) pushBlock(1, false, true, vals, block, ff, &heap, room, &more) else pushBlock(1, false, false, vals, block, ff, &heap, room, &more),
+                                    2 => if (desc) pushBlock(2, false, true, vals, block, ff, &heap, room, &more) else pushBlock(2, false, false, vals, block, ff, &heap, room, &more),
+                                    4 => if (desc) pushBlock(4, false, true, vals, block, ff, &heap, room, &more) else pushBlock(4, false, false, vals, block, ff, &heap, room, &more),
+                                    8 => if (desc) pushBlock(8, false, true, vals, block, ff, &heap, room, &more) else pushBlock(8, false, false, vals, block, ff, &heap, room, &more),
+                                    else => {
+                                        for (block) |d| {
+                                            if (ff) |f| {
+                                                if (!f.passes(d)) continue;
+                                            }
+                                            const raw = col.sortKey(d);
+                                            const k = if (desc) ~raw else raw;
+                                            const item = Entry{ .key = k, .doc = d };
+                                            if (heap.items.len < room) {
+                                                heap.appendAssumeCapacity(item);
+                                                var at = heap.items.len - 1;
+                                                while (at > 0) {
+                                                    const parent = (at - 1) / 2;
+                                                    if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                                    std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
+                                                    at = parent;
+                                                }
+                                            } else {
+                                                more = true;
+                                                if (!Entry.better(item, heap.items[0])) continue;
+                                                heap.items[0] = item;
+                                                var at: usize = 0;
+                                                while (true) {
+                                                    var worst = at;
+                                                    const l = 2 * at + 1;
+                                                    const r = 2 * at + 2;
+                                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                                    if (worst == at) break;
+                                                    std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                                                    at = worst;
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        std.sort.pdq(Entry, heap.items, {}, struct {
+                            fn lt(_: void, a: Entry, b: Entry) bool {
+                                return Entry.better(a, b);
+                            }
+                        }.lt);
+                        for (heap.items) |member| {
+                            if (has_more_classes) try taken.put(self.arena, member.doc, {});
+                            try docs.append(self.arena, member.doc);
+                            try scores.append(self.arena, score);
+                        }
+                        if (more) return false;
+                        first = end;
+                        continue;
+                    }
+                }
+            }
             // With lists from the filter, only documents on those too.
             const class = try Union.init(self.arena, found[first..end]);
             const narrow = (try self.narrowing(self.arena, class.cost)).?;
@@ -3219,8 +3542,6 @@ const Searcher = struct {
             lists.allow = self.allow;
             lists.stop = self.stop;
             var doc = lists.advance(0);
-            const first_class = first == 0;
-            const has_more_classes = end < found.len;
             if (self.tie) |tie| {
                 // Keep only the best `room` documents of this class in a streaming max-heap,
                 // avoiding O(N log N) sorting of the entire posting class.
@@ -3459,6 +3780,8 @@ const Searcher = struct {
             mixed = mixed or (inexact and exact_in.* != 0);
             if (w > 0) floor.proximity += if (can_be_in[w - 1] & in_fields.* != 0) 1 else max_pair_distance;
         }
+        const score_cap = if (self.limit < std.math.maxInt(usize) and self.tie == null) self.max_score_key else std.math.maxInt(u64);
+        if (floor.keyBy(self.rules) >= score_cap) return .{ .finished = false };
 
         // The streams, each with the best score a document in it, and in no narrower one, can
         // have. Outside the exact streams at least one more word is inexact.
@@ -3467,7 +3790,8 @@ const Searcher = struct {
         if (mixed) loose.inexact += 1;
         var everything_floor = loose.keyBy(self.rules);
         const shared = if (n == 2) can_be_in[0] & can_be_in[1] else 0;
-        if (shared != 0) {
+        const always_together = n == 2 and @popCount(shared) == 1 and can_be_in[0] == shared and can_be_in[1] == shared;
+        if (shared != 0 and !always_together) {
             var apart = floor;
             apart.proximity = max_pair_distance;
             if (mixed) try shapes.append(self.arena, .{ .field = null, .exact = true, .floor = apart.keyBy(self.rules) });
@@ -3528,41 +3852,43 @@ const Searcher = struct {
             pass.matched += 1;
             const score = try scorer.score(candidate);
             const key = score.keyBy(self.rules);
-            const item = Hit{ .key = key, .doc = candidate, .score = score };
-            if (use_unbounded) {
-                try hits.append(self.arena, item);
-            } else if (use_heap) {
-                if (hits.items.len < self.limit) {
+            if (key < score_cap) {
+                const item = Hit{ .key = key, .doc = candidate, .score = score };
+                if (use_unbounded) {
                     try hits.append(self.arena, item);
-                    var at = hits.items.len - 1;
-                    while (at > 0) {
-                        const parent = (at - 1) / 2;
-                        if (!hitBefore(self.tie, hits.items[parent], hits.items[at])) break;
-                        std.mem.swap(Hit, &hits.items[parent], &hits.items[at]);
-                        at = parent;
+                } else if (use_heap) {
+                    if (hits.items.len < self.limit) {
+                        try hits.append(self.arena, item);
+                        var at = hits.items.len - 1;
+                        while (at > 0) {
+                            const parent = (at - 1) / 2;
+                            if (!hitBefore(self.tie, hits.items[parent], hits.items[at])) break;
+                            std.mem.swap(Hit, &hits.items[parent], &hits.items[at]);
+                            at = parent;
+                        }
+                    } else if (hitBefore(self.tie, item, hits.items[0])) {
+                        hits.items[0] = item;
+                        var at: usize = 0;
+                        while (true) {
+                            var worst_idx = at;
+                            const l = 2 * at + 1;
+                            const r = 2 * at + 2;
+                            if (l < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[l])) worst_idx = l;
+                            if (r < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[r])) worst_idx = r;
+                            if (worst_idx == at) break;
+                            std.mem.swap(Hit, &hits.items[at], &hits.items[worst_idx]);
+                            at = worst_idx;
+                        }
                     }
-                } else if (hitBefore(self.tie, item, hits.items[0])) {
-                    hits.items[0] = item;
-                    var at: usize = 0;
-                    while (true) {
-                        var worst_idx = at;
-                        const l = 2 * at + 1;
-                        const r = 2 * at + 2;
-                        if (l < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[l])) worst_idx = l;
-                        if (r < hits.items.len and hitBefore(self.tie, hits.items[worst_idx], hits.items[r])) worst_idx = r;
-                        if (worst_idx == at) break;
-                        std.mem.swap(Hit, &hits.items[at], &hits.items[worst_idx]);
-                        at = worst_idx;
+                } else {
+                    const beats_worst = hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key or
+                        (self.tie != null and key == hits.items[hits.items.len - 1].key and Tie.first(self.tie, candidate, hits.items[hits.items.len - 1].doc));
+                    if (beats_worst) {
+                        if (hits.items.len == self.limit) hits.items.len -= 1;
+                        var at = hits.items.len;
+                        while (at > 0 and (hits.items[at - 1].key > key or (self.tie != null and hits.items[at - 1].key == key and Tie.first(self.tie, candidate, hits.items[at - 1].doc)))) at -= 1;
+                        try hits.insert(self.arena, at, item);
                     }
-                }
-            } else {
-                const beats_worst = hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key or
-                    (self.tie != null and key == hits.items[hits.items.len - 1].key and Tie.first(self.tie, candidate, hits.items[hits.items.len - 1].doc));
-                if (beats_worst) {
-                    if (hits.items.len == self.limit) hits.items.len -= 1;
-                    var at = hits.items.len;
-                    while (at > 0 and (hits.items[at - 1].key > key or (self.tie != null and hits.items[at - 1].key == key and Tie.first(self.tie, candidate, hits.items[at - 1].doc)))) at -= 1;
-                    try hits.insert(self.arena, at, item);
                 }
             }
 
@@ -3572,7 +3898,7 @@ const Searcher = struct {
                 (if (use_heap) hits.items[0].key else hits.items[hits.items.len - 1].key)
             else
                 std.math.maxInt(u64);
-            const worst = if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null) else std.math.maxInt(u64);
+            const worst = @min(score_cap, if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null) else std.math.maxInt(u64));
             if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;

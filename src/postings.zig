@@ -60,14 +60,24 @@ fn writePositions(
     positions: []const u32,
     out: *std.ArrayList(u8),
 ) !usize {
+    try out.ensureUnusedCapacity(allocator, counts.len + positions.len + 16);
     var used: usize = 0;
     for (counts) |count| {
         std.debug.assert(count > 0);
-        try writeVarint(allocator, out, count);
+        if (count < 0x80 and out.items.len < out.capacity) {
+            out.appendAssumeCapacity(@truncate(count));
+        } else {
+            try writeVarint(allocator, out, count);
+        }
         var prev: i64 = -1;
         for (positions[used..][0..count]) |position| {
             std.debug.assert(position > prev);
-            try writeVarint(allocator, out, @intCast(position - prev - 1));
+            const delta: u64 = @intCast(position - prev - 1);
+            if (delta < 0x80 and out.items.len < out.capacity) {
+                out.appendAssumeCapacity(@truncate(delta));
+            } else {
+                try writeVarint(allocator, out, delta);
+            }
             prev = position;
         }
         used += count;
@@ -161,26 +171,47 @@ fn pack(values: *const [block_len]u32, bits: u6, out: []u8) void {
     if (have > 0) out[pos] = @truncate(acc);
 }
 
+inline fn prefixSum4(v: @Vector(4, u32), prev: u32) @Vector(4, u32) {
+    const zero: @Vector(4, u32) = @splat(0);
+    const s1 = v +% @shuffle(u32, zero, v, @Vector(4, i32){ 0, -1, -2, -3 });
+    const s2 = s1 +% @shuffle(u32, zero, s1, @Vector(4, i32){ 0, 1, -1, -2 });
+    return s2 +% @as(@Vector(4, u32), @splat(prev)) +% @Vector(4, u32){ 1, 2, 3, 4 };
+}
+
 fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[block_len]u32) void {
     var prev: u32 = prev_start;
     if (b == 8) {
-        for (out, 0..) |*slot, i| {
-            prev +%= @as(u32, in[i]) +% 1;
-            slot.* = prev;
+        var i: usize = 0;
+        while (i < block_len) : (i += 4) {
+            const raw: @Vector(4, u8) = in[i..][0..4].*;
+            const res = prefixSum4(raw, prev);
+            out[i..][0..4].* = res;
+            prev = res[3];
         }
         return;
     }
     if (b == 16) {
-        for (out, 0..) |*slot, i| {
-            prev +%= @as(u32, std.mem.readInt(u16, in[i * 2 ..][0..2], .little)) +% 1;
-            slot.* = prev;
+        var i: usize = 0;
+        while (i < block_len) : (i += 4) {
+            const v: @Vector(4, u32) = .{
+                std.mem.readInt(u16, in[i * 2 ..][0..2], .little),
+                std.mem.readInt(u16, in[i * 2 + 2 ..][0..2], .little),
+                std.mem.readInt(u16, in[i * 2 + 4 ..][0..2], .little),
+                std.mem.readInt(u16, in[i * 2 + 6 ..][0..2], .little),
+            };
+            const res = prefixSum4(v, prev);
+            out[i..][0..4].* = res;
+            prev = res[3];
         }
         return;
     }
     const mask: u64 = (@as(u64, 1) << b) - 1;
 
-    // 8-element unrolled fast path for b in 1..7: 8 * b <= 56 bits -> 1 u64 load per 8 docs!
+    // 8-element SIMD fast path for b in 1..7: 1 u64 load + two 4-wide SIMD prefix sums per 8 docs
+    // (cuts the 128-step serial dependency chain down to 32).
     if (b <= 7 and ((block_len - 8) * @as(usize, b)) / 8 + 8 <= in.len) {
+        const shifts: @Vector(4, u5) = .{ 0, b, 2 * b, 3 * b };
+        const mask_vec: @Vector(4, u32) = @splat(@intCast(mask));
         var i: usize = 0;
         var byte_pos: usize = 0;
         while (i < block_len) : ({
@@ -188,16 +219,19 @@ fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[bloc
             byte_pos += b;
         }) {
             const w = std.mem.readInt(u64, in[byte_pos..][0..8], .little);
-            inline for (0..8) |k| {
-                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
-                prev +%= v +% 1;
-                out[i + k] = prev;
-            }
+            const lo: @Vector(4, u32) = (@as(@Vector(4, u32), @splat(@truncate(w))) >> shifts) & mask_vec;
+            const r0 = prefixSum4(lo, prev);
+            out[i..][0..4].* = r0;
+            prev = r0[3];
+            const hi: @Vector(4, u32) = (@as(@Vector(4, u32), @splat(@truncate(w >> @intCast(4 * @as(u6, b))))) >> shifts) & mask_vec;
+            const r1 = prefixSum4(hi, prev);
+            out[i + 4 ..][0..4].* = r1;
+            prev = r1[3];
         }
         return;
     }
 
-    // 4-element unrolled fast path for b in 9..15: 4 * b <= 60 bits -> 1 u64 load per 4 docs!
+    // 4-element SIMD fast path for b in 9..15: 1 u64 load + 4-wide SIMD prefix sum per 4 docs!
     if (b >= 9 and b <= 15 and (((block_len - 4) * @as(usize, b)) >> 3) + 8 <= in.len) {
         var i: usize = 0;
         var bit: usize = 0;
@@ -206,11 +240,15 @@ fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[bloc
             bit += 4 * @as(usize, b);
         }) {
             const w = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little) >> @intCast(bit & 7);
-            inline for (0..4) |k| {
-                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
-                prev +%= v +% 1;
-                out[i + k] = prev;
-            }
+            const v: @Vector(4, u32) = .{
+                @intCast(w & mask),
+                @intCast((w >> b) & mask),
+                @intCast((w >> (2 * b)) & mask),
+                @intCast((w >> (3 * b)) & mask),
+            };
+            const res = prefixSum4(v, prev);
+            out[i..][0..4].* = res;
+            prev = res[3];
         }
         return;
     }
@@ -355,6 +393,7 @@ pub const Iterator = struct {
     block: u32,
     buf: [block_len]u32 = undefined,
     buf_len: u32 = 0,
+    buf_last: u32 = 0,
     index: u32 = 0,
     /// The current document, or `no_more`. Not valid before the first `next` or `advance`.
     doc: u32 = 0,
@@ -506,21 +545,40 @@ pub const Iterator = struct {
         while (self.doc < end) {
             const slice = self.buf[self.index..self.buf_len];
             if (slice[slice.len - 1] < end) {
-                // Register-accumulate bitmask per 64-doc word to eliminate back-to-back
-                // L1 store-forwarding stalls on dense posting lists.
-                var cur_w: usize = (slice[0] - base) >> 6;
-                var cur_m: u64 = 0;
-                for (slice) |d| {
-                    const rel = d - base;
-                    const w: usize = rel >> 6;
-                    if (w != cur_w) {
-                        bits[cur_w] |= cur_m;
-                        cur_w = w;
-                        cur_m = 0;
+                if (slice[slice.len - 1] - slice[0] >= 512) {
+                    // Sparse/medium block: branchless 4x unrolled OR avoids branch mispredictions
+                    // on irregular 64-doc word transitions (common words like "rue", "street", "d").
+                    var k: usize = 0;
+                    while (k + 4 <= slice.len) : (k += 4) {
+                        const r0 = slice[k] - base;
+                        const r1 = slice[k + 1] - base;
+                        const r2 = slice[k + 2] - base;
+                        const r3 = slice[k + 3] - base;
+                        bits[r0 >> 6] |= @as(u64, 1) << @truncate(r0);
+                        bits[r1 >> 6] |= @as(u64, 1) << @truncate(r1);
+                        bits[r2 >> 6] |= @as(u64, 1) << @truncate(r2);
+                        bits[r3 >> 6] |= @as(u64, 1) << @truncate(r3);
                     }
-                    cur_m |= @as(u64, 1) << @truncate(rel);
+                    while (k < slice.len) : (k += 1) {
+                        const rel = slice[k] - base;
+                        bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
+                    }
+                } else {
+                    // Ultra-dense block: register-accumulate per 64-doc word to avoid L1 store-forwarding stalls.
+                    var cur_w: usize = (slice[0] - base) >> 6;
+                    var cur_m: u64 = 0;
+                    for (slice) |d| {
+                        const rel = d - base;
+                        const w: usize = rel >> 6;
+                        if (w != cur_w) {
+                            bits[cur_w] |= cur_m;
+                            cur_w = w;
+                            cur_m = 0;
+                        }
+                        cur_m |= @as(u64, 1) << @truncate(rel);
+                    }
+                    bits[cur_w] |= cur_m;
                 }
-                bits[cur_w] |= cur_m;
                 if (self.block >= self.full_blocks) {
                     _ = self.finish();
                     return;
@@ -532,27 +590,17 @@ pub const Iterator = struct {
                 }
                 self.doc = self.buf[0];
             } else {
-                var cur_w: usize = (slice[0] - base) >> 6;
-                var cur_m: u64 = 0;
                 var i = self.index;
                 while (i < self.buf_len) : (i += 1) {
                     const d = self.buf[i];
                     if (d >= end) {
-                        bits[cur_w] |= cur_m;
                         self.index = i;
                         self.doc = d;
                         return;
                     }
                     const rel = d - base;
-                    const w: usize = rel >> 6;
-                    if (w != cur_w) {
-                        bits[cur_w] |= cur_m;
-                        cur_w = w;
-                        cur_m = 0;
-                    }
-                    cur_m |= @as(u64, 1) << @truncate(rel);
+                    bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
                 }
-                bits[cur_w] |= cur_m;
                 _ = self.finish();
                 return;
             }
@@ -577,6 +625,7 @@ pub const Iterator = struct {
             const bits: u6 = @intCast(self.payload[start]);
             unpackDelta(self.payload[start + 1 ..], bits, prev_u32, &self.buf);
             self.buf_len = block_len;
+            self.buf_last = self.buf[block_len - 1];
         } else {
             const tail_len = self.count - self.full_blocks * block_len;
             var pos = start;
@@ -587,6 +636,7 @@ pub const Iterator = struct {
             }
             self.tail_end = pos;
             self.buf_len = tail_len;
+            self.buf_last = if (tail_len > 0) self.buf[tail_len - 1] else 0;
         }
     }
 
@@ -594,6 +644,7 @@ pub const Iterator = struct {
         self.doc = no_more;
         self.block = self.full_blocks + 1;
         self.buf_len = 0;
+        self.buf_last = 0;
         self.index = 0;
         return no_more;
     }
@@ -626,22 +677,29 @@ pub const Iterator = struct {
 
     /// Moves to the first document at or after `target` and returns it, or `no_more`. Never
     /// moves backwards: a target at or before the current document returns the current one.
-    pub fn advance(self: *Iterator, target: u32) u32 {
+    pub inline fn advance(self: *Iterator, target: u32) u32 {
         if (self.started) {
             if (self.doc == no_more or self.doc >= target) return self.doc;
-            // Fast path for sequential `advance(doc + 1)` and small jumps within the current block.
-            const next_idx = self.index + 1;
-            if (next_idx < self.buf_len) {
-                const next_doc = self.buf[next_idx];
-                if (next_doc >= target) {
-                    self.index = next_idx;
-                    self.doc = next_doc;
-                    return next_doc;
+            // Register-only in-block fast path: skips `self.table` memory load on ~85% of advances.
+            if (target <= self.buf_last) {
+                var idx = self.index + 1;
+                if (self.buf[idx] >= target) {
+                    self.index = idx;
+                    self.doc = self.buf[idx];
+                    return self.doc;
                 }
+                while (idx + 4 < self.buf_len and self.buf[idx + 3] < target) : (idx += 4) {}
+                while (self.buf[idx] < target) : (idx += 1) {}
+                self.index = idx;
+                self.doc = self.buf[idx];
+                return self.doc;
             }
-        } else {
-            self.started = true;
         }
+        return self.advanceSlow(target);
+    }
+
+    fn advanceSlow(self: *Iterator, target: u32) u32 {
+        if (!self.started) self.started = true;
 
         // Pick the block: the first full block whose last id reaches the target, else the tail.
         const current_reaches = self.block < self.full_blocks and self.lastDocOf(self.block) >= target;

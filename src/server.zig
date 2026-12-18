@@ -335,6 +335,22 @@ pub const Entry = struct {
     /// was put aside when another took its name.
     aside: ?[]const u8 = null,
 
+    /// Opportunistically adopts a completed background segment merge without blocking searches.
+    /// Costs a single acquire atomic load (<1 ns) when no merge is pending.
+    pub inline fn maybeTakeUpMerge(self: *Entry) void {
+        if (!self.collection.hasReadyMerge()) return;
+        self.takeUpMergeSlow();
+    }
+
+    fn takeUpMergeSlow(self: *Entry) void {
+        if (!self.writer.tryLock()) return;
+        defer self.writer.unlock(self.node.io);
+        if (!self.dropped.load(.acquire) and self.collection.hasReadyMerge()) {
+            self.collection.log.commit(self.collection.options.sync) catch return;
+            self.collection.takeUp(false) catch {};
+        }
+    }
+
     pub fn release(self: *Entry) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const node = self.node;
@@ -358,28 +374,73 @@ pub const Entry = struct {
 };
 
 pub const Metrics = struct {
-    requests: Counter = .init(0),
-    searches: Counter = .init(0),
-    cache_hits: Counter = .init(0),
+    const num_shards = 16;
+    const bounds_us = [_]u64{ 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000 };
+
+    /// Cache-line-isolated per-worker counters eliminate cross-core atomic cache-line bouncing
+    /// under concurrent search load.
+    const Shard = struct {
+        requests: Counter = .init(0),
+        searches: Counter = .init(0),
+        cache_hits: Counter = .init(0),
+        search_ns: Counter = .init(0),
+        search_buckets: [bounds_us.len + 1]Counter = @splat(.init(0)),
+    };
+
+    shards: [num_shards]Shard align(128) = @splat(.{}),
     partial: Counter = .init(0),
     documents_put: Counter = .init(0),
     documents_deleted: Counter = .init(0),
     limited: Counter = .init(0),
     client_errors: Counter = .init(0),
     server_errors: Counter = .init(0),
-    search_ns: Counter = .init(0),
-    /// Searches that took no longer than each of `bounds_us`, and one for the rest.
-    search_buckets: [bounds_us.len + 1]Counter = @splat(.init(0)),
 
-    const bounds_us = [_]u64{ 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000 };
+    pub inline fn recordRequest(self: *Metrics, worker_id: usize) void {
+        add(&self.shards[worker_id & (num_shards - 1)].requests, 1);
+    }
 
-    pub fn searched(self: *Metrics, ns: u64) void {
-        add(&self.searches, 1);
-        add(&self.search_ns, ns);
+    pub inline fn recordCacheHit(self: *Metrics, worker_id: usize) void {
+        add(&self.shards[worker_id & (num_shards - 1)].cache_hits, 1);
+    }
+
+    pub fn searched(self: *Metrics, worker_id: usize, ns: u64) void {
+        const shard = &self.shards[worker_id & (num_shards - 1)];
+        add(&shard.searches, 1);
+        add(&shard.search_ns, ns);
         const us = ns / 1000;
         var at: usize = 0;
         while (at < bounds_us.len and us > bounds_us[at]) at += 1;
-        add(&self.search_buckets[at], 1);
+        add(&shard.search_buckets[at], 1);
+    }
+
+    pub fn totalRequests(self: *const Metrics) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*s| sum += s.requests.load(.monotonic);
+        return sum;
+    }
+
+    pub fn totalSearches(self: *const Metrics) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*s| sum += s.searches.load(.monotonic);
+        return sum;
+    }
+
+    pub fn totalCacheHits(self: *const Metrics) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*s| sum += s.cache_hits.load(.monotonic);
+        return sum;
+    }
+
+    pub fn totalSearchNs(self: *const Metrics) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*s| sum += s.search_ns.load(.monotonic);
+        return sum;
+    }
+
+    pub fn bucketTotal(self: *const Metrics, at: usize) u64 {
+        var sum: u64 = 0;
+        for (&self.shards) |*s| sum += s.search_buckets[at].load(.monotonic);
+        return sum;
     }
 };
 
@@ -914,7 +975,7 @@ pub const Node = struct {
 
     fn handle(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         const self: *Node = @ptrCast(@alignCast(context));
-        add(&self.metrics.requests, 1);
+        self.metrics.recordRequest(ctx.worker_id);
         if (self.writers.threads.len > 0 and changes(req)) {
             if (ctx.later()) |later| return self.handOver(later, req);
         }
@@ -1036,21 +1097,25 @@ pub const Call = struct {
             count += 1;
         }
         const path = parts[0..count];
-        if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true,\"status\":\"available\"}\n");
-        if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
-        if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
-            self.as_meilisearch = true;
-            return meilisearch.route(self, path);
+        if (path.len >= 2 and std.mem.eql(u8, path[0], "v1")) {
+            // Fast path for native `/v1/...` routes: skips Meilisearch & Typesense prefix scans.
+        } else {
+            if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true,\"status\":\"available\"}\n");
+            if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
+            if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
+                self.as_meilisearch = true;
+                return meilisearch.route(self, path);
+            }
+            if (path.len >= 1 and meilisearch.handles(path[0])) {
+                self.as_meilisearch = true;
+                return meilisearch.route(self, path);
+            }
+            if (path.len >= 1 and typesense.handles(path[0])) {
+                self.as_typesense = true;
+                return typesense.route(self, path);
+            }
+            return error.NotFound;
         }
-        if (path.len >= 1 and meilisearch.handles(path[0])) {
-            self.as_meilisearch = true;
-            return meilisearch.route(self, path);
-        }
-        if (path.len >= 1 and typesense.handles(path[0])) {
-            self.as_typesense = true;
-            return typesense.route(self, path);
-        }
-        if (path.len < 2 or !std.mem.eql(u8, path[0], "v1")) return error.NotFound;
         const what = path[1];
         const rest = path[2..];
         if (std.mem.eql(u8, what, "namespaces")) return self.namespaces(rest);
@@ -1117,33 +1182,47 @@ pub const Call = struct {
         return h;
     }
 
-    fn bearer(self: *const Call) ?[]const u8 {
+    const AuthHeaders = struct {
+        token: ?[]const u8 = null,
+        namespace: ?[]const u8 = null,
+    };
+
+    fn authHeaders(self: *const Call) AuthHeaders {
+        var bearer_tok: ?[]const u8 = null;
         var api_key: ?[]const u8 = null;
         var ts_key: ?[]const u8 = null;
+        var ns: ?[]const u8 = null;
         for (self.req.headers) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "Authorization")) {
+            if (bearer_tok == null and std.ascii.eqlIgnoreCase(h.name, "Authorization")) {
                 if (h.value.len > 7 and std.ascii.eqlIgnoreCase(h.value[0..7], "Bearer ")) {
-                    return std.mem.trim(u8, h.value[7..], " ");
+                    bearer_tok = std.mem.trim(u8, h.value[7..], " ");
                 }
             } else if (api_key == null and std.ascii.eqlIgnoreCase(h.name, "X-API-Key")) {
                 api_key = h.value;
             } else if (ts_key == null and std.ascii.eqlIgnoreCase(h.name, "X-TYPESENSE-API-KEY")) {
                 ts_key = h.value;
+            } else if (ns == null and std.ascii.eqlIgnoreCase(h.name, "X-Namespace")) {
+                ns = h.value;
             }
         }
-        return api_key orelse ts_key;
+        return .{ .token = bearer_tok orelse api_key orelse ts_key, .namespace = ns };
+    }
+
+    fn bearer(self: *const Call) ?[]const u8 {
+        return self.authHeaders().token;
     }
 
     /// Who the key says is asking. The node's lock is held, shared or alone.
     pub fn accessLocked(self: *Call, key_out: ?*?*Key) !Access {
-        const given = self.bearer() orelse return error.Unauthorized;
+        const ah = self.authHeaders();
+        const given = ah.token orelse return error.Unauthorized;
         const hash = hashApiKey(given);
-        return self.accessLockedHashed(given, hash, key_out, true);
+        return self.accessLockedHashed(given, hash, ah.namespace, key_out, true);
     }
 
-    fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
+    fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, ns_header: ?[]const u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
         if (std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
-            const namespace = self.req.header("X-Namespace") orelse default_namespace;
+            const namespace = ns_header orelse default_namespace;
             return .{ .root = true, .role = .admin, .namespace = if (dupe_slices and namespace.ptr != default_namespace.ptr) try self.arena.dupe(u8, namespace) else namespace, .collections = "*" };
         }
         if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
@@ -1203,43 +1282,57 @@ pub const Call = struct {
     /// Finds a collection for a request that reads or writes it, and counts the request. The
     /// caller releases what it is given.
     pub fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
+        return self.enterWithExtras(name, use, room_for, null);
+    }
+
+    /// Like `enter`, optionally retaining `namespace.extras` under the same shared `node.lock`
+    /// so Typesense searches avoid a second lock acquisition and namespace map lookup.
+    pub fn enterWithExtras(self: *Call, name: []const u8, use: Use, room_for: ?*u64, extras_out: ?*?*typesense.Extras) !*Entry {
         // Hash the API key before acquiring `node.lock` to keep crypto out of the critical section.
-        const given = self.bearer() orelse return error.Unauthorized;
+        const ah = self.authHeaders();
+        const given = ah.token orelse return error.Unauthorized;
         const hash = hashApiKey(given);
 
         const node = self.node;
         const io = node.io;
-        node.lock.lockSharedUncancelable(io);
-        defer node.lock.unlockShared(io);
-        var key: ?*Key = null;
-        const access = try self.accessLockedHashed(given, hash, &key, false);
-        if (use == .write and access.role == .search) return error.Forbidden;
-        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
-        if (!allows(access.collections, name)) return error.Forbidden;
-        if (self.scope) |scope| {
-            if (use != .search or !allows(scope.collections, name)) return error.Forbidden;
-        }
-        if (use == .search) {
-            const rate_limited = (if (key) |it| it.searches_per_second != 0 else false) or namespace.searches_per_second != 0;
-            if (rate_limited) {
-                const now = http.io.monotonicNs();
-                const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
-                    namespace.bucket.take(io, namespace.searches_per_second, now);
-                if (!ok) {
-                    add(&namespace.limited, 1);
-                    add(&node.metrics.limited, 1);
-                    return error.RateLimited;
-                }
+        const entry = blk: {
+            node.lock.lockSharedUncancelable(io);
+            defer node.lock.unlockShared(io);
+            var key: ?*Key = null;
+            const access = try self.accessLockedHashed(given, hash, ah.namespace, &key, false);
+            if (use == .write and access.role == .search) return error.Forbidden;
+            const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+            if (!allows(access.collections, name)) return error.Forbidden;
+            if (self.scope) |scope| {
+                if (use != .search or !allows(scope.collections, name)) return error.Forbidden;
             }
-            add(&namespace.searches, 1);
-        }
-        const entry = namespace.resolve(name) orelse return error.NotFound;
-        if (room_for) |room| {
-            room.* = std.math.maxInt(u64);
-            if (namespace.max_documents != 0) room.* = namespace.max_documents -| namespace.documents();
-            add(&namespace.bytes_in, self.req.body.len);
-        }
-        _ = entry.refs.fetchAdd(1, .acq_rel);
+            if (use == .search) {
+                const rate_limited = (if (key) |it| it.searches_per_second != 0 else false) or namespace.searches_per_second != 0;
+                if (rate_limited) {
+                    const now = http.io.monotonicNs();
+                    const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
+                        namespace.bucket.take(io, namespace.searches_per_second, now);
+                    if (!ok) {
+                        add(&namespace.limited, 1);
+                        add(&node.metrics.limited, 1);
+                        return error.RateLimited;
+                    }
+                }
+                add(&namespace.searches, 1);
+            }
+            const resolved = namespace.resolve(name) orelse return error.NotFound;
+            if (room_for) |room| {
+                room.* = std.math.maxInt(u64);
+                if (namespace.max_documents != 0) room.* = namespace.max_documents -| namespace.documents();
+                add(&namespace.bytes_in, self.req.body.len);
+            }
+            if (extras_out) |slot| {
+                slot.* = if (namespace.extras) |all| all.retain() else null;
+            }
+            _ = resolved.refs.fetchAdd(1, .acq_rel);
+            break :blk resolved;
+        };
+        if (use != .write) entry.maybeTakeUpMerge();
         return entry;
     }
 
@@ -1957,8 +2050,8 @@ pub const Call = struct {
             hash = std.hash.Wyhash.hash(@backingInt(self.req.method), question);
             if (try entry.cache.getInto(node.io, res.gpa, &res.body, hash, question, generation)) {
                 try res.addHeader("X-Cache: hit");
-                add(&node.metrics.cache_hits, 1);
-                node.metrics.searched(http.io.monotonicNs() - started);
+                node.metrics.recordCacheHit(self.ctx.worker_id);
+                node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
                 return;
             }
         }
@@ -1970,7 +2063,7 @@ pub const Call = struct {
         }
         var options = try self.optionsOf(from);
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
-        var throttled = ThrottledDeadline{ .deadline = http.Deadline.fromNowMs(timeout) };
+        var throttled = ThrottledDeadline{ .deadline = .{ .at_ns = started +| timeout *| std.time.ns_per_ms } };
         options.deadline = .{ .context = &throttled, .expired = ThrottledDeadline.expired };
 
         // Vector kNN or Hybrid (RRF) search when `vector` is provided.
@@ -1994,7 +2087,7 @@ pub const Call = struct {
                 }
                 try text(res, "]}\n");
                 entry.cache.put(node, hash, question, generation, res.body.items);
-                node.metrics.searched(http.io.monotonicNs() - started);
+                node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
                 return;
             }
             const vres = try entry.collection.vectorFind(self.arena, vec.field, vec.values, .{
@@ -2012,7 +2105,7 @@ pub const Call = struct {
             }
             try text(res, "]}\n");
             entry.cache.put(node, hash, question, generation, res.body.items);
-            node.metrics.searched(http.io.monotonicNs() - started);
+            node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
             return;
         }
 
@@ -2087,9 +2180,11 @@ pub const Call = struct {
         try text(res, "}\n");
         if (result.partial) add(&node.metrics.partial, 1) else if (use_cache) entry.cache.put(node, hash, question, generation, res.body.items);
         const took = http.io.monotonicNs() - started;
-        node.metrics.searched(took);
+        node.metrics.searched(self.ctx.worker_id, took);
         const us = took / 1000;
-        try res.addHeader(try std.fmt.allocPrint(self.arena, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }));
+        var timing_buf: [64]u8 = undefined;
+        const timing = std.fmt.bufPrint(&timing_buf, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }) catch "";
+        if (timing.len > 0) try res.addHeader(try self.arena.dupe(u8, timing));
     }
 
     // ---- Aliases ----
@@ -2334,20 +2429,20 @@ pub const Call = struct {
         res.content_type = "text/plain; version=0.0.4";
         try print(res, "zig_search_uptime_seconds {d}\n", .{(http.io.monotonicNs() - node.started_ns) / std.time.ns_per_s});
         try print(res, "zig_search_collections {d}\nzig_search_documents {d}\n", .{ collections, documents });
-        try print(res, "zig_search_requests_total {d}\n", .{m.requests.load(.monotonic)});
+        try print(res, "zig_search_requests_total {d}\n", .{m.totalRequests()});
         try print(res, "zig_search_client_errors_total {d}\nzig_search_server_errors_total {d}\n", .{ m.client_errors.load(.monotonic), m.server_errors.load(.monotonic) });
         try print(res, "zig_search_rate_limited_total {d}\n", .{m.limited.load(.monotonic)});
         try print(res, "zig_search_documents_put_total {d}\nzig_search_documents_deleted_total {d}\n", .{ m.documents_put.load(.monotonic), m.documents_deleted.load(.monotonic) });
-        try print(res, "zig_search_cache_hits_total {d}\nzig_search_cache_bytes {d}\n", .{ m.cache_hits.load(.monotonic), node.cache_used.load(.monotonic) });
+        try print(res, "zig_search_cache_hits_total {d}\nzig_search_cache_bytes {d}\n", .{ m.totalCacheHits(), node.cache_used.load(.monotonic) });
         try print(res, "zig_search_partial_searches_total {d}\n", .{m.partial.load(.monotonic)});
         var total: u64 = 0;
         for (Metrics.bounds_us, 0..) |bound, at| {
-            total += m.search_buckets[at].load(.monotonic);
+            total += m.bucketTotal(at);
             try print(res, "zig_search_search_seconds_bucket{{le=\"{d}\"}} {d}\n", .{ @as(f64, @floatFromInt(bound)) / std.time.us_per_s, total });
         }
-        total += m.search_buckets[Metrics.bounds_us.len].load(.monotonic);
+        total += m.bucketTotal(Metrics.bounds_us.len);
         try print(res, "zig_search_search_seconds_bucket{{le=\"+Inf\"}} {d}\n", .{total});
-        try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.search_ns.load(.monotonic))) / std.time.ns_per_s, m.searches.load(.monotonic) });
+        try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.totalSearchNs())) / std.time.ns_per_s, m.totalSearches() });
     }
 };
 

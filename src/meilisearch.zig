@@ -1304,12 +1304,29 @@ const FastMeiliScan = struct {
     fn plainString(self: *FastMeiliScan) ?[]const u8 {
         if (!self.take('"')) return null;
         const start = self.pos;
-        while (self.pos < self.s.len) : (self.pos += 1) {
-            const c = self.s[self.pos];
+        const s = self.s;
+        var pos = self.pos;
+        const v_q: @Vector(16, u8) = @splat('"');
+        const v_b: @Vector(16, u8) = @splat('\\');
+        const v_c: @Vector(16, u8) = @splat(0x20);
+        while (pos + 16 <= s.len) {
+            const chunk: @Vector(16, u8) = s[pos..][0..16].*;
+            const mask: u16 = @bitCast((chunk == v_q) | (chunk == v_b) | (chunk < v_c));
+            if (mask != 0) {
+                pos += @ctz(mask);
+                if (s[pos] == '"') {
+                    self.pos = pos + 1;
+                    return s[start..pos];
+                }
+                return null;
+            }
+            pos += 16;
+        }
+        while (pos < s.len) : (pos += 1) {
+            const c = s[pos];
             if (c == '"') {
-                const slice = self.s[start..self.pos];
-                self.pos += 1;
-                return slice;
+                self.pos = pos + 1;
+                return s[start..pos];
             }
             if (c == '\\' or c < 0x20) return null;
         }
@@ -1318,21 +1335,35 @@ const FastMeiliScan = struct {
 
     fn skipString(self: *FastMeiliScan) bool {
         if (!self.take('"')) return false;
-        while (self.pos < self.s.len) {
-            const c = self.s[self.pos];
+        const s = self.s;
+        const v_q: @Vector(16, u8) = @splat('"');
+        const v_b: @Vector(16, u8) = @splat('\\');
+        const v_c: @Vector(16, u8) = @splat(0x20);
+        while (self.pos < s.len) {
+            while (self.pos + 16 <= s.len) {
+                const chunk: @Vector(16, u8) = s[self.pos..][0..16].*;
+                const mask: u16 = @bitCast((chunk == v_q) | (chunk == v_b) | (chunk < v_c));
+                if (mask != 0) {
+                    self.pos += @ctz(mask);
+                    break;
+                }
+                self.pos += 16;
+            }
+            if (self.pos >= s.len) return false;
+            const c = s[self.pos];
             if (c == '"') {
                 self.pos += 1;
                 return true;
             }
             if (c == '\\') {
                 self.pos += 1;
-                if (self.pos >= self.s.len) return false;
-                const esc = self.s[self.pos];
+                if (self.pos >= s.len) return false;
+                const esc = s[self.pos];
                 switch (esc) {
                     '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => self.pos += 1,
                     'u' => {
-                        if (self.pos + 5 > self.s.len) return false;
-                        for (self.s[self.pos + 1 .. self.pos + 5]) |h| {
+                        if (self.pos + 5 > s.len) return false;
+                        for (s[self.pos + 1 .. self.pos + 5]) |h| {
                             if (!std.ascii.isHex(h)) return false;
                         }
                         self.pos += 5;
@@ -1508,6 +1539,7 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                 var has_pk = false;
                 var pk_slice: ?[]const u8 = null;
                 if (!p.take('}')) {
+                    var field_idx: usize = 0;
                     while (true) {
                         p.ws();
                         const fname = p.plainString() orelse return false;
@@ -1531,7 +1563,14 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                             } else return false;
                         }
                         if (fkind) |fk| {
-                            if (disc_idx.get(fname)) |idx| {
+                            // Fast field-order hit: bulk JSON docs emit fields in consistent order,
+                            // skipping Wyhash map lookups on ~99% of fields.
+                            const hit_idx: ?usize = if (field_idx < disc.items.len and eql(u8, disc.items[field_idx].name, fname))
+                                field_idx
+                            else
+                                disc_idx.get(fname);
+                            field_idx += 1;
+                            if (hit_idx) |idx| {
                                 const merged = mergeFieldKind(disc.items[idx].kind, fk);
                                 if (merged != disc.items[idx].kind) {
                                     disc.items[idx].kind = merged;
@@ -2653,9 +2692,32 @@ fn parseSearchReqFast(arena: Allocator, raw: []const u8) !?SearchReq {
         if (raw[i] == '"') {
             i += 1;
             const vs = i;
-            while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+            var has_esc = false;
+            while (i < raw.len) : (i += 1) {
+                const c = raw[i];
+                if (c == '"') break;
+                if (c == '\\') {
+                    has_esc = true;
+                    i += 1;
+                    if (i >= raw.len) return null;
+                    if (raw[i] != '"' and raw[i] != '\\') return null;
+                } else if (c < 0x20) return null;
+            }
             if (i >= raw.len or raw[i] != '"') return null;
-            const sv = raw[vs..i];
+            const sv: []const u8 = if (!has_esc) raw[vs..i] else blk: {
+                var unesc: std.ArrayList(u8) = .empty;
+                try unesc.ensureTotalCapacity(arena, i - vs);
+                var p = vs;
+                while (p < i) : (p += 1) {
+                    if (raw[p] == '\\') {
+                        p += 1;
+                        unesc.appendAssumeCapacity(raw[p]);
+                    } else {
+                        unesc.appendAssumeCapacity(raw[p]);
+                    }
+                }
+                break :blk unesc.items;
+            };
             i += 1;
             if (eql(u8, key, "q")) {
                 r.q = sv;
@@ -2925,8 +2987,6 @@ fn mapRankingRules(rules_list: []const []const u8) struct { rules: [5]search.seg
             .attribute
         else if (eql(u8, name, "exactness"))
             .exactness
-        else if (eql(u8, name, "words"))
-            .position
         else
             null;
         if (mapped) |r| {
@@ -3153,7 +3213,7 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     };
 
     const elapsed_ns = http.io.monotonicNs() -| started_ns;
-    call.node.metrics.searched(elapsed_ns);
+    call.node.metrics.searched(call.ctx.worker_id, elapsed_ns);
     return .{
         .result = res,
         .geo_point = geo_point,
@@ -3451,7 +3511,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         question = try std.fmt.allocPrint(call.arena, "meili\x00{s}\x00{s}", .{ narrowed, asked_for });
         hash = std.hash.Wyhash.hash(@backingInt(call.req.method), question);
         if (try entry.cache.getInto(node.io, call.res.gpa, &call.res.body, hash, question, generation)) {
-            server.add(&node.metrics.cache_hits, 1);
+            node.metrics.recordCacheHit(call.ctx.worker_id);
             return;
         }
     }

@@ -214,11 +214,13 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
     const ptr = json_ptr orelse return @intFromEnum(Status.invalid_argument);
     const data = ptr[0..json_len];
 
+    var batch = h.collection.beginBatch();
+    defer batch.end();
     var lines = std.mem.tokenizeScalar(u8, data, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        h.collection.put(line) catch |err| return @intFromEnum(statusFromErr(err));
+        batch.put(line) catch |err| return @intFromEnum(statusFromErr(err));
     }
     return @intFromEnum(Status.ok);
 }
@@ -324,12 +326,176 @@ fn parseSortSpec(s: []const u8) !search.query.SortBy {
     return .{ .column = .{ .name = s, .descending = false } };
 }
 
-fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
+threadlocal var search_arena_init = false;
+threadlocal var search_arena: std.heap.ArenaAllocator = undefined;
 
-    const parsed = if (query_bytes.len == 0) QueryJson{} else try std.json.parseFromSliceLeaky(QueryJson, a, query_bytes, .{ .ignore_unknown_fields = true });
+fn appendU64(a: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    var buf: [20]u8 = undefined;
+    var i: usize = buf.len;
+    var n = value;
+    while (true) {
+        i -= 1;
+        buf[i] = @intCast('0' + (n % 10));
+        n /= 10;
+        if (n == 0) break;
+    }
+    try out.appendSlice(a, buf[i..]);
+}
+
+fn appendJsonStr(a: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.ensureUnusedCapacity(a, bytes.len + 2);
+    out.appendAssumeCapacity('"');
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const byte = bytes[i];
+        if (byte >= 0x20 and byte != '"' and byte != '\\') continue;
+        if (i > start) try out.appendSlice(a, bytes[start..i]);
+        switch (byte) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => try out.print(a, "\\u{x:0>4}", .{byte}),
+        }
+        start = i + 1;
+    }
+    if (start < bytes.len) try out.appendSlice(a, bytes[start..]);
+    try out.append(a, '"');
+}
+
+fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
+    var i: usize = 0;
+    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+    if (i >= raw.len or raw[i] != '{') return null;
+    i += 1;
+    var q = QueryJson{};
+    while (true) {
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+        if (raw[i] == '}') {
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            return if (i == raw.len) q else null;
+        }
+        if (raw[i] != '"') return null;
+        i += 1;
+        const ks = i;
+        while (i < raw.len and raw[i] != '"' and raw[i] != '\\') : (i += 1) {}
+        if (i >= raw.len or raw[i] == '\\') return null;
+        const key = raw[ks..i];
+        i += 1;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len or raw[i] != ':') return null;
+        i += 1;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+
+        if (raw[i] == '"') {
+            i += 1;
+            const vs = i;
+            while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+            if (i >= raw.len or raw[i] != '"') return null;
+            const sv = raw[vs..i];
+            i += 1;
+            if (std.mem.eql(u8, key, "q")) {
+                q.q = sv;
+            } else if (std.mem.eql(u8, key, "filter")) {
+                q.filter = sv;
+            } else if (std.mem.eql(u8, key, "group_by")) {
+                q.group_by = sv;
+            } else return null;
+        } else if (raw[i] == '[') {
+            i += 1;
+            var list: std.ArrayList([]const u8) = .empty;
+            while (true) {
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                if (i >= raw.len) return null;
+                if (raw[i] == ']') {
+                    i += 1;
+                    break;
+                }
+                if (raw[i] != '"') return null;
+                i += 1;
+                const es = i;
+                while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+                if (i >= raw.len or raw[i] != '"') return null;
+                try list.append(a, raw[es..i]);
+                i += 1;
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                if (i >= raw.len) return null;
+                if (raw[i] == ',') {
+                    i += 1;
+                    continue;
+                }
+                if (raw[i] == ']') {
+                    i += 1;
+                    break;
+                }
+                return null;
+            }
+            if (std.mem.eql(u8, key, "fields")) {
+                q.fields = list.items;
+            } else if (std.mem.eql(u8, key, "sort")) {
+                q.sort = list.items;
+            } else if (std.mem.eql(u8, key, "facets")) {
+                q.facets = list.items;
+            } else return null;
+        } else if (raw[i] >= '0' and raw[i] <= '9') {
+            const ns = i;
+            while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+            const num = std.fmt.parseInt(usize, raw[ns..i], 10) catch return null;
+            if (std.mem.eql(u8, key, "limit")) {
+                q.limit = num;
+            } else if (std.mem.eql(u8, key, "offset")) {
+                q.offset = num;
+            } else if (std.mem.eql(u8, key, "typos")) {
+                if (num > 255) return null;
+                q.typos = @intCast(num);
+            } else if (std.mem.eql(u8, key, "group_limit")) {
+                q.group_limit = num;
+            } else return null;
+        } else if (std.mem.startsWith(u8, raw[i..], "true")) {
+            i += 4;
+            if (std.mem.eql(u8, key, "prefix")) {
+                q.prefix = true;
+            } else if (std.mem.eql(u8, key, "count")) {
+                q.count = true;
+            } else return null;
+        } else if (std.mem.startsWith(u8, raw[i..], "false")) {
+            i += 5;
+            if (std.mem.eql(u8, key, "prefix")) {
+                q.prefix = false;
+            } else if (std.mem.eql(u8, key, "count")) {
+                q.count = false;
+            } else return null;
+        } else return null;
+
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+        if (raw[i] == ',') {
+            i += 1;
+            continue;
+        }
+        if (raw[i] == '}') {
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            return if (i == raw.len) q else null;
+        }
+        return null;
+    }
+}
+
+fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
+    if (!search_arena_init) {
+        search_arena = std.heap.ArenaAllocator.init(gpa);
+        search_arena_init = true;
+    }
+    defer _ = search_arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+    const a = search_arena.allocator();
+
+    const parsed = if (query_bytes.len == 0) QueryJson{} else (try parseQueryFast(a, query_bytes)) orelse try std.json.parseFromSliceLeaky(QueryJson, a, query_bytes, .{ .ignore_unknown_fields = true });
 
     var opts = search.query.Options{
         .search = .{
@@ -358,7 +524,6 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
     }
 
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
 
     if (parsed.vector) |vec| {
         if (parsed.q.len > 0 or parsed.hybrid != null) {
@@ -369,17 +534,17 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
                 .candidates = hyb.candidates,
                 .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
             });
-            try out.print(gpa, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{hres.found});
+            try out.print(a, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{hres.found});
             for (hres.hits, 0..) |hit, i| {
-                if (i > 0) try out.append(gpa, ',');
-                try out.appendSlice(gpa, "{\"document\":");
-                try out.appendSlice(gpa, hit.document);
-                try out.print(gpa, ",\"hybrid_score\":{d:.6}", .{hit.score});
-                if (hit.vector_distance) |d| try out.print(gpa, ",\"vector_distance\":{d:.6}", .{d});
-                try out.append(gpa, '}');
+                if (i > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"document\":");
+                try out.appendSlice(a, hit.document);
+                try out.print(a, ",\"hybrid_score\":{d:.6}", .{hit.score});
+                if (hit.vector_distance) |d| try out.print(a, ",\"vector_distance\":{d:.6}", .{d});
+                try out.append(a, '}');
             }
-            try out.appendSlice(gpa, "]}");
-            return out.toOwnedSlice(gpa);
+            try out.appendSlice(a, "]}");
+            return gpa.dupe(u8, out.items);
         }
         const vres = try h.collection.vectorFind(a, vec.field, vec.values, .{
             .filter = opts.filter,
@@ -387,51 +552,68 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             .offset = opts.offset,
             .ef = vec.ef,
         });
-        try out.print(gpa, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{vres.found});
+        try out.print(a, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{vres.found});
         for (vres.hits, 0..) |hit, i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.appendSlice(gpa, "{\"document\":");
-            try out.appendSlice(gpa, hit.document);
-            try out.print(gpa, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
+            if (i > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"document\":");
+            try out.appendSlice(a, hit.document);
+            try out.print(a, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
         }
-        try out.appendSlice(gpa, "]}");
-        return out.toOwnedSlice(gpa);
+        try out.appendSlice(a, "]}");
+        return gpa.dupe(u8, out.items);
     }
 
     const res = try h.collection.find(a, parsed.q, opts);
-    try out.print(gpa, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ res.found, res.found_exact });
+    var est: usize = 96;
+    for (res.hits) |hit| est += hit.document.len + 96;
+    try out.ensureTotalCapacity(a, est);
+    try out.appendSlice(a, "{\"found\":");
+    try appendU64(a, &out, res.found);
+    try out.appendSlice(a, if (res.found_exact) ",\"found_exact\":true,\"hits\":[" else ",\"found_exact\":false,\"hits\":[");
     for (res.hits, 0..) |hit, i| {
-        if (i > 0) try out.append(gpa, ',');
-        try out.appendSlice(gpa, "{\"document\":");
-        try out.appendSlice(gpa, hit.document);
-        try out.print(gpa, ",\"score\":{{\"missing\":{d},\"typos\":{d},\"proximity\":{d},\"attribute\":{d},\"inexact\":{d}}}}}", .{
-            hit.score.missing, hit.score.typos, hit.score.proximity, hit.score.attribute, hit.score.inexact,
-        });
+        if (i > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"document\":");
+        try out.appendSlice(a, hit.document);
+        try out.appendSlice(a, ",\"score\":{\"missing\":");
+        try appendU64(a, &out, hit.score.missing);
+        try out.appendSlice(a, ",\"typos\":");
+        try appendU64(a, &out, hit.score.typos);
+        try out.appendSlice(a, ",\"proximity\":");
+        try appendU64(a, &out, hit.score.proximity);
+        try out.appendSlice(a, ",\"attribute\":");
+        try appendU64(a, &out, hit.score.attribute);
+        try out.appendSlice(a, ",\"inexact\":");
+        try appendU64(a, &out, hit.score.inexact);
+        try out.appendSlice(a, "}}");
     }
-    try out.append(gpa, ']');
+    try out.append(a, ']');
     if (res.facets.len > 0) {
-        try out.appendSlice(gpa, ",\"facets\":[");
+        try out.appendSlice(a, ",\"facets\":[");
         for (res.facets, 0..) |facet, fi| {
-            if (fi > 0) try out.append(gpa, ',');
-            try out.appendSlice(gpa, "{\"column\":");
-            try out.appendSlice(gpa, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
-            try out.print(gpa, ",\"distinct\":{d},\"values\":[", .{facet.distinct});
+            if (fi > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"column\":");
+            try appendJsonStr(a, &out, facet.column);
+            try out.appendSlice(a, ",\"distinct\":");
+            try appendU64(a, &out, facet.distinct);
+            try out.appendSlice(a, ",\"values\":[");
             for (facet.values, 0..) |fv, vi| {
-                if (vi > 0) try out.append(gpa, ',');
-                try out.appendSlice(gpa, "{\"value\":");
+                if (vi > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"value\":");
                 switch (fv.value) {
-                    .keyword => |s| try out.appendSlice(gpa, try std.json.Stringify.valueAlloc(a, s, .{})),
-                    .int => |n| try out.print(gpa, "{d}", .{n}),
-                    .float => |f| try out.print(gpa, "{d}", .{f}),
+                    .keyword => |s| try appendJsonStr(a, &out, s),
+                    .int => |n| try out.print(a, "{d}", .{n}),
+                    .float => |f| try out.print(a, "{d}", .{f}),
                 }
-                try out.print(gpa, ",\"count\":{d}}}", .{fv.count});
+                try out.appendSlice(a, ",\"count\":");
+                try appendU64(a, &out, fv.count);
+                try out.append(a, '}');
             }
-            try out.appendSlice(gpa, "]}");
+            try out.appendSlice(a, "]}");
         }
-        try out.append(gpa, ']');
+        try out.append(a, ']');
     }
-    try out.append(gpa, '}');
-    return out.toOwnedSlice(gpa);
+    try out.append(a, '}');
+    return gpa.dupe(u8, out.items);
 }
 
 export fn zig_search_search_v1(

@@ -925,6 +925,7 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         var batch = entry.collection.beginBatch();
         defer batch.end();
         const use_batch = action == .upsert;
+        const fast_create = action == .create;
         var lines = std.mem.splitScalar(u8, call.req.body, '\n');
         var first = true;
         while (lines.next()) |raw| {
@@ -933,6 +934,32 @@ fn importDocuments(call: *Call, name: []const u8) !void {
             _ = scratch.reset(.retain_capacity);
             if (!first) try server.text(res, "\n");
             first = false;
+            if (put < room and fast_create) {
+                if (readyFast(declared, line)) |fast| {
+                    const doc = fast.document;
+                    if (batch.putIfAbsent(doc.id, doc.json)) |inserted| {
+                        if (inserted) {
+                            put += 1;
+                            try server.text(res, "{\"success\":true}");
+                        } else {
+                            try out(call, "{{\"code\":409,\"document\":", .{});
+                            try server.string(res, line);
+                            try server.text(res, ",\"error\":\"A document with id ");
+                            try server.text(res, doc.id);
+                            try server.text(res, " already exists.\",\"success\":false}");
+                        }
+                        continue;
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
+                        try out(call, "{{\"code\":400,\"document\":", .{});
+                        try server.string(res, line);
+                        try out(call, ",\"error\":\"{s}\",\"success\":false}}", .{@errorName(err)});
+                        continue;
+                    }
+                }
+                // Release held batch lock before slow `ready()` calls `collection.get()`.
+                batch.end();
+            }
             const one: Ready = if (put >= room)
                 .{ .refused = .{ .status = 403, .message = "The namespace is at its limit." } }
             else
@@ -2164,6 +2191,8 @@ const Translator = struct {
 /// The parameters of one search: from the address, or from one member of a multi-search
 /// laid over what the address gives them all.
 const Params = struct {
+    /// Zero-copy view of URL query params when no overlay is needed.
+    base: []const http.QueryParam = &.{},
     names: std.ArrayList([]const u8) = .empty,
     values: std.ArrayList([]const u8) = .empty,
 
@@ -2172,6 +2201,11 @@ const Params = struct {
         while (at > 0) {
             at -= 1;
             if (eql(u8, self.names.items[at], name)) return self.values.items[at];
+        }
+        var bi = self.base.len;
+        while (bi > 0) {
+            bi -= 1;
+            if (eql(u8, self.base[bi].key, name)) return self.base[bi].value;
         }
         return null;
     }
@@ -2894,7 +2928,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
 
     const timeout = @min(params.number("search_cutoff_ms", node.options.search_timeout_ms) catch node.options.search_timeout_ms, node.options.max_search_timeout_ms);
-    var throttled = server.Call.ThrottledDeadline{ .deadline = http.Deadline.fromNowMs(timeout) };
+    var throttled = server.Call.ThrottledDeadline{ .deadline = .{ .at_ns = started +| timeout *| std.time.ns_per_ms } };
     options.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     // Documents a curation puts in a place or leaves out. The search is then asked for
     // enough from the start to fill the page without them.
@@ -3253,15 +3287,23 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
             if (written > 0) try buf.append(arena, ',');
             written += 1;
-            try buf.print(arena, "{{\"count\":{d},\"highlighted\":{s},\"value\":{s}}}", .{ value.count, try std.json.Stringify.valueAlloc(arena, highlighted, .{}), try std.json.Stringify.valueAlloc(arena, shown, .{}) });
+            try buf.appendSlice(arena, "{\"count\":");
+            try server.appendU64(arena, buf, value.count);
+            try buf.appendSlice(arena, ",\"highlighted\":");
+            try server.appendJsonString(arena, buf, highlighted);
+            try buf.appendSlice(arena, ",\"value\":");
+            try server.appendJsonString(arena, buf, shown);
+            try buf.append(arena, '}');
         }
         try buf.appendSlice(arena, "],\"field_name\":");
-        try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, facet.column, .{}));
+        try server.appendJsonString(arena, buf, facet.column);
         try buf.appendSlice(arena, ",\"sampled\":false,\"stats\":{");
         if (facet.stats) |stats| if (stats.count > 0) {
             try buf.print(arena, "\"avg\":{d},\"max\":{d},\"min\":{d},\"sum\":{d},", .{ stats.sum / @as(f64, @floatFromInt(stats.count)), stats.max, stats.min, stats.sum });
         };
-        try buf.print(arena, "\"total_values\":{d}}}}}", .{facet.distinct});
+        try buf.appendSlice(arena, "\"total_values\":");
+        try server.appendU64(arena, buf, facet.distinct);
+        try buf.appendSlice(arena, "}}");
         plain_part.* = try arena.dupe(u8, buf.items[part_start..]);
     }
     for (asked_facets.items, 0..) |one, at| {
@@ -3296,12 +3338,22 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         }
     }
     const took = http.io.monotonicNs() - started;
-    node.metrics.searched(took);
-    try buf.print(arena, "],\"out_of\":{d},\"page\":{d},\"request_params\":{{\"collection_name\":", .{ documents, if (limit > 0) offset / limit + 1 else 1 });
-    try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, entry.name, .{}));
-    try buf.print(arena, ",\"first_q\":{s},\"per_page\":{d},\"q\":{s}}},\"search_cutoff\":{},\"search_time_ms\":{d}}}", .{
-        try std.json.Stringify.valueAlloc(arena, q_given, .{}), limit, try std.json.Stringify.valueAlloc(arena, q_given, .{}), result.partial, took / std.time.ns_per_ms,
-    });
+    node.metrics.searched(call.ctx.worker_id, took);
+    try buf.appendSlice(arena, "],\"out_of\":");
+    try server.appendU64(arena, buf, documents);
+    try buf.appendSlice(arena, ",\"page\":");
+    try server.appendU64(arena, buf, if (limit > 0) offset / limit + 1 else 1);
+    try buf.appendSlice(arena, ",\"request_params\":{\"collection_name\":");
+    try server.appendJsonString(arena, buf, entry.name);
+    try buf.appendSlice(arena, ",\"first_q\":");
+    try server.appendJsonString(arena, buf, q_given);
+    try buf.appendSlice(arena, ",\"per_page\":");
+    try server.appendU64(arena, buf, limit);
+    try buf.appendSlice(arena, ",\"q\":");
+    try server.appendJsonString(arena, buf, q_given);
+    try buf.appendSlice(arena, if (result.partial) "},\"search_cutoff\":true,\"search_time_ms\":" else "},\"search_cutoff\":false,\"search_time_ms\":");
+    try server.appendU64(arena, buf, took / std.time.ns_per_ms);
+    try buf.append(arena, '}');
     return lasting;
 }
 
@@ -3332,7 +3384,8 @@ fn layOver(arena: Allocator, params: *Params, object: std.json.ObjectMap, filter
 }
 
 fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayList(u8), trouble: *Trouble) !void {
-    const entry = call.enter(name, .search, null) catch |err| switch (err) {
+    var extras: ?*Extras = null;
+    const entry = call.enterWithExtras(name, .search, null, &extras) catch |err| switch (err) {
         error.NotFound => {
             trouble.* = .{ .status = 404, .message = try std.fmt.allocPrint(call.arena, "Not found: collection `{s}`.", .{name}) };
             return error.InvalidParameter;
@@ -3340,31 +3393,30 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
         else => return err,
     };
     defer entry.release();
+    defer if (extras) |all| all.release();
     const node = call.node;
     const arena = call.arena;
-    const extras: ?*Extras = held: {
-        node.lock.lockSharedUncancelable(node.io);
-        defer node.lock.unlockShared(node.io);
-        const namespace = node.namespaces.get(entry.namespace) orelse break :held null;
-        break :held if (namespace.extras) |all| all.retain() else null;
-    };
-    defer if (extras) |all| all.release();
 
     // A preset is what the search says unless the search says otherwise; what a scoped key
-    // fixes is what the search says whatever it says.
+    // fixes is what the search says whatever it says. Skip copying `given` when neither is present.
     var all = Params{};
-    if (given.get("preset")) |preset_name| preset: {
-        const presets = (if (extras) |it| it.section(.presets) else null) orelse break :preset;
-        const value = presets.get(preset_name) orelse break :preset;
-        if (value == .object) try layOver(arena, &all, value.object, null);
-    }
-    for (given.names.items, given.values.items) |key, value| try all.set(arena, key, value);
-    if (call.scope) |scope| if (scope.embedded.len > 0) {
-        const fixed = std.json.parseFromSliceLeaky(Value, arena, scope.embedded, .{}) catch return error.Unauthorized;
-        if (fixed != .object) return error.Unauthorized;
-        try layOver(arena, &all, fixed.object, all.get("filter_by"));
+    const has_preset = given.get("preset") != null;
+    const has_embedded = if (call.scope) |scope| scope.embedded.len > 0 else false;
+    const params: *const Params = if (!has_preset and !has_embedded) given else blk: {
+        if (given.get("preset")) |preset_name| preset: {
+            const presets = (if (extras) |it| it.section(.presets) else null) orelse break :preset;
+            const value = presets.get(preset_name) orelse break :preset;
+            if (value == .object) try layOver(arena, &all, value.object, null);
+        }
+        for (given.base) |one| try all.set(arena, one.key, one.value);
+        for (given.names.items, given.values.items) |key, value| try all.set(arena, key, value);
+        if (call.scope) |scope| if (scope.embedded.len > 0) {
+            const fixed = std.json.parseFromSliceLeaky(Value, arena, scope.embedded, .{}) catch return error.Unauthorized;
+            if (fixed != .object) return error.Unauthorized;
+            try layOver(arena, &all, fixed.object, all.get("filter_by"));
+        };
+        break :blk &all;
     };
-    const params = &all;
 
     const use_cache = node.options.cache_bytes > 0;
     const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
@@ -3373,10 +3425,11 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     if (use_cache) {
         try question.appendSlice(arena, "typesense\x00");
         if (call.scope) |scope| try question.appendSlice(arena, scope.filter);
+        for (params.base) |one| try question.print(arena, "\x00{s}={s}", .{ one.key, one.value });
         for (params.names.items, params.values.items) |key, value| try question.print(arena, "\x00{s}={s}", .{ key, value });
         hash = std.hash.Wyhash.hash(7, question.items);
         if (try entry.cache.getInto(node.io, call.arena, buf, hash, question.items, generation)) {
-            server.add(&node.metrics.cache_hits, 1);
+            node.metrics.recordCacheHit(call.ctx.worker_id);
             return;
         }
     }
@@ -3394,8 +3447,7 @@ fn fail(call: *Call, trouble: Trouble) !void {
 }
 
 fn searchOne(call: *Call, name: []const u8) !void {
-    var params = Params{};
-    for (call.req.query) |one| try params.set(call.arena, one.key, one.value);
+    const params = Params{ .base = call.req.query };
     var trouble = Trouble{};
     answer(call, name, &params, &call.res.body, &trouble) catch |err| {
         call.res.body.clearRetainingCapacity();
@@ -3545,7 +3597,7 @@ fn numbers(call: *Call, stats: bool) !void {
     const m = &node.metrics;
     if (stats) {
         return out(call, "{{\"search_requests_per_second\":0,\"total_requests_per_second\":0,\"total_requests\":{d},\"cache_hits\":{d},\"rate_limited\":{d}}}", .{
-            m.requests.load(.monotonic), m.cache_hits.load(.monotonic), m.limited.load(.monotonic),
+            m.totalRequests(), m.totalCacheHits(), m.limited.load(.monotonic),
         });
     }
     const rss = std.posix.getrusage(0).maxrss * @as(isize, if (@import("builtin").os.tag == .macos) 1 else 1024);

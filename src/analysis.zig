@@ -42,8 +42,10 @@ pub const Token = struct {
     end: u32,
 };
 
-const ascii_punct_lut: [128]u8 = blk: {
-    var t: [128]u8 = @splat(0);
+/// 256-entry LUT for default `.punctuation` ASCII fast path:
+/// 0 = ASCII separator, 1 = non-ASCII sentinel (>= 0x80), >= '0' = folded ASCII byte.
+const punct_lut256: [256]u8 = blk: {
+    var t: [256]u8 = @splat(1); // non-ASCII sentinel for 128..255
     for (0..128) |c| {
         if (c >= '0' and c <= '9') t[c] = @intCast(c)
         else if (c >= 'a' and c <= 'z') t[c] = @intCast(c)
@@ -52,6 +54,8 @@ const ascii_punct_lut: [128]u8 = blk: {
     }
     break :blk t;
 };
+
+const ascii_punct_lut: [128]u8 = punct_lut256[0..128].*;
 
 const ascii_ws_lut: [128]u8 = blk: {
     var t: [128]u8 = @splat(1); // ignored punctuation
@@ -82,33 +86,109 @@ pub const Tokenizer = struct {
         var start: usize = 0;
         var end: usize = 0;
 
-        // Fast path for default configs on ASCII bytes (avoids UTF-8 decode + Unicode switches).
+        // Ultra-tight single-branch 256-LUT path for default `.punctuation` ASCII bytes.
         if (self.config.separators.len == 0 and self.config.index_symbols.len == 0) {
-            const lut = if (self.config.split == .punctuation) &ascii_punct_lut else &ascii_ws_lut;
             const inp = self.input;
             var off = self.offset;
-            while (off < inp.len) {
-                const b = inp[off];
-                if (b >= 0x80) break;
-                const mapped = lut[b];
-                if (mapped == 0) {
-                    off += 1;
-                    continue;
-                }
-                if (mapped == 1) {
-                    off += 1;
-                    continue;
-                }
-                // Found ASCII token start.
-                started = true;
-                start = off;
+            if (self.config.split == .punctuation) {
                 while (off < inp.len) {
-                    const c = inp[off];
-                    if (c >= 0x80) break;
-                    const m = lut[c];
-                    if (m == 0) {
+                    const m0 = punct_lut256[inp[off]];
+                    if (m0 == 0) {
                         off += 1;
+                        continue;
+                    }
+                    if (m0 == 1) break; // non-ASCII
+                    started = true;
+                    start = off;
+                    buf[0] = m0;
+                    len = 1;
+                    off += 1;
+                    while (off < inp.len) {
+                        const m = punct_lut256[inp[off]];
+                        if (m <= 1) {
+                            if (m == 0) {
+                                end = off;
+                                self.offset = off + 1;
+                                const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
+                                const tok = Token{
+                                    .text = buf[0..out_len],
+                                    .position = self.position,
+                                    .start = @intCast(start),
+                                    .end = @intCast(end),
+                                };
+                                self.position += 1;
+                                return tok;
+                            }
+                            // Hit non-ASCII mid-token: fall through to Unicode loop.
+                            end = off;
+                            self.offset = off;
+                            break;
+                        }
+                        if (len < buf.len) {
+                            buf[len] = m;
+                            len += 1;
+                        } else {
+                            full = true;
+                        }
+                        off += 1;
+                    }
+                    if (off == inp.len) {
                         self.offset = off;
+                        const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
+                        const tok = Token{
+                            .text = buf[0..out_len],
+                            .position = self.position,
+                            .start = @intCast(start),
+                            .end = @intCast(off),
+                        };
+                        self.position += 1;
+                        return tok;
+                    }
+                    break;
+                }
+                self.offset = off;
+            } else {
+                const lut = &ascii_ws_lut;
+                while (off < inp.len) {
+                    const b = inp[off];
+                    if (b >= 0x80) break;
+                    const mapped = lut[b];
+                    if (mapped <= 1) {
+                        off += 1;
+                        continue;
+                    }
+                    started = true;
+                    start = off;
+                    while (off < inp.len) {
+                        const c = inp[off];
+                        if (c >= 0x80) break;
+                        const m = lut[c];
+                        if (m == 0) {
+                            off += 1;
+                            self.offset = off;
+                            const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
+                            const tok = Token{
+                                .text = buf[0..out_len],
+                                .position = self.position,
+                                .start = @intCast(start),
+                                .end = @intCast(end),
+                            };
+                            self.position += 1;
+                            return tok;
+                        }
+                        off += 1;
+                        end = off;
+                        if (m >= 0x20) {
+                            if (!full and len < buf.len) {
+                                buf[len] = m;
+                                len += 1;
+                            } else {
+                                full = true;
+                            }
+                        }
+                    }
+                    self.offset = off;
+                    if (off == inp.len) {
                         const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
                         const tok = Token{
                             .text = buf[0..out_len],
@@ -119,33 +199,10 @@ pub const Tokenizer = struct {
                         self.position += 1;
                         return tok;
                     }
-                    off += 1;
-                    end = off;
-                    if (m >= 0x20) {
-                        if (!full and len < buf.len) {
-                            buf[len] = m;
-                            len += 1;
-                        } else {
-                            full = true;
-                        }
-                    }
+                    break;
                 }
                 self.offset = off;
-                if (off == inp.len) {
-                    const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
-                    const tok = Token{
-                        .text = buf[0..out_len],
-                        .position = self.position,
-                        .start = @intCast(start),
-                        .end = @intCast(end),
-                    };
-                    self.position += 1;
-                    return tok;
-                }
-                // Hit non-ASCII byte mid-token: continue in the full Unicode loop below.
-                break;
             }
-            self.offset = off;
         }
 
         const fast_ascii = self.config.separators.len == 0 and self.config.index_symbols.len == 0;

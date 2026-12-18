@@ -328,6 +328,10 @@ const Quick = struct {
             const mask: u16 = @bitCast(stop);
             if (mask != 0) {
                 pos += @ctz(mask);
+                if (json[pos] == '"') {
+                    self.pos = pos + 1;
+                    return json[start..pos];
+                }
                 break;
             }
             pos += 16;
@@ -379,11 +383,63 @@ const Quick = struct {
         return out;
     }
 
+    const pow10_f32 = [_]f32{
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    };
+
+    const pow10_f64 = [_]f64{
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    };
+
     fn floatF32(self: *Quick) ?f32 {
         const start = self.pos;
-        if (!self.skipNumber()) return null;
-        const text = self.json[start..self.pos];
-        return std.fmt.parseFloat(f32, text) catch null;
+        var pos = start;
+        const json = self.json;
+        const neg = pos < json.len and json[pos] == '-';
+        if (neg) pos += 1;
+        const int_start = pos;
+        if (pos >= json.len or json[pos] < '0' or json[pos] > '9') return null;
+        var acc: u64 = 0;
+        var total_digits: usize = 0;
+        if (json[pos] == '0') {
+            pos += 1;
+            total_digits = 1;
+            if (pos < json.len and json[pos] >= '0' and json[pos] <= '9') return null;
+        } else {
+            while (pos < json.len and json[pos] >= '0' and json[pos] <= '9') : (pos += 1) {
+                if (total_digits < 15) acc = acc * 10 + (json[pos] - '0');
+                total_digits += 1;
+            }
+        }
+        var frac_digits: usize = 0;
+        if (pos < json.len and json[pos] == '.') {
+            pos += 1;
+            const frac_start = pos;
+            while (pos < json.len and json[pos] >= '0' and json[pos] <= '9') : (pos += 1) {
+                if (total_digits < 15) acc = acc * 10 + (json[pos] - '0');
+                total_digits += 1;
+            }
+            frac_digits = pos - frac_start;
+            if (frac_digits == 0) return null;
+        }
+        // Fast exact IEEE 754 f32 path: when mantissa < 2^24 and 10^frac_digits exact in f32 (<= 10^10),
+        // a single f32 division is bit-for-bit identical to `std.fmt.parseFloat(f32, text)`.
+        if (pos < json.len and (json[pos] == 'e' or json[pos] == 'E')) {
+            self.pos = start;
+            if (!self.skipNumber()) return null;
+            return std.fmt.parseFloat(f32, json[start..self.pos]) catch null;
+        }
+        if (pos < json.len) switch (json[pos]) {
+            ',', '}', ']', ' ', '\t', '\n', '\r' => {},
+            else => return null,
+        };
+        _ = int_start;
+        self.pos = pos;
+        if (total_digits <= 15 and acc < (1 << 24) and frac_digits < pow10_f32.len) {
+            const val: f32 = @as(f32, @floatFromInt(acc)) / pow10_f32[frac_digits];
+            return if (neg) -val else val;
+        }
+        return std.fmt.parseFloat(f32, json[start..pos]) catch null;
     }
 
     /// Syntax-only JSON number validator (no parseInt/parseFloat conversion).
@@ -437,12 +493,18 @@ const Quick = struct {
         if (pos == digits or pos - digits > 15) return null;
         if (json[digits] == '0' and pos - digits > 1) return null;
         var whole = true;
+        var total_digits: usize = pos - digits;
+        var frac_digits: usize = 0;
         if (pos < json.len and json[pos] == '.') {
             whole = false;
             pos += 1;
             const fraction = pos;
-            while (pos < json.len and json[pos] >= '0' and json[pos] <= '9') pos += 1;
-            if (pos == fraction) return null;
+            while (pos < json.len and json[pos] >= '0' and json[pos] <= '9') : (pos += 1) {
+                if (total_digits < 15) acc = acc * 10 + (json[pos] - '0');
+                total_digits += 1;
+            }
+            frac_digits = pos - fraction;
+            if (frac_digits == 0) return null;
         }
         // An exponent, or anything else that may yet be part of a number, is left to the
         // general parser.
@@ -458,6 +520,12 @@ const Quick = struct {
             return .{ .integer = if (neg) -signed else signed };
         }
         if (std.mem.eql(u8, text, "-0")) return null;
+        // Exact IEEE 754 f64 fast path: both `acc` (< 10^15 < 2^53) and `10^frac_digits` (<= 10^15 < 2^53)
+        // are exactly representable in f64, so a single division is bit-for-bit identical to parseFloat.
+        if (total_digits <= 15 and frac_digits < pow10_f64.len) {
+            const val: f64 = @as(f64, @floatFromInt(acc)) / pow10_f64[frac_digits];
+            return .{ .float = if (neg) -val else val };
+        }
         const float = std.fmt.parseFloat(f64, text) catch return null;
         return .{ .float = float };
     }

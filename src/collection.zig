@@ -433,8 +433,14 @@ const Fresh = struct {
         try self.by_id.ensureUnusedCapacity(allocator, 1);
         try self.seen.ensureTotalCapacity(allocator, self.deleted.items.len + 1);
         if (doc / 64 == self.deleted.items.len) try self.deleted.append(allocator, 0);
-        const kept_id = try a.dupe(u8, id);
-        self.docs.appendAssumeCapacity(try a.dupe(u8, json));
+        const kept_json = try a.dupe(u8, json);
+        const json_start = @intFromPtr(json.ptr);
+        const id_start = @intFromPtr(id.ptr);
+        const kept_id = if (id_start >= json_start and id_start + id.len <= json_start + json.len)
+            kept_json[id_start - json_start ..][0..id.len]
+        else
+            try a.dupe(u8, id);
+        self.docs.appendAssumeCapacity(kept_json);
         self.id_hashes.appendAssumeCapacity(hash);
         self.by_id.putAssumeCapacity(kept_id, doc);
         self.bytes += json.len;
@@ -499,6 +505,9 @@ pub const Collection = struct {
     scratch: std.heap.ArenaAllocator,
     /// The merge that is being done on another thread, if any.
     running: ?*Running = null,
+    /// Set atomically by the background merge worker once `writeMerged` finishes,
+    /// allowing readers/searches to opportunistically adopt completed merges in ~1 ns.
+    merge_ready: std.atomic.Value(bool) = .init(false),
     /// Held shared by whoever reads what searches see, and alone by the one thread that
     /// writes while it changes any of it. See `find`.
     guard: Io.RwLock = .init,
@@ -514,6 +523,7 @@ pub const Collection = struct {
     const Running = struct {
         thread: std.Thread,
         done: std.atomic.Value(bool) = .init(false),
+        ready_flag: *std.atomic.Value(bool),
         allocator: Allocator,
         io: Io,
         dir: Io.Dir,
@@ -527,6 +537,7 @@ pub const Collection = struct {
         fn work(self: *Running) void {
             self.result = writeMerged(self.allocator, self.io, self.dir, null, self.id, self.old, self.removed);
             self.done.store(true, .release);
+            self.ready_flag.store(true, .release);
         }
 
         fn free(self: *Running) void {
@@ -693,6 +704,32 @@ pub const Collection = struct {
             _ = try col.removeOneHashed(id, hash);
             try col.fresh.add(col.allocator, id, hash, line);
             col.dirty = true;
+        }
+
+        /// Fast path for `action=create`: checks existence under the held batch guard
+        /// without decompressing docs on miss, and inserts if absent. Returns `false` if `id` already exists.
+        pub fn putIfAbsent(self: *Batch, id: []const u8, line: []const u8) !bool {
+            const col = self.collection;
+            if (!self.locked) {
+                col.guard.lockUncancelable(col.io);
+                self.locked = true;
+            }
+            if (col.fresh.by_id.contains(id)) return false;
+            const hash = idHash(id);
+            if (col.disks.items.len > 0) {
+                _ = col.scratch.reset(.retain_capacity);
+                var at = col.disks.items.len;
+                while (at > 0) {
+                    at -= 1;
+                    const disk = col.disks.items[at];
+                    if (disk.live() == 0) continue;
+                    if (try disk.findHashed(col.scratch.allocator(), col.schema, id, hash, disk.deleted) != null) return false;
+                }
+            }
+            try col.log.append(.put, line);
+            try col.fresh.add(col.allocator, id, hash, line);
+            col.dirty = true;
+            return true;
         }
 
         pub fn end(self: *Batch) void {
@@ -1077,15 +1114,21 @@ pub const Collection = struct {
         power.remove(self.options.power, self.io, self.dir, old_name);
         self.log = new_log;
         self.wal_id += 1;
-        self.guard.lockUncancelable(self.io);
-        defer self.guard.unlock(self.io);
-        self.disks.deinit(self.allocator);
-        self.disks = list;
-        self.fresh.clear(self.allocator);
-        // Searches go from the fresh documents they had to the segment of all of them, and
-        // are shown what was removed with what took its place.
-        self.showRemoved();
-        self.dirty = false;
+        {
+            self.guard.lockUncancelable(self.io);
+            defer self.guard.unlock(self.io);
+            self.disks.deinit(self.allocator);
+            self.disks = list;
+            self.fresh.clear(self.allocator);
+            // Searches go from the fresh documents they had to the segment of all of them, and
+            // are shown what was removed with what took its place.
+            self.showRemoved();
+            self.dirty = false;
+        }
+        if (self.hasReadyMerge()) {
+            self.log.commit(self.options.sync) catch {};
+            self.takeUp(false) catch {};
+        }
     }
 
     /// Shows searches the removals from segments on disk that they have not seen. The guard
@@ -1127,19 +1170,27 @@ pub const Collection = struct {
             slot.* = if (disk.deleted_count > 0) try allocator.dupe(u64, disk.deleted) else null;
             copied += 1;
         }
-        running.* = .{ .thread = undefined, .allocator = allocator, .io = self.io, .dir = self.dir, .id = self.next_segment, .old = old, .removed = removed };
+        running.* = .{ .thread = undefined, .ready_flag = &self.merge_ready, .allocator = allocator, .io = self.io, .dir = self.dir, .id = self.next_segment, .old = old, .removed = removed };
         running.thread = try std.Thread.spawn(.{}, Running.work, .{running});
         self.next_segment += 1;
         self.running = running;
     }
 
+    pub inline fn hasReadyMerge(self: *const Collection) bool {
+        return self.merge_ready.load(.acquire);
+    }
+
     /// Takes up the merge done on another thread, once it is done or, with `wait`, now. The
     /// log must be committed: this writes down which documents are removed.
     pub fn takeUp(self: *Collection, wait: bool) !void {
-        const running = self.running orelse return;
+        const running = self.running orelse {
+            self.merge_ready.store(false, .release);
+            return;
+        };
         if (!wait and !running.done.load(.acquire)) return;
         running.thread.join();
         self.running = null;
+        self.merge_ready.store(false, .release);
         defer running.free();
         var start: usize = 0;
         while (self.disks.items[start] != running.old[0]) start += 1;
@@ -1535,6 +1586,10 @@ pub const Collection = struct {
     /// those of a search of one segment; `deleted` and the stage of `search` are not used.
     /// For the thread that writes: other threads call `find`.
     pub fn search(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
+        if (self.hasReadyMerge()) {
+            self.log.commit(self.options.sync) catch {};
+            self.takeUp(false) catch {};
+        }
         try self.refresh();
         return self.find(arena, text, options);
     }
@@ -1983,10 +2038,56 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     if (options.sort.len == 1 and options.facets.len == 0 and options.group_by == null) {
         each.cutoff_key = &cutoff_key;
     }
+    // Cross-segment global score-key cutoff for relevance-only queries: ties on equal score key
+    // break by `a.view < b.view`, so once earlier segments accumulate `page_end` hits whose worst
+    // score key is `K`, later segments cannot contribute any doc with `score.keyBy(rules) >= K`.
+    const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
+    const full_words_stage = if (stage) |st| st.part == .all else true;
+    const track_score_cutoff = full_words_stage and by_relevance and options.group_by == null and page_end > 0 and page_end <= 4096 and views.len > 1;
+    var score_heap_stack: [64]u64 = undefined;
+    var score_heap: []u64 = if (track_score_cutoff)
+        (if (page_end <= score_heap_stack.len) score_heap_stack[0..page_end] else try arena.alloc(u64, page_end))
+    else
+        &.{};
+    var score_heap_len: usize = 0;
+    const rules = options.search.rules;
+
     const results = try arena.alloc(query.Result, views.len);
     for (results, views) |*slot, view| {
         each.deleted = view.deleted;
+        if (track_score_cutoff and score_heap_len == page_end) {
+            each.search.max_score_key = score_heap[0];
+        }
         slot.* = try query.run(arena, view.segment, text, each);
+        if (track_score_cutoff) {
+            for (slot.scores) |sc| {
+                const k = sc.keyBy(rules);
+                if (score_heap_len < page_end) {
+                    score_heap[score_heap_len] = k;
+                    var at = score_heap_len;
+                    score_heap_len += 1;
+                    while (at > 0) {
+                        const parent = (at - 1) / 2;
+                        if (score_heap[parent] >= score_heap[at]) break;
+                        std.mem.swap(u64, &score_heap[parent], &score_heap[at]);
+                        at = parent;
+                    }
+                } else if (k < score_heap[0]) {
+                    score_heap[0] = k;
+                    var at: usize = 0;
+                    while (true) {
+                        var worst = at;
+                        const l = 2 * at + 1;
+                        const r = 2 * at + 2;
+                        if (l < score_heap_len and score_heap[l] > score_heap[worst]) worst = l;
+                        if (r < score_heap_len and score_heap[r] > score_heap[worst]) worst = r;
+                        if (worst == at) break;
+                        std.mem.swap(u64, &score_heap[at], &score_heap[worst]);
+                        at = worst;
+                    }
+                }
+            }
+        }
     }
     return results;
 }

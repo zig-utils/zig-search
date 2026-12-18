@@ -319,39 +319,81 @@ pub const Writer = struct {
     fn putBuckets(self: *Writer, out: *std.ArrayList(u8)) !void {
         const allocator = self.allocator;
         // The documents with a value, by value and then by number.
-        var order: std.ArrayList(u32) = .empty;
-        defer order.deinit(allocator);
+        const KeyDoc = struct { key: u64, doc: u32 };
+        var pairs: std.ArrayList(KeyDoc) = .empty;
+        defer pairs.deinit(allocator);
+        try pairs.ensureTotalCapacity(allocator, self.present.items.len);
         var outside: u32 = 0;
+        var all_present = true;
         for (self.present.items, 0..) |here, doc| {
-            if (!here) continue;
-            if (self.kind == .float and std.math.isNan(self.floats.items[doc])) {
-                outside += 1;
+            if (!here) {
+                all_present = false;
                 continue;
             }
-            try order.append(allocator, @intCast(doc));
-        }
-        const keys = try allocator.alloc(u64, self.present.items.len);
-        defer allocator.free(keys);
-        for (order.items) |doc| keys[doc] = self.bucketKey(doc);
-        std.sort.pdq(u32, order.items, keys, struct {
-            fn lessThan(by: []const u64, a: u32, b: u32) bool {
-                return if (by[a] != by[b]) by[a] < by[b] else a < b;
+            if (self.kind == .float and std.math.isNan(self.floats.items[doc])) {
+                outside += 1;
+                all_present = false;
+                continue;
             }
-        }.lessThan);
+            pairs.appendAssumeCapacity(.{ .key = self.bucketKey(@intCast(doc)), .doc = @intCast(doc) });
+        }
+
+        const n = pairs.items.len;
+        const order = try allocator.alloc(u32, n);
+        defer allocator.free(order);
+        if (n >= 256) {
+            // Stable 8-bit LSD radix sort over `{key, doc}`: linear O(N), zero indirect cache
+            // misses, preserves ascending `doc` tie-breaking, and skips invariant byte passes.
+            const scratch = try allocator.alloc(KeyDoc, n);
+            defer allocator.free(scratch);
+            var src: []KeyDoc = pairs.items;
+            var dst: []KeyDoc = scratch;
+            var counts: [8][256]u32 = @splat(@splat(0));
+            for (src) |item| {
+                inline for (0..8) |b| {
+                    counts[b][@as(u8, @truncate(item.key >> @intCast(b * 8)))] += 1;
+                }
+            }
+            inline for (0..8) |b| {
+                const first_byte: u8 = @truncate(src[0].key >> @intCast(b * 8));
+                if (counts[b][first_byte] != n) {
+                    var sum: u32 = 0;
+                    for (&counts[b]) |*c| {
+                        const tmp = c.*;
+                        c.* = sum;
+                        sum += tmp;
+                    }
+                    for (src) |item| {
+                        const bucket: u8 = @truncate(item.key >> @intCast(b * 8));
+                        dst[counts[b][bucket]] = item;
+                        counts[b][bucket] += 1;
+                    }
+                    std.mem.swap([]KeyDoc, &src, &dst);
+                }
+            }
+            for (order, src) |*slot, item| slot.* = item.doc;
+        } else {
+            std.sort.pdq(KeyDoc, pairs.items, {}, struct {
+                fn lt(_: void, a: KeyDoc, b: KeyDoc) bool {
+                    return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                }
+            }.lt);
+            for (order, pairs.items) |*slot, item| slot.* = item.doc;
+        }
 
         const size: usize = if (self.bucket_docs > 0)
             self.bucket_docs
         else
-            @max(least_bucket_docs, (order.items.len + most_buckets - 1) / most_buckets);
+            @max(least_bucket_docs, (n + most_buckets - 1) / most_buckets);
         const fan: usize = @max(self.bucket_fan, 1);
-        const count = (order.items.len + size - 1) / size;
+        const count = (n + size - 1) / size;
         const groups = (count + fan - 1) / fan;
         try putInt(allocator, out, u32, @intCast(count));
         try putInt(allocator, out, u32, @intCast(fan));
         try putInt(allocator, out, u32, outside);
 
         for (0..count) |bucket| {
-            const run = order.items[bucket * size .. @min((bucket + 1) * size, order.items.len)];
+            const run = order[bucket * size .. @min((bucket + 1) * size, n)];
             switch (self.kind) {
                 .int => {
                     try putInt(allocator, out, i64, self.ints.items[run[0]]);
@@ -381,12 +423,26 @@ pub const Writer = struct {
         var docs: std.ArrayList(u32) = .empty;
         defer docs.deinit(allocator);
         // A bucket's list, then a group's: `per` buckets each.
-        for ([_]usize{ 1, fan }, [_]usize{ count, groups }) |per, lists_of| {
+        for ([_]usize{ 1, fan }, [_]usize{ count, groups }, 0..) |per, lists_of, pass_idx| {
             for (0..lists_of) |at| {
                 try putInt(allocator, out, u64, lists.items.len);
                 docs.clearRetainingCapacity();
-                try docs.appendSlice(allocator, order.items[at * per * size .. @min((at + 1) * per * size, order.items.len)]);
-                std.sort.pdq(u32, docs.items, {}, std.sort.asc(u32));
+                if (pass_idx == 1 and groups == 1) {
+                    // Single group covers all valid docs: original doc order is already sorted!
+                    try docs.ensureTotalCapacity(allocator, n);
+                    if (all_present) {
+                        for (0..n) |d| docs.appendAssumeCapacity(@intCast(d));
+                    } else {
+                        for (self.present.items, 0..) |here, d| {
+                            if (!here) continue;
+                            if (self.kind == .float and std.math.isNan(self.floats.items[d])) continue;
+                            docs.appendAssumeCapacity(@intCast(d));
+                        }
+                    }
+                } else {
+                    try docs.appendSlice(allocator, order[at * per * size .. @min((at + 1) * per * size, n)]);
+                    std.sort.pdq(u32, docs.items, {}, std.sort.asc(u32));
+                }
                 try postings.encode(allocator, docs.items, &lists);
             }
         }
@@ -435,9 +491,36 @@ pub const Writer = struct {
         try out.append(allocator, @intFromBool(several));
         try out.append(allocator, width);
         if (!several) {
-            for (self.starts.items, 0..) |first, doc| {
-                const end = if (doc + 1 < self.starts.items.len) self.starts.items[doc + 1] else self.held.items.len;
-                try putWidth(allocator, out, if (end > first) number_of[self.held.items[first]] + 1 else 0, width);
+            const n_docs = self.starts.items.len;
+            const dst = try out.addManyAsSlice(allocator, n_docs * width);
+            const held = self.held.items;
+            const starts = self.starts.items;
+            switch (width) {
+                0 => {},
+                1 => for (0..n_docs) |doc| {
+                    const first = starts[doc];
+                    const end = if (doc + 1 < n_docs) starts[doc + 1] else held.len;
+                    dst[doc] = if (end > first) @intCast(number_of[held[first]] + 1) else 0;
+                },
+                2 => for (0..n_docs) |doc| {
+                    const first = starts[doc];
+                    const end = if (doc + 1 < n_docs) starts[doc + 1] else held.len;
+                    const v: u16 = if (end > first) @intCast(number_of[held[first]] + 1) else 0;
+                    std.mem.writeInt(u16, dst[doc * 2 ..][0..2], v, .little);
+                },
+                4 => for (0..n_docs) |doc| {
+                    const first = starts[doc];
+                    const end = if (doc + 1 < n_docs) starts[doc + 1] else held.len;
+                    const v: u32 = if (end > first) number_of[held[first]] + 1 else 0;
+                    std.mem.writeInt(u32, dst[doc * 4 ..][0..4], v, .little);
+                },
+                else => for (0..n_docs) |doc| {
+                    const first = starts[doc];
+                    const end = if (doc + 1 < n_docs) starts[doc + 1] else held.len;
+                    var tmp: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &tmp, if (end > first) number_of[held[first]] + 1 else 0, .little);
+                    @memcpy(dst[doc * width ..][0..width], tmp[0..width]);
+                },
             }
             return self.putLists(out, sorted);
         }
