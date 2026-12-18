@@ -1930,7 +1930,7 @@ pub const Segment = struct {
         // filter required group, stream decoded 128-doc blocks straight to `visitor` with zero
         // bitset allocation/scatter and zero `Union`/`Intersection` min-heap overhead!
         const unordered_visitor = @hasDecl(@TypeOf(visitor.*), "unordered");
-        const single_entry_disjoint = found.len == 1 and !hasInfix(options, .always) and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms);
+        const single_entry_disjoint = found.len == 1 and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms, hasInfix(options, .always));
         const single_disjoint = found.len == 1 and
             (found[0].len == 1 or (unordered_visitor and single_entry_disjoint));
         const no_narrower_req = smallest_req == std.math.maxInt(u64) or smallest_req * 2 >= fewest;
@@ -2383,9 +2383,9 @@ pub const Segment = struct {
     /// True when all posting lists in `sources` came from a single `addEntry` call
     /// (same field rank, same exactness, no synonym/long-prefix overlap) and are therefore
     /// strictly pairwise disjoint.
-    fn sourcesAreSingleEntry(sources: []const Source, word: Word, synonyms: ?Synonyms) bool {
+    fn sourcesAreSingleEntry(sources: []const Source, word: Word, synonyms: ?Synonyms, has_infix: bool) bool {
         if (sources.len <= 1) return true;
-        if (synonyms != null) return false;
+        if (synonyms != null or has_infix) return false;
         if (word.as_prefix and word.chars > 2) return false;
         const r0 = sources[0].rank;
         const e0 = sources[0].exact;
@@ -2412,7 +2412,7 @@ pub const Segment = struct {
                 var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo, .infix = options.infix, .infix_modes = options.infix_modes };
                 const found0 = try searcher.sources(ready.words[0], .without_typos);
                 if (found0.len == 0) return null;
-                if (sourcesAreSingleEntry(found0, ready.words[0], null)) {
+                if (sourcesAreSingleEntry(found0, ready.words[0], null, hasInfix(options, .always))) {
                     var total: usize = 0;
                     for (found0) |src| total += postings.Iterator.init(src.list).len();
                     if (total == 0) return null;
@@ -2471,7 +2471,7 @@ pub const Segment = struct {
             if (slot.len == 0) return 0;
         }
 
-        if (found.len == 1 and options.allow == null and (found[0].len == 1 or (ready.fields.len == 1 and !words[0].as_prefix and options.synonyms == null))) {
+        if (found.len == 1 and options.allow == null and (found[0].len == 1 or (ready.fields.len == 1 and !words[0].as_prefix and options.synonyms == null and !hasInfix(options, .always)))) {
             var total: usize = 0;
             for (found[0]) |src| total += postings.Iterator.init(src.list).len();
             return @min(target, total);
@@ -2660,7 +2660,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
             const text = try std.mem.concat(arena, u8, &.{ words[i].text, words[i + 1].text });
             if (text.len > analysis.max_token_len) continue;
             const joined = Word{ .text = text, .chars = words[i].chars + words[i + 1].chars, .typos = 0, .as_prefix = words[i + 1].as_prefix };
-            if (!known(fields, joined)) continue;
+            if (!known(fields, joined, options)) continue;
             const other = try arena.alloc(Word, n - 1);
             @memcpy(other[0..i], words[0..i]);
             other[i] = joined;
@@ -2677,7 +2677,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
                 if (at >= word.text.len) break;
                 const left = Word{ .text = word.text[0..at], .chars = chars, .typos = 0 };
                 const right = Word{ .text = word.text[at..], .chars = word.chars -| chars, .typos = 0, .as_prefix = word.as_prefix };
-                if (!known(fields, left) or !known(fields, right)) continue;
+                if (!known(fields, left, options) or !known(fields, right, options)) continue;
                 const other = try arena.alloc(Word, n + 1);
                 @memcpy(other[0..i], words[0..i]);
                 other[i] = left;
@@ -2728,15 +2728,25 @@ fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Wor
 }
 
 /// Whether any searched field has a term this word can match as typed.
-fn known(fields: []const *const Segment.Field, word: Word) bool {
-    for (fields) |candidate| {
+fn known(fields: []const *const Segment.Field, word: Word, options: SearchOptions) bool {
+    for (fields, 0..) |candidate, i| {
         if (candidate.dictionary.get(word.text) != null) return true;
-        if (!word.as_prefix) continue;
-        if (word.chars <= 2) {
-            if (candidate.prefixes.get(word.text) != null) return true;
-        } else {
-            const automaton = fst.Prefix{ .prefix = word.text };
-            var stream = candidate.dictionary.search(&automaton);
+        if (word.as_prefix) {
+            if (word.chars <= 2) {
+                if (candidate.prefixes.get(word.text) != null) return true;
+            } else {
+                const automaton = fst.Prefix{ .prefix = word.text };
+                var stream = candidate.dictionary.search(&automaton);
+                if (stream.next() != null) return true;
+            }
+        }
+        const mode: Infix = if (options.infix_modes.len > 0)
+            (if (i < options.infix_modes.len) options.infix_modes[i] else .off)
+        else
+            options.infix;
+        if (mode == .always and word.text.len > 0) {
+            const sub = fst.Substring.init(word.text);
+            var stream = candidate.dictionary.search(&sub);
             if (stream.next() != null) return true;
         }
     }
@@ -2843,6 +2853,14 @@ const Searcher = struct {
             return if (field_idx < self.infix_modes.len) self.infix_modes[field_idx] else .off;
         }
         return self.infix;
+    }
+
+    inline fn hasInfixAlways(self: *const Searcher) bool {
+        if (self.infix_modes.len > 0) {
+            for (self.infix_modes) |m| if (m == .always) return true;
+            return false;
+        }
+        return self.infix == .always;
     }
 
     fn allows(self: *const Searcher, doc: u32) bool {
@@ -3463,7 +3481,7 @@ const Searcher = struct {
                     const single_disjoint = first_class and room > 0 and room <= 4096 and
                         col.present.len == 0 and (col.kind == .int or col.kind == .float) and
                         (self.allow == null or (self.allow.?.required.len == 0 and self.allow.?.deleted_count == 0 and self.allow.?.fast_filter != null)) and
-                        (end - first == 1 or Segment.sourcesAreSingleEntry(found[first..end], self.words[0], self.synonyms));
+                        (end - first == 1 or Segment.sourcesAreSingleEntry(found[first..end], self.words[0], self.synonyms, self.hasInfixAlways()));
                     if (single_disjoint) {
                         const Entry = struct {
                             key: u64,

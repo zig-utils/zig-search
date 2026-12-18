@@ -2185,32 +2185,14 @@ fn any(flags: []const bool) bool {
     return false;
 }
 
-/// Does for all segments together what a search of one segment does for itself: the query as
-/// typed if enough match, else every way; and if nothing has every word, without one of them,
-/// and then with fewer and fewer from the start.
-fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
-    if (options.alternatives.len > 0) {
-        var no_drop = options;
-        no_drop.search.drop_words = false;
-        const results = try runAll(arena, views, text, no_drop, null, page_end);
-        if (anyFound(results) or !options.search.drop_words or late(options, partial)) return results;
-        var fallback = options;
-        fallback.alternatives = &.{};
-        return staged(arena, views, text, fallback, page_end, partial);
-    }
-    const outline = try views[0].segment.outline(arena, text, options.search) orelse return runAll(arena, views, text, options, null, page_end);
-    const typos = outline.typos;
-    const n = typos.len;
-    const enough = @min(options.search.typos_below, @max(page_end, 1));
-    const may_expand = enough > 0 and (any(typos) or options.search.split_join);
-
-    var results: []query.Result = undefined;
+fn stagedAll(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, any_typos: bool, enough: usize) ![]query.Result {
+    const may_expand = enough > 0 and (any_typos or options.search.split_join);
     if (page_end >= enough or !may_expand) {
         // Optimistically run `.as_typed` once instead of probing with `wayFor()` + re-running `runAll()`.
         // When >= `enough` documents match as typed (the vast majority of queries), this eliminates
         // the entire redundant `wayFor()` search pass!
         const as_typed = [_]segment_mod.Way{.as_typed};
-        results = try runAll(arena, views, text, options, .{ .part = .all, .ways = &as_typed }, page_end);
+        const results = try runAll(arena, views, text, options, .{ .part = .all, .ways = &as_typed }, page_end);
         if (may_expand) {
             var total_matched: usize = 0;
             for (results) |r| {
@@ -2219,19 +2201,78 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
             }
             if (total_matched < enough) {
                 const every_way = [_]segment_mod.Way{.every_way};
-                results = try runAll(arena, views, text, options, .{ .part = .all, .ways = &every_way }, page_end);
+                return runAll(arena, views, text, options, .{ .part = .all, .ways = &every_way }, page_end);
             }
         }
-    } else {
-        const one = try arena.alloc(segment_mod.Way, 1);
-        one[0] = try wayFor(arena, views, text, options, .all, any(typos), enough);
-        results = try runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
+        return results;
     }
+    const one = try arena.alloc(segment_mod.Way, 1);
+    one[0] = try wayFor(arena, views, text, options, .all, any_typos, enough);
+    return runAll(arena, views, text, options, .{ .part = .all, .ways = one }, page_end);
+}
+
+fn anySegmentMatches(arena: Allocator, views: []const View, text: []const u8, options: query.Options, way: segment_mod.Way) !bool {
+    var ways = [_]segment_mod.Way{way};
+    var probe = options;
+    probe.limit = 1;
+    probe.offset = 0;
+    probe.count = false;
+    probe.facets = &.{};
+    probe.group_by = null;
+    probe.group_by_fields = &.{};
+    probe.sort = &.{};
+    probe.alternatives = &.{};
+    probe.alternative_plans = &.{};
+    const res = try runAll(arena, views, text, probe, .{ .part = .all, .ways = &ways }, 1);
+    return anyFound(res);
+}
+
+fn planAlternative(arena: Allocator, views: []const View, qtext: []const u8, options: query.Options) !query.AlternativePlan {
+    const outline = try views[0].segment.outline(arena, qtext, options.search) orelse return .{ .way = .as_typed, .promote_infix = false };
+    const any_typos = any(outline.typos);
+    const threshold = options.search.typos_below;
+    const way = try wayFor(arena, views, qtext, options, .all, any_typos, threshold);
+    if (!segment_mod.hasInfix(options.search, .fallback)) return .{ .way = way, .promote_infix = false };
+    // Check whether any segment matches `qtext` without infix before promoting `.fallback -> .always`.
+    const matched_without_infix = try anySegmentMatches(arena, views, qtext, options, way);
+    if (matched_without_infix) return .{ .way = way, .promote_infix = false };
+    var promoted = options;
+    promoted.search = try segment_mod.promoteInfixFallback(arena, options.search);
+    const pway = try wayFor(arena, views, qtext, promoted, .all, any_typos, threshold);
+    return .{ .way = pway, .promote_infix = true };
+}
+
+/// Does for all segments together what a search of one segment does for itself: the query as
+/// typed if enough match, else every way; and if nothing has every word, without one of them,
+/// and then with fewer and fewer from the start.
+fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
+    if (options.alternatives.len > 0) {
+        var no_drop = options;
+        no_drop.search.drop_words = false;
+        const plans = try arena.alloc(query.AlternativePlan, options.alternatives.len + 1);
+        plans[0] = try planAlternative(arena, views, text, no_drop);
+        for (options.alternatives, 0..) |alt, i| {
+            plans[i + 1] = try planAlternative(arena, views, alt, no_drop);
+        }
+        no_drop.alternative_plans = plans;
+        const results = try runAll(arena, views, text, no_drop, null, page_end);
+        if (anyFound(results) or !options.search.drop_words or late(options, partial)) return results;
+        var fallback = options;
+        fallback.alternatives = &.{};
+        fallback.alternative_plans = &.{};
+        return staged(arena, views, text, fallback, page_end, partial);
+    }
+    const outline = try views[0].segment.outline(arena, text, options.search) orelse return runAll(arena, views, text, options, null, page_end);
+    const typos = outline.typos;
+    const n = typos.len;
+    const enough = @min(options.search.typos_below, @max(page_end, 1));
+
+    var results = try stagedAll(arena, views, text, options, page_end, any(typos), enough);
     if (anyFound(results)) return results;
     if (segment_mod.hasInfix(options.search, .fallback) and !late(options, partial)) {
         var promoted = options;
         promoted.search = try segment_mod.promoteInfixFallback(arena, options.search);
-        const infix_results = try staged(arena, views, text, promoted, page_end, partial);
+        const infix_results = try stagedAll(arena, views, text, promoted, page_end, any(typos), enough);
         if (anyFound(infix_results)) return infix_results;
     }
     if (n == 1 or !options.search.drop_words) return results;

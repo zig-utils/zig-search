@@ -93,6 +93,14 @@ pub const Options = struct {
     /// Optional cross-segment sort-key upper bound (`floatKey(a)` or numeric sortKey) shared
     /// across segments in `runAll()` so later segments immediately prune worse buckets/docs.
     cutoff_key: ?*u64 = null,
+    /// Internal per-alternative execution plan computed globally by multi-segment collections
+    /// (`index 0` = primary query, `index 1..` = `alternatives[i - 1]`).
+    alternative_plans: []const AlternativePlan = &.{},
+};
+
+pub const AlternativePlan = struct {
+    way: segment.Way = .every_way,
+    promote_infix: bool = false,
 };
 
 /// A set of documents by number: document `doc` is bit `(doc + offset) % 64` of word
@@ -353,7 +361,15 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         var pass: usize = 0;
         while (pass <= options.alternatives.len) : (pass += 1) {
             const qtext = if (pass == 0) text else options.alternatives[pass - 1];
-            const res = try index.search(arena, qtext, alt_search);
+            var pass_search = alt_search;
+            var way_buf: [1]segment.Way = undefined;
+            if (pass < options.alternative_plans.len) {
+                const plan = options.alternative_plans[pass];
+                if (plan.promote_infix) pass_search = try segment.promoteInfixFallback(arena, pass_search);
+                way_buf[0] = plan.way;
+                pass_search.stage = .{ .part = .all, .ways = &way_buf };
+            }
+            const res = try index.search(arena, qtext, pass_search);
             all_exhaustive = all_exhaustive and res.exhaustive;
             for (res.docs, res.scores) |doc, sc| {
                 const gop = try seen_map.getOrPut(arena, doc);

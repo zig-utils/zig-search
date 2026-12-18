@@ -518,7 +518,7 @@ const Merger = struct {
     /// dictionary to them: see `segment.Builder.writePairs`.
     fn writePairs(self: *Merger, index: usize, common: []const []const u8, area_start: u64) ![]u8 {
         const allocator = self.allocator;
-        var dictionary = try fst.Builder.init(allocator, .{});
+        var dictionary = try fst.Builder.init(allocator, .{ .registry_cells = if (common.len == 0) 16 else (1 << 14) });
         defer dictionary.deinit();
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
