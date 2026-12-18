@@ -690,8 +690,8 @@ const MergeDoc = struct {
     cols: ?FuzzCols,
 };
 
-fn mergeBuilder(allocator: std.mem.Allocator, options: search.merge.Options, docs: []const MergeDoc) ![]u8 {
-    var builder = try segment_mod.Builder.init(allocator, &fuzz_fields, .{});
+fn mergeBuilder(allocator: std.mem.Allocator, options: search.merge.Options, text_cfg: search.analysis.Config, docs: []const MergeDoc) ![]u8 {
+    var builder = try segment_mod.Builder.init(allocator, &fuzz_fields, text_cfg);
     defer builder.deinit();
     try builder.setColumns(&fuzz_specs);
     builder.pair_min_docs = options.pair_min_docs;
@@ -717,6 +717,8 @@ fn fuzzMerge(allocator: std.mem.Allocator, random: std.Random, iterations: usize
     for (0..iterations) |_| {
         _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
+        const stem_choices = [_]search.analysis.StemLanguage{ .none, .none, .english, .french, .german };
+        const text_cfg = search.analysis.Config{ .stem = stem_choices[random.uintLessThan(usize, stem_choices.len)] };
         const options = search.merge.Options{
             .pair_min_docs = 1 + random.uintLessThan(u32, 40),
             .bucket_docs = 1 + random.uintLessThan(u32, 12),
@@ -752,7 +754,7 @@ fn fuzzMerge(allocator: std.mem.Allocator, random: std.Random, iterations: usize
         for (sources, 0..) |*source, piece| {
             const to = if (piece + 1 == pieces) docs.len else from + random.uintAtMost(usize, docs.len - from);
             const segment = try arena.create(segment_mod.Segment);
-            segment.* = try segment_mod.Segment.init(arena, try mergeBuilder(arena, options, docs[from..to]));
+            segment.* = try segment_mod.Segment.init(arena, try mergeBuilder(arena, options, text_cfg, docs[from..to]));
             const bits = try arena.alloc(u64, (to - from + 63) / 64);
             @memset(bits, 0);
             const odds = ([_]u8{ 0, 0, 1, 4, 8 })[random.uintLessThan(usize, 5)];
@@ -768,8 +770,18 @@ fn fuzzMerge(allocator: std.mem.Allocator, random: std.Random, iterations: usize
         const maps = try search.merge.remaps(arena, sources);
         var out: std.Io.Writer.Allocating = .init(arena);
         const len = try search.merge.merge(arena, sources, maps, &out.writer, options);
-        const want = try mergeBuilder(arena, options, kept.items);
-        if (len != want.len or !std.mem.eql(u8, want, out.written())) return error.FuzzMergeDiffers;
+        const want = try mergeBuilder(arena, options, text_cfg, kept.items);
+        if (len != want.len or !std.mem.eql(u8, want, out.written())) {
+            const got_b = out.written();
+            var diff_at: usize = 0;
+            while (diff_at < @min(want.len, got_b.len) and want[diff_at] == got_b[diff_at]) diff_at += 1;
+            std.debug.print("FuzzMergeDiffers: stem={} want_len={d} got_len={d} first_diff={d} want_byte={?d} got_byte={?d}\n", .{
+                text_cfg.stem, want.len, got_b.len, diff_at,
+                if (diff_at < want.len) want[diff_at] else null,
+                if (diff_at < got_b.len) got_b[diff_at] else null,
+            });
+            return error.FuzzMergeDiffers;
+        }
 
         // With blocks of stored documents copied where they can be, the documents and
         // everything else still read the same.
@@ -1269,8 +1281,17 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     }
     options.facets = facet_requests[0..facet_count];
 
-    const group_names = [_]?[]const u8{ null, null, "rank", "score", "country", "tags" };
-    options.group_by = group_names[random.uintLessThan(usize, group_names.len)];
+    const group_cols = [_][]const u8{ "rank", "score", "country", "tags" };
+    var group_buf: [2][]const u8 = undefined;
+    const group_mode = random.uintLessThan(u8, 6);
+    if (group_mode == 2 or group_mode == 3) {
+        options.group_by = group_cols[random.uintLessThan(usize, group_cols.len)];
+    } else if (group_mode == 4 or group_mode == 5) {
+        group_buf[0] = group_cols[random.uintLessThan(usize, group_cols.len)];
+        group_buf[1] = group_cols[random.uintLessThan(usize, group_cols.len)];
+        options.group_by_fields = group_buf[0..2];
+    }
+    options.group_missing_values = random.boolean();
 
     const result = try query.run(arena, segment, text.items, options);
 
@@ -1304,7 +1325,7 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     // without the rest.
     var then_other = sort_count > 1 and sorts[0].kind == .relevance;
     for (sorts[@min(1, sort_count)..sort_count]) |sort| then_other = then_other and sort.kind != .relevance;
-    const counts = facet_count > 0 or options.group_by != null or options.count or (n > 0 and !by_relevance and !then_other and options.read_ahead == 0);
+    const counts = facet_count > 0 or query.hasGroup(options) or options.count or (n > 0 and !by_relevance and !then_other and options.read_ahead == 0);
     if (counts and !result.found_exact) return fail(error.FuzzQueryNotCounted, text.items, filter_gen.text.items, options);
 
     // Facets, over every match.
@@ -1367,36 +1388,54 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
 
     // Groups, and the page.
     var want_docs: std.ArrayList(u32) = .empty;
-    if (options.group_by) |name| {
-        var groups: std.ArrayList(std.ArrayList(u32)) = .empty;
-        var by_value: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    var single_gfield: [1][]const u8 = undefined;
+    const gfields = query.groupFields(options, &single_gfield);
+    if (gfields.len > 0) {
+        const GroupBucket = struct { docs: std.ArrayList(u32) = .empty, total: usize = 0 };
+        const TupleKey = struct { p0: bool, v0: u64, p1: bool, v1: u64 };
+        const partOf = struct {
+            fn of(col: FuzzCols, name: []const u8) ?u64 {
+                return if (std.mem.eql(u8, name, "rank"))
+                    (if (col.rank) |rank| @as(u64, @bitCast(rank)) else null)
+                else if (std.mem.eql(u8, name, "score"))
+                    (if (col.score) |score| @as(u64, @bitCast(score)) else null)
+                else if (std.mem.eql(u8, name, "country"))
+                    (if (col.country) |country| @as(u64, country) else null)
+                else if (col.tags == 0)
+                    null
+                else
+                    @as(u64, col.tags);
+            }
+        }.of;
+        var groups: std.ArrayList(GroupBucket) = .empty;
+        var by_value: std.AutoHashMapUnmanaged(TupleKey, usize) = .empty;
         for (all.items) |hit| {
             const col = cols[hit.doc];
-            const value: ?u64 = if (std.mem.eql(u8, name, "rank"))
-                (if (col.rank) |rank| @as(u64, @bitCast(rank)) else null)
-            else if (std.mem.eql(u8, name, "score"))
-                (if (col.score) |score| @as(u64, @bitCast(score)) else null)
-            else if (std.mem.eql(u8, name, "country"))
-                (if (col.country) |country| @as(u64, country) else null)
-            else if (col.tags == 0)
-                null
-            else
-                @as(u64, col.tags);
+            const v0 = partOf(col, gfields[0]);
+            const v1: ?u64 = if (gfields.len > 1) partOf(col, gfields[1]) else null;
+            const missing = v0 == null and v1 == null;
             var at = groups.items.len;
-            if (value) |known| {
-                const entry = try by_value.getOrPut(arena, known);
+            if (!missing or options.group_missing_values) {
+                const tkey = TupleKey{
+                    .p0 = v0 != null,
+                    .v0 = v0 orelse 0,
+                    .p1 = v1 != null,
+                    .v1 = v1 orelse 0,
+                };
+                const entry = try by_value.getOrPut(arena, tkey);
                 if (entry.found_existing) at = entry.value_ptr.* else entry.value_ptr.* = at;
             }
-            if (at == groups.items.len) try groups.append(arena, .empty);
-            if (groups.items[at].items.len < options.group_limit) try groups.items[at].append(arena, hit.doc);
+            if (at == groups.items.len) try groups.append(arena, .{});
+            groups.items[at].total += 1;
+            if (groups.items[at].docs.items.len < options.group_limit) try groups.items[at].docs.append(arena, hit.doc);
         }
         if (result.found_groups != groups.items.len) return fail(error.FuzzGroupCount, text.items, filter_gen.text.items, options);
         const first = @min(options.offset, groups.items.len);
         const end = @min(page_end, groups.items.len);
         if (result.groups.len != end - first) return fail(error.FuzzGroupPage, text.items, filter_gen.text.items, options);
         for (groups.items[first..end], result.groups) |members, got| {
-            if (got.first != want_docs.items.len or got.len != members.items.len) return fail(error.FuzzGroupShape, text.items, filter_gen.text.items, options);
-            try want_docs.appendSlice(arena, members.items);
+            if (got.first != want_docs.items.len or got.len != members.docs.items.len or got.total != members.total) return fail(error.FuzzGroupShape, text.items, filter_gen.text.items, options);
+            try want_docs.appendSlice(arena, members.docs.items);
         }
     } else {
         const first = @min(options.offset, all.items.len);
@@ -1825,14 +1864,55 @@ fn fuzzCollectionQuery(
     const facet_count = if (random.uintLessThan(u8, 3) == 0) 1 + random.uintLessThan(usize, 2) else 0;
     for (facet_requests[0..facet_count]) |*request| request.* = facet_choices[random.uintLessThan(usize, facet_choices.len)];
     options.facets = facet_requests[0..facet_count];
-    options.group_by = ([_]?[]const u8{ null, null, null, "country", "rank", "tags", "score" })[random.uintLessThan(usize, 7)];
+    const infix_choices = [_]segment_mod.Infix{ .off, .off, .off, .always, .fallback };
+    options.search.infix = infix_choices[random.uintLessThan(usize, infix_choices.len)];
+    // Occasionally pass multi-word synonym alternatives to fuzz exact union counts/facets/groups.
+    var alts_buf: [2][]const u8 = undefined;
+    if (text.items.len > 0 and random.uintLessThan(u8, 6) == 0) {
+        const alt_count = 1 + random.uintLessThan(usize, 2);
+        for (0..alt_count) |ai| {
+            var alt_text: std.ArrayList(u8) = .empty;
+            for (0..1 + random.uintLessThan(usize, 2)) |_| {
+                const pick = random.uintLessThan(usize, fuzz_vocabulary.len);
+                try alt_text.appendSlice(arena, fuzz_vocabulary[pick]);
+                try alt_text.append(arena, ' ');
+            }
+            alts_buf[ai] = alt_text.items;
+        }
+        options.alternatives = alts_buf[0..alt_count];
+    }
+    const cgroup_cols = [_][]const u8{ "country", "rank", "tags", "score" };
+    var cgroup_buf: [2][]const u8 = undefined;
+    const cgroup_mode = random.uintLessThan(u8, 7);
+    if (cgroup_mode == 3 or cgroup_mode == 4) {
+        options.group_by = cgroup_cols[random.uintLessThan(usize, cgroup_cols.len)];
+    } else if (cgroup_mode == 5 or cgroup_mode == 6) {
+        cgroup_buf[0] = cgroup_cols[random.uintLessThan(usize, cgroup_cols.len)];
+        cgroup_buf[1] = cgroup_cols[random.uintLessThan(usize, cgroup_cols.len)];
+        options.group_by_fields = cgroup_buf[0..2];
+    }
+    options.group_missing_values = random.boolean();
+
+    // Occasionally apply `without` or `only` document ID restrictions.
+    var id_list_buf: [3][]const u8 = undefined;
+    if (model.docs.items.len > 0 and random.uintLessThan(u8, 5) == 0) {
+        const k = 1 + random.uintLessThan(usize, @min(@as(usize, 3), model.docs.items.len));
+        for (0..k) |idx| {
+            id_list_buf[idx] = model.docs.items[random.uintLessThan(usize, model.docs.items.len)].id;
+        }
+        if (random.boolean()) {
+            options.without = id_list_buf[0..k];
+        } else {
+            options.only = id_list_buf[0..k];
+        }
+    }
 
     const got = try collection.search(arena, text.items, options);
 
     const fail = struct {
         fn because(what: anyerror, query_text: []const u8, filter: []const u8, with: query.Options) anyerror {
-            std.debug.print("collection query '{s}' filter '{s}' sort {any} facets {d} group {?s} offset {d} limit {d} count {} prefix {} typos {d} below {d} drop {} sj {}\n", .{
-                query_text,         filter,            with.sort,               with.facets.len,        with.group_by,          with.offset, with.limit, with.count,
+            std.debug.print("collection query '{s}' filter '{s}' sort {any} facets {d} group {?s} gfields {d} gmiss {} infix {} alts {d} without {d} only {} offset {d} limit {d} count {} prefix {} typos {d} below {d} drop {} sj {}\n", .{
+                query_text,         filter,            with.sort,               with.facets.len,        with.group_by,          with.group_by_fields.len, with.group_missing_values, with.search.infix, with.alternatives.len, with.without.len, with.only != null, with.offset, with.limit, with.count,
                 with.search.prefix, with.search.typos, with.search.typos_below, with.search.drop_words, with.search.split_join,
             });
             return what;
@@ -1855,7 +1935,41 @@ fn fuzzCollectionQuery(
     defer allocator.free(bytes);
     var one = try segment_mod.Segment.init(allocator, bytes);
     defer one.deinit(allocator);
-    const want = try query.run(arena, &one, text.items, options);
+    var one_options = options;
+    one_options.without = &.{};
+    one_options.only = null;
+    if (options.without.len > 0 or options.only != null) {
+        const words_needed = (model.docs.items.len + 63) / 64;
+        const del_bits = try arena.alloc(u64, words_needed);
+        @memset(del_bits, 0);
+        var del_count: usize = 0;
+        for (model.docs.items, 0..) |doc, di| {
+            var excluded = false;
+            if (options.without.len > 0) {
+                for (options.without) |wid| {
+                    if (std.mem.eql(u8, wid, doc.id)) {
+                        excluded = true;
+                        break;
+                    }
+                }
+            }
+            if (!excluded) if (options.only) |only_ids| {
+                excluded = true;
+                for (only_ids) |oid| {
+                    if (std.mem.eql(u8, oid, doc.id)) {
+                        excluded = false;
+                        break;
+                    }
+                }
+            };
+            if (excluded) {
+                del_bits[di / 64] |= @as(u64, 1) << @intCast(di % 64);
+                del_count += 1;
+            }
+        }
+        if (del_count > 0) one_options.deleted = .{ .bits = del_bits, .count = @intCast(del_count) };
+    }
+    const want = try query.run(arena, &one, text.items, one_options);
 
     if (got.hits.len != want.docs.len) {
         std.debug.print("want {d} documents, got {d}\n", .{ want.docs.len, got.hits.len });
@@ -1873,11 +1987,11 @@ fn fuzzCollectionQuery(
     }
     if (want.found_exact and got.found_exact and want.found != got.found) return fail(error.FuzzCollectionFound, text.items, filter_text, options);
     if (want.found_exact and got.found > want.found) return fail(error.FuzzCollectionFound, text.items, filter_text, options);
-    if ((facet_count > 0 or options.group_by != null or options.count) and !got.found_exact) return fail(error.FuzzCollectionNotCounted, text.items, filter_text, options);
-    if (options.group_by != null) {
+    if ((facet_count > 0 or query.hasGroup(options) or options.count) and !got.found_exact) return fail(error.FuzzCollectionNotCounted, text.items, filter_text, options);
+    if (query.hasGroup(options)) {
         if (got.found_groups != want.found_groups or got.groups.len != want.groups.len) return fail(error.FuzzCollectionGroups, text.items, filter_text, options);
         for (got.groups, want.groups) |a, b| {
-            if (a.first != b.first or a.len != b.len) return fail(error.FuzzCollectionGroups, text.items, filter_text, options);
+            if (a.first != b.first or a.len != b.len or a.total != b.total) return fail(error.FuzzCollectionGroups, text.items, filter_text, options);
         }
     }
     for (got.facets, want.facets) |a, b| {
