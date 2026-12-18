@@ -830,7 +830,8 @@ const Merger = struct {
 
         var footer: std.ArrayList(u8) = .empty;
         defer footer.deinit(allocator);
-        try putInt(allocator, &footer, u8, @backingInt(model.config.split));
+        const text_flags: u8 = (@as(u8, @backingInt(model.config.split)) & 0x03) | (@as(u8, @intFromEnum(model.config.stem)) << 2);
+        try putInt(allocator, &footer, u8, text_flags);
         try putBytes(allocator, &footer, model.config.separators);
         try putBytes(allocator, &footer, model.config.index_symbols);
         try putInt(allocator, &footer, u32, @intCast(total));
@@ -879,6 +880,7 @@ pub fn merge(allocator: Allocator, sources: []const Source, maps: []const Remap,
     for (sources[1..]) |source| {
         const other = source.segment;
         if (other.config.split != model.config.split or
+            other.config.stem != model.config.stem or
             !std.mem.eql(u8, other.config.separators, model.config.separators) or
             !std.mem.eql(u8, other.config.index_symbols, model.config.index_symbols) or
             other.fields.len != model.fields.len or other.columns.len != model.columns.len) return error.SegmentsDiffer;
@@ -980,4 +982,57 @@ test "merged segments are what one built from the same documents would be" {
             }
         }
     }
+}
+
+test "merged segments preserve stem language and reject mismatched stemmers" {
+    const allocator = testing.allocator;
+    var b1 = try segment_mod.Builder.init(allocator, &.{"name"}, .{ .stem = .english });
+    defer b1.deinit();
+    _ = try b1.add("1", &.{"Running trails"});
+    const s1_bytes = try b1.finish();
+    defer allocator.free(s1_bytes);
+    var s1 = try Segment.init(allocator, s1_bytes);
+    defer s1.deinit(allocator);
+
+    var b2 = try segment_mod.Builder.init(allocator, &.{"name"}, .{ .stem = .english });
+    defer b2.deinit();
+    _ = try b2.add("2", &.{"Connected networks"});
+    const s2_bytes = try b2.finish();
+    defer allocator.free(s2_bytes);
+    var s2 = try Segment.init(allocator, s2_bytes);
+    defer s2.deinit(allocator);
+
+    const sources = [_]Source{ .{ .segment = &s1 }, .{ .segment = &s2 } };
+    const maps = try remaps(allocator, &sources);
+    defer freeRemaps(allocator, maps, maps);
+    var out: Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = try merge(allocator, &sources, maps, &out.writer, .{});
+    var merged = try Segment.init(allocator, out.written());
+    defer merged.deinit(allocator);
+    try testing.expectEqual(@as(@FieldType(@TypeOf(merged.config), "stem"), .english), merged.config.stem);
+
+    // Byte-identical to building one stemmed segment directly.
+    var single = try segment_mod.Builder.init(allocator, &.{"name"}, .{ .stem = .english });
+    defer single.deinit();
+    _ = try single.add("1", &.{"Running trails"});
+    _ = try single.add("2", &.{"Connected networks"});
+    const want = try single.finish();
+    defer allocator.free(want);
+    try testing.expectEqualSlices(u8, want, out.written());
+
+    // Mismatched stemmer must fail with SegmentsDiffer.
+    var b_none = try segment_mod.Builder.init(allocator, &.{"name"}, .{ .stem = .none });
+    defer b_none.deinit();
+    _ = try b_none.add("3", &.{"Plain text"});
+    const s_none_bytes = try b_none.finish();
+    defer allocator.free(s_none_bytes);
+    var s_none = try Segment.init(allocator, s_none_bytes);
+    defer s_none.deinit(allocator);
+    const mixed = [_]Source{ .{ .segment = &s1 }, .{ .segment = &s_none } };
+    const mixed_maps = try remaps(allocator, &mixed);
+    defer freeRemaps(allocator, mixed_maps, mixed_maps);
+    var bad_out: Writer.Allocating = .init(allocator);
+    defer bad_out.deinit();
+    try testing.expectError(error.SegmentsDiffer, merge(allocator, &mixed, mixed_maps, &bad_out.writer, .{}));
 }

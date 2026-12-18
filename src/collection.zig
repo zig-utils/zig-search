@@ -3164,6 +3164,13 @@ test "stemming persists in manifest and segments and matches inflections across 
     try std.testing.expectEqual(@as(@FieldType(@FieldType(Schema, "text"), "stem"), .english), collection.schema.text.stem);
     try expectIds(&collection, "run shoe", .{}, &.{"1"});
     try expectIds(&collection, "connection study", .{}, &.{"2"});
+    // Merging segments via optimize() must preserve stem language in the merged segment footer.
+    try collection.flush();
+    try collection.optimize();
+    try std.testing.expectEqual(@as(usize, 1), collection.disks.items.len);
+    try std.testing.expectEqual(@as(@FieldType(@FieldType(Schema, "text"), "stem"), .english), collection.disks.items[0].segment.config.stem);
+    try expectIds(&collection, "run shoe", .{}, &.{"1"});
+    try expectIds(&collection, "connection study", .{}, &.{"2"});
 }
 
 test "a deadline stops dictionary typo and infix scans mid-stream" {
