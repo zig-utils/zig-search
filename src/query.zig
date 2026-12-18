@@ -929,9 +929,8 @@ fn readInOrder(
     }
 
     const lat1_rad: f64 = if (by == .distance) by.distance.from[0] * std.math.rad_per_deg else 0;
-    const sin_lat1: f64 = if (by == .distance) @sin(lat1_rad) else 0;
     const cos_lat1: f64 = if (by == .distance) @cos(lat1_rad) else 0;
-    const lng1_rad: f64 = if (by == .distance) by.distance.from[1] * std.math.rad_per_deg else 0;
+    const lng1_deg: f64 = if (by == .distance) by.distance.from[1] else 0;
 
     // Each bucket with the least any of its documents can be in this order.
     const Bucket = struct {
@@ -957,7 +956,7 @@ fn readInOrder(
                 };
                 break :least if (it.descending) ~ends[1] else ends[0];
             },
-            .distance => |it| columns.floatKey(columns.atLeastAFast(it.from, cos_lat1, from.bucketBox(bucket))),
+            .distance => |it| columns.floatKey(columns.atLeast(it.from, from.bucketBox(bucket))),
         } };
     }
     std.sort.pdq(Bucket, buckets, {}, Bucket.before);
@@ -1043,7 +1042,7 @@ fn readInOrder(
                             if (!it.passes(it.context, doc)) continue;
                         }
                         const pt = [2]f64{ @as(f64, @floatFromInt(pt_lat)) * inv_scale, @as(f64, @floatFromInt(pt_lng)) * inv_scale };
-                        const key = columns.floatKey(columns.haversineAFast(lat1_rad, sin_lat1, cos_lat1, lng1_rad, pt));
+                        const key = columns.floatKey(columns.metresFrom(lat1_rad, cos_lat1, lng1_deg, pt));
                         if (key > ext_cutoff) continue;
                         const item = Entry{ .key = key, .doc = doc };
                         if (heap.items.len < wanted) {
@@ -1187,7 +1186,7 @@ fn readInOrder(
             const key: u64 = switch (by) {
                 .relevance => unreachable,
                 .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
-                .distance => columns.floatKey(columns.haversineA(lat1_rad, cos_lat1, lng1_rad, from.geo(doc).?)),
+                .distance => columns.floatKey(columns.metresFrom(lat1_rad, cos_lat1, lng1_deg, from.geo(doc).?)),
             };
             if (heap.items.len < wanted) {
                 try heap.append(arena, key);
@@ -1246,7 +1245,7 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
         .distance => |it| {
             const point = column.?.geo(doc) orelse return missing;
             const lat1 = it.from[0] * std.math.rad_per_deg;
-            const key = columns.floatKey(columns.haversineA(lat1, @cos(lat1), it.from[1] * std.math.rad_per_deg, point));
+            const key = columns.floatKey(columns.metresFrom(lat1, @cos(lat1), it.from[1], point));
             return if (it.descending) ~key else key;
         },
     }
@@ -1273,7 +1272,7 @@ const SortPrep = struct {
     lat1_rad: f64 = 0,
     sin_lat1: f64 = 0,
     cos_lat1: f64 = 0,
-    lng1_rad: f64 = 0,
+    lng1_deg: f64 = 0,
 
     fn init(by: SortBy, column: ?*const columns.Column) SortPrep {
         return switch (by) {
@@ -1294,7 +1293,7 @@ const SortPrep = struct {
                     .lat1_rad = lat1,
                     .sin_lat1 = @sin(lat1),
                     .cos_lat1 = @cos(lat1),
-                    .lng1_rad = it.from[1] * std.math.rad_per_deg,
+                    .lng1_deg = it.from[1],
                 };
             },
         };
@@ -1315,7 +1314,7 @@ const SortPrep = struct {
             },
             .distance => blk: {
                 const point = self.column.?.geo(doc) orelse break :blk missing;
-                const k = columns.floatKey(columns.haversineAFast(self.lat1_rad, self.sin_lat1, self.cos_lat1, self.lng1_rad, point));
+                const k = columns.floatKey(columns.metresFrom(self.lat1_rad, self.cos_lat1, self.lng1_deg, point));
                 break :blk if (self.descending) ~k else k;
             },
             .relevance => unreachable,
@@ -1386,7 +1385,7 @@ const TopKVisitor = struct {
             },
             .distance => blk: {
                 const point = self.prep.column.?.geo(doc) orelse break :blk .{ .key = 0, .missing = true, .doc = doc };
-                const raw = columns.floatKey(columns.haversineAFast(self.prep.lat1_rad, self.prep.sin_lat1, self.prep.cos_lat1, self.prep.lng1_rad, point));
+                const raw = columns.floatKey(columns.metresFrom(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_deg, point));
                 break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
             },
             .relevance => unreachable,

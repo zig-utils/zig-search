@@ -381,7 +381,7 @@ pub const Filter = struct {
             box: [2][2]f64,
             lat1_rad: f64,
             cos_lat1: f64,
-            lng1_rad: f64,
+            lng1_deg: f64,
             a_min: f64,
             a_max: f64,
         },
@@ -823,7 +823,7 @@ pub const Filter = struct {
                 const column = try find(index, geo.column);
                 if (column.kind != .geo) return error.WrongType;
                 const lat1_rad = geo.centre[0] * std.math.rad_per_deg;
-                const lng1_rad = geo.centre[1] * std.math.rad_per_deg;
+                const lng1_deg = geo.centre[1];
                 const a_min: f64, const a_max: f64 = if (geo.metres < 0)
                     .{ -1.0, -1.0 }
                 else if (geo.metres == 0)
@@ -842,7 +842,7 @@ pub const Filter = struct {
                     .box = columns.boxAround(geo.centre, geo.metres),
                     .lat1_rad = lat1_rad,
                     .cos_lat1 = @cos(lat1_rad),
-                    .lng1_rad = lng1_rad,
+                    .lng1_deg = lng1_deg,
                     .a_min = a_min,
                     .a_max = a_max,
                 } });
@@ -970,7 +970,7 @@ pub const Filter = struct {
             .geo_radius => |it| {
                 const point = it.column.geo(doc) orelse return false;
                 if (!inBox(point, it.box[0], it.box[1])) return false;
-                const a = columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_rad, point);
+                const a = columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_deg, point);
                 if (a <= it.a_min) return true;
                 if (a > it.a_max) return false;
                 return columns.distance(it.centre, point) <= it.metres;

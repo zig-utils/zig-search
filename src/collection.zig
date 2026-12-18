@@ -2275,7 +2275,7 @@ const ResolvedSort = struct {
     by: query.SortBy,
     lat1_rad: f64 = 0,
     cos_lat1: f64 = 0,
-    lng1_rad: f64 = 0,
+    lng1_deg: f64 = 0,
 };
 
 fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
@@ -2303,7 +2303,7 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
         },
         .distance => |it| {
             const point = column.?.geo(doc) orelse return .{ .missing = true };
-            const key = columns.floatKey(columns.haversineA(rs.lat1_rad, rs.cos_lat1, rs.lng1_rad, point));
+            const key = columns.floatKey(columns.metresFrom(rs.lat1_rad, rs.cos_lat1, rs.lng1_deg, point));
             return .{ .number = if (it.descending) ~key else key };
         },
     }
@@ -2337,7 +2337,7 @@ fn gatherCandidates(arena: Allocator, views: []const View, results: []const quer
     for (resolved, sorts) |*slot, by| {
         if (by == .distance) {
             const lat1 = by.distance.from[0] * std.math.rad_per_deg;
-            slot.* = .{ .by = by, .lat1_rad = lat1, .cos_lat1 = @cos(lat1), .lng1_rad = by.distance.from[1] * std.math.rad_per_deg };
+            slot.* = .{ .by = by, .lat1_rad = lat1, .cos_lat1 = @cos(lat1), .lng1_deg = by.distance.from[1] };
         } else {
             slot.* = .{ .by = by };
         }

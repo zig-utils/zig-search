@@ -904,14 +904,17 @@ pub fn floatKey(value: f64) u64 {
 
 /// Metres between two points, along the surface of a round Earth.
 pub fn distance(from: [2]f64, to: [2]f64) f64 {
-    const rad = std.math.rad_per_deg;
-    const lat1 = from[0] * rad;
-    const lat2 = to[0] * rad;
-    const half_lat = (lat2 - lat1) / 2;
-    const half_lng = (to[1] - from[1]) * rad / 2;
-    const sin_lat = @sin(half_lat);
-    const sin_lng = @sin(half_lng);
-    const a = sin_lat * sin_lat + @cos(lat1) * @cos(lat2) * sin_lng * sin_lng;
+    const lat1 = from[0] * std.math.rad_per_deg;
+    return metresFrom(lat1, @cos(lat1), from[1], to);
+}
+
+/// `distance`, from a point whose `lat1_rad` and `cos_lat1` are already worked out: the same
+/// metres, bit for bit. It is what documents are ordered by when they are ordered by distance,
+/// whichever way they are read, so that two documents the same metres away are equal in the
+/// order and come in the order of their numbers. (The value under it, `haversineA`, tells
+/// apart points that are the same metres away: every point at a pole, say.)
+pub inline fn metresFrom(lat1_rad: f64, cos_lat1: f64, lng1_deg: f64, to: [2]f64) f64 {
+    const a = haversineA(lat1_rad, cos_lat1, lng1_deg, to);
     return 2 * earth_radius * std.math.asin(@min(1.0, @sqrt(a)));
 }
 
@@ -920,43 +923,32 @@ inline fn fastSinSmall(x: f64) f64 {
     return x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0)))));
 }
 
-inline fn fastCosSmall(x: f64) f64 {
-    const x2 = x * x;
-    return 1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 * (1.0 / 40320.0))));
-}
-
-/// Monotonic half-chord haversine value `a = sin²(dlat/2) + cos(lat1)*cos(lat2)*sin²(dlng/2)`
-/// in `[0, 1]`, using precomputed `lat1_rad`, `cos_lat1`, and `lng1_rad`. Strictly increasing
-/// with `distance(from, to)` on `[0, pi * R]`, avoiding `cos(lat1)`, `sqrt`, and `asin`.
-pub inline fn haversineA(lat1_rad: f64, cos_lat1: f64, lng1_rad: f64, to: [2]f64) f64 {
+/// The haversine value `a = sin²(dlat/2) + cos(lat1)*cos(lat2)*sin²(dlng/2)` in `[0, 1]`, of a
+/// point given as `lat1_rad`, `cos_lat1` and its longitude in degrees, and another. It grows
+/// with `distance`, which is made from it, so it orders by distance with no `sqrt` or `asin`.
+///
+/// It is worked out one way only, and that way gives two points that mirror each other across
+/// the one asked from the same value (the longitudes are taken from each other before anything
+/// else is done to them). A radius is tested with it; an order is not made of it: see
+/// `metresFrom`.
+pub inline fn haversineA(lat1_rad: f64, cos_lat1: f64, lng1_deg: f64, to: [2]f64) f64 {
     const rad = std.math.rad_per_deg;
     const lat2 = to[0] * rad;
-    const half_lat = (lat2 - lat1_rad) * 0.5;
-    const half_lng = (to[1] * rad - lng1_rad) * 0.5;
-    const sin_lat = if (@abs(half_lat) <= 0.1) fastSinSmall(half_lat) else @sin(half_lat);
-    const sin_lng = if (@abs(half_lng) <= 0.1) fastSinSmall(half_lng) else @sin(half_lng);
-    return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * (sin_lng * sin_lng);
-}
-
-/// Like `haversineA`, also taking precomputed `sin_lat1` to compute `cos(lat2)` via angle-sum
-/// identity with zero libm trig calls for points within ~1,270 km (`|half_lat|, |half_lng| <= 0.1`).
-pub inline fn haversineAFast(lat1_rad: f64, sin_lat1: f64, cos_lat1: f64, lng1_rad: f64, to: [2]f64) f64 {
-    const rad = std.math.rad_per_deg;
-    const lat2 = to[0] * rad;
-    const half_lat = (lat2 - lat1_rad) * 0.5;
-    const half_lng = (to[1] * rad - lng1_rad) * 0.5;
-    if (@abs(half_lat) <= 0.1 and @abs(half_lng) <= 0.1) {
-        const s_lat = fastSinSmall(half_lat);
-        const c_lat = fastCosSmall(half_lat);
-        const s_lng = fastSinSmall(half_lng);
-        const s2_lat = s_lat * s_lat;
-        // cos(lat1 + 2*half_lat) = cos(lat1)*(1 - 2*sin²(h)) - sin(lat1)*(2*sin(h)*cos(h))
-        const cos_lat2 = cos_lat1 * (1.0 - 2.0 * s2_lat) - sin_lat1 * (2.0 * s_lat * c_lat);
-        return s2_lat + cos_lat1 * cos_lat2 * (s_lng * s_lng);
-    }
+    const half_lat = (lat2 - lat1_rad) / 2;
+    // The shorter way round, so that the same angle east and west is the same number.
+    var turn = to[1] - lng1_deg;
+    if (turn > 180) turn -= 360;
+    if (turn < -180) turn += 360;
+    const half_lng = @abs(turn) * rad / 2;
     const sin_lat = @sin(half_lat);
     const sin_lng = @sin(half_lng);
-    return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * (sin_lng * sin_lng);
+    return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * sin_lng * sin_lng;
+}
+
+/// `haversineA`, for the callers that also keep `sin(lat1)`: the same value, bit for bit.
+pub inline fn haversineAFast(lat1_rad: f64, sin_lat1: f64, cos_lat1: f64, lng1_deg: f64, to: [2]f64) f64 {
+    _ = sin_lat1;
+    return haversineA(lat1_rad, cos_lat1, lng1_deg, to);
 }
 
 /// Tight 2D spherical lower bound on `haversineA(from, p)` for every point `p` in `box`,
@@ -1206,4 +1198,35 @@ test "the box around a point holds everything that near" {
     const polar = boxAround(.{ 89.9, 0 }, 50_000);
     try std.testing.expectEqual(@as(f64, -180), polar[0][1]);
     try std.testing.expectEqual(@as(f64, 180), polar[1][1]);
+}
+
+test "points as far away as each other are ordered by one value, however they are read" {
+    const rad = std.math.rad_per_deg;
+    const froms = [_][2]f64{ .{ 55.5, 12.25 }, .{ -33.75, 151.0 }, .{ 0, 0 }, .{ 64.25, -21.75 } };
+    for (froms) |from| {
+        const lat1 = from[0] * rad;
+        var last: ?[2]f64 = null;
+        var step: usize = 0;
+        while (step < 400) : (step += 1) {
+            const away = @as(f64, @floatFromInt(step)) * 0.125;
+            const north = @as(f64, @floatFromInt(step % 7)) * 0.25;
+            // Mirrored across the meridian of the point asked from: as far away as each other.
+            const east = [2]f64{ from[0] + north, from[1] + away };
+            const west = [2]f64{ from[0] + north, from[1] - away };
+            const a_east = haversineA(lat1, @cos(lat1), from[1], east);
+            const a_west = haversineA(lat1, @cos(lat1), from[1], west);
+            try std.testing.expectEqual(a_east, a_west);
+            try std.testing.expectEqual(distance(from, east), distance(from, west));
+            try std.testing.expectEqual(distance(from, east), metresFrom(lat1, @cos(lat1), from[1], east));
+            // The other way of reading gives the same value, bit for bit.
+            try std.testing.expectEqual(a_east, haversineAFast(lat1, @sin(lat1), @cos(lat1), from[1], east));
+            // And the value never says one point is nearer when the distance says it is further.
+            if (last) |before| {
+                const a_before = haversineA(lat1, @cos(lat1), from[1], before);
+                if (a_before < a_east) try std.testing.expect(distance(from, before) <= distance(from, east));
+                if (a_before > a_east) try std.testing.expect(distance(from, before) >= distance(from, east));
+            }
+            last = east;
+        }
+    }
 }
