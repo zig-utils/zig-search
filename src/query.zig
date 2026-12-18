@@ -93,6 +93,9 @@ pub const Options = struct {
     /// Optional cross-segment sort-key upper bound (`floatKey(a)` or numeric sortKey) shared
     /// across segments in `runAll()` so later segments immediately prune worse buckets/docs.
     cutoff_key: ?*u64 = null,
+    /// When true, break equal-score / equal-sort-key ties by newest document first (matching
+    /// Typesense's default order when no `sort_by` is requested) instead of oldest first.
+    newest_first: bool = false,
     /// Internal per-alternative execution plan computed globally by multi-segment collections
     /// (`index 0` = primary query, `index 1..` = `alternatives[i - 1]`).
     alternative_plans: []const AlternativePlan = &.{},
@@ -296,6 +299,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         sort: []const SortBy,
         columns: []const ?*const columns.Column,
         rules: [5]segment.Rule,
+        newest_first: bool = false,
 
         fn before(context: *const anyopaque, a: u32, b: u32) bool {
             const self: *const @This() = @ptrCast(@alignCast(context));
@@ -305,7 +309,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 const y = sortKey(by, column, b, unscored, self.rules);
                 if (x != y) return x < y;
             }
-            return a < b;
+            return if (self.newest_first) a > b else a < b;
         }
         fn keyOne(context: *const anyopaque, doc: u32) u128 {
             const self: *const @This() = @ptrCast(@alignCast(context));
@@ -313,15 +317,29 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             return sortKey(self.sort[0], self.columns[0], doc, unscored, self.rules);
         }
     };
+    const Newest = struct {
+        fn before(_: *const anyopaque, a: u32, b: u32) bool {
+            return a > b;
+        }
+        fn keyOne(_: *const anyopaque, doc: u32) u128 {
+            return std.math.maxInt(u32) - doc;
+        }
+    };
     var rest: Rest = undefined;
     if (then_other) {
-        rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules };
+        rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules, .newest_first = options.newest_first };
         search.tie = .{
             .context = &rest,
             .before = Rest.before,
             .key = if (rest.sort.len == 1) Rest.keyOne else null,
             .column = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.columns[0] else null,
             .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
+        };
+    } else if (options.newest_first and by_relevance) {
+        search.tie = .{
+            .context = &rest,
+            .before = Newest.before,
+            .key = Newest.keyOne,
         };
     }
     const order_only = !by_relevance and options.facets.len == 0 and !has_group and !options.count and page_end > 0 and options.alternatives.len == 0;
@@ -399,15 +417,16 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     doc: u32,
                     score: Score,
                     key: u64,
-                    fn lt(_: void, a: @This(), b: @This()) bool {
-                        return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                    fn lt(newest: bool, a: @This(), b: @This()) bool {
+                        if (a.key != b.key) return a.key < b.key;
+                        return if (newest) a.doc > b.doc else a.doc < b.doc;
                     }
                 };
                 const pairs = try arena.alloc(Pair, union_docs.items.len);
                 for (pairs, union_docs.items, union_scores.items) |*p, d, sc| {
                     p.* = .{ .doc = d, .score = sc, .key = sc.keyBy(rules) };
                 }
-                std.sort.pdq(Pair, pairs, {}, Pair.lt);
+                std.sort.pdq(Pair, pairs, options.newest_first, Pair.lt);
                 for (pairs, union_docs.items, union_scores.items) |p, *d, *sc| {
                     d.* = p.doc;
                     sc.* = p.score;
@@ -635,6 +654,76 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 exact = true;
             } else {
                 exact = in_order.all;
+            }
+        } else if (by_relevance and options.newest_first) {
+            // Newest-first scan when no sort is requested (Typesense default insertion order).
+            const want_all = everything;
+            if (if (compiled) |*made| made.listed() else null) |passing| {
+                const has_del = if (options.deleted) |d| d.count > 0 else false;
+                if (!has_del and !want_all) {
+                    const take = @min(page_end, passing.len);
+                    const rev = try arena.alloc(u32, take);
+                    for (0..take) |i| rev[i] = passing[passing.len - 1 - i];
+                    docs = rev;
+                    if (options.count) {
+                        known = passing.len;
+                        exact = true;
+                    } else {
+                        exact = passing.len <= page_end;
+                    }
+                } else {
+                    var kept: std.ArrayList(u32) = .empty;
+                    var total: usize = 0;
+                    const cap = if (want_all) std.math.maxInt(usize) else page_end;
+                    var idx = passing.len;
+                    while (idx > 0) {
+                        idx -= 1;
+                        if (search.stop) |s| if (s.now()) {
+                            exact = false;
+                            break;
+                        };
+                        const doc = passing[idx];
+                        if (options.deleted) |del| if (del.has(doc)) continue;
+                        total += 1;
+                        if (kept.items.len < cap) {
+                            try kept.append(arena, doc);
+                        } else if (!options.count) {
+                            exact = false;
+                            break;
+                        }
+                    }
+                    docs = kept.items;
+                    if (options.count and exact) known = total;
+                }
+            } else {
+                var kept: std.ArrayList(u32) = .empty;
+                var total: usize = 0;
+                const cap = if (want_all) std.math.maxInt(usize) else page_end;
+                const fast_count = compiled == null and !want_all;
+                var idx: usize = index.doc_count;
+                while (idx > 0) {
+                    idx -= 1;
+                    if (search.stop) |s| if (s.now()) {
+                        exact = false;
+                        break;
+                    };
+                    const doc: u32 = @intCast(idx);
+                    if (allow) |a| if (!a.passes(a.context, doc)) continue;
+                    total += 1;
+                    if (kept.items.len < cap) {
+                        try kept.append(arena, doc);
+                        if (fast_count and kept.items.len == cap) break;
+                    } else if (!options.count) {
+                        exact = false;
+                        break;
+                    }
+                }
+                docs = kept.items;
+                if (compiled == null) {
+                    known = index.doc_count - (if (options.deleted) |it| it.count else 0);
+                } else if (options.count and exact) {
+                    known = total;
+                }
             }
         } else if (if (compiled) |*made| made.listed() else null) |passing| {
             // The filter is the list of its documents: nothing is asked of any other.

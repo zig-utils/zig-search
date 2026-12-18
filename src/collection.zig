@@ -518,13 +518,17 @@ const Candidate = struct {
     score: Score,
     keys: []const Key,
 
-    fn before(_: void, a: Candidate, b: Candidate) bool {
+    fn before(newest_first: bool, a: Candidate, b: Candidate) bool {
         for (a.keys, b.keys) |x, y| {
             if (x.missing != y.missing) return y.missing;
             if (x.missing) continue;
             if (x.number != y.number) return x.number < y.number;
             const order = std.mem.order(u8, x.text, y.text);
             if (order != .eq) return (order == .lt) != x.text_descending;
+        }
+        if (newest_first) {
+            if (a.view != b.view) return a.view > b.view;
+            return a.doc > b.doc;
         }
         if (a.view != b.view) return a.view < b.view;
         return a.doc < b.doc;
@@ -2491,7 +2495,7 @@ fn gatherCandidates(arena: Allocator, views: []const View, results: []const quer
             cursor += 1;
         }
     }
-    std.sort.pdq(Candidate, candidates, {}, Candidate.before);
+    std.sort.pdq(Candidate, candidates, options.newest_first, Candidate.before);
     return candidates;
 }
 
@@ -2535,7 +2539,8 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                 if (idx >= r.docs.len) continue;
                 const sc = r.scores[idx];
                 const k = sc.keyBy(rules);
-                if (!found_any or k < best_key) {
+                const better = !found_any or k < best_key or (options.newest_first and k == best_key);
+                if (better) {
                     found_any = true;
                     best_view = v;
                     best_key = k;

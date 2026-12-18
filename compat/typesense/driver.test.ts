@@ -521,9 +521,8 @@ describe('beyond what the driver asks', () => {
     expect(from(await union([red(ONE, newest), red(TWO, newest)], '?limit=1&offset=1'))).toEqual([[ONE, '2', 0]])
     expect(from(await union([red(ONE), red(TWO)], '?page=3&per_page=3'))).toEqual([])
 
-    // With no order asked, hits that match equally stay in the order of their searches.
-    // (Which of one search's equal hits is first is not the same in the two servers.)
-    expect(from(await union([red(ONE), red(TWO)])).map((hit: any) => hit[2])).toEqual([0, 0, 1, 1])
+    // With no order asked, equal hits return newest first within each search (matching Typesense 30.2).
+    expect(from(await union([red(ONE), red(TWO)]))).toEqual([[ONE, '2', 0], [ONE, '1', 0], [TWO, '9', 1], [TWO, '1', 1]])
     const all = (collection: string) => ({ collection, q: '*', sort_by: 'year:asc' })
     expect(from(await union([all(ONE), all(TWO)]))).toEqual([[ONE, '3', 0], [ONE, '1', 0], [TWO, '1', 1], [ONE, '2', 0], [TWO, '9', 1]])
 

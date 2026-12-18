@@ -3431,6 +3431,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         try sorts.append(arena, .{ .column = .{ .name = declared.default_sorting_field, .descending = true } });
     }
     options.sort = sorts.items;
+    options.newest_first = sorts.items.len == 0;
 
     // Facets and groups.
     var facets: std.ArrayList(search.query.FacetRequest) = .empty;
@@ -5507,4 +5508,23 @@ test "analytics rules and events: popular_queries, nohits_queries, counter, and 
     try testing.expect(t.has("\"counter_field\":\"popularity\""));
     try expectStatus(200, try t.call(.DELETE, "/analytics/rules/click_counter", "root-key", ""), &t);
     try expectStatus(404, try t.call(.GET, "/analytics/rules/click_counter", "root-key", ""), &t);
+}
+
+test "equal hits with no sort_by return newest first like Typesense" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"notes\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"}]}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/notes/documents", "root-key", "{\"id\":\"1\",\"title\":\"red fox\"}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/notes/documents", "root-key", "{\"id\":\"2\",\"title\":\"red hen\"}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/notes/documents", "root-key", "{\"id\":\"3\",\"title\":\"red owl\"}"), &t);
+
+    try expectStatus(200, try t.call(.GET, "/collections/notes/documents/search?q=red&query_by=title", "root-key", ""), &t);
+    try testing.expect(inOrder(t.body, &.{ "\"id\":\"3\"", "\"id\":\"2\"", "\"id\":\"1\"" }));
+    try expectStatus(200, try t.call(.GET, "/collections/notes/documents/search?q=*", "root-key", ""), &t);
+    try testing.expect(inOrder(t.body, &.{ "\"id\":\"3\"", "\"id\":\"2\"", "\"id\":\"1\"" }));
 }
