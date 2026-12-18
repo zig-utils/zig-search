@@ -19,10 +19,9 @@
             .url = "https://registry.pantry.dev/zig/packages/zig-bench/0.2.1/tarball",
             .hash = "zig_bench-0.2.1-FoCM--g7AwBKI7pKOE_UBYMOONDqfGQr-pR8nTpwf7vw",
         },
-        // By commit until zig-http has its first release on the pantry registry.
         .http = .{
-            .url = "git+https://github.com/zig-utils/zig-http.git#97c4b2986f32d4669807fa844a40ca0869dfbf6e",
-            .hash = "zig_http-0.1.0-jwO_7XuwAQArQkrJV6ZSpGB0XwGPuEhTLuTHGSAcQxVs",
+            .url = "https://registry.pantry.dev/zig/packages/zig-http/0.1.1/tarball",
+            .hash = "zig_http-0.1.1-jwO_7XuwAQCDuzbkOn1iX0ztRY48zE4ldGbKd6H29_dr",
         },
     },
 
