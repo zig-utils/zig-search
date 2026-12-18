@@ -191,7 +191,7 @@ fn keep(node: *Node, namespace: []const u8, directory: []const u8, json: []const
 }
 
 pub fn handles(first: []const u8) bool {
-    const names = [_][]const u8{ "collections", "multi_search", "aliases", "keys", "debug", "metrics.json", "stats.json", "presets", "synonym_sets", "curation_sets", "stopwords" };
+    const names = [_][]const u8{ "collections", "multi_search", "aliases", "keys", "debug", "metrics.json", "stats.json", "presets", "synonym_sets", "curation_sets", "stopwords", "analytics" };
     for (names) |name| {
         if (std.mem.eql(u8, first, name)) return true;
     }
@@ -210,6 +210,7 @@ pub fn route(call: *Call, path: []const []const u8) !void {
     if (eql(u8, what, "synonym_sets")) return shelf(call, .synonym_sets, path[1..]);
     if (eql(u8, what, "curation_sets")) return shelf(call, .curation_sets, path[1..]);
     if (eql(u8, what, "stopwords")) return stopwords(call, path[1..]);
+    if (eql(u8, what, "analytics")) return analytics(call, path[1..]);
     if (eql(u8, what, "multi_search") and path.len == 1) return if (method == .POST) multiSearch(call) else error.MethodNotAllowed;
     if (eql(u8, what, "aliases")) return aliases(call, path[1..]);
     if (eql(u8, what, "metrics.json") or eql(u8, what, "stats.json")) return numbers(call, eql(u8, what, "stats.json"));
@@ -1478,7 +1479,23 @@ pub fn scopedKey(arena: Allocator, key: []const u8, params: []const u8) ![]const
 
 const extras_file = "typesense-extras.json";
 
-const Kind = enum { synonym_sets, curation_sets, presets, stopwords };
+const Kind = enum { synonym_sets, curation_sets, presets, stopwords, analytics_rules };
+
+pub const AnalyticsEventSpec = struct {
+    type: []const u8 = "",
+    name: []const u8 = "",
+    weight: i64 = 1,
+};
+
+pub const AnalyticsRule = struct {
+    name: []const u8 = "",
+    kind: enum { popular_queries, nohits_queries, counter } = .popular_queries,
+    source_collections: []const []const u8 = &.{},
+    destination_collection: []const u8 = "",
+    counter_field: []const u8 = "",
+    events: []const AnalyticsEventSpec = &.{},
+    limit: usize = 1000,
+};
 
 /// One rule of a curation set.
 pub const Curation = struct {
@@ -1513,6 +1530,8 @@ pub const Extras = struct {
     phrases: std.StringHashMapUnmanaged([]const Phrase) = .empty,
     /// For each set of stop words, its words as a search reads words.
     stops: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty,
+    /// Configured analytics rules (`popular_queries`, `nohits_queries`, `counter`).
+    analytics_rules: []const AnalyticsRule = &.{},
 
     /// Words that mean the same, one of them at least more than one word. With a `root`,
     /// only the root is read as the others.
@@ -1521,7 +1540,7 @@ pub const Extras = struct {
         members: []const []const []const u8,
     };
 
-    pub const empty_json = "{\"synonym_sets\":{},\"curation_sets\":{},\"presets\":{},\"stopwords\":{}}";
+    pub const empty_json = "{\"synonym_sets\":{},\"curation_sets\":{},\"presets\":{},\"stopwords\":{},\"analytics_rules\":{}}";
 
     pub fn load(node: *Node, namespace: []const u8) !?*Extras {
         var buf: [200]u8 = undefined;
@@ -1619,7 +1638,93 @@ pub const Extras = struct {
                 try self.stops.put(a, set.key_ptr.*, words);
             }
         }
+        if (self.section(.analytics_rules)) |rules_map| {
+            var parsed_rules: std.ArrayList(AnalyticsRule) = .empty;
+            var all = rules_map.iterator();
+            while (all.next()) |kv| {
+                if (parseAnalyticsRule(a, kv.key_ptr.*, kv.value_ptr.*)) |rule| {
+                    try parsed_rules.append(a, rule);
+                }
+            }
+            self.analytics_rules = parsed_rules.items;
+        }
         return self;
+    }
+
+    fn parseAnalyticsRule(a: Allocator, key_name: []const u8, val: Value) ?AnalyticsRule {
+        if (val != .object) return null;
+        const obj = val.object;
+        const type_val = obj.get("type") orelse return null;
+        if (type_val != .string) return null;
+        const kind: @FieldType(AnalyticsRule, "kind") = if (eql(u8, type_val.string, "popular_queries"))
+            .popular_queries
+        else if (eql(u8, type_val.string, "nohits_queries"))
+            .nohits_queries
+        else if (eql(u8, type_val.string, "counter"))
+            .counter
+        else
+            return null;
+
+        const name = if (obj.get("name")) |n| (if (n == .string and n.string.len > 0) n.string else key_name) else key_name;
+        const params_val = obj.get("params") orelse return null;
+        if (params_val != .object) return null;
+        const p = params_val.object;
+
+        var sources: std.ArrayList([]const u8) = .empty;
+        var events: std.ArrayList(AnalyticsEventSpec) = .empty;
+        if (p.get("source")) |src_val| if (src_val == .object) {
+            if (src_val.object.get("collections")) |cols| if (cols == .array) {
+                for (cols.array.items) |c| if (c == .string) sources.append(a, c.string) catch {};
+            };
+            if (src_val.object.get("events")) |evs| if (evs == .array) {
+                for (evs.array.items) |ev| {
+                    if (ev != .object) continue;
+                    const etype = if (ev.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+                    const ename = if (ev.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+                    const eweight: i64 = if (ev.object.get("weight")) |v| switch (v) {
+                        .integer => |n| n,
+                        .float => |f| @intFromFloat(f),
+                        else => 1,
+                    } else 1;
+                    events.append(a, .{ .type = etype, .name = ename, .weight = eweight }) catch {};
+                }
+            };
+        };
+        if (sources.items.len == 0) {
+            if (obj.get("collection")) |c| if (c == .string and c.string.len > 0) sources.append(a, c.string) catch {};
+        }
+
+        var dest: []const u8 = "";
+        var counter_field: []const u8 = "";
+        if (p.get("destination")) |dst_val| if (dst_val == .object) {
+            if (dst_val.object.get("collection")) |c| if (c == .string) {
+                dest = c.string;
+            };
+            if (dst_val.object.get("counter_field")) |cf| if (cf == .string) {
+                counter_field = cf.string;
+            };
+        };
+        if (dest.len == 0) {
+            if (p.get("destination_collection")) |c| if (c == .string) {
+                dest = c.string;
+            };
+        }
+        if (counter_field.len == 0) {
+            if (p.get("counter_field")) |cf| if (cf == .string) {
+                counter_field = cf.string;
+            };
+        }
+        const limit: usize = if (p.get("limit")) |lv| (if (lv == .integer and lv.integer > 0) @intCast(lv.integer) else 1000) else 1000;
+
+        return .{
+            .name = name,
+            .kind = kind,
+            .source_collections = sources.items,
+            .destination_collection = dest,
+            .counter_field = counter_field,
+            .events = events.items,
+            .limit = limit,
+        };
     }
 
     /// The words of a text, as a search reads words.
@@ -3625,6 +3730,25 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
     const took = http.io.monotonicNs() - started;
     node.metrics.searched(call.ctx.worker_id, took);
+    if (extras) |all| if (all.analytics_rules.len > 0 and q.len > 0 and params.flag("enable_analytics", true)) {
+        const trimmed_q = std.mem.trim(u8, q, " \t");
+        if (trimmed_q.len > 0) {
+            for (all.analytics_rules) |arule| {
+                const wants = switch (arule.kind) {
+                    .popular_queries => true,
+                    .nohits_queries => result.found == 0,
+                    .counter => false,
+                };
+                if (!wants or arule.destination_collection.len == 0) continue;
+                const watches = for (arule.source_collections) |sc| {
+                    if (eql(u8, sc, "*") or eql(u8, sc, entry.name)) break true;
+                } else false;
+                if (!watches) continue;
+                lasting = false;
+                recordQueryHit(call, arule.destination_collection, trimmed_q, 1) catch {};
+            }
+        }
+    };
     try buf.appendSlice(arena, "],\"out_of\":");
     try server.appendU64(arena, buf, documents);
     try buf.appendSlice(arena, ",\"page\":");
@@ -4037,6 +4161,210 @@ fn multiSearch(call: *Call) !void {
     }
     try buf.appendSlice(call.arena, "]}");
     try server.text(call.res, buf.items);
+}
+
+// ---- Analytics rules and events ----
+
+fn analytics(call: *Call, rest: []const []const u8) !void {
+    if (rest.len == 0) return error.NotFound;
+    if (eql(u8, rest[0], "rules")) return analyticsRules(call, rest[1..]);
+    if (eql(u8, rest[0], "events") and rest.len == 1) {
+        return if (call.req.method == .POST) analyticsEvents(call) else error.MethodNotAllowed;
+    }
+    return error.NotFound;
+}
+
+fn analyticsRules(call: *Call, rest: []const []const u8) !void {
+    const node = call.node;
+    const io = node.io;
+    const method = call.req.method;
+    if (rest.len > 1) return error.NotFound;
+    if (method == .GET) {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        const access = try call.accessLocked(null);
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        const section: ?std.json.ObjectMap = if (namespace.extras) |extras| extras.section(.analytics_rules) else null;
+        if (rest.len == 1) {
+            const found = (if (section) |all| all.get(rest[0]) else null) orelse return refuse(call, error.NotFound, "Rule not found.", .{});
+            return writeValue(call, found);
+        }
+        try server.text(call.res, "{\"rules\":[");
+        if (section) |all| {
+            var each = all.iterator();
+            var first = true;
+            while (each.next()) |one| {
+                if (!first) try server.text(call.res, ",");
+                first = false;
+                try writeValue(call, one.value_ptr.*);
+            }
+        }
+        return server.text(call.res, "]}");
+    }
+
+    const a = call.arena;
+    var given: Value = .null;
+    var rule_name: []const u8 = if (rest.len == 1) rest[0] else "";
+    if (method == .POST or method == .PUT) {
+        if ((method == .POST and rest.len != 0) or (method == .PUT and rest.len != 1)) return error.MethodNotAllowed;
+        given = std.json.parseFromSliceLeaky(Value, a, call.req.body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse(call, error.InvalidBody, "Bad JSON.", .{}),
+        };
+        if (given != .object) return refuse(call, error.InvalidBody, "Bad JSON.", .{});
+        if (rule_name.len == 0) {
+            const n = given.object.get("name") orelse return refuse(call, error.InvalidBody, "Parameter `name` is required.", .{});
+            if (n != .string or n.string.len == 0) return refuse(call, error.InvalidBody, "Parameter `name` is required.", .{});
+            rule_name = n.string;
+        } else {
+            try given.object.put(a, "name", .{ .string = rule_name });
+        }
+        if (!server.validName(rule_name)) return error.InvalidName;
+        const parsed = Extras.parseAnalyticsRule(a, rule_name, given) orelse return refuse(call, error.InvalidBody, "Invalid analytics rule: expected `type` (`popular_queries`, `nohits_queries`, or `counter`) and `params`.", .{});
+        if (parsed.destination_collection.len == 0) return refuse(call, error.InvalidBody, "Parameter `params.destination.collection` is required.", .{});
+        if (parsed.kind == .counter and parsed.counter_field.len == 0) return refuse(call, error.InvalidBody, "Parameter `params.destination.counter_field` is required for counter rules.", .{});
+    } else if (method == .DELETE) {
+        if (rest.len != 1) return error.MethodNotAllowed;
+    } else return error.MethodNotAllowed;
+
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const access = try call.accessLocked(null);
+    if (access.role != .admin) return error.Forbidden;
+    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    var tree = std.json.parseFromSliceLeaky(Value, a, if (namespace.extras) |extras| extras.json else Extras.empty_json, .{}) catch return error.OutOfMemory;
+    if (!tree.object.contains("analytics_rules")) {
+        try tree.object.put(a, "analytics_rules", .{ .object = .empty });
+    }
+    const section = &tree.object.getPtr("analytics_rules").?.object;
+    if (method == .POST) {
+        if (section.contains(rule_name)) return refuse(call, error.Exists, "Analytics rule `{s}` already exists.", .{rule_name});
+        try section.put(a, rule_name, given);
+        try keepExtras(node, namespace, a, tree);
+        call.res.status = 201;
+        return writeValue(call, given);
+    }
+    if (method == .PUT) {
+        try section.put(a, rule_name, given);
+        try keepExtras(node, namespace, a, tree);
+        return writeValue(call, given);
+    }
+    if (!section.orderedRemove(rule_name)) return refuse(call, error.NotFound, "Rule not found.", .{});
+    try keepExtras(node, namespace, a, tree);
+    try server.text(call.res, "{\"name\":");
+    try server.string(call.res, rule_name);
+    try server.text(call.res, "}");
+}
+
+fn analyticsEvents(call: *Call) !void {
+    const a = call.arena;
+    const node = call.node;
+    const io = node.io;
+    const body = std.json.parseFromSliceLeaky(Value, a, call.req.body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidBody, "Bad JSON.", .{}),
+    };
+    if (body != .object) return refuse(call, error.InvalidBody, "Bad JSON.", .{});
+    const ev_type = if (body.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+    const ev_name = if (body.object.get("name")) |v| (if (v == .string) v.string else "") else "";
+    const data_val = body.object.get("data") orelse return refuse(call, error.InvalidBody, "Parameter `data` is required.", .{});
+    if (ev_type.len == 0 or ev_name.len == 0 or data_val != .object) return refuse(call, error.InvalidBody, "Parameters `type`, `name`, and `data` are required.", .{});
+
+    var extras: ?*Extras = null;
+    {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        const access = try call.accessLocked(null);
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        if (namespace.extras) |have| extras = have.retain();
+    }
+    defer if (extras) |have| have.release();
+    const rules = if (extras) |have| have.analytics_rules else return refuse(call, error.NotFound, "No analytics rule found for event `{s}`.", .{ev_name});
+
+    var matched = false;
+    for (rules) |rule| {
+        if (rule.kind == .counter) {
+            for (rule.events) |spec| {
+                if (!eql(u8, spec.name, ev_name)) continue;
+                if (spec.type.len > 0 and !eql(u8, spec.type, ev_type)) continue;
+                const doc_id = if (data_val.object.get("doc_id")) |v| (if (v == .string) v.string else "") else "";
+                if (doc_id.len == 0) return refuse(call, error.InvalidBody, "Counter event requires `data.doc_id`.", .{});
+                try recordCounterEvent(call, rule.destination_collection, doc_id, rule.counter_field, spec.weight);
+                matched = true;
+            }
+        } else if (eql(u8, ev_type, "search") or eql(u8, ev_type, "query")) {
+            const event_matches = eql(u8, rule.name, ev_name) or for (rule.events) |spec| {
+                if (eql(u8, spec.name, ev_name)) break true;
+            } else false;
+            if (!event_matches) continue;
+            const q_text = if (data_val.object.get("q")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t") else "") else "";
+            if (q_text.len == 0) return refuse(call, error.InvalidBody, "Search event requires `data.q`.", .{});
+            try recordQueryHit(call, rule.destination_collection, q_text, 1);
+            matched = true;
+        }
+    }
+    if (!matched) return refuse(call, error.NotFound, "No analytics rule found for event `{s}`.", .{ev_name});
+    call.res.status = 201;
+    try server.text(call.res, "{\"ok\":true}");
+}
+
+fn recordQueryHit(call: *Call, dest_name: []const u8, raw_q: []const u8, delta: i64) !void {
+    const a = call.arena;
+    const entry = call.enter(dest_name, .write, null) catch return;
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return;
+
+    // Lowercase ASCII for stable aggregation key.
+    const norm = try a.alloc(u8, raw_q.len);
+    for (raw_q, norm) |b, *slot| slot.* = std.ascii.toLower(b);
+
+    var count: i64 = delta;
+    if (try entry.collection.get(a, norm)) |existing| {
+        if (std.json.parseFromSliceLeaky(Value, a, existing, .{}) catch null) |val| {
+            if (val == .object) if (val.object.get("count")) |cv| switch (cv) {
+                .integer => |n| count = n + delta,
+                .float => |f| count = @as(i64, @intFromFloat(f)) + delta,
+                else => {},
+            };
+        }
+    }
+    var doc_buf: std.ArrayList(u8) = .empty;
+    try doc_buf.appendSlice(a, "{\"id\":");
+    try server.appendJsonString(a, &doc_buf, norm);
+    try doc_buf.appendSlice(a, ",\"q\":");
+    try server.appendJsonString(a, &doc_buf, norm);
+    try doc_buf.print(a, ",\"count\":{d}}}", .{count});
+    try entry.collection.put(doc_buf.items);
+    try entry.collection.commit();
+    try entry.collection.refresh();
+    server.add(&entry.generation, 1);
+}
+
+fn recordCounterEvent(call: *Call, dest_name: []const u8, doc_id: []const u8, counter_field: []const u8, weight: i64) !void {
+    const a = call.arena;
+    const entry = call.enter(dest_name, .write, null) catch |err| return noCollection(call, dest_name, err);
+    defer entry.release();
+    try call.lockWriter(entry);
+    defer entry.writer.unlock(call.node.io);
+    if (entry.dropped.load(.acquire)) return noCollection(call, dest_name, error.NotFound);
+
+    const existing = try entry.collection.get(a, doc_id) orelse return refuse(call, error.NotFound, "Could not find a document with id: {s}", .{doc_id});
+    var parsed = std.json.parseFromSliceLeaky(Value, a, existing, .{}) catch return error.OutOfMemory;
+    if (parsed != .object) return error.InvalidBody;
+    var next_val: i64 = weight;
+    if (parsed.object.get(counter_field)) |prev| switch (prev) {
+        .integer => |n| next_val = n + weight,
+        .float => |f| next_val = @as(i64, @intFromFloat(f)) + weight,
+        else => {},
+    };
+    try parsed.object.put(a, counter_field, .{ .integer = next_val });
+    const updated = try writeObject(a, parsed.object, doc_id);
+    try entry.collection.put(updated);
+    try entry.collection.commit();
+    try entry.collection.refresh();
+    server.add(&entry.generation, 1);
 }
 
 // ---- Aliases ----
@@ -4689,4 +5017,71 @@ test "union of searches merges hits across collections, deduplicates, sorts, and
         \\]}
     ), &t);
     try testing.expect(t.has("\"found\":4,") and t.has("\"page\":2,") and t.has("\"id\":\"m1\""));
+}
+
+test "analytics rules and events: popular_queries, nohits_queries, counter, and persistence" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+
+        // Source collection + destination collections for popular queries and no-hit queries.
+        try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"products\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"popularity\",\"type\":\"int32\",\"optional\":true}]}"), &t);
+        try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"popular_qs\",\"fields\":[{\"name\":\"q\",\"type\":\"string\"},{\"name\":\"count\",\"type\":\"int32\"}]}"), &t);
+        try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"nohit_qs\",\"fields\":[{\"name\":\"q\",\"type\":\"string\"},{\"name\":\"count\",\"type\":\"int32\"}]}"), &t);
+        try expectStatus(201, try t.call(.POST, "/collections/products/documents", "root-key", "{\"id\":\"p1\",\"title\":\"Running Shoes\",\"popularity\":5}"), &t);
+
+        // Create popular_queries, nohits_queries, and counter analytics rules.
+        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+            \\{"name":"pop_products","type":"popular_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"popular_qs"},"limit":100}}
+        ), &t);
+        try expectStatus(409, try t.call(.POST, "/analytics/rules", "root-key",
+            \\{"name":"pop_products","type":"popular_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"popular_qs"}}}
+        ), &t);
+        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+            \\{"name":"nohit_products","type":"nohits_queries","params":{"source":{"collections":["products"]},"destination":{"collection":"nohit_qs"}}}
+        ), &t);
+        try expectStatus(201, try t.call(.POST, "/analytics/rules", "root-key",
+            \\{"name":"click_counter","type":"counter","params":{"source":{"collections":["products"],"events":[{"type":"click","weight":1,"name":"prod_click"},{"type":"conversion","weight":3,"name":"prod_buy"}]},"destination":{"collection":"products","counter_field":"popularity"}}}
+        ), &t);
+
+        // List & get rules.
+        try expectStatus(200, try t.call(.GET, "/analytics/rules", "root-key", ""), &t);
+        try testing.expect(t.has("\"pop_products\"") and t.has("\"nohit_products\"") and t.has("\"click_counter\""));
+        try expectStatus(200, try t.call(.GET, "/analytics/rules/pop_products", "root-key", ""), &t);
+        try testing.expect(t.has("\"popular_queries\""));
+
+        // Searches automatically record popular_queries and nohits_queries.
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/search?q=Shoes&query_by=title", "root-key", ""), &t);
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/search?q=shoes&query_by=title", "root-key", ""), &t);
+        // Opt out with enable_analytics=false.
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/search?q=shoes&query_by=title&enable_analytics=false", "root-key", ""), &t);
+        // Zero-hit search triggers nohits_queries as well.
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/search?q=unobtanium&query_by=title&num_typos=0", "root-key", ""), &t);
+
+        try expectStatus(200, try t.call(.GET, "/collections/popular_qs/documents/shoes", "root-key", ""), &t);
+        try testing.expect(t.has("\"count\":2"));
+        try expectStatus(200, try t.call(.GET, "/collections/nohit_qs/documents/unobtanium", "root-key", ""), &t);
+        try testing.expect(t.has("\"count\":1"));
+        try expectStatus(404, try t.call(.GET, "/collections/nohit_qs/documents/shoes", "root-key", ""), &t);
+
+        // Counter events increment `popularity`: 5 + 1 (click) + 3 (conversion) = 9.
+        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"click\",\"name\":\"prod_click\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
+        try expectStatus(201, try t.call(.POST, "/analytics/events", "root-key", "{\"type\":\"conversion\",\"name\":\"prod_buy\",\"data\":{\"doc_id\":\"p1\",\"user_id\":\"u1\"}}"), &t);
+        try expectStatus(200, try t.call(.GET, "/collections/products/documents/p1", "root-key", ""), &t);
+        try testing.expect(t.has("\"popularity\":9"));
+    }
+
+    // Reopen node: rules persist, and PUT/DELETE work cleanly.
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(200, try t.call(.GET, "/analytics/rules/click_counter", "root-key", ""), &t);
+    try testing.expect(t.has("\"counter_field\":\"popularity\""));
+    try expectStatus(200, try t.call(.DELETE, "/analytics/rules/click_counter", "root-key", ""), &t);
+    try expectStatus(404, try t.call(.GET, "/analytics/rules/click_counter", "root-key", ""), &t);
 }
