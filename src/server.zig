@@ -618,8 +618,25 @@ pub fn scopedKey(arena: Allocator, key: []const u8, scope: []const u8) ![]u8 {
 const Job = struct {
     later: *http.server.Later,
     req: http.Request,
+    /// Non-zero hash of the target collection so at most one writer thread works on a
+    /// collection at a time, preventing queued writes on one collection from starving others.
+    lane: u64 = 0,
     next: ?*Job = null,
 };
+
+fn writeLaneOf(path: []const u8) u64 {
+    var segs = std.mem.tokenizeScalar(u8, path, '/');
+    const first = segs.next() orelse return 0;
+    const target: ?[]const u8 = if (std.mem.eql(u8, first, "v1")) blk: {
+        const second = segs.next() orelse break :blk null;
+        break :blk if (std.mem.eql(u8, second, "collections")) segs.next() else null;
+    } else if (std.mem.eql(u8, first, "collections") or std.mem.eql(u8, first, "indexes"))
+        segs.next()
+    else
+        null;
+    const name = target orelse return 0;
+    return std.hash.Wyhash.hash(0, name) | 1;
+}
 
 const Writers = struct {
     mutex: http.io.Mutex = .{},
@@ -628,6 +645,16 @@ const Writers = struct {
     last: ?*Job = null,
     stopping: bool = false,
     threads: []std.Thread = &.{},
+    /// Active collection lane per writer thread (0 = idle or non-collection write).
+    active_lanes: []u64 = &.{},
+
+    fn isBusyLocked(self: *const Writers, lane: u64) bool {
+        if (lane == 0) return false;
+        for (self.active_lanes) |active| {
+            if (active == lane) return true;
+        }
+        return false;
+    }
 
     fn give(self: *Writers, job: *Job) void {
         self.mutex.lock();
@@ -637,19 +664,35 @@ const Writers = struct {
         self.ready.broadcast();
     }
 
-    /// Null when there is nothing left to do and the node is closing.
-    fn take(self: *Writers) ?*Job {
+    /// Picks the earliest queued job whose collection lane is not already active on another
+    /// writer thread. Null when there is nothing left to do and the node is closing.
+    fn take(self: *Writers, slot: usize) ?*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
-            if (self.first) |job| {
-                self.first = job.next;
-                if (job.next == null) self.last = null;
-                return job;
+            var prev: ?*Job = null;
+            var cur = self.first;
+            while (cur) |job| {
+                if (!self.isBusyLocked(job.lane)) {
+                    if (prev) |p| p.next = job.next else self.first = job.next;
+                    if (job.next == null) self.last = prev;
+                    job.next = null;
+                    self.active_lanes[slot] = job.lane;
+                    return job;
+                }
+                prev = job;
+                cur = job.next;
             }
-            if (self.stopping) return null;
+            if (self.stopping and self.first == null) return null;
             self.ready.wait(&self.mutex);
         }
+    }
+
+    fn done(self: *Writers, slot: usize) void {
+        self.mutex.lock();
+        self.active_lanes[slot] = 0;
+        self.mutex.unlock();
+        self.ready.broadcast();
     }
 };
 
@@ -731,14 +774,19 @@ pub const Node = struct {
             try self.save();
         }
         if (options.writers > 0) {
+            const active_lanes = try gpa.alloc(u64, options.writers);
+            errdefer gpa.free(active_lanes);
+            @memset(active_lanes, 0);
             const threads = try gpa.alloc(std.Thread, options.writers);
             errdefer gpa.free(threads);
+            self.writers.active_lanes = active_lanes;
             var started: usize = 0;
             errdefer {
                 self.stopWriters(threads[0..started]);
+                self.writers.active_lanes = &.{};
             }
-            for (threads) |*thread| {
-                thread.* = try std.Thread.spawn(.{}, write, .{self});
+            for (threads, 0..) |*thread, slot| {
+                thread.* = try std.Thread.spawn(.{}, write, .{ self, slot });
                 started += 1;
             }
             self.writers.threads = threads;
@@ -759,6 +807,7 @@ pub const Node = struct {
     pub fn close(self: *Node) void {
         self.stopWriters(self.writers.threads);
         self.gpa.free(self.writers.threads);
+        self.gpa.free(self.writers.active_lanes);
         self.free();
         self.dir.close(self.io);
         self.gpa.destroy(self);
@@ -1000,7 +1049,7 @@ pub const Node = struct {
         for (query, req.query) |*to, from| to.* = .{ .key = try a.dupe(u8, from.key), .value = try a.dupe(u8, from.value) };
         const headers = try a.alloc(http.Header, req.headers.len);
         for (headers, req.headers) |*to, from| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
-        job.* = .{ .later = later, .req = .{
+        job.* = .{ .later = later, .lane = writeLaneOf(target[0..req.path.len]), .req = .{
             .method = req.method,
             .target = target,
             .path = target[0..req.path.len],
@@ -1012,8 +1061,9 @@ pub const Node = struct {
         return job;
     }
 
-    fn write(self: *Node) void {
-        while (self.writers.take()) |job| {
+    fn write(self: *Node, slot: usize) void {
+        while (self.writers.take(slot)) |job| {
+            defer self.writers.done(slot);
             const later = job.later;
             var ctx: http.Ctx = .{ .worker_id = 0, .arena = &later.arena, .deadline = .none };
             self.answer(&ctx, &job.req, &later.res);
@@ -2785,6 +2835,65 @@ test "a write that waits does not keep the worker from its searches" {
     try testing.expect(std.mem.indexOf(u8, try readAnswer(writing, &buf), "\"put\":1") != null);
     try asking.writeAll("GET /v1/collections/streets/search?q=main HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\n\r\n");
     try testing.expect(std.mem.indexOf(u8, try readAnswer(asking, &buf), "\"found\":2") != null);
+}
+
+test "queued writes on one held collection do not starve writes to another collection" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Only 2 writer threads: if writes on one collection could occupy all threads, 4 queued
+    // writes on `busy` would block `free` completely.
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false, .writers = 2 });
+    defer node.close();
+    var tester = Tester.init(node);
+    defer tester.deinit();
+    try expectStatus(201, try tester.call(.PUT, "/v1/collections/busy", "root-key", streets), &tester);
+    try expectStatus(201, try tester.call(.PUT, "/v1/collections/free", "root-key", streets), &tester);
+
+    var server = http.Server.init(testing.allocator, .{ .threads = 2, .address = .loopback_any_port }, node.handler());
+    try server.start();
+    defer server.stop();
+    const address = http.Address.loopback(server.port);
+
+    // Hold `busy`'s writer lock and queue 4 writes to `busy` (more than the 2 writer threads).
+    const busy_entry = node.namespaces.get(default_namespace).?.collections.get("busy").?;
+    busy_entry.writer.lockUncancelable(testing.io);
+    var held = true;
+    defer if (held) busy_entry.writer.unlock(testing.io);
+
+    var busy_conns: [4]http.io.Stream = undefined;
+    var opened: usize = 0;
+    defer for (busy_conns[0..opened]) |c| c.close();
+    for (0..4) |i| {
+        busy_conns[i] = try http.io.Stream.connect(address);
+        opened += 1;
+        var req_buf: [512]u8 = undefined;
+        var doc_buf: [128]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&doc_buf, "{{\"id\":\"{d}\",\"name\":\"Busy Street {d}\",\"city\":\"Aarhus\",\"n\":{d}}}", .{ i + 1, i + 1, i + 1 });
+        const req = try std.fmt.bufPrint(&req_buf, "POST /v1/collections/busy/documents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ doc.len, doc });
+        try busy_conns[i].writeAll(req);
+    }
+    http.io.sleepMs(25);
+
+    // A write to `free` must complete promptly even while 4 writes to `busy` are stalled.
+    const free_conn = try http.io.Stream.connect(address);
+    defer free_conn.close();
+    const free_doc = "{\"id\":\"99\",\"name\":\"Open Road\",\"city\":\"Odense\",\"n\":7}";
+    const began = http.io.monotonicNs();
+    try free_conn.writeAll("POST /v1/collections/free/documents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{free_doc.len}) ++ "\r\n\r\n" ++ free_doc);
+    var buf: [8192]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try readAnswer(free_conn, &buf), "\"put\":1") != null);
+    try testing.expect(http.io.monotonicNs() - began < 1000 * std.time.ns_per_ms);
+
+    // Releasing `busy` drains all 4 queued writes cleanly.
+    busy_entry.writer.unlock(testing.io);
+    held = false;
+    for (busy_conns) |conn| {
+        try testing.expect(std.mem.indexOf(u8, try readAnswer(conn, &buf), "\"put\":1") != null);
+    }
+    try expectStatus(200, try tester.call(.GET, "/v1/collections/busy/search?q=busy", "root-key", ""), &tester);
+    try testing.expect(tester.has("\"found\":4"));
+    try expectStatus(200, try tester.call(.GET, "/v1/collections/free/search?q=open", "root-key", ""), &tester);
+    try testing.expect(tester.has("\"found\":1"));
 }
 
 test "a scoped key searches what its scope leaves of its key, and nothing else" {
