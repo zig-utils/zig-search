@@ -2549,6 +2549,7 @@ pub const Segment = struct {
         const whole = try searchWords(arena, searched, all, options, memo);
         if (whole.docs.len > 0) return whole;
         if (hasInfix(options, .fallback)) {
+            if (options.stop) |stop| if (stop.look()) return whole;
             const promoted = try promoteInfixFallback(arena, options);
             var infix_memo = Memo{};
             const infix_whole = try searchWords(arena, searched, all, promoted, &infix_memo);
@@ -2622,7 +2623,8 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
         .as_typed => {
             var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
             const typed = try searcher.run(.without_typos);
-            return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
+            const cut = if (options.stop) |stop| stop.hit else false;
+            return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = !cut and typed.finished and typed.matched <= options.limit };
         },
     }
 }
@@ -2636,11 +2638,12 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
 
     var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
     const typed = try searcher.run(.without_typos);
-    if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
+    const typed_cut = if (options.stop) |stop| stop.hit else false;
+    if (!more_ways or typed.matched >= @min(options.typos_below, options.limit) or typed_cut) {
         return .{
             .docs = typed.docs,
             .scores = typed.scores,
-            .exhaustive = typed.finished and typed.matched <= options.limit and (!more_ways or typed.matched >= options.typos_below),
+            .exhaustive = !typed_cut and typed.finished and typed.matched <= options.limit and (!more_ways or typed.matched >= options.typos_below),
         };
     }
 
@@ -2648,6 +2651,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     var complete = true;
     const main = if (any_typos) try searcher.run(.all) else typed;
     complete = try appendPass(arena, &found, main, 0, options) and complete;
+    if (options.stop) |stop| if (stop.hit) return bestOf(arena, found.items, options.limit, false, options.tie);
 
     if (options.split_join) {
         const n = words.len;
@@ -2712,7 +2716,8 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
         charged.typos +|= typos;
         try found.append(arena, .{ .key = charged.keyBy(options.rules), .doc = doc, .score = charged });
     }
-    return pass.finished and pass.matched <= options.limit;
+    const cut = if (options.stop) |stop| stop.hit else false;
+    return !cut and pass.finished and pass.matched <= options.limit;
 }
 
 /// Searches the query written another way, with every word as typed, and charges one typo.
@@ -2874,7 +2879,10 @@ const Searcher = struct {
         }
         const found = try self.lookUp(word, which);
         if (self.memo) |memo| {
-            try memo.entries.append(self.arena, .{ .text = word.text, .as_prefix = word.as_prefix, .typos = typos, .which = kind, .found = try self.arena.dupe(Source, found) });
+            const stopped = if (self.stop) |stop| stop.hit else false;
+            if (!stopped) {
+                try memo.entries.append(self.arena, .{ .text = word.text, .as_prefix = word.as_prefix, .typos = typos, .which = kind, .found = try self.arena.dupe(Source, found) });
+            }
         }
         return found;
     }
@@ -2882,6 +2890,7 @@ const Searcher = struct {
     fn lookUp(self: *Searcher, word: Word, which: Which) ![]Source {
         var found: std.ArrayList(Source) = .empty;
         for (self.fields, 0..) |candidate, i| {
+            if (self.stop) |stop| if (stop.hit) break;
             const rank: u8 = @intCast(i);
             if (which != .only_typos) {
                 if (candidate.dictionary.get(word.text)) |offset| {
@@ -2902,14 +2911,17 @@ const Searcher = struct {
                     const automaton = fst.Prefix{ .prefix = word.text };
                     var stream = candidate.dictionary.search(&automaton);
                     while (stream.next()) |entry| {
+                        if (self.stop) |stop| if (stop.now()) break;
                         if (entry.key.len == word.text.len) continue;
                         try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = 0, .exact = false });
                     }
                 }
                 if (self.infixFor(i) == .always and word.text.len > 0) {
+                    if (self.stop) |stop| if (stop.hit) break;
                     const sub = fst.Substring.init(word.text);
                     var stream = candidate.dictionary.search(&sub);
                     while (stream.next()) |entry| {
+                        if (self.stop) |stop| if (stop.now()) break;
                         if (entry.key.len == word.text.len) continue;
                         if (word.as_prefix and std.mem.startsWith(u8, entry.key, word.text)) continue;
                         try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = 0, .exact = false });
@@ -2917,9 +2929,11 @@ const Searcher = struct {
                 }
             }
             if (which != .without_typos and word.typos > 0) {
+                if (self.stop) |stop| if (stop.hit) break;
                 const automaton = levenshtein.Automaton.init(word.text, word.typos, word.as_prefix) orelse continue;
                 var stream = candidate.dictionary.search(&automaton);
                 while (stream.next()) |entry| {
+                    if (self.stop) |stop| if (stop.now()) break;
                     const typos = automaton.distanceOf(entry.key);
                     if (typos == 0) continue;
                     try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = typos, .exact = false });

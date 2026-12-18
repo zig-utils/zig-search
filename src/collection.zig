@@ -3165,3 +3165,109 @@ test "stemming persists in manifest and segments and matches inflections across 
     try expectIds(&collection, "run shoe", .{}, &.{"1"});
     try expectIds(&collection, "connection study", .{}, &.{"2"});
 }
+
+test "a deadline stops dictionary typo and infix scans mid-stream" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(allocator, io, tmp.dir, "c", test_schema, .{});
+    defer collection.close();
+
+    // 600 distinct terms within 2 typos of "aaaaaaa" (24*25 = 600).
+    var buf: [96]u8 = undefined;
+    var id: usize = 0;
+    for (0..24) |a| {
+        for (0..25) |b| {
+            const c1: u8 = @intCast('b' + a);
+            const c2: u8 = @intCast('b' + b);
+            try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"aaaaa{c}{c}\"}}", .{ id, c1, c2 }));
+            id += 1;
+        }
+    }
+    try collection.commit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Typo scan hits the deadline after the first 256 dictionary entries.
+    var clock = LateAfter{ .asks_left = 0 };
+    const cut = try collection.search(arena, "aaaaaaa", .{
+        .limit = 500,
+        .count = true,
+        .search = .{ .prefix = false, .typos = 2, .typos_below = 600 },
+        .deadline = .{ .context = &clock, .expired = LateAfter.expired },
+    });
+    try std.testing.expect(cut.partial);
+    try std.testing.expect(!cut.found_exact);
+    try std.testing.expect(cut.found < 600);
+
+    // Without deadline, all 600 typo matches are returned.
+    const full = try collection.search(arena, "aaaaaaa", .{
+        .limit = 10,
+        .count = true,
+        .search = .{ .prefix = false, .typos = 2, .typos_below = 600 },
+    });
+    try std.testing.expect(!full.partial);
+    try std.testing.expectEqual(@as(usize, 600), full.found);
+}
+
+test "multi-segment multi-field group_by and infix search" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const multi_schema = Schema{
+        .fields = &.{"title"},
+        .columns = &.{
+            .{ .name = "brand", .kind = .keyword },
+            .{ .name = "cat", .kind = .keyword },
+            .{ .name = "price", .kind = .int },
+        },
+    };
+    var collection = try Collection.create(allocator, io, tmp.dir, "m", multi_schema, .{});
+    defer collection.close();
+    // Flushed segment 1
+    try collection.put("{\"id\":\"1\",\"title\":\"Airport Runner\",\"brand\":\"Nike\",\"cat\":\"shoes\",\"price\":150}");
+    try collection.put("{\"id\":\"2\",\"title\":\"Passport Jacket\",\"brand\":\"Nike\",\"cat\":\"coat\",\"price\":120}");
+    try collection.flush();
+    // Fresh segment 2
+    try collection.put("{\"id\":\"3\",\"title\":\"Portable Trainer\",\"brand\":\"Nike\",\"cat\":\"shoes\",\"price\":180}");
+    try collection.put("{\"id\":\"4\",\"title\":\"Seaport Boot\",\"brand\":\"Adidas\",\"cat\":\"shoes\",\"price\":140}");
+    try collection.commit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Multi-field group_by across flushed + fresh segments with exact Group.total.
+    const grouped = try collection.search(arena, "", .{
+        .group_by_fields = &.{ "brand", "cat" },
+        .group_limit = 1,
+        .sort = &.{.{ .column = .{ .name = "price", .descending = true } }},
+    });
+    try std.testing.expectEqual(@as(usize, 3), grouped.groups.len);
+    try std.testing.expectEqual(@as(usize, 4), grouped.found);
+    // Top group is (Nike, shoes) with doc 3 (price 180) and exact total = 2 across the two segments.
+    try std.testing.expectEqual(@as(usize, 2), grouped.groups[0].total);
+    try std.testing.expectEqual(@as(usize, 1), grouped.groups[0].len);
+    const top_doc = grouped.hits[grouped.groups[0].first].document;
+    try std.testing.expect(std.mem.indexOf(u8, top_doc, "\"id\":\"3\"") != null);
+    // Second group is (Adidas, shoes) with doc 4 (price 140), total = 1.
+    try std.testing.expectEqual(@as(usize, 1), grouped.groups[1].total);
+    try std.testing.expect(std.mem.indexOf(u8, grouped.hits[grouped.groups[1].first].document, "\"id\":\"4\"") != null);
+    // Third group is (Nike, coat) with doc 2 (price 120), total = 1.
+    try std.testing.expectEqual(@as(usize, 1), grouped.groups[2].total);
+    try std.testing.expect(std.mem.indexOf(u8, grouped.hits[grouped.groups[2].first].document, "\"id\":\"2\"") != null);
+
+    // Multi-segment infix .always finds Airport, Passport, Portable, Seaport (all 4 docs).
+    const inf = try collection.search(arena, "port", .{ .search = .{ .typos = 0, .infix = .always } });
+    try std.testing.expectEqual(@as(usize, 4), inf.found);
+    // Multi-segment infix .fallback finds only prefix match ("Portable") when prefix hits exist.
+    const fb_pref = try collection.search(arena, "port", .{ .search = .{ .typos = 0, .infix = .fallback } });
+    try std.testing.expectEqual(@as(usize, 1), fb_pref.found);
+    // Multi-segment infix .fallback falls back to substring when no prefix/exact hit exists.
+    const fb_sub = try collection.search(arena, "rport", .{ .search = .{ .typos = 0, .infix = .fallback } });
+    try std.testing.expectEqual(@as(usize, 1), fb_sub.found);
+}
