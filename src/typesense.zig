@@ -2612,6 +2612,246 @@ const Ranked = struct {
     }
 };
 
+const PlaceholderBinding = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+const CurationMatch = struct {
+    start: usize = 0,
+    end: usize = 0,
+    bindings: []const PlaceholderBinding = &.{},
+};
+
+const PatternPart = union(enum) {
+    literal: []const u8,
+    placeholder: []const u8,
+};
+
+fn isSpaceByte(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+}
+
+fn parsePattern(arena: Allocator, pattern: []const u8) ![]const PatternPart {
+    var parts: std.ArrayList(PatternPart) = .empty;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        while (i < pattern.len and isSpaceByte(pattern[i])) i += 1;
+        if (i >= pattern.len) break;
+        if (pattern[i] == '{') {
+            if (std.mem.indexOfScalarPos(u8, pattern, i + 1, '}')) |close| {
+                const name = std.mem.trim(u8, pattern[i + 1 .. close], " \t");
+                if (name.len > 0) {
+                    try parts.append(arena, .{ .placeholder = name });
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        const start = i;
+        while (i < pattern.len and pattern[i] != '{') i += 1;
+        const lit = std.mem.trim(u8, pattern[start..i], " \t");
+        if (lit.len > 0) try parts.append(arena, .{ .literal = lit });
+    }
+    return parts.items;
+}
+
+fn candidateValuesFor(arena: Allocator, entry: *Entry, field: Field) !?[]const []const u8 {
+    if (!field.facet or field.kind() == null or field.kind() == .geo) return null;
+    const is_bool = eql(u8, field.type, "bool");
+    const res = entry.collection.find(arena, "", .{
+        .facets = &.{.{ .column = field.name, .limit = 4096 }},
+        .limit = 0,
+    }) catch return null;
+    if (res.facets.len == 0) return &.{};
+    var vals: std.ArrayList([]const u8) = .empty;
+    for (res.facets[0].values) |v| {
+        const s = switch (v.value) {
+            .keyword => |text| text,
+            .int => |n| if (is_bool) (if (n != 0) "true" else "false") else try std.fmt.allocPrint(arena, "{d}", .{n}),
+            .float => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
+        };
+        if (s.len > 0) try vals.append(arena, s);
+    }
+    // Longest first so multi-word facet values (e.g. "science fiction") win over shorter prefixes.
+    std.mem.sort([]const u8, vals.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return a.len > b.len;
+        }
+    }.lt);
+    return vals.items;
+}
+
+fn textFieldHasValue(arena: Allocator, entry: *Entry, field_name: []const u8, cand: []const u8) bool {
+    var fbuf: std.ArrayList(u8) = .empty;
+    fbuf.appendSlice(arena, field_name) catch return false;
+    fbuf.appendSlice(arena, " IS \"") catch return false;
+    for (cand) |b| {
+        if (b == '"' or b == '\\') fbuf.append(arena, '\\') catch return false;
+        fbuf.append(arena, b) catch return false;
+    }
+    fbuf.append(arena, '"') catch return false;
+    const expr = search.filter.parse(arena, fbuf.items, null) catch return false;
+    const res = entry.collection.find(arena, "", .{ .filter = expr, .limit = 1 }) catch return false;
+    return res.hits.len > 0;
+}
+
+fn matchPartsAt(
+    arena: Allocator,
+    entry: *Entry,
+    declared: Declared,
+    asked: []const u8,
+    parts: []const PatternPart,
+    cand_lists: []const ?[]const []const u8,
+    part_idx: usize,
+    pos_in: usize,
+    exact: bool,
+    bindings: *std.ArrayList(PlaceholderBinding),
+) !?usize {
+    var pos = pos_in;
+    if (part_idx > 0) {
+        if (pos >= asked.len or !isSpaceByte(asked[pos])) return null;
+        while (pos < asked.len and isSpaceByte(asked[pos])) pos += 1;
+    }
+    if (part_idx == parts.len) {
+        return if (exact) (if (pos == asked.len) pos else null) else pos;
+    }
+    switch (parts[part_idx]) {
+        .literal => |lit| {
+            // Match whitespace-separated words of `lit` case-insensitively.
+            var lit_words = std.mem.tokenizeAny(u8, lit, " \t");
+            var cur = pos;
+            var first_word = true;
+            while (lit_words.next()) |w| {
+                if (!first_word) {
+                    if (cur >= asked.len or !isSpaceByte(asked[cur])) return null;
+                    while (cur < asked.len and isSpaceByte(asked[cur])) cur += 1;
+                }
+                first_word = false;
+                if (cur + w.len > asked.len) return null;
+                if (!std.ascii.eqlIgnoreCase(asked[cur .. cur + w.len], w)) return null;
+                cur += w.len;
+                if (cur < asked.len and !isSpaceByte(asked[cur])) return null;
+            }
+            if (part_idx + 1 == parts.len) {
+                return if (exact) (if (cur == asked.len) cur else null) else cur;
+            }
+            return try matchPartsAt(arena, entry, declared, asked, parts, cand_lists, part_idx + 1, cur, exact, bindings);
+        },
+        .placeholder => |name| {
+            const saved = bindings.items.len;
+            if (cand_lists[part_idx]) |cands| {
+                for (cands) |cand| {
+                    if (pos + cand.len > asked.len) continue;
+                    if (!std.ascii.eqlIgnoreCase(asked[pos .. pos + cand.len], cand)) continue;
+                    const end = pos + cand.len;
+                    if (end < asked.len and !isSpaceByte(asked[end])) continue;
+                    try bindings.append(arena, .{ .name = name, .value = cand });
+                    const done = if (part_idx + 1 == parts.len)
+                        (if (exact) (if (end == asked.len) @as(?usize, end) else null) else @as(?usize, end))
+                    else
+                        try matchPartsAt(arena, entry, declared, asked, parts, cand_lists, part_idx + 1, end, exact, bindings);
+                    if (done) |fin| return fin;
+                    bindings.shrinkRetainingCapacity(saved);
+                }
+                return null;
+            }
+            // Non-facet text field: try word-boundary spans longest-first and verify via `IS`.
+            var ends: std.ArrayList(usize) = .empty;
+            var scan = pos;
+            while (scan < asked.len) {
+                while (scan < asked.len and !isSpaceByte(asked[scan])) scan += 1;
+                try ends.append(arena, scan);
+                while (scan < asked.len and isSpaceByte(asked[scan])) scan += 1;
+            }
+            var idx = ends.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const end = ends.items[idx];
+                const cand = asked[pos..end];
+                if (!textFieldHasValue(arena, entry, name, cand)) continue;
+                try bindings.append(arena, .{ .name = name, .value = cand });
+                const done = if (part_idx + 1 == parts.len)
+                    (if (exact) (if (end == asked.len) @as(?usize, end) else null) else @as(?usize, end))
+                else
+                    try matchPartsAt(arena, entry, declared, asked, parts, cand_lists, part_idx + 1, end, exact, bindings);
+                if (done) |fin| return fin;
+                bindings.shrinkRetainingCapacity(saved);
+            }
+            return null;
+        },
+    }
+}
+
+fn matchCurationQuery(arena: Allocator, entry: *Entry, declared: Declared, asked: []const u8, want: []const u8, match_mode: []const u8) !?CurationMatch {
+    if (want.len == 0 or asked.len == 0) return null;
+    const is_contains = eql(u8, match_mode, "contains");
+    if (std.mem.indexOfScalar(u8, want, '{') == null) {
+        if (is_contains) {
+            const at = std.ascii.findIgnoreCase(asked, want) orelse return null;
+            return .{ .start = at, .end = at + want.len };
+        }
+        if (!std.ascii.eqlIgnoreCase(asked, want)) return null;
+        return .{ .start = 0, .end = asked.len };
+    }
+    const parts = try parsePattern(arena, want);
+    if (parts.len == 0) return null;
+    const cand_lists = try arena.alloc(?[]const []const u8, parts.len);
+    for (parts, cand_lists) |part, *slot| {
+        switch (part) {
+            .literal => slot.* = null,
+            .placeholder => |name| {
+                const field = declared.field(name) orelse return null;
+                if (!field.facet and !field.isText()) return null;
+                slot.* = try candidateValuesFor(arena, entry, field);
+            },
+        }
+    }
+    var bindings: std.ArrayList(PlaceholderBinding) = .empty;
+    if (!is_contains) {
+        const end = try matchPartsAt(arena, entry, declared, asked, parts, cand_lists, 0, 0, true, &bindings) orelse return null;
+        return .{ .start = 0, .end = end, .bindings = bindings.items };
+    }
+    var start: usize = 0;
+    while (start < asked.len) {
+        bindings.clearRetainingCapacity();
+        if (try matchPartsAt(arena, entry, declared, asked, parts, cand_lists, 0, start, false, &bindings)) |end| {
+            return .{ .start = start, .end = end, .bindings = bindings.items };
+        }
+        while (start < asked.len and !isSpaceByte(asked[start])) start += 1;
+        while (start < asked.len and isSpaceByte(asked[start])) start += 1;
+    }
+    return null;
+}
+
+fn substitutePlaceholders(arena: Allocator, template: []const u8, bindings: []const PlaceholderBinding, for_filter: bool) ![]const u8 {
+    if (bindings.len == 0 or std.mem.indexOfScalar(u8, template, '{') == null) return template;
+    var out_buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < template.len) {
+        if (template[i] == '{') {
+            if (std.mem.indexOfScalarPos(u8, template, i + 1, '}')) |close| {
+                const name = std.mem.trim(u8, template[i + 1 .. close], " \t");
+                const found: ?[]const u8 = for (bindings) |b| {
+                    if (eql(u8, b.name, name)) break b.value;
+                } else null;
+                if (found) |val| {
+                    const already_quoted = i > 0 and template[i - 1] == '`';
+                    const needs_ticks = for_filter and !already_quoted and (std.mem.indexOf(u8, val, "&&") != null or std.mem.indexOf(u8, val, "||") != null or std.mem.indexOfAny(u8, val, "),]`") != null);
+                    if (needs_ticks) try out_buf.append(arena, '`');
+                    try out_buf.appendSlice(arena, val);
+                    if (needs_ticks) try out_buf.append(arena, '`');
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        try out_buf.append(arena, template[i]);
+        i += 1;
+    }
+    return out_buf.items;
+}
+
 /// Runs one search and writes Typesense's answer to `buf`. When the search itself is at
 /// fault, `trouble` says how and the error is `error.InvalidParameter`. Says whether the
 /// answer is the same whenever it is asked for, until something is written.
@@ -2633,6 +2873,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 
     // The first rule of the collection's curation sets that this search meets.
     var curated: ?Curation = null;
+    var curated_match = CurationMatch{};
     var lasting = true;
     if (extras) |all| if (params.flag("enable_overrides", true)) {
         const asked = std.mem.trim(u8, q, " \t");
@@ -2660,12 +2901,16 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     break :find;
                 }
                 const want = std.mem.trim(u8, rule.rule.query, " \t");
-                const by_query = want.len > 0 and if (eql(u8, rule.rule.match, "contains"))
-                    std.ascii.findIgnoreCase(asked, want) != null
-                else
-                    std.ascii.eqlIgnoreCase(asked, want);
-                const by_filter = want.len == 0 and rule.rule.filter_by.len > 0 and eql(u8, std.mem.trim(u8, params.get("filter_by") orelse "", " "), rule.rule.filter_by);
-                if (!by_query and !by_filter) continue;
+                if (want.len > 0) {
+                    if (try matchCurationQuery(arena, entry, declared, asked, want, rule.rule.match)) |matched| {
+                        curated = rule;
+                        curated_match = matched;
+                        break :find;
+                    }
+                    continue;
+                }
+                const by_filter = rule.rule.filter_by.len > 0 and eql(u8, std.mem.trim(u8, params.get("filter_by") orelse "", " "), rule.rule.filter_by);
+                if (!by_filter) continue;
                 curated = rule;
                 break :find;
             }
@@ -2673,11 +2918,18 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
     if (curated) |rule| {
         if (rule.replace_query.len > 0) {
-            q = rule.replace_query;
-        } else if (rule.remove_matched_tokens and rule.rule.query.len > 0) {
-            if (std.ascii.findIgnoreCase(q, rule.rule.query)) |at| {
-                q = std.mem.trim(u8, try std.mem.concat(arena, u8, &.{ q[0..at], q[at + rule.rule.query.len ..] }), " ");
-            }
+            const replaced = try substitutePlaceholders(arena, rule.replace_query, curated_match.bindings, false);
+            q = if (eql(u8, std.mem.trim(u8, replaced, " \t"), "*")) "" else replaced;
+        } else if (rule.remove_matched_tokens and rule.rule.query.len > 0 and curated_match.end > curated_match.start) {
+            const asked = std.mem.trim(u8, q, " \t");
+            const before = std.mem.trim(u8, asked[0..curated_match.start], " \t");
+            const after = std.mem.trim(u8, asked[curated_match.end..], " \t");
+            q = if (before.len > 0 and after.len > 0)
+                try std.mem.concat(arena, u8, &.{ before, " ", after })
+            else if (before.len > 0)
+                before
+            else
+                after;
         }
     }
     if (params.get("stopwords")) |set_name| if (extras) |all| if (all.stops.get(set_name)) |stops| {
@@ -2765,7 +3017,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // The filter, with a curation's and a scoped key's own before it.
     var filter_text = params.get("filter_by") orelse "";
     if (curated) |rule| if (rule.filter_by.len > 0) {
-        filter_text = if (filter_text.len == 0) rule.filter_by else try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ rule.filter_by, filter_text });
+        const eff_filter = try substitutePlaceholders(arena, rule.filter_by, curated_match.bindings, true);
+        filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ eff_filter, filter_text });
     };
     if (filter_text.len > 0) {
         var translator = Translator{ .arena = arena, .text = filter_text, .declared = declared };
@@ -2793,7 +3046,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const sort_given = given: {
         const asked = params.get("sort_by") orelse "";
         if (asked.len > 0) break :given asked;
-        break :given if (curated) |rule| rule.sort_by else "";
+        break :given if (curated) |rule| try substitutePlaceholders(arena, rule.sort_by, curated_match.bindings, false) else "";
     };
     if (sort_given.len > 0) {
         const list = sort_given;
@@ -3884,4 +4137,12 @@ test "words: in filters, marked in what is found, left out, and meaning the same
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3C1960", &.{ "2", "3" });
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3C1960&filter_curated_hits=true", &.{"3"});
     try found(&t, "q=samurai&query_by=title&prefix=false&num_typos=0&filter_by=year:%3E1960&filter_curated_hits=true", &.{"2"});
+
+    // Curation rules with {field} placeholders (dynamic filtering + remove_matched_tokens + replace_query).
+    try expectStatus(200, try t.call(.PUT, "/curation_sets/films-rules", "root-key", "{\"items\":[{\"id\":\"by-maker\",\"rule\":{\"query\":\"films by {maker}\",\"match\":\"exact\"},\"filter_by\":\"maker:={maker}\",\"remove_matched_tokens\":true},{\"id\":\"by-tag\",\"rule\":{\"query\":\"{tags}\",\"match\":\"contains\"},\"filter_by\":\"tags:={tags}\",\"remove_matched_tokens\":true},{\"id\":\"watch-maker\",\"rule\":{\"query\":\"watch {maker}\",\"match\":\"exact\"},\"filter_by\":\"maker:={maker}\",\"replace_query\":\"{maker}\"}]}"), &t);
+    try found(&t, "q=films%20by%20andrei%20tarkovsky&query_by=title", &.{ "2", "1" });
+    try found(&t, "q=films%20by%20unknown%20director&query_by=title&drop_tokens_threshold=0", &.{});
+    try found(&t, "q=drama%20sacrifice&query_by=title", &.{"1"});
+    try found(&t, "q=science%20fiction%20solaris&query_by=title", &.{"2"});
+    try found(&t, "q=watch%20akira%20kurosawa&query_by=maker", &.{"3"});
 }
