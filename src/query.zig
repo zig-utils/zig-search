@@ -975,13 +975,13 @@ fn readInOrder(
         var heap: std.ArrayList(Entry) = .empty;
         try heap.ensureTotalCapacity(arena, wanted);
         var stopped = false;
+        var truncated = false;
         var looked_at: usize = 0;
         const ext_cutoff: u64 = if (cutoff_key) |ck| (if (by == .distance or from.kind == .float) ck.* else std.math.maxInt(u64)) else std.math.maxInt(u64);
 
         if (by == .distance) {
             const q_lat_i64: i64 = @intFromFloat(@round(by.distance.from[0] * columns.geo_scale));
             const q_lng_i64: i64 = @intFromFloat(@round(by.distance.from[1] * columns.geo_scale));
-            const inv_scale: f64 = 1.0 / columns.geo_scale;
             const geo_vals = from.values;
             var has_bbox = false;
             var max_dlat_i64: i64 = 1_800_000_000;
@@ -991,11 +991,13 @@ fn readInOrder(
             const updateBbox = struct {
                 fn compute(bound_key: u64, lat1_r: f64, cos1: f64, dlat_out: *i64, dlng_out: *i64) bool {
                     if (bound_key == std.math.maxInt(u64)) return false;
-                    const best_a: f64 = @bitCast(bound_key & ~(@as(u64, 1) << 63));
-                    if (!(best_a >= 0 and best_a < 0.25)) return false;
-                    const max_dlat_rad = 2.0 * std.math.asin(@sqrt(best_a));
+                    const best_m: f64 = @bitCast(bound_key & ~(@as(u64, 1) << 63));
+                    const max_dlat_rad = best_m / columns.earth_radius;
+                    if (!(max_dlat_rad >= 0 and max_dlat_rad < std.math.pi / 2.0)) return false;
                     const max_dlat_deg = max_dlat_rad * std.math.deg_per_rad;
                     dlat_out.* = @as(i64, @intFromFloat(@ceil(max_dlat_deg * columns.geo_scale))) + 4;
+                    const s = @sin(max_dlat_rad * 0.5);
+                    const best_a = s * s;
                     const max_abs_lat = @min(std.math.pi / 2.0, @abs(lat1_r) + max_dlat_rad);
                     const denom = cos1 * @cos(max_abs_lat);
                     if (denom > 1e-6 and best_a < denom) {
@@ -1033,17 +1035,26 @@ fn readInOrder(
                         const pt_lng = std.mem.readInt(i32, geo_vals[at_off + 4 ..][0..4], .little);
                         if (has_bbox) {
                             const dlat = @abs(@as(i64, pt_lat) - q_lat_i64);
-                            if (dlat > max_dlat_i64) continue;
+                            if (dlat > max_dlat_i64) {
+                                truncated = true;
+                                continue;
+                            }
                             var dlng = @abs(@as(i64, pt_lng) - q_lng_i64);
                             if (dlng > 1_800_000_000) dlng = 3_600_000_000 - dlng;
-                            if (dlng > max_dlng_i64) continue;
+                            if (dlng > max_dlng_i64) {
+                                truncated = true;
+                                continue;
+                            }
                         }
                         if (allow) |it| {
                             if (!it.passes(it.context, doc)) continue;
                         }
-                        const pt = [2]f64{ @as(f64, @floatFromInt(pt_lat)) * inv_scale, @as(f64, @floatFromInt(pt_lng)) * inv_scale };
+                        const pt = [2]f64{ @as(f64, @floatFromInt(pt_lat)) / columns.geo_scale, @as(f64, @floatFromInt(pt_lng)) / columns.geo_scale };
                         const key = columns.floatKey(columns.metresFrom(lat1_rad, cos_lat1, lng1_deg, pt));
-                        if (key > ext_cutoff) continue;
+                        if (key > ext_cutoff) {
+                            truncated = true;
+                            continue;
+                        }
                         const item = Entry{ .key = key, .doc = doc };
                         if (heap.items.len < wanted) {
                             heap.appendAssumeCapacity(item);
@@ -1058,22 +1069,25 @@ fn readInOrder(
                                 cur_bound_key = heap.items[0].key;
                                 has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
                             }
-                        } else if (Entry.better(item, heap.items[0])) {
-                            heap.items[0] = item;
-                            var at: usize = 0;
-                            while (true) {
-                                var worst = at;
-                                const l = 2 * at + 1;
-                                const r = 2 * at + 2;
-                                if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                                if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
-                                if (worst == at) break;
-                                std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
-                                at = worst;
-                            }
-                            if (heap.items[0].key < cur_bound_key) {
-                                cur_bound_key = heap.items[0].key;
-                                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                        } else {
+                            truncated = true;
+                            if (Entry.better(item, heap.items[0])) {
+                                heap.items[0] = item;
+                                var at: usize = 0;
+                                while (true) {
+                                    var worst = at;
+                                    const l = 2 * at + 1;
+                                    const r = 2 * at + 2;
+                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                    if (worst == at) break;
+                                    std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                                    at = worst;
+                                }
+                                if (heap.items[0].key < cur_bound_key) {
+                                    cur_bound_key = heap.items[0].key;
+                                    has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                                }
                             }
                         }
                     }
@@ -1105,7 +1119,10 @@ fn readInOrder(
                         }
                         const raw = from.sortKey(doc);
                         const key: u64 = if (desc) ~raw else raw;
-                        if (key > ext_cutoff) continue;
+                        if (key > ext_cutoff) {
+                            truncated = true;
+                            continue;
+                        }
                         const item = Entry{ .key = key, .doc = doc };
                         if (heap.items.len < wanted) {
                             heap.appendAssumeCapacity(item);
@@ -1116,18 +1133,21 @@ fn readInOrder(
                                 std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
                                 at = parent;
                             }
-                        } else if (Entry.better(item, heap.items[0])) {
-                            heap.items[0] = item;
-                            var at: usize = 0;
-                            while (true) {
-                                var worst = at;
-                                const l = 2 * at + 1;
-                                const r = 2 * at + 2;
-                                if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                                if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
-                                if (worst == at) break;
-                                std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
-                                at = worst;
+                        } else {
+                            truncated = true;
+                            if (Entry.better(item, heap.items[0])) {
+                                heap.items[0] = item;
+                                var at: usize = 0;
+                                while (true) {
+                                    var worst = at;
+                                    const l = 2 * at + 1;
+                                    const r = 2 * at + 2;
+                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                    if (worst == at) break;
+                                    std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                                    at = worst;
+                                }
                             }
                         }
                     }
@@ -1146,7 +1166,7 @@ fn readInOrder(
         }.lt);
         const out_docs = try arena.alloc(u32, heap.items.len);
         for (out_docs, heap.items) |*slot, item| slot.* = item.doc;
-        return .{ .docs = out_docs, .all = !stopped and !others, .ordered = true };
+        return .{ .docs = out_docs, .all = !stopped and !truncated and !others, .ordered = true };
     }
 
     var docs: std.ArrayList(u32) = .empty;
