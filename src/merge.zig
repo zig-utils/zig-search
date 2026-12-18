@@ -179,9 +179,15 @@ const Out = struct {
     }
 
     fn varint(self: *Out, value: u64) !void {
+        var buf: [10]u8 = undefined;
+        var n: usize = 0;
         var rest = value;
-        while (rest >= 0x80) : (rest >>= 7) try self.all(&.{@as(u8, @truncate(rest)) | 0x80});
-        try self.all(&.{@truncate(rest)});
+        while (rest >= 0x80) : (rest >>= 7) {
+            buf[n] = @as(u8, @truncate(rest)) | 0x80;
+            n += 1;
+        }
+        buf[n] = @truncate(rest);
+        try self.all(buf[0 .. n + 1]);
     }
 };
 
@@ -411,17 +417,49 @@ const Merger = struct {
             const text = text_buf[0..(least orelse break).len];
             @memcpy(text, least.?);
 
-            self.entry.clear();
-            for (cursors, self.sources, self.maps) |*cursor, source, map| {
+            // Fast path: when the term exists only in source 0 with `base == 0` and no
+            // deleted docs (`map == null`), copy its encoded posting entry verbatim without
+            // decoding or re-encoding a single doc ID or position.
+            var match_count: usize = 0;
+            var match_idx: usize = 0;
+            for (cursors, 0..) |cursor, ci| {
                 const entry = cursor.entry orelse continue;
-                if (!std.mem.eql(u8, entry.key, text)) continue;
-                try self.entry.take(allocator, source.segment.fields[index].postings, entry.value, map);
-                cursor.entry = cursor.stream.next();
+                if (std.mem.eql(u8, entry.key, text)) {
+                    match_count += 1;
+                    match_idx = ci;
+                }
             }
-            // Every document that had the term is gone.
-            const docs = self.entry.docs();
-            if (docs == 0) continue;
-            const offset = try self.writeEntry(area_start);
+            var docs: usize = 0;
+            var offset: u64 = 0;
+            if (match_count == 1 and self.maps[match_idx].base == 0 and self.maps[match_idx].map == null) {
+                const entry = cursors[match_idx].entry.?;
+                const area = self.sources[match_idx].segment.fields[index].postings;
+                const entry_start: usize = @intCast(entry.value);
+                var pos: usize = entry_start;
+                var lens: [3]usize = undefined;
+                for (&lens) |*l| l.* = @intCast(segment_mod.takeVarint(area, &pos));
+                for (lens) |l| {
+                    if (l > 0) docs += postings.Iterator.init(area[pos..][0..l]).len();
+                    pos += l;
+                }
+                const entry_end = pos;
+                cursors[match_idx].entry = cursors[match_idx].stream.next();
+                if (docs == 0) continue;
+                offset = self.out.pos - area_start;
+                try self.out.all(area[entry_start..entry_end]);
+            } else {
+                self.entry.clear();
+                for (cursors, self.sources, self.maps) |*cursor, source, map| {
+                    const entry = cursor.entry orelse continue;
+                    if (!std.mem.eql(u8, entry.key, text)) continue;
+                    try self.entry.take(allocator, source.segment.fields[index].postings, entry.value, map);
+                    cursor.entry = cursor.stream.next();
+                }
+                // Every document that had the term is gone.
+                docs = self.entry.docs();
+                if (docs == 0) continue;
+                offset = try self.writeEntry(area_start);
+            }
             try dictionary.insert(text, offset);
             if (docs >= self.options.pair_min_docs) try common.append(allocator, try arena.dupe(u8, text));
             for (&open, 1..) |*slot, chars| {
@@ -439,7 +477,8 @@ const Merger = struct {
         for (open) |slot| if (slot) |group| try groups.append(allocator, group);
         std.mem.sort(Group, groups.items, {}, Group.lessThan);
 
-        var prefixes = try fst.Builder.init(allocator, .{});
+        const pref_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(groups.items.len * 2, 64, 1 << 14));
+        var prefixes = try fst.Builder.init(allocator, .{ .registry_cells = pref_cells });
         defer prefixes.deinit();
         for (groups.items) |group| {
             if (group.terms == 1) {
@@ -633,7 +672,33 @@ const Merger = struct {
         var docs: u32 = 0;
         for (self.sources, self.maps) |source, map| {
             const whole = source.segment.fields[index].forward;
-            const records = whole[0 .. whole.len - @as(usize, @intCast(Forward.tableLen(source.segment.doc_count)))];
+            const table_len: usize = @intCast(Forward.tableLen(source.segment.doc_count));
+            const records = whole[0 .. whole.len - table_len];
+            if (map.map == null) {
+                const seg_base_off = self.out.pos - start;
+                if (docs % Forward.block == 0) {
+                    const seg_table = whole[records.len..];
+                    const n_blocks = table_len / 8;
+                    try table.ensureUnusedCapacity(allocator, n_blocks);
+                    for (0..n_blocks) |bi| {
+                        const rel = std.mem.readInt(u64, seg_table[bi * 8 ..][0..8], .little);
+                        table.appendAssumeCapacity(seg_base_off + rel);
+                    }
+                } else {
+                    var pos: usize = 0;
+                    for (0..source.segment.doc_count) |doc| {
+                        if ((docs + @as(u32, @intCast(doc))) % Forward.block == 0) {
+                            try table.append(allocator, seg_base_off + pos);
+                        }
+                        const len = try segment_mod.takeVarintChecked(records, &pos);
+                        if (len > records.len - pos) return error.InvalidSegment;
+                        pos += @intCast(len);
+                    }
+                }
+                try self.out.all(records);
+                docs += source.segment.doc_count;
+                continue;
+            }
             var pos: usize = 0;
             for (0..source.segment.doc_count) |doc| {
                 const from = pos;
@@ -659,25 +724,93 @@ const Merger = struct {
         defer writer.deinit();
         if (self.options.bucket_docs > 0) writer.bucket_docs = self.options.bucket_docs;
         if (self.options.bucket_fan > 0) writer.bucket_fan = self.options.bucket_fan;
-        var texts: std.ArrayList([]const u8) = .empty;
-        defer texts.deinit(allocator);
-        for (self.sources, self.maps) |source, map| {
-            const column = &source.segment.columns[index].column;
-            for (0..source.segment.doc_count) |at| {
-                const doc: u32 = @intCast(at);
-                if (map.of(doc) == null) continue;
-                try writer.add(switch (kind) {
-                    .int => if (column.int(doc)) |value| .{ .int = value } else .none,
-                    .float => if (column.float(doc)) |value| .{ .float = value } else .none,
-                    .geo => if (column.geo(doc)) |value| .{ .geo = value } else .none,
-                    .keyword => value: {
-                        texts.clearRetainingCapacity();
-                        var numbers = column.numbers(doc);
-                        while (numbers.next()) |number| try texts.append(allocator, column.text(number));
-                        break :value if (texts.items.len == 0) .none else .{ .keywords = texts.items };
-                    },
-                });
-            }
+        switch (kind) {
+            .keyword => {
+                // Intern each source's unique dictionary strings ONCE instead of hashing every doc.
+                var remap: std.ArrayList(u32) = .empty;
+                defer remap.deinit(allocator);
+                var doc_ids: std.ArrayList(u32) = .empty;
+                defer doc_ids.deinit(allocator);
+                for (self.sources, self.maps) |source, map| {
+                    const column = &source.segment.columns[index].column;
+                    const unset = std.math.maxInt(u32);
+                    try remap.resize(allocator, column.count);
+                    @memset(remap.items, unset);
+                    if (!column.several) {
+                        for (0..source.segment.doc_count) |at| {
+                            const doc: u32 = @intCast(at);
+                            if (map.of(doc) == null) continue;
+                            var numbers = column.numbers(doc);
+                            if (numbers.next()) |n| {
+                                var id = remap.items[n];
+                                if (id == unset) {
+                                    id = try writer.internKeyword(column.text(n));
+                                    remap.items[n] = id;
+                                }
+                                try writer.addKeywordId(id);
+                            } else {
+                                try writer.addKeywordId(null);
+                            }
+                        }
+                    } else {
+                        for (0..source.segment.doc_count) |at| {
+                            const doc: u32 = @intCast(at);
+                            if (map.of(doc) == null) continue;
+                            doc_ids.clearRetainingCapacity();
+                            var numbers = column.numbers(doc);
+                            while (numbers.next()) |n| {
+                                var id = remap.items[n];
+                                if (id == unset) {
+                                    id = try writer.internKeyword(column.text(n));
+                                    remap.items[n] = id;
+                                }
+                                try doc_ids.append(allocator, id);
+                            }
+                            try writer.addKeywordIds(doc_ids.items);
+                        }
+                    }
+                }
+            },
+            .geo => {
+                for (self.sources, self.maps) |source, map| {
+                    const column = &source.segment.columns[index].column;
+                    const vals = column.values;
+                    const has_missing_bits = column.present.len > 0;
+                    for (0..source.segment.doc_count) |at| {
+                        const doc: u32 = @intCast(at);
+                        if (map.of(doc) == null) continue;
+                        if (has_missing_bits and !column.has(doc)) {
+                            try writer.addRawGeo(null);
+                        } else {
+                            const off = at * 8;
+                            try writer.addRawGeo(.{
+                                std.mem.readInt(i32, vals[off..][0..4], .little),
+                                std.mem.readInt(i32, vals[off + 4 ..][0..4], .little),
+                            });
+                        }
+                    }
+                }
+            },
+            .int => {
+                for (self.sources, self.maps) |source, map| {
+                    const column = &source.segment.columns[index].column;
+                    for (0..source.segment.doc_count) |at| {
+                        const doc: u32 = @intCast(at);
+                        if (map.of(doc) == null) continue;
+                        try writer.addUnchecked(if (column.int(doc)) |value| .{ .int = value } else .none);
+                    }
+                }
+            },
+            .float => {
+                for (self.sources, self.maps) |source, map| {
+                    const column = &source.segment.columns[index].column;
+                    for (0..source.segment.doc_count) |at| {
+                        const doc: u32 = @intCast(at);
+                        if (map.of(doc) == null) continue;
+                        try writer.addUnchecked(if (column.float(doc)) |value| .{ .float = value } else .none);
+                    }
+                }
+            },
         }
         area.clearRetainingCapacity();
         try writer.finish(area);

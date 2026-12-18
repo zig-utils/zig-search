@@ -109,7 +109,7 @@ pub const Tokenizer = struct {
                     if (m == 0) {
                         off += 1;
                         self.offset = off;
-                        const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
+                        const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
                         const tok = Token{
                             .text = buf[0..out_len],
                             .position = self.position,
@@ -132,7 +132,7 @@ pub const Tokenizer = struct {
                 }
                 self.offset = off;
                 if (off == inp.len) {
-                    const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
+                    const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
                     const tok = Token{
                         .text = buf[0..out_len],
                         .position = self.position,
@@ -148,8 +148,33 @@ pub const Tokenizer = struct {
             self.offset = off;
         }
 
+        const fast_ascii = self.config.separators.len == 0 and self.config.index_symbols.len == 0;
+        const ascii_lut = if (self.config.split == .punctuation) &ascii_punct_lut else &ascii_ws_lut;
         while (self.offset < self.input.len) {
             const at = self.offset;
+            const first_byte = self.input[at];
+            if (fast_ascii and first_byte < 0x80) {
+                const m = ascii_lut[first_byte];
+                self.offset = at + 1;
+                if (m == 0) {
+                    if (started) break;
+                } else if (m == 1) {
+                    if (started) end = self.offset;
+                } else {
+                    if (!started) {
+                        started = true;
+                        start = at;
+                    }
+                    end = self.offset;
+                    if (!full and len < buf.len) {
+                        buf[len] = m;
+                        len += 1;
+                    } else {
+                        full = true;
+                    }
+                }
+                continue;
+            }
             const decoded = decode(self.input[at..]);
             const cp = canonical(decoded.cp);
             switch (self.classify(cp)) {
@@ -193,7 +218,7 @@ pub const Tokenizer = struct {
         }
 
         if (!started) return null;
-        const out_len = stemmer.stemInPlace(self.config.stem, buf, len);
+        const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
         const token = Token{
             .text = buf[0..out_len],
             .position = self.position,

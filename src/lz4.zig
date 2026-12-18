@@ -23,23 +23,25 @@ pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)
     std.debug.assert(input.len <= std.math.maxInt(u32));
     // Pre-reserve exact worst-case output capacity once so sequence writes never reallocate.
     try out.ensureTotalCapacityPrecise(allocator, out.items.len + input.len + input.len / 255 + 16);
-    if (input.len <= std.math.maxInt(u16)) {
-        compressTable(u16, input, out);
+    if (input.len <= 8192) {
+        compressTable(u16, 12, input, out);
+    } else if (input.len <= std.math.maxInt(u16)) {
+        compressTable(u16, hash_bits, input, out);
     } else {
-        compressTable(u32, input, out);
+        compressTable(u32, hash_bits, input, out);
     }
 }
 
-fn compressTable(comptime Entry: type, input: []const u8, out: *std.ArrayList(u8)) void {
+fn compressTable(comptime Entry: type, comptime hbits: comptime_int, input: []const u8, out: *std.ArrayList(u8)) void {
     // Where a run of four bytes with this hash was last seen, plus one: 0 is never.
-    var seen: [1 << hash_bits]Entry = @splat(0);
+    var seen: [1 << hbits]Entry = @splat(0);
     var anchor: usize = 0;
     var at: usize = 0;
     var misses: usize = 0;
     const match_end = if (input.len >= last_literals) input.len - last_literals else 0;
     while (input.len >= match_limit and at <= input.len - match_limit) {
         const four = std.mem.readInt(u32, input[at..][0..4], .little);
-        const slot = &seen[(four *% 2654435761) >> (32 - hash_bits)];
+        const slot = &seen[(four *% 2654435761) >> (32 - hbits)];
         const before: usize = slot.*;
         slot.* = @intCast(at + 1);
         if (before == 0 or at - (before - 1) > std.math.maxInt(u16) or

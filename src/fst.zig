@@ -467,11 +467,16 @@ pub const Builder = struct {
     pub fn insert(self: *Builder, key: []const u8, value: u64) !void {
         if (key.len > max_key_len) return error.KeyTooLong;
         const last = self.last_key[0..self.last_len];
-        if (self.count > 0 and !std.mem.lessThan(u8, last, key)) return error.KeyOutOfOrder;
-
-        var prefix: usize = 0;
         const shared = @min(last.len, key.len);
+        var prefix: usize = 0;
         while (prefix < shared and last[prefix] == key[prefix]) prefix += 1;
+        if (self.count > 0) {
+            if (prefix == shared) {
+                if (last.len >= key.len) return error.KeyOutOfOrder;
+            } else if (last[prefix] >= key[prefix]) {
+                return error.KeyOutOfOrder;
+            }
+        }
 
         // Along the shared prefix, keep on each transition only the output both keys agree on,
         // and push what the earlier keys had beyond that one node down.
@@ -563,7 +568,9 @@ pub const Builder = struct {
     /// Writes a node, or finds an identical one already written, and returns its address.
     fn compile(self: *Builder, pending: *const Pending) !u64 {
         const cells = self.registry.len / registry_slots;
-        const cell = self.registry[(hashNode(pending) % cells) * registry_slots ..][0..registry_slots];
+        const h = hashNode(pending);
+        const idx = if (cells & (cells - 1) == 0) h & (cells - 1) else h % cells;
+        const cell = self.registry[idx * registry_slots ..][0..registry_slots];
         // Slots hold address + 1, so 0 means empty. The most recent hit stays in front.
         for (cell, 0..) |slot, i| {
             if (slot != 0 and self.sameNode(slot - 1, pending)) {

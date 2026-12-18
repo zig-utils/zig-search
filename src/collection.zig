@@ -94,6 +94,8 @@ pub const Result = struct {
     /// The deadline passed before every step of the search was done: these are the best
     /// found by then. With no deadline, never.
     partial: bool = false,
+    /// Total live documents across the collection at search time (avoids a second RwLock for `out_of`).
+    total_docs: u64 = 0,
 };
 
 pub const Stats = struct {
@@ -1555,7 +1557,9 @@ pub const Collection = struct {
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
         var views: std.ArrayList(View) = .empty;
+        var total_docs: u64 = self.fresh.live();
         for (self.disks.items) |disk| {
+            total_docs += disk.live();
             if (disk.segment.doc_count == disk.seen_count) continue;
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
@@ -1606,7 +1610,7 @@ pub const Collection = struct {
                 }
             }
         }
-        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true };
+        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true, .total_docs = total_docs };
         const page_end = options.offset +| options.limit;
         var partial = false;
         var timed = options;
@@ -1635,6 +1639,7 @@ pub const Collection = struct {
                 .found_groups = qr.found_groups,
                 .facets = qr.facets,
                 .partial = partial,
+                .total_docs = total_docs,
             };
         }
         const results = try staged(arena, views.items, text, timed, page_end, &partial);
@@ -1642,6 +1647,7 @@ pub const Collection = struct {
         // A step that was cut short has not seen every match.
         if (timed.search.stop != null and stop.hit) partial = true;
         result.partial = partial;
+        result.total_docs = total_docs;
         if (partial) result.found_exact = false;
         return result;
     }
@@ -1665,7 +1671,9 @@ pub const Collection = struct {
 
     fn collectViews(self: *Collection, arena: Allocator) !std.ArrayList(View) {
         var views: std.ArrayList(View) = .empty;
+        var total_docs: u64 = self.fresh.live();
         for (self.disks.items) |disk| {
+            total_docs += disk.live();
             if (disk.segment.doc_count == disk.seen_count) continue;
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
@@ -1969,6 +1977,12 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     const facets = try arena.alloc(query.FacetRequest, options.facets.len);
     for (facets, options.facets) |*slot, request| slot.* = .{ .column = request.column, .limit = std.math.maxInt(usize), .sort_values = false };
     each.facets = facets;
+    // Cross-segment global cutoff for single-column distance / float bucket sorts: once an earlier
+    // segment finds `page_end` close docs, later segments prune worse buckets immediately.
+    var cutoff_key: u64 = std.math.maxInt(u64);
+    if (options.sort.len == 1 and options.facets.len == 0 and options.group_by == null) {
+        each.cutoff_key = &cutoff_key;
+    }
     const results = try arena.alloc(query.Result, views.len);
     for (results, views) |*slot, view| {
         each.deleted = view.deleted;
@@ -1997,17 +2011,40 @@ fn wayFor(arena: Allocator, views: []const View, text: []const u8, options: quer
         }
     };
     for (views) |view| {
-        const compiled: ?filter_mod.Filter = if (options.filter) |expr|
+        var compiled: ?filter_mod.Filter = if (options.filter) |expr|
             try filter_mod.Filter.initWith(arena, expr, view.segment, options.filter_lists)
         else
             null;
         const has_del = view.deleted.count > 0;
+        const filter_allow: ?segment_mod.Allow = if (compiled) |*f| f.allow() else null;
         const gate = Gate{ .deleted = if (has_del) view.deleted else null, .filter = compiled };
-        search_opts.allow = if (has_del or compiled != null) .{
-            .context = &gate,
-            .passes = Gate.passes,
-            .required = if (compiled) |f| f.required else &.{},
-        } else null;
+        if (has_del) {
+            if (filter_allow) |fa| {
+                search_opts.allow = .{
+                    .context = &gate,
+                    .passes = Gate.passes,
+                    .required = fa.required,
+                    .required_exact = fa.required_exact,
+                    .excluded = fa.excluded,
+                    .fast_filter = fa.fast_filter,
+                    .deleted_bits = view.deleted.bits,
+                    .deleted_offset = view.deleted.offset,
+                    .deleted_count = view.deleted.count,
+                    .only_deleted = false,
+                };
+            } else {
+                search_opts.allow = .{
+                    .context = &gate,
+                    .passes = Gate.passes,
+                    .deleted_bits = view.deleted.bits,
+                    .deleted_offset = view.deleted.offset,
+                    .deleted_count = view.deleted.count,
+                    .only_deleted = true,
+                };
+            }
+        } else {
+            search_opts.allow = filter_allow;
+        }
         matched += try view.segment.countAsTypedUpTo(arena, text, search_opts, enough - matched);
         if (matched >= enough) return .as_typed;
     }
@@ -2126,8 +2163,9 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
 }
 
 /// What makes two documents the same group, in any segment: empty for a document with none.
-fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32) ![]const u8 {
-    var key: std.ArrayList(u8) = .empty;
+/// Writes into `key` (cleared first) to avoid per-candidate heap allocations.
+fn groupKeyInto(arena: Allocator, key: *std.ArrayList(u8), column: *const columns.Column, doc: u32) ![]const u8 {
+    key.clearRetainingCapacity();
     switch (column.kind) {
         .keyword => {
             var numbers = column.numbers(doc);
@@ -2196,52 +2234,105 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
         out.found_exact = out.found_exact and result.found_exact;
     }
 
-    const candidates = try gatherCandidates(arena, views, results, options);
-
-    var page: std.ArrayList(Candidate) = .empty;
-    if (options.group_by) |name| {
-        const group_cols = try arena.alloc(*const columns.Column, views.len);
-        for (group_cols, views) |*slot, view| slot.* = view.segment.column(name).?;
-        const Members = struct { all: std.ArrayList(Candidate) = .empty };
-        var groups: std.ArrayList(Members) = .empty;
-        var by_value: std.StringHashMapUnmanaged(u32) = .empty;
-        for (candidates) |candidate| {
-            const key = try groupKey(arena, group_cols[candidate.view], candidate.doc);
-            if (key.len == 0) {
-                try groups.append(arena, .{});
-                try groups.items[groups.items.len - 1].all.append(arena, candidate);
-                continue;
-            }
-            const entry = try by_value.getOrPut(arena, key);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = @intCast(groups.items.len);
-                try groups.append(arena, .{});
-            }
-            const members = &groups.items[entry.value_ptr.*];
-            if (members.all.items.len < options.group_limit) try members.all.append(arena, candidate);
-        }
-        out.found_groups = groups.items.len;
-        var shown: std.ArrayList(query.Group) = .empty;
-        const first = @min(options.offset, groups.items.len);
-        const end = @min(page_end, groups.items.len);
-        for (groups.items[first..end]) |members| {
-            try shown.append(arena, .{ .first = page.items.len, .len = members.all.items.len });
-            try page.appendSlice(arena, members.all.items);
-        }
-        out.groups = shown.items;
-    } else {
-        const first = @min(options.offset, candidates.len);
-        const end = @min(page_end, candidates.len);
-        try page.appendSlice(arena, candidates[first..end]);
-    }
-
-    const caches = try arena.alloc(Segment.DocCache, views.len);
+    const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
+    var caches_stack: [16]Segment.DocCache = undefined;
+    const caches: []Segment.DocCache = if (views.len <= caches_stack.len) caches_stack[0..views.len] else try arena.alloc(Segment.DocCache, views.len);
     @memset(caches, .{});
-    const hits = try arena.alloc(Hit, page.items.len);
-    for (hits, page.items) |*hit, candidate| {
-        hit.* = .{ .document = try views[candidate.view].segment.documentCached(arena, candidate.doc, &caches[candidate.view]), .score = candidate.score };
+
+    if (options.group_by == null and by_relevance) {
+        // Relevance-only k-way merge fast path: each segment's results are already sorted by
+        // `(score.keyBy(rules), doc)`, so we select `offset..page_end` directly without
+        // allocating `ResolvedSort`, `Key`, `Candidate`, `view_cols`, or running `pdq`.
+        var pos_stack: [64]usize = undefined;
+        const pos: []usize = if (views.len <= pos_stack.len) pos_stack[0..views.len] else try arena.alloc(usize, views.len);
+        @memset(pos, 0);
+        var total_cands: usize = 0;
+        for (results) |r| total_cands += r.docs.len;
+        const first = @min(options.offset, total_cands);
+        const end = @min(page_end, total_cands);
+        const want_len = end - first;
+        const hits = try arena.alloc(Hit, want_len);
+        const rules = options.search.rules;
+        var out_idx: usize = 0;
+        var emitted: usize = 0;
+        while (emitted < end) : (emitted += 1) {
+            var best_view: usize = 0;
+            var best_key: u64 = std.math.maxInt(u64);
+            var best_doc: u32 = std.math.maxInt(u32);
+            var best_score: Score = undefined;
+            var found_any = false;
+            for (results, 0..) |r, v| {
+                const idx = pos[v];
+                if (idx >= r.docs.len) continue;
+                const sc = r.scores[idx];
+                const k = sc.keyBy(rules);
+                if (!found_any or k < best_key) {
+                    found_any = true;
+                    best_view = v;
+                    best_key = k;
+                    best_doc = r.docs[idx];
+                    best_score = sc;
+                }
+            }
+            if (!found_any) break;
+            pos[best_view] += 1;
+            if (emitted >= first) {
+                hits[out_idx] = .{
+                    .document = try views[best_view].segment.documentCached(arena, best_doc, &caches[best_view]),
+                    .score = best_score,
+                };
+                out_idx += 1;
+            }
+        }
+        out.hits = hits[0..out_idx];
+    } else {
+        const candidates = try gatherCandidates(arena, views, results, options);
+
+        var page: std.ArrayList(Candidate) = .empty;
+        if (options.group_by) |name| {
+            const group_cols = try arena.alloc(*const columns.Column, views.len);
+            for (group_cols, views) |*slot, view| slot.* = view.segment.column(name).?;
+            const Members = struct { all: std.ArrayList(Candidate) = .empty };
+            var groups: std.ArrayList(Members) = .empty;
+            var by_value: std.StringHashMapUnmanaged(u32) = .empty;
+            var key_buf: std.ArrayList(u8) = .empty;
+            for (candidates) |candidate| {
+                const key = try groupKeyInto(arena, &key_buf, group_cols[candidate.view], candidate.doc);
+                if (key.len == 0) {
+                    try groups.append(arena, .{});
+                    try groups.items[groups.items.len - 1].all.append(arena, candidate);
+                    continue;
+                }
+                const entry = try by_value.getOrPut(arena, key);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try arena.dupe(u8, key);
+                    entry.value_ptr.* = @intCast(groups.items.len);
+                    try groups.append(arena, .{});
+                }
+                const members = &groups.items[entry.value_ptr.*];
+                if (members.all.items.len < options.group_limit) try members.all.append(arena, candidate);
+            }
+            out.found_groups = groups.items.len;
+            var shown: std.ArrayList(query.Group) = .empty;
+            const first = @min(options.offset, groups.items.len);
+            const end = @min(page_end, groups.items.len);
+            for (groups.items[first..end]) |members| {
+                try shown.append(arena, .{ .first = page.items.len, .len = members.all.items.len });
+                try page.appendSlice(arena, members.all.items);
+            }
+            out.groups = shown.items;
+        } else {
+            const first = @min(options.offset, candidates.len);
+            const end = @min(page_end, candidates.len);
+            try page.appendSlice(arena, candidates[first..end]);
+        }
+
+        const hits = try arena.alloc(Hit, page.items.len);
+        for (hits, page.items) |*hit, candidate| {
+            hit.* = .{ .document = try views[candidate.view].segment.documentCached(arena, candidate.doc, &caches[candidate.view]), .score = candidate.score };
+        }
+        out.hits = hits;
     }
-    out.hits = hits;
 
     const facets = try arena.alloc(query.Facet, options.facets.len);
     for (facets, options.facets, 0..) |*slot, request, at| {

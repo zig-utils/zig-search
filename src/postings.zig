@@ -162,8 +162,58 @@ fn pack(values: *const [block_len]u32, bits: u6, out: []u8) void {
 }
 
 fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[block_len]u32) void {
-    const mask: u64 = (@as(u64, 1) << b) - 1;
     var prev: u32 = prev_start;
+    if (b == 8) {
+        for (out, 0..) |*slot, i| {
+            prev +%= @as(u32, in[i]) +% 1;
+            slot.* = prev;
+        }
+        return;
+    }
+    if (b == 16) {
+        for (out, 0..) |*slot, i| {
+            prev +%= @as(u32, std.mem.readInt(u16, in[i * 2 ..][0..2], .little)) +% 1;
+            slot.* = prev;
+        }
+        return;
+    }
+    const mask: u64 = (@as(u64, 1) << b) - 1;
+
+    // 8-element unrolled fast path for b in 1..7: 8 * b <= 56 bits -> 1 u64 load per 8 docs!
+    if (b <= 7 and ((block_len - 8) * @as(usize, b)) / 8 + 8 <= in.len) {
+        var i: usize = 0;
+        var byte_pos: usize = 0;
+        while (i < block_len) : ({
+            i += 8;
+            byte_pos += b;
+        }) {
+            const w = std.mem.readInt(u64, in[byte_pos..][0..8], .little);
+            inline for (0..8) |k| {
+                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
+                prev +%= v +% 1;
+                out[i + k] = prev;
+            }
+        }
+        return;
+    }
+
+    // 4-element unrolled fast path for b in 9..15: 4 * b <= 60 bits -> 1 u64 load per 4 docs!
+    if (b >= 9 and b <= 15 and (((block_len - 4) * @as(usize, b)) >> 3) + 8 <= in.len) {
+        var i: usize = 0;
+        var bit: usize = 0;
+        while (i < block_len) : ({
+            i += 4;
+            bit += 4 * @as(usize, b);
+        }) {
+            const w = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little) >> @intCast(bit & 7);
+            inline for (0..4) |k| {
+                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
+                prev +%= v +% 1;
+                out[i + k] = prev;
+            }
+        }
+        return;
+    }
 
     // Single bounds check for the entire 128-doc block when 8-byte windowed loads stay in-bounds.
     if ((((block_len - 1) * @as(usize, b)) >> 3) + 8 <= in.len) {
@@ -256,18 +306,25 @@ fn unpackDelta(in: []const u8, bits: u6, prev_start: u32, out: *[block_len]u32) 
                 out[i..][0..4].* = base +% inc;
             }
         },
-        inline 1...12 => |b| unpackDeltaFixed(b, in, prev_start, out),
+        inline 1...16 => |b| unpackDeltaFixed(b, in, prev_start, out),
         else => unpackDeltaGeneric(in, bits, prev_start, out),
     }
 }
 
-fn writeVarint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
-    var v = value;
-    while (v >= 0x80) {
-        try out.append(allocator, @as(u8, @truncate(v)) | 0x80);
-        v >>= 7;
+inline fn writeVarint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    if (value < 0x80) {
+        try out.append(allocator, @truncate(value));
+        return;
     }
-    try out.append(allocator, @truncate(v));
+    var buf: [10]u8 = undefined;
+    var n: usize = 0;
+    var v = value;
+    while (v >= 0x80) : (v >>= 7) {
+        buf[n] = @as(u8, @truncate(v)) | 0x80;
+        n += 1;
+    }
+    buf[n] = @truncate(v);
+    try out.appendSlice(allocator, buf[0 .. n + 1]);
 }
 
 inline fn readVarint(data: []const u8, pos: *usize) u64 {
@@ -449,10 +506,21 @@ pub const Iterator = struct {
         while (self.doc < end) {
             const slice = self.buf[self.index..self.buf_len];
             if (slice[slice.len - 1] < end) {
+                // Register-accumulate bitmask per 64-doc word to eliminate back-to-back
+                // L1 store-forwarding stalls on dense posting lists.
+                var cur_w: usize = (slice[0] - base) >> 6;
+                var cur_m: u64 = 0;
                 for (slice) |d| {
                     const rel = d - base;
-                    bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
+                    const w: usize = rel >> 6;
+                    if (w != cur_w) {
+                        bits[cur_w] |= cur_m;
+                        cur_w = w;
+                        cur_m = 0;
+                    }
+                    cur_m |= @as(u64, 1) << @truncate(rel);
                 }
+                bits[cur_w] |= cur_m;
                 if (self.block >= self.full_blocks) {
                     _ = self.finish();
                     return;
@@ -464,17 +532,27 @@ pub const Iterator = struct {
                 }
                 self.doc = self.buf[0];
             } else {
+                var cur_w: usize = (slice[0] - base) >> 6;
+                var cur_m: u64 = 0;
                 var i = self.index;
                 while (i < self.buf_len) : (i += 1) {
                     const d = self.buf[i];
                     if (d >= end) {
+                        bits[cur_w] |= cur_m;
                         self.index = i;
                         self.doc = d;
                         return;
                     }
                     const rel = d - base;
-                    bits[rel >> 6] |= @as(u64, 1) << @truncate(rel);
+                    const w: usize = rel >> 6;
+                    if (w != cur_w) {
+                        bits[cur_w] |= cur_m;
+                        cur_w = w;
+                        cur_m = 0;
+                    }
+                    cur_m |= @as(u64, 1) << @truncate(rel);
                 }
+                bits[cur_w] |= cur_m;
                 _ = self.finish();
                 return;
             }

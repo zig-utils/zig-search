@@ -2623,6 +2623,144 @@ const SearchReq = struct {
     matching_strategy: []const u8 = "last",
 };
 
+fn parseSearchReqFast(arena: Allocator, raw: []const u8) !?SearchReq {
+    var i: usize = 0;
+    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+    if (i >= raw.len or raw[i] != '{') return null;
+    i += 1;
+    var r = SearchReq{};
+    while (true) {
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+        if (raw[i] == '}') {
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            return if (i == raw.len) r else null;
+        }
+        if (raw[i] != '"') return null;
+        i += 1;
+        const ks = i;
+        while (i < raw.len and raw[i] != '"' and raw[i] != '\\') : (i += 1) {}
+        if (i >= raw.len or raw[i] == '\\') return null;
+        const key = raw[ks..i];
+        i += 1;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len or raw[i] != ':') return null;
+        i += 1;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+
+        if (raw[i] == '"') {
+            i += 1;
+            const vs = i;
+            while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+            if (i >= raw.len or raw[i] != '"') return null;
+            const sv = raw[vs..i];
+            i += 1;
+            if (eql(u8, key, "q")) {
+                r.q = sv;
+            } else if (eql(u8, key, "filter")) {
+                r.filter = .{ .string = sv };
+            } else if (eql(u8, key, "cropMarker")) {
+                r.crop_marker = sv;
+            } else if (eql(u8, key, "highlightPreTag")) {
+                r.highlight_pre_tag = sv;
+            } else if (eql(u8, key, "highlightPostTag")) {
+                r.highlight_post_tag = sv;
+            } else if (eql(u8, key, "distinct")) {
+                r.distinct = sv;
+            } else if (eql(u8, key, "matchingStrategy")) {
+                r.matching_strategy = sv;
+            } else return null;
+        } else if (raw[i] == '[') {
+            if (eql(u8, key, "filter")) return null;
+            i += 1;
+            var list: std.ArrayList([]const u8) = .empty;
+            while (true) {
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                if (i >= raw.len) return null;
+                if (raw[i] == ']') {
+                    i += 1;
+                    break;
+                }
+                if (raw[i] != '"') return null;
+                i += 1;
+                const es = i;
+                while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+                if (i >= raw.len or raw[i] != '"') return null;
+                try list.append(arena, raw[es..i]);
+                i += 1;
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                if (i >= raw.len) return null;
+                if (raw[i] == ',') {
+                    i += 1;
+                    continue;
+                }
+                if (raw[i] == ']') {
+                    i += 1;
+                    break;
+                }
+                return null;
+            }
+            if (eql(u8, key, "facets")) {
+                r.facets = list.items;
+            } else if (eql(u8, key, "sort")) {
+                r.sort = list.items;
+            } else if (eql(u8, key, "attributesToRetrieve")) {
+                r.attributes_to_retrieve = list.items;
+            } else if (eql(u8, key, "attributesToSearchOn")) {
+                r.attributes_to_search_on = list.items;
+            } else if (eql(u8, key, "attributesToHighlight")) {
+                r.attributes_to_highlight = list.items;
+            } else if (eql(u8, key, "attributesToCrop")) {
+                r.attributes_to_crop = list.items;
+            } else return null;
+        } else if (raw[i] >= '0' and raw[i] <= '9') {
+            const ns = i;
+            while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+            const num = std.fmt.parseInt(usize, raw[ns..i], 10) catch return null;
+            if (eql(u8, key, "offset")) {
+                r.offset = num;
+            } else if (eql(u8, key, "limit")) {
+                r.limit = num;
+            } else if (eql(u8, key, "page")) {
+                if (num >= 1) r.page = num;
+            } else if (eql(u8, key, "hitsPerPage")) {
+                r.hits_per_page = num;
+            } else if (eql(u8, key, "cropLength")) {
+                if (num > 0) r.crop_length = num;
+            } else return null;
+        } else if (std.mem.startsWith(u8, raw[i..], "true")) {
+            i += 4;
+            if (eql(u8, key, "showMatchesPosition")) {
+                r.show_matches_position = true;
+            } else if (eql(u8, key, "showRankingScore")) {
+                r.show_ranking_score = true;
+            } else return null;
+        } else if (std.mem.startsWith(u8, raw[i..], "false")) {
+            i += 5;
+            if (eql(u8, key, "showMatchesPosition")) {
+                r.show_matches_position = false;
+            } else if (eql(u8, key, "showRankingScore")) {
+                r.show_ranking_score = false;
+            } else return null;
+        } else return null;
+
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len) return null;
+        if (raw[i] == ',') {
+            i += 1;
+            continue;
+        }
+        if (raw[i] == '}') {
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            return if (i == raw.len) r else null;
+        }
+        return null;
+    }
+}
+
 fn parseSearchReq(call: *Call, obj: std.json.ObjectMap) !SearchReq {
     var r = SearchReq{};
     if (obj.get("q")) |v| if (v == .string) {
@@ -3228,11 +3366,12 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
 
 fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const u8, req: SearchReq, exec: SearchExecution) !void {
     const a = call.arena;
-    const terms = try tokenizeQuery(a, exec.effective_q);
+    const need_terms = req.attributes_to_highlight.len > 0 or req.show_matches_position;
+    const terms: []const []const u8 = if (need_terms) try tokenizeQuery(a, exec.effective_q) else &.{};
     try out.appendSlice(a, "{");
     if (index_uid) |u| {
         try out.appendSlice(a, "\"indexUid\":");
-        try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, u, .{}));
+        try server.appendJsonString(a, out, u);
         try out.append(a, ',');
     }
     try out.appendSlice(a, "\"hits\":[");
@@ -3241,33 +3380,43 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
         try writeHit(call, out, hit, req, exec, terms, null);
     }
     try out.appendSlice(a, "],\"query\":");
-    try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, req.q, .{}));
-    try out.print(a, ",\"processingTimeMs\":{d}", .{exec.elapsed_ms});
+    try server.appendJsonString(a, out, req.q);
+    try out.appendSlice(a, ",\"processingTimeMs\":");
+    try server.appendU64(a, out, exec.elapsed_ms);
     if (exec.numbered) {
         const total = @min(exec.result.found, exec.declared.pagination.maxTotalHits);
         const total_pages = if (exec.hits_per_page == 0) 0 else (total + exec.hits_per_page - 1) / exec.hits_per_page;
-        try out.print(a, ",\"hitsPerPage\":{d},\"page\":{d},\"totalPages\":{d},\"totalHits\":{d}", .{
-            exec.hits_per_page, exec.page, total_pages, total,
-        });
+        try out.appendSlice(a, ",\"hitsPerPage\":");
+        try server.appendU64(a, out, exec.hits_per_page);
+        try out.appendSlice(a, ",\"page\":");
+        try server.appendU64(a, out, exec.page);
+        try out.appendSlice(a, ",\"totalPages\":");
+        try server.appendU64(a, out, total_pages);
+        try out.appendSlice(a, ",\"totalHits\":");
+        try server.appendU64(a, out, total);
     } else {
-        try out.print(a, ",\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}", .{
-            exec.limit, exec.offset, exec.result.found,
-        });
+        try out.appendSlice(a, ",\"limit\":");
+        try server.appendU64(a, out, exec.limit);
+        try out.appendSlice(a, ",\"offset\":");
+        try server.appendU64(a, out, exec.offset);
+        try out.appendSlice(a, ",\"estimatedTotalHits\":");
+        try server.appendU64(a, out, exec.result.found);
     }
     if (req.facets.len > 0) {
         try out.appendSlice(a, ",\"facetDistribution\":{");
         for (exec.result.facets, 0..) |facet, fi| {
             if (fi > 0) try out.append(a, ',');
-            try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
+            try server.appendJsonString(a, out, facet.column);
             try out.appendSlice(a, ":{");
             for (facet.values, 0..) |fv, vi| {
                 if (vi > 0) try out.append(a, ',');
                 switch (fv.value) {
-                    .keyword => |s| try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, s, .{})),
+                    .keyword => |s| try server.appendJsonString(a, out, s),
                     .int => |n| try out.print(a, "\"{d}\"", .{n}),
                     .float => |f| try out.print(a, "\"{d}\"", .{f}),
                 }
-                try out.print(a, ":{d}", .{fv.count});
+                try out.append(a, ':');
+                try server.appendU64(a, out, fv.count);
             }
             try out.append(a, '}');
         }
@@ -3278,7 +3427,7 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
                 if (st.count == 0) continue;
                 if (!first_stat) try out.append(a, ',');
                 first_stat = false;
-                try out.appendSlice(a, try std.json.Stringify.valueAlloc(a, facet.column, .{}));
+                try server.appendJsonString(a, out, facet.column);
                 try out.print(a, ":{{\"min\":{d},\"max\":{d}}}", .{ st.min, st.max });
             }
         }
@@ -3308,6 +3457,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
     }
     const req = if (call.req.method == .GET) try parseSearchReqFromQuery(call) else blk: {
         if (call.req.body.len == 0) break :blk SearchReq{};
+        if (try parseSearchReqFast(call.arena, call.req.body)) |fast| break :blk fast;
         const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
             return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON search body.", .{});
         };

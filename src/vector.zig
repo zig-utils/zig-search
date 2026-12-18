@@ -17,7 +17,21 @@
 //! Opening an index validates the header and slices the existing bytes with zero
 //! heap allocations, so an index lives in the OS page cache via `mmap`.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+const has_arm_dotprod = builtin.cpu.arch == .aarch64 and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+
+inline fn sdot16(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(4, i32) {
+    var out = acc;
+    asm ("sdot %[acc].4s, %[a].16b, %[b].16b"
+        : [acc] "+w" (out),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+    return out;
+}
 
 pub const magic = "ZVEC0001";
 
@@ -155,54 +169,72 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
 }
 
 /// SIMD int8 dot product over `dims` signed bytes (values in `[-127, 127]`).
-/// Accumulates pairs of `i8 * i8` products in `i16` before widening to `i32`
-/// (`2 * 127 * 127 = 32,258 <= 32,767`), halving widening/shuffle ops per 32 bytes.
+/// Uses ARMv8.2 hardware `SDOT` (4×16 MACs per 64-byte iteration) when available,
+/// falling back to paired `i16` accumulation (`2 * 127 * 127 = 32,258 <= 32,767`).
 inline fn dotInt8(a: []const u8, b: []const u8) i32 {
     const len = a.len;
-    var acc0: @Vector(8, i32) = @splat(0);
-    var acc1: @Vector(8, i32) = @splat(0);
     var i: usize = 0;
-    while (i + 64 <= len) : (i += 64) {
-        const va0: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
-        const vb0: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
-        const va1: @Vector(16, i8) = @bitCast(a[i + 16 ..][0..16].*);
-        const vb1: @Vector(16, i8) = @bitCast(b[i + 16 ..][0..16].*);
-        const sum01 = @as(@Vector(16, i16), va0) * @as(@Vector(16, i16), vb0) +
-            @as(@Vector(16, i16), va1) * @as(@Vector(16, i16), vb1);
-        const lo0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
-        const hi0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
-        acc0 += lo0 + hi0;
+    var sum: i32 = 0;
+    if (comptime has_arm_dotprod) {
+        var acc0: @Vector(4, i32) = @splat(0);
+        var acc1: @Vector(4, i32) = @splat(0);
+        var acc2: @Vector(4, i32) = @splat(0);
+        var acc3: @Vector(4, i32) = @splat(0);
+        while (i + 64 <= len) : (i += 64) {
+            acc0 = sdot16(acc0, @bitCast(a[i..][0..16].*), @bitCast(b[i..][0..16].*));
+            acc1 = sdot16(acc1, @bitCast(a[i + 16 ..][0..16].*), @bitCast(b[i + 16 ..][0..16].*));
+            acc2 = sdot16(acc2, @bitCast(a[i + 32 ..][0..16].*), @bitCast(b[i + 32 ..][0..16].*));
+            acc3 = sdot16(acc3, @bitCast(a[i + 48 ..][0..16].*), @bitCast(b[i + 48 ..][0..16].*));
+        }
+        while (i + 16 <= len) : (i += 16) {
+            acc0 = sdot16(acc0, @bitCast(a[i..][0..16].*), @bitCast(b[i..][0..16].*));
+        }
+        sum = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
+    } else {
+        var acc0: @Vector(8, i32) = @splat(0);
+        var acc1: @Vector(8, i32) = @splat(0);
+        while (i + 64 <= len) : (i += 64) {
+            const va0: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+            const vb0: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
+            const va1: @Vector(16, i8) = @bitCast(a[i + 16 ..][0..16].*);
+            const vb1: @Vector(16, i8) = @bitCast(b[i + 16 ..][0..16].*);
+            const sum01 = @as(@Vector(16, i16), va0) * @as(@Vector(16, i16), vb0) +
+                @as(@Vector(16, i16), va1) * @as(@Vector(16, i16), vb1);
+            const lo0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+            const hi0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+            acc0 += lo0 + hi0;
 
-        const va2: @Vector(16, i8) = @bitCast(a[i + 32 ..][0..16].*);
-        const vb2: @Vector(16, i8) = @bitCast(b[i + 32 ..][0..16].*);
-        const va3: @Vector(16, i8) = @bitCast(a[i + 48 ..][0..16].*);
-        const vb3: @Vector(16, i8) = @bitCast(b[i + 48 ..][0..16].*);
-        const sum23 = @as(@Vector(16, i16), va2) * @as(@Vector(16, i16), vb2) +
-            @as(@Vector(16, i16), va3) * @as(@Vector(16, i16), vb3);
-        const lo1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum23, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
-        const hi1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum23, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
-        acc1 += lo1 + hi1;
+            const va2: @Vector(16, i8) = @bitCast(a[i + 32 ..][0..16].*);
+            const vb2: @Vector(16, i8) = @bitCast(b[i + 32 ..][0..16].*);
+            const va3: @Vector(16, i8) = @bitCast(a[i + 48 ..][0..16].*);
+            const vb3: @Vector(16, i8) = @bitCast(b[i + 48 ..][0..16].*);
+            const sum23 = @as(@Vector(16, i16), va2) * @as(@Vector(16, i16), vb2) +
+                @as(@Vector(16, i16), va3) * @as(@Vector(16, i16), vb3);
+            const lo1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum23, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+            const hi1: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum23, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+            acc1 += lo1 + hi1;
+        }
+        while (i + 32 <= len) : (i += 32) {
+            const va0: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+            const vb0: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
+            const va1: @Vector(16, i8) = @bitCast(a[i + 16 ..][0..16].*);
+            const vb1: @Vector(16, i8) = @bitCast(b[i + 16 ..][0..16].*);
+            const sum01 = @as(@Vector(16, i16), va0) * @as(@Vector(16, i16), vb0) +
+                @as(@Vector(16, i16), va1) * @as(@Vector(16, i16), vb1);
+            const lo0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+            const hi0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+            acc0 += lo0 + hi0;
+        }
+        while (i + 16 <= len) : (i += 16) {
+            const va: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+            const vb: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
+            const prod = @as(@Vector(16, i16), va) * @as(@Vector(16, i16), vb);
+            const lo: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+            const hi: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+            acc0 += lo + hi;
+        }
+        sum = @reduce(.Add, acc0 + acc1);
     }
-    while (i + 32 <= len) : (i += 32) {
-        const va0: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
-        const vb0: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
-        const va1: @Vector(16, i8) = @bitCast(a[i + 16 ..][0..16].*);
-        const vb1: @Vector(16, i8) = @bitCast(b[i + 16 ..][0..16].*);
-        const sum01 = @as(@Vector(16, i16), va0) * @as(@Vector(16, i16), vb0) +
-            @as(@Vector(16, i16), va1) * @as(@Vector(16, i16), vb1);
-        const lo0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
-        const hi0: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, sum01, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
-        acc0 += lo0 + hi0;
-    }
-    while (i + 16 <= len) : (i += 16) {
-        const va: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
-        const vb: @Vector(16, i8) = @bitCast(b[i..][0..16].*);
-        const prod = @as(@Vector(16, i16), va) * @as(@Vector(16, i16), vb);
-        const lo: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
-        const hi: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
-        acc0 += lo + hi;
-    }
-    var sum: i32 = @reduce(.Add, acc0 + acc1);
     while (i < len) : (i += 1) {
         const ai: i8 = @bitCast(a[i]);
         const bi: i8 = @bitCast(b[i]);
@@ -704,32 +736,58 @@ pub const Builder = struct {
                 const na: f32 = @bitCast(std.mem.readInt(u32, q[4..8], .little));
                 const qa = q[8..][0..dims];
                 const metric = self.metric;
+                var unvisited: [64]u32 = undefined;
                 while (minHeapPop(&self.cand_q)) |c| {
-                    const worst = self.res_q.items[0];
-                    if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
+                    var worst_dist = self.res_q.items[0].dist;
+                    if (c.dist > worst_dist and self.res_q.items.len >= ef) break;
 
                     const base = @as(usize, c.node) * l0_stride;
                     const nbs = l0[base..][0..l0_len[c.node]];
+                    var ulen: usize = 0;
                     for (nbs) |nb| {
                         if (visited[nb] == mark) continue;
                         visited[nb] = mark;
+                        if (ulen < unvisited.len) {
+                            unvisited[ulen] = nb;
+                            ulen += 1;
+                            @prefetch(vecs.ptr + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                        } else {
+                            const vb = vecs[@as(usize, nb) * stride ..][0..stride];
+                            const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                            const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                            const d: f32 = switch (metric) {
+                                .cosine => 1.0 - dot,
+                                .dot => -dot,
+                                .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                            };
+                            if (self.res_q.items.len < ef) {
+                                try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
+                                try maxHeapPush(a, &self.res_q, .{ .node = nb, .dist = d });
+                                worst_dist = self.res_q.items[0].dist;
+                            } else if (d < worst_dist) {
+                                try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(self.res_q.items, .{ .node = nb, .dist = d });
+                                worst_dist = self.res_q.items[0].dist;
+                            }
+                        }
+                    }
+                    for (unvisited[0..ulen]) |nb| {
                         const vb = vecs[@as(usize, nb) * stride ..][0..stride];
                         const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
                         const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
                         const d: f32 = switch (metric) {
                             .cosine => 1.0 - dot,
                             .dot => -dot,
-                            .l2 => blk: {
-                                const nb_norm: f32 = @bitCast(std.mem.readInt(u32, vb[4..8], .little));
-                                break :blk @max(0.0, na + nb_norm - 2.0 * dot);
-                            },
+                            .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
                         };
                         if (self.res_q.items.len < ef) {
                             try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
                             try maxHeapPush(a, &self.res_q, .{ .node = nb, .dist = d });
-                        } else if (d < self.res_q.items[0].dist) {
+                            worst_dist = self.res_q.items[0].dist;
+                        } else if (d < worst_dist) {
                             try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
                             maxHeapReplaceTop(self.res_q.items, .{ .node = nb, .dist = d });
+                            worst_dist = self.res_q.items[0].dist;
                         }
                     }
                 }
@@ -789,20 +847,57 @@ pub const Builder = struct {
     fn selectNeighborsHeuristic(self: *Builder, sorted_candidates: []const Candidate, max_m: usize, out: *std.ArrayList(u32)) !void {
         const a = self.allocator;
         self.pruned.clearRetainingCapacity();
+        const vecs = self.vectors.items;
+        const stride = self.stride;
+        const dims = self.dims;
 
-        for (sorted_candidates) |cand| {
-            if (out.items.len >= max_m) break;
-            var good = true;
-            for (out.items) |chosen| {
-                if (self.distNodes(cand.node, chosen) < cand.dist) {
-                    good = false;
-                    break;
+        if (self.quantization == .int8) {
+            const metric = self.metric;
+            for (sorted_candidates) |cand| {
+                if (out.items.len >= max_m) break;
+                const va = vecs[@as(usize, cand.node) * stride ..][0..stride];
+                const sa: f32 = @bitCast(std.mem.readInt(u32, va[0..4], .little));
+                const na: f32 = @bitCast(std.mem.readInt(u32, va[4..8], .little));
+                const qa = va[8..][0..dims];
+                var good = true;
+                for (out.items) |chosen| {
+                    const vb = vecs[@as(usize, chosen) * stride ..][0..stride];
+                    const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                    const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                    const d: f32 = switch (metric) {
+                        .cosine => 1.0 - dot,
+                        .dot => -dot,
+                        .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                    };
+                    if (d < cand.dist) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
+                    try out.append(a, cand.node);
+                } else {
+                    try self.pruned.append(a, cand.node);
                 }
             }
-            if (good) {
-                try out.append(a, cand.node);
-            } else {
-                try self.pruned.append(a, cand.node);
+        } else {
+            for (sorted_candidates) |cand| {
+                if (out.items.len >= max_m) break;
+                const va = vecs[@as(usize, cand.node) * stride ..][0..stride];
+                var good = true;
+                for (out.items) |chosen| {
+                    const vb = vecs[@as(usize, chosen) * stride ..][0..stride];
+                    const d: f32 = @floatFromInt(hammingBytes(va, vb));
+                    if (d < cand.dist) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
+                    try out.append(a, cand.node);
+                } else {
+                    try self.pruned.append(a, cand.node);
+                }
             }
         }
         // Keep pruned candidates if we have fewer than max_m.
@@ -818,10 +913,33 @@ pub const Builder = struct {
         const nbs = self.layer0.items[base..][0..self.layer0_len.items[node]];
         self.shrink_cands.clearRetainingCapacity();
         try self.shrink_cands.ensureTotalCapacity(a, nbs.len);
-        for (nbs) |nb| {
-            self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
+        const vecs = self.vectors.items;
+        const stride = self.stride;
+        const dims = self.dims;
+        const va = vecs[@as(usize, node) * stride ..][0..stride];
+        if (self.quantization == .int8) {
+            const sa: f32 = @bitCast(std.mem.readInt(u32, va[0..4], .little));
+            const na: f32 = @bitCast(std.mem.readInt(u32, va[4..8], .little));
+            const qa = va[8..][0..dims];
+            const metric = self.metric;
+            for (nbs) |nb| {
+                const vb = vecs[@as(usize, nb) * stride ..][0..stride];
+                const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                const d: f32 = switch (metric) {
+                    .cosine => 1.0 - dot,
+                    .dot => -dot,
+                    .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                };
+                self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = d });
+            }
+        } else {
+            for (nbs) |nb| {
+                const vb = vecs[@as(usize, nb) * stride ..][0..stride];
+                self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = @floatFromInt(hammingBytes(va, vb)) });
+            }
         }
-        std.mem.sort(Candidate, self.shrink_cands.items, {}, Candidate.closer);
+        std.sort.pdq(Candidate, self.shrink_cands.items, {}, Candidate.closer);
 
         self.shrink_kept.clearRetainingCapacity();
         try self.selectNeighborsHeuristic(self.shrink_cands.items, max_m, &self.shrink_kept);
@@ -1137,45 +1255,153 @@ pub const Index = struct {
         try maxHeapPush(arena, &beam, .{ .node = curr, .dist = curr_dist });
 
         if (options.allow == null) {
-            // Unfiltered fast path: inline heaps, hoisted quantization/metric dispatch, and vector prefetch.
+            // Unfiltered fast path: inline heaps, unvisited-only batch prefetch, and
+            // SDOT int8 traversal + asymmetric f32 beam rerank on ARMv8.2+ dotprod CPUs.
             const data = self.data;
             const off_vecs = self.off_vectors;
             const stride = self.stride;
+            var unvisited: [64]u32 = undefined;
             if (self.quantization == .int8) {
                 const q_vec = pq.f32_vec;
                 const q_norm_sq = pq.norm_sq;
                 const dims = self.dims;
                 const metric = self.metric;
+                if (comptime has_arm_dotprod) {
+                    var stack_q8: [8 + 256]u8 = undefined;
+                    const q8 = if (stride <= stack_q8.len) stack_q8[0..stride] else try arena.alloc(u8, stride);
+                    quantize(query, metric, .int8, q8);
+                    const sa: f32 = @bitCast(std.mem.readInt(u32, q8[0..4], .little));
+                    const na: f32 = @bitCast(std.mem.readInt(u32, q8[4..8], .little));
+                    const qa = q8[8..][0..dims];
+                    // Re-seed entry distance in quantized int8 space for consistent traversal.
+                    const entry_vb = data[off_vecs + @as(usize, curr) * stride ..][0..stride];
+                    const entry_sb: f32 = @bitCast(std.mem.readInt(u32, entry_vb[0..4], .little));
+                    const entry_dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, entry_vb[8..][0..dims]))) * sa * entry_sb;
+                    const entry_qd: f32 = switch (metric) {
+                        .cosine => 1.0 - entry_dot,
+                        .dot => -entry_dot,
+                        .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, entry_vb[4..8], .little))) - 2.0 * entry_dot),
+                    };
+                    candidates.items[0].dist = entry_qd;
+                    beam.items[0].dist = entry_qd;
+
+                    while (minHeapPop(&candidates)) |c| {
+                        var worst_dist = beam.items[0].dist;
+                        if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
+                        const slice = self.neighborSlice(c.node, 0);
+                        var ulen: usize = 0;
+                        var j: u32 = 0;
+                        while (j < slice.len) : (j += 1) {
+                            const nb = self.neighborAt(slice.start + j);
+                            const w = nb / 64;
+                            const bit = @as(u64, 1) << @intCast(nb % 64);
+                            if (visited[w] & bit != 0) continue;
+                            visited[w] |= bit;
+                            if (ulen < unvisited.len) {
+                                unvisited[ulen] = nb;
+                                ulen += 1;
+                                @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                            } else {
+                                const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
+                                const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                                const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                                const d: f32 = switch (metric) {
+                                    .cosine => 1.0 - dot,
+                                    .dot => -dot,
+                                    .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                                };
+                                if (beam.items.len < effective_ef) {
+                                    try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                    try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                    worst_dist = beam.items[0].dist;
+                                } else if (d < worst_dist) {
+                                    try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                    maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                    worst_dist = beam.items[0].dist;
+                                }
+                            }
+                        }
+                        for (unvisited[0..ulen]) |nb| {
+                            const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
+                            const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                            const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                            const d: f32 = switch (metric) {
+                                .cosine => 1.0 - dot,
+                                .dot => -dot,
+                                .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                            };
+                            if (beam.items.len < effective_ef) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            } else if (d < worst_dist) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            }
+                        }
+                    }
+                    // Asymmetric f32 rerank over final beam preserves full recall@k accuracy.
+                    for (beam.items) |*item| {
+                        item.dist = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, item.node) * stride ..][0..stride], dims, metric);
+                    }
+                    std.sort.pdq(Candidate, beam.items, {}, Candidate.closer);
+                    const take = @min(k, beam.items.len);
+                    const out = try arena.alloc(Hit, take);
+                    for (beam.items[0..take], out) |item, *slot| {
+                        slot.* = .{ .doc = self.docOf(item.node), .distance = item.dist };
+                    }
+                    return out;
+                }
                 while (minHeapPop(&candidates)) |c| {
-                    if (beam.items.len >= effective_ef and c.dist > beam.items[0].dist) break;
+                    var worst_dist = beam.items[0].dist;
+                    if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
                     const slice = self.neighborSlice(c.node, 0);
+                    var ulen: usize = 0;
                     var j: u32 = 0;
                     while (j < slice.len) : (j += 1) {
-                        if (j + 2 < slice.len) {
-                            const pref_nb = self.neighborAt(slice.start + j + 2);
-                            @prefetch(data.ptr + off_vecs + @as(usize, pref_nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
-                        }
                         const nb = self.neighborAt(slice.start + j);
                         const w = nb / 64;
                         const bit = @as(u64, 1) << @intCast(nb % 64);
                         if (visited[w] & bit != 0) continue;
                         visited[w] |= bit;
-
+                        if (ulen < unvisited.len) {
+                            unvisited[ulen] = nb;
+                            ulen += 1;
+                            @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                        } else {
+                            const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, nb) * stride ..][0..stride], dims, metric);
+                            if (beam.items.len < effective_ef) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            } else if (d < worst_dist) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            }
+                        }
+                    }
+                    for (unvisited[0..ulen]) |nb| {
                         const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, nb) * stride ..][0..stride], dims, metric);
                         if (beam.items.len < effective_ef) {
                             try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
                             try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
-                        } else if (d < beam.items[0].dist) {
+                            worst_dist = beam.items[0].dist;
+                        } else if (d < worst_dist) {
                             try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
                             maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                            worst_dist = beam.items[0].dist;
                         }
                     }
                 }
             } else {
                 const q_bin = pq.bin_bytes;
                 while (minHeapPop(&candidates)) |c| {
-                    if (beam.items.len >= effective_ef and c.dist > beam.items[0].dist) break;
+                    var worst_dist = beam.items[0].dist;
+                    if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
                     const slice = self.neighborSlice(c.node, 0);
+                    var ulen: usize = 0;
                     var j: u32 = 0;
                     while (j < slice.len) : (j += 1) {
                         const nb = self.neighborAt(slice.start + j);
@@ -1183,14 +1409,33 @@ pub const Index = struct {
                         const bit = @as(u64, 1) << @intCast(nb % 64);
                         if (visited[w] & bit != 0) continue;
                         visited[w] |= bit;
-
+                        if (ulen < unvisited.len) {
+                            unvisited[ulen] = nb;
+                            ulen += 1;
+                            @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                        } else {
+                            const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, nb) * stride ..][0..stride]));
+                            if (beam.items.len < effective_ef) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            } else if (d < worst_dist) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            }
+                        }
+                    }
+                    for (unvisited[0..ulen]) |nb| {
                         const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, nb) * stride ..][0..stride]));
                         if (beam.items.len < effective_ef) {
                             try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
                             try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
-                        } else if (d < beam.items[0].dist) {
+                            worst_dist = beam.items[0].dist;
+                        } else if (d < worst_dist) {
                             try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
                             maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                            worst_dist = beam.items[0].dist;
                         }
                     }
                 }
@@ -1205,9 +1450,128 @@ pub const Index = struct {
             return out;
         }
 
-        // Filtered path with reachable expansion budget guard.
+        // Filtered path with reachable expansion budget guard + unvisited batch prefetch + SDOT.
         var allowed_hits: std.ArrayList(Candidate) = .empty;
-        try allowed_hits.ensureTotalCapacity(arena, k + 1);
+        const rerank_k = if (comptime has_arm_dotprod) (if (self.quantization == .int8) @max(k * 2, 16) else k) else k;
+        try allowed_hits.ensureTotalCapacity(arena, rerank_k + 1);
+        const data = self.data;
+        const off_vecs = self.off_vectors;
+        const stride = self.stride;
+        var unvisited: [64]u32 = undefined;
+
+        if (comptime has_arm_dotprod) {
+            if (self.quantization == .int8) {
+                const dims = self.dims;
+                const metric = self.metric;
+                var stack_q8: [8 + 256]u8 = undefined;
+                const q8 = if (stride <= stack_q8.len) stack_q8[0..stride] else try arena.alloc(u8, stride);
+                quantize(query, metric, .int8, q8);
+                const sa: f32 = @bitCast(std.mem.readInt(u32, q8[0..4], .little));
+                const na: f32 = @bitCast(std.mem.readInt(u32, q8[4..8], .little));
+                const qa = q8[8..][0..dims];
+                const entry_vb = data[off_vecs + @as(usize, curr) * stride ..][0..stride];
+                const entry_sb: f32 = @bitCast(std.mem.readInt(u32, entry_vb[0..4], .little));
+                const entry_dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, entry_vb[8..][0..dims]))) * sa * entry_sb;
+                const entry_qd: f32 = switch (metric) {
+                    .cosine => 1.0 - entry_dot,
+                    .dot => -entry_dot,
+                    .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, entry_vb[4..8], .little))) - 2.0 * entry_dot),
+                };
+                candidates.items[0].dist = entry_qd;
+                beam.items[0].dist = entry_qd;
+                if (Allow.ok(options.allow, self.docOf(curr))) {
+                    try maxHeapPush(arena, &allowed_hits, .{ .node = curr, .dist = entry_qd });
+                }
+
+                var expansions: usize = 0;
+                const max_expansions = effective_ef * 4;
+                while (minHeapPop(&candidates)) |c| {
+                    const beam_full = beam.items.len >= effective_ef;
+                    const have_enough = allowed_hits.items.len >= rerank_k;
+                    if (beam_full and c.dist > beam.items[0].dist) {
+                        if (have_enough or expansions >= max_expansions) break;
+                    }
+                    expansions += 1;
+
+                    const slice = self.neighborSlice(c.node, 0);
+                    var ulen: usize = 0;
+                    var j: u32 = 0;
+                    while (j < slice.len) : (j += 1) {
+                        const nb = self.neighborAt(slice.start + j);
+                        const w = nb / 64;
+                        const bit = @as(u64, 1) << @intCast(nb % 64);
+                        if (visited[w] & bit != 0) continue;
+                        visited[w] |= bit;
+                        if (ulen < unvisited.len) {
+                            unvisited[ulen] = nb;
+                            ulen += 1;
+                            @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                        } else {
+                            const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
+                            const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                            const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                            const d: f32 = switch (metric) {
+                                .cosine => 1.0 - dot,
+                                .dot => -dot,
+                                .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                            };
+                            if (beam.items.len < effective_ef) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                            } else if (d < beam.items[0].dist) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                            }
+                            if (Allow.ok(options.allow, self.docOf(nb))) {
+                                if (allowed_hits.items.len < rerank_k) {
+                                    try maxHeapPush(arena, &allowed_hits, .{ .node = nb, .dist = d });
+                                } else if (d < allowed_hits.items[0].dist) {
+                                    maxHeapReplaceTop(allowed_hits.items, .{ .node = nb, .dist = d });
+                                }
+                            }
+                        }
+                    }
+                    for (unvisited[0..ulen]) |nb| {
+                        const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
+                        const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                        const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
+                        const d: f32 = switch (metric) {
+                            .cosine => 1.0 - dot,
+                            .dot => -dot,
+                            .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                        };
+                        if (beam.items.len < effective_ef) {
+                            try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                            try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                        } else if (d < beam.items[0].dist) {
+                            try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                            maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                        }
+                        if (Allow.ok(options.allow, self.docOf(nb))) {
+                            if (allowed_hits.items.len < rerank_k) {
+                                try maxHeapPush(arena, &allowed_hits, .{ .node = nb, .dist = d });
+                            } else if (d < allowed_hits.items[0].dist) {
+                                maxHeapReplaceTop(allowed_hits.items, .{ .node = nb, .dist = d });
+                            }
+                        }
+                    }
+                }
+                if (options.fallback_scan and allowed_hits.items.len < k) {
+                    return self.exactScanPrepared(arena, pq, k, options.allow);
+                }
+                for (allowed_hits.items) |*item| {
+                    item.dist = asymmetricDistanceInt8(pq.f32_vec, pq.norm_sq, data[off_vecs + @as(usize, item.node) * stride ..][0..stride], dims, metric);
+                }
+                std.sort.pdq(Candidate, allowed_hits.items, {}, Candidate.closer);
+                const take = @min(k, allowed_hits.items.len);
+                const out = try arena.alloc(Hit, take);
+                for (allowed_hits.items[0..take], out) |item, *slot| {
+                    slot.* = .{ .doc = self.docOf(item.node), .distance = item.dist };
+                }
+                return out;
+            }
+        }
+
         if (Allow.ok(options.allow, self.docOf(curr))) {
             try maxHeapPush(arena, &allowed_hits, .{ .node = curr, .dist = curr_dist });
         }
@@ -1223,6 +1587,7 @@ pub const Index = struct {
             expansions += 1;
 
             const slice = self.neighborSlice(c.node, 0);
+            var ulen: usize = 0;
             var j: u32 = 0;
             while (j < slice.len) : (j += 1) {
                 const nb = self.neighborAt(slice.start + j);
@@ -1230,7 +1595,29 @@ pub const Index = struct {
                 const bit = @as(u64, 1) << @intCast(nb % 64);
                 if (visited[w] & bit != 0) continue;
                 visited[w] |= bit;
-
+                if (ulen < unvisited.len) {
+                    unvisited[ulen] = nb;
+                    ulen += 1;
+                    @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                } else {
+                    const d = self.distPrepared(pq, nb);
+                    if (beam.items.len < effective_ef) {
+                        try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                        try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                    } else if (d < beam.items[0].dist) {
+                        try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                        maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                    }
+                    if (Allow.ok(options.allow, self.docOf(nb))) {
+                        if (allowed_hits.items.len < k) {
+                            try maxHeapPush(arena, &allowed_hits, .{ .node = nb, .dist = d });
+                        } else if (d < allowed_hits.items[0].dist) {
+                            maxHeapReplaceTop(allowed_hits.items, .{ .node = nb, .dist = d });
+                        }
+                    }
+                }
+            }
+            for (unvisited[0..ulen]) |nb| {
                 const d = self.distPrepared(pq, nb);
                 if (beam.items.len < effective_ef) {
                     try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
@@ -1273,21 +1660,42 @@ pub const Index = struct {
     }
 
     fn exactScanPrepared(self: *const Index, arena: Allocator, pq: PreparedQuery, k: usize, allow: ?Allow) Allocator.Error![]Hit {
-        var top: std.PriorityQueue(Candidate, void, Candidate.orderMax) = .empty;
-        for (0..self.count) |idx| {
-            const node: u32 = @intCast(idx);
-            const doc = self.docOf(node);
-            if (!Allow.ok(allow, doc)) continue;
-            const d = self.distPrepared(pq, node);
-            if (top.items.len < k) {
-                try top.push(arena, .{ .node = node, .dist = d });
-            } else if (d < top.peek().?.dist) {
-                replaceMaxTop(&top, .{ .node = node, .dist = d });
+        var top: std.ArrayList(Candidate) = .empty;
+        try top.ensureTotalCapacity(arena, k + 1);
+        const data = self.data;
+        const off_vecs = self.off_vectors;
+        const stride = self.stride;
+        if (self.quantization == .int8) {
+            const q_vec = pq.f32_vec;
+            const q_norm_sq = pq.norm_sq;
+            const dims = self.dims;
+            const metric = self.metric;
+            for (0..self.count) |idx| {
+                const node: u32 = @intCast(idx);
+                if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, node) * stride ..][0..stride], dims, metric);
+                if (top.items.len < k) {
+                    try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
+                } else if (d < top.items[0].dist) {
+                    maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+                }
+            }
+        } else {
+            const q_bin = pq.bin_bytes;
+            for (0..self.count) |idx| {
+                const node: u32 = @intCast(idx);
+                if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, node) * stride ..][0..stride]));
+                if (top.items.len < k) {
+                    try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
+                } else if (d < top.items[0].dist) {
+                    maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+                }
             }
         }
         const out = try arena.alloc(Hit, top.items.len);
         var i = out.len;
-        while (top.pop()) |item| {
+        while (maxHeapPop(&top)) |item| {
             i -= 1;
             out[i] = .{ .doc = self.docOf(item.node), .distance = item.dist };
         }

@@ -65,7 +65,7 @@ pub const Value = union(enum) {
 pub const missing_key: u64 = std.math.maxInt(u64);
 
 const has_missing: u8 = 1;
-const geo_scale = 1e7;
+pub const geo_scale = 1e7;
 
 /// Collects one column's values, a document at a time, and writes the column.
 pub const Writer = struct {
@@ -129,6 +129,11 @@ pub const Writer = struct {
     /// except that an integer is taken for a float column.
     pub fn add(self: *Writer, value: Value) !void {
         try self.check(value);
+        return self.addUnchecked(value);
+    }
+
+    /// Adds a value already validated by `check`, avoiding a redundant check per document.
+    pub fn addUnchecked(self: *Writer, value: Value) !void {
         self.docs += 1;
         switch (self.kind) {
             .int => {
@@ -152,10 +157,7 @@ pub const Writer = struct {
                 try self.present.append(self.allocator, value != .none);
                 try self.points.append(self.allocator, switch (value) {
                     .none => .{ 0, 0 },
-                    .geo => |point| point: {
-                        if (!(@abs(point[0]) <= 90 and @abs(point[1]) <= 180)) return error.InvalidPoint;
-                        break :point .{ @intFromFloat(@round(point[0] * geo_scale)), @intFromFloat(@round(point[1] * geo_scale)) };
-                    },
+                    .geo => |point| .{ @intFromFloat(@round(point[0] * geo_scale)), @intFromFloat(@round(point[1] * geo_scale)) },
                     else => return error.WrongKind,
                 });
             },
@@ -163,7 +165,7 @@ pub const Writer = struct {
                 try self.starts.append(self.allocator, @intCast(self.held.items.len));
                 switch (value) {
                     .none => {},
-                    .keyword => |text| try self.hold(text),
+                    .keyword => |text| try self.holdSingle(text),
                     .keywords => |texts| for (texts) |text| try self.hold(text),
                     else => return error.WrongKind,
                 }
@@ -171,19 +173,52 @@ pub const Writer = struct {
         }
     }
 
-    /// Notes one string of the document being added, once.
-    fn hold(self: *Writer, text: []const u8) !void {
+    /// Directly appends a raw pre-scaled `[2]i32` geo point (for segment merging without `i32->f64->i32`).
+    pub fn addRawGeo(self: *Writer, point: ?[2]i32) !void {
+        self.docs += 1;
+        try self.present.append(self.allocator, point != null);
+        try self.points.append(self.allocator, point orelse .{ 0, 0 });
+    }
+
+    /// Interns a keyword string once and returns its internal writer ID (for zero-hash merging).
+    pub fn internKeyword(self: *Writer, text: []const u8) !u32 {
         const entry = try self.strings.getOrPut(self.allocator, text);
         if (!entry.found_existing) {
             entry.key_ptr.* = try self.arena.allocator().dupe(u8, text);
             entry.value_ptr.* = @intCast(self.texts.items.len);
             try self.texts.append(self.allocator, entry.key_ptr.*);
         }
+        return entry.value_ptr.*;
+    }
+
+    /// Appends a document with a single already-interned keyword ID (or null for missing).
+    pub fn addKeywordId(self: *Writer, id: ?u32) !void {
+        self.docs += 1;
+        try self.starts.append(self.allocator, @intCast(self.held.items.len));
+        if (id) |v| try self.held.append(self.allocator, v);
+    }
+
+    /// Appends a document with multiple already-interned distinct keyword IDs.
+    pub fn addKeywordIds(self: *Writer, ids: []const u32) !void {
+        self.docs += 1;
+        try self.starts.append(self.allocator, @intCast(self.held.items.len));
+        if (ids.len > 0) try self.held.appendSlice(self.allocator, ids);
+    }
+
+    /// Single-keyword fast path: no duplicate scan against prior values of the same document.
+    fn holdSingle(self: *Writer, text: []const u8) !void {
+        const id = try self.internKeyword(text);
+        try self.held.append(self.allocator, id);
+    }
+
+    /// Notes one string of the document being added, once.
+    fn hold(self: *Writer, text: []const u8) !void {
+        const id = try self.internKeyword(text);
         const first = self.starts.items[self.starts.items.len - 1];
         for (self.held.items[first..]) |already| {
-            if (already == entry.value_ptr.*) return;
+            if (already == id) return;
         }
-        try self.held.append(self.allocator, entry.value_ptr.*);
+        try self.held.append(self.allocator, id);
     }
 
     /// Appends the column to `out`.
@@ -212,23 +247,48 @@ pub const Writer = struct {
                 try out.append(allocator, flags);
                 try putInt(allocator, out, i64, least);
                 try out.append(allocator, width);
-                for (self.ints.items, self.present.items) |number, here| {
-                    try putWidth(allocator, out, if (here) @bitCast(number -% least) else 0, width);
+                const dst = try out.addManyAsSlice(allocator, self.ints.items.len * width);
+                switch (width) {
+                    0 => {},
+                    1 => for (self.ints.items, self.present.items, 0..) |number, here, i| {
+                        dst[i] = if (here) @truncate(@as(u64, @bitCast(number -% least))) else 0;
+                    },
+                    2 => for (self.ints.items, self.present.items, 0..) |number, here, i| {
+                        const v: u16 = if (here) @truncate(@as(u64, @bitCast(number -% least))) else 0;
+                        std.mem.writeInt(u16, dst[i * 2 ..][0..2], v, .little);
+                    },
+                    4 => for (self.ints.items, self.present.items, 0..) |number, here, i| {
+                        const v: u32 = if (here) @truncate(@as(u64, @bitCast(number -% least))) else 0;
+                        std.mem.writeInt(u32, dst[i * 4 ..][0..4], v, .little);
+                    },
+                    8 => for (self.ints.items, self.present.items, 0..) |number, here, i| {
+                        const v: u64 = if (here) @bitCast(number -% least) else 0;
+                        std.mem.writeInt(u64, dst[i * 8 ..][0..8], v, .little);
+                    },
+                    else => for (self.ints.items, self.present.items, 0..) |number, here, i| {
+                        var tmp: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &tmp, if (here) @bitCast(number -% least) else 0, .little);
+                        @memcpy(dst[i * width ..][0..width], tmp[0..width]);
+                    },
                 }
                 if (any_missing) try self.putPresent(out);
                 try self.putBuckets(out);
             },
             .float => {
                 try out.append(allocator, flags);
-                for (self.floats.items) |number| try putInt(allocator, out, u64, @bitCast(number));
+                const dst = try out.addManyAsSlice(allocator, self.floats.items.len * 8);
+                for (self.floats.items, 0..) |number, i| {
+                    std.mem.writeInt(u64, dst[i * 8 ..][0..8], @bitCast(number), .little);
+                }
                 if (any_missing) try self.putPresent(out);
                 try self.putBuckets(out);
             },
             .geo => {
                 try out.append(allocator, flags);
-                for (self.points.items) |point| {
-                    try putInt(allocator, out, i32, point[0]);
-                    try putInt(allocator, out, i32, point[1]);
+                const dst = try out.addManyAsSlice(allocator, self.points.items.len * 8);
+                for (self.points.items, 0..) |point, i| {
+                    std.mem.writeInt(i32, dst[i * 8 ..][0..4], point[0], .little);
+                    std.mem.writeInt(i32, dst[i * 8 + 4 ..][0..4], point[1], .little);
                 }
                 if (any_missing) try self.putPresent(out);
                 try self.putBuckets(out);
@@ -337,17 +397,25 @@ pub const Writer = struct {
     fn finishKeyword(self: *Writer, out: *std.ArrayList(u8)) !void {
         const allocator = self.allocator;
         // Strings are numbered in sorted order, so that comparing numbers compares strings.
-        const sorted = try allocator.alloc(u32, self.texts.items.len);
-        defer allocator.free(sorted);
-        for (sorted, 0..) |*slot, i| slot.* = @intCast(i);
-        std.mem.sort(u32, sorted, self.texts.items, struct {
-            fn lessThan(texts: []const []const u8, a: u32, b: u32) bool {
-                return std.mem.lessThan(u8, texts[a], texts[b]);
+        const KwRef = struct {
+            text: []const u8,
+            idx: u32,
+            fn lt(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.text, b.text);
             }
-        }.lessThan);
+        };
+        const refs = try allocator.alloc(KwRef, self.texts.items.len);
+        defer allocator.free(refs);
+        for (refs, self.texts.items, 0..) |*slot, text, i| slot.* = .{ .text = text, .idx = @intCast(i) };
+        std.sort.pdq(KwRef, refs, {}, KwRef.lt);
+        const sorted = try allocator.alloc(u32, refs.len);
+        defer allocator.free(sorted);
         const number_of = try allocator.alloc(u32, sorted.len);
         defer allocator.free(number_of);
-        for (sorted, 0..) |seen_as, number| number_of[seen_as] = @intCast(number);
+        for (refs, sorted, 0..) |ref, *s_slot, number| {
+            s_slot.* = ref.idx;
+            number_of[ref.idx] = @intCast(number);
+        }
 
         try putInt(allocator, out, u32, @intCast(sorted.len));
         var at: u32 = 0;
@@ -764,6 +832,16 @@ pub fn distance(from: [2]f64, to: [2]f64) f64 {
     return 2 * earth_radius * std.math.asin(@min(1.0, @sqrt(a)));
 }
 
+inline fn fastSinSmall(x: f64) f64 {
+    const x2 = x * x;
+    return x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0)))));
+}
+
+inline fn fastCosSmall(x: f64) f64 {
+    const x2 = x * x;
+    return 1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 * (1.0 / 40320.0))));
+}
+
 /// Monotonic half-chord haversine value `a = sin²(dlat/2) + cos(lat1)*cos(lat2)*sin²(dlng/2)`
 /// in `[0, 1]`, using precomputed `lat1_rad`, `cos_lat1`, and `lng1_rad`. Strictly increasing
 /// with `distance(from, to)` on `[0, pi * R]`, avoiding `cos(lat1)`, `sqrt`, and `asin`.
@@ -772,18 +850,63 @@ pub inline fn haversineA(lat1_rad: f64, cos_lat1: f64, lng1_rad: f64, to: [2]f64
     const lat2 = to[0] * rad;
     const half_lat = (lat2 - lat1_rad) * 0.5;
     const half_lng = (to[1] * rad - lng1_rad) * 0.5;
+    const sin_lat = if (@abs(half_lat) <= 0.1) fastSinSmall(half_lat) else @sin(half_lat);
+    const sin_lng = if (@abs(half_lng) <= 0.1) fastSinSmall(half_lng) else @sin(half_lng);
+    return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * (sin_lng * sin_lng);
+}
+
+/// Like `haversineA`, also taking precomputed `sin_lat1` to compute `cos(lat2)` via angle-sum
+/// identity with zero libm trig calls for points within ~1,270 km (`|half_lat|, |half_lng| <= 0.1`).
+pub inline fn haversineAFast(lat1_rad: f64, sin_lat1: f64, cos_lat1: f64, lng1_rad: f64, to: [2]f64) f64 {
+    const rad = std.math.rad_per_deg;
+    const lat2 = to[0] * rad;
+    const half_lat = (lat2 - lat1_rad) * 0.5;
+    const half_lng = (to[1] * rad - lng1_rad) * 0.5;
+    if (@abs(half_lat) <= 0.1 and @abs(half_lng) <= 0.1) {
+        const s_lat = fastSinSmall(half_lat);
+        const c_lat = fastCosSmall(half_lat);
+        const s_lng = fastSinSmall(half_lng);
+        const s2_lat = s_lat * s_lat;
+        // cos(lat1 + 2*half_lat) = cos(lat1)*(1 - 2*sin²(h)) - sin(lat1)*(2*sin(h)*cos(h))
+        const cos_lat2 = cos_lat1 * (1.0 - 2.0 * s2_lat) - sin_lat1 * (2.0 * s_lat * c_lat);
+        return s2_lat + cos_lat1 * cos_lat2 * (s_lng * s_lng);
+    }
     const sin_lat = @sin(half_lat);
     const sin_lng = @sin(half_lng);
     return sin_lat * sin_lat + cos_lat1 * @cos(lat2) * (sin_lng * sin_lng);
 }
 
+/// Tight 2D spherical lower bound on `haversineA(from, p)` for every point `p` in `box`,
+/// computed directly in `a`-space using hoisted `cos_lat1` with zero `asin` round-trips.
+pub fn atLeastAFast(from: [2]f64, cos_lat1: f64, box: [2][2]f64) f64 {
+    const rad = std.math.rad_per_deg;
+    const dlat_deg = @max(0.0, @max(box[0][0] - from[0], from[0] - box[1][0]));
+    var dlng_deg: f64 = 0;
+    if (from[1] < box[0][1] or from[1] > box[1][1]) {
+        const east = @mod(box[0][1] - from[1], 360.0);
+        const west = @mod(from[1] - box[1][1], 360.0);
+        dlng_deg = @min(east, west);
+    }
+    if (dlat_deg == 0 and dlng_deg == 0) return 0;
+    var a: f64 = 0;
+    if (dlat_deg > 0) {
+        const hl = dlat_deg * rad * 0.5;
+        const sl = if (hl <= 0.1) fastSinSmall(hl) else @sin(hl);
+        a += sl * sl;
+    }
+    if (dlng_deg > 0) {
+        const max_abs_lat = @max(@abs(box[0][0]), @abs(box[1][0]));
+        const cos_lat_min = @max(0.0, @cos(max_abs_lat * rad));
+        const hg = dlng_deg * rad * 0.5;
+        const sg = if (hg <= 0.1) fastSinSmall(hg) else @sin(hg);
+        a += cos_lat1 * cos_lat_min * (sg * sg);
+    }
+    return @max(0.0, a * (1.0 - 1e-11) - 1e-15);
+}
+
 /// Safe lower bound on `haversineA(from, p)` for every point `p` in `box`.
 pub fn atLeastA(from: [2]f64, box: [2][2]f64) f64 {
-    const d = atLeast(from, box);
-    if (d <= 0) return 0;
-    const half = @min(d / (2.0 * earth_radius), std.math.pi / 2.0);
-    const s = @sin(half);
-    return @max(0.0, s * s * (1.0 - 1e-12));
+    return atLeastAFast(from, @cos(from[0] * std.math.rad_per_deg), box);
 }
 
 pub const earth_radius = 6_371_008.8;

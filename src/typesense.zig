@@ -2303,6 +2303,168 @@ const Marks = struct {
         return .{ .snippet = snippet, .value = value, .matched = matched.items };
     }
 
+    /// `"highlight":{...},"highlights":[...]` of one document using pre-extracted plain string
+    /// field values (zero DOM parse, zero `Stringify.valueAlloc`).
+    fn ofPlain(self: *const Marks, a: Allocator, to: *std.ArrayList(u8), vals: []const ?[]const u8) !void {
+        var by_name: std.ArrayList(u8) = .empty;
+        var listed: std.ArrayList(u8) = .empty;
+        for (self.fields, vals) |name, maybe_raw| {
+            const raw = maybe_raw orelse continue;
+            const one = try self.mark(a, raw);
+            if (one.matched.len == 0) continue;
+            const in_full = for (self.full) |f| {
+                if (eql(u8, f, name)) break true;
+            } else false;
+            if (by_name.items.len > 0) try by_name.append(a, ',');
+            if (listed.items.len > 0) try listed.append(a, ',');
+
+            var tokens_buf: std.ArrayList(u8) = .empty;
+            try tokens_buf.append(a, '[');
+            for (one.matched, 0..) |tok, ti| {
+                if (ti > 0) try tokens_buf.append(a, ',');
+                try server.appendJsonString(a, &tokens_buf, tok);
+            }
+            try tokens_buf.append(a, ']');
+
+            try server.appendJsonString(a, &by_name, name);
+            try by_name.appendSlice(a, ":{\"matched_tokens\":");
+            try by_name.appendSlice(a, tokens_buf.items);
+            try by_name.appendSlice(a, ",\"snippet\":");
+            try server.appendJsonString(a, &by_name, one.snippet);
+
+            try listed.appendSlice(a, "{\"field\":");
+            try server.appendJsonString(a, &listed, name);
+            try listed.appendSlice(a, ",\"matched_tokens\":");
+            try listed.appendSlice(a, tokens_buf.items);
+            try listed.appendSlice(a, ",\"snippet\":");
+            try server.appendJsonString(a, &listed, one.snippet);
+
+            if (in_full) {
+                try by_name.appendSlice(a, ",\"value\":");
+                try server.appendJsonString(a, &by_name, one.value);
+                try listed.appendSlice(a, ",\"value\":");
+                try server.appendJsonString(a, &listed, one.value);
+            }
+            try by_name.append(a, '}');
+            try listed.append(a, '}');
+        }
+        try to.appendSlice(a, ",\"highlight\":{");
+        try to.appendSlice(a, by_name.items);
+        try to.appendSlice(a, "},\"highlights\":[");
+        try to.appendSlice(a, listed.items);
+        try to.append(a, ']');
+    }
+
+    /// Scans top-level JSON fields directly from `raw_doc` without building a `std.json.Value`
+    /// DOM. Returns `false` if any requested highlight field is an array/object/escaped string
+    /// or if the JSON is non-trivial, so the caller falls back cleanly to DOM parsing.
+    fn scanPlainDoc(
+        raw_doc: []const u8,
+        fields: []const []const u8,
+        out_vals: []?[]const u8,
+        geo_name: ?[]const u8,
+        geo_out: *?[2]f64,
+    ) bool {
+        @memset(out_vals, null);
+        geo_out.* = null;
+        var i: usize = 0;
+        while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
+        if (i >= raw_doc.len or raw_doc[i] != '{') return false;
+        i += 1;
+        while (true) {
+            while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
+            if (i >= raw_doc.len) return false;
+            if (raw_doc[i] == '}') return true;
+            if (raw_doc[i] != '"') return false;
+            i += 1;
+            const ks = i;
+            while (i < raw_doc.len and raw_doc[i] != '"' and raw_doc[i] != '\\') : (i += 1) {}
+            if (i >= raw_doc.len or raw_doc[i] == '\\') return false;
+            const key = raw_doc[ks..i];
+            i += 1;
+            while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
+            if (i >= raw_doc.len or raw_doc[i] != ':') return false;
+            i += 1;
+            while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
+            if (i >= raw_doc.len) return false;
+
+            var matched_field: ?usize = null;
+            for (fields, 0..) |fname, fi| {
+                if (eql(u8, fname, key)) {
+                    matched_field = fi;
+                    break;
+                }
+            }
+            const is_geo = if (geo_name) |gn| eql(u8, gn, key) else false;
+
+            if (raw_doc[i] == '"') {
+                i += 1;
+                const vs = i;
+                var has_escape = false;
+                while (i < raw_doc.len) : (i += 1) {
+                    const c = raw_doc[i];
+                    if (c == '\\') {
+                        has_escape = true;
+                        i += 1;
+                        if (i >= raw_doc.len) return false;
+                    } else if (c == '"') {
+                        break;
+                    }
+                }
+                if (i >= raw_doc.len) return false;
+                if (matched_field) |fi| {
+                    if (has_escape) return false;
+                    out_vals[fi] = raw_doc[vs..i];
+                }
+                i += 1;
+            } else if (raw_doc[i] == '[' or raw_doc[i] == '{') {
+                if (matched_field != null) return false;
+                const arr_start = i;
+                var depth: usize = 0;
+                var in_s = false;
+                while (i < raw_doc.len) : (i += 1) {
+                    const c = raw_doc[i];
+                    if (in_s) {
+                        if (c == '\\') {
+                            i += 1;
+                            if (i >= raw_doc.len) return false;
+                        } else if (c == '"') in_s = false;
+                    } else if (c == '"') {
+                        in_s = true;
+                    } else if (c == '[' or c == '{') {
+                        depth += 1;
+                    } else if (c == ']' or c == '}') {
+                        depth -= 1;
+                        if (depth == 0) {
+                            i += 1;
+                            break;
+                        }
+                    }
+                }
+                if (depth != 0) return false;
+                if (is_geo and raw_doc[arr_start] == '[') {
+                    const inner = std.mem.trim(u8, raw_doc[arr_start + 1 .. i - 1], " \t\r\n");
+                    const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return false;
+                    if (std.mem.indexOfScalar(u8, inner[comma + 1 ..], ',') != null) return false;
+                    const lat = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[0..comma], " \t\r\n")) catch return false;
+                    const lng = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[comma + 1 ..], " \t\r\n")) catch return false;
+                    geo_out.* = .{ lat, lng };
+                }
+            } else {
+                while (i < raw_doc.len and raw_doc[i] != ',' and raw_doc[i] != '}') : (i += 1) {}
+            }
+
+            while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
+            if (i >= raw_doc.len) return false;
+            if (raw_doc[i] == ',') {
+                i += 1;
+                continue;
+            }
+            if (raw_doc[i] == '}') return true;
+            return false;
+        }
+    }
+
     /// `"highlight":{...},"highlights":[...]` of one document.
     fn of(self: *const Marks, a: Allocator, to: *std.ArrayList(u8), doc: std.json.ObjectMap) !void {
         const json = struct {
@@ -2732,8 +2894,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
 
     const timeout = @min(params.number("search_cutoff_ms", node.options.search_timeout_ms) catch node.options.search_timeout_ms, node.options.max_search_timeout_ms);
-    const deadline = http.Deadline.fromNowMs(timeout);
-    options.deadline = .{ .context = &deadline, .expired = Call.pastDeadline };
+    var throttled = server.Call.ThrottledDeadline{ .deadline = http.Deadline.fromNowMs(timeout) };
+    options.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     // Documents a curation puts in a place or leaves out. The search is then asked for
     // enough from the start to fill the page without them.
     var hidden: std.ArrayList([]const u8) = .empty;
@@ -2861,7 +3023,14 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // How the words asked for are shown in what was found.
     var marks: ?Marks = null;
     if (q.len > 0 and params.flag("enable_highlight", true)) {
-        const config = (try schemaOf(arena, declared)).text;
+        const config = entry.collection.schema.text;
+        var any_typos = false;
+        for (result.hits) |h| {
+            if (h.score.typos > 0) {
+                any_typos = true;
+                break;
+            }
+        }
         var asked: std.ArrayList(Marks.Asked) = .empty;
         var tokens = search.analysis.Tokenizer.init(q, config);
         var token_buf: [search.analysis.max_token_len]u8 = undefined;
@@ -2873,7 +3042,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 .text = word,
                 .chars = chars,
                 .typos = typos,
-                .automaton = if (typos > 0) search.levenshtein.Automaton.init(word, typos, false) else null,
+                .automaton = if (typos > 0 and any_typos) search.levenshtein.Automaton.init(word, typos, false) else null,
                 .synonyms = if (with_synonyms) Same.of(&same, word) else &.{},
             });
         }
@@ -2917,44 +3086,81 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
             try to.appendSlice(a, "\"document\":");
             try to.appendSlice(a, try as.of(a, one.document));
-            // Parse the hit document at most once if either geo distance or highlighting needs it.
-            const parsed_doc: ?Value = if (point != null or shown != null)
-                std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null
-            else
-                null;
-            if (point) |from| {
-                // How far the document's own point is, which is read from the document.
-                if (parsed_doc) |doc| if (doc == .object) if (doc.object.get(from.name)) |at| {
-                    if (at == .array and at.array.items.len == 2) {
-                        const lat: ?f64 = switch (at.array.items[0]) {
-                            .float => |n| n,
-                            .integer => |n| @floatFromInt(n),
-                            else => null,
-                        };
-                        const lng: ?f64 = switch (at.array.items[1]) {
-                            .float => |n| n,
-                            .integer => |n| @floatFromInt(n),
-                            else => null,
-                        };
-                        if (lat != null and lng != null) {
-                            try to.appendSlice(a, ",\"geo_distance_meters\":{");
-                            try to.appendSlice(a, try std.json.Stringify.valueAlloc(a, from.name, .{}));
-                            try to.print(a, ":{d}}}", .{@as(i64, @intFromFloat(@round(distance(from.point, .{ lat.?, lng.? }))))});
+            // Zero-DOM fast path for plain string highlight fields and geo distance.
+            const need_doc = point != null or shown != null;
+            var used_fast = false;
+            if (need_doc) {
+                const want_fields: []const []const u8 = if (shown) |it| it.fields else &.{};
+                if (want_fields.len <= 16) {
+                    var plain_vals: [16]?[]const u8 = @splat(null);
+                    var fast_geo: ?[2]f64 = null;
+                    const geo_name: ?[]const u8 = if (point) |from| from.name else null;
+                    if (Marks.scanPlainDoc(one.document, want_fields, plain_vals[0..want_fields.len], geo_name, &fast_geo)) {
+                        used_fast = true;
+                        if (point) |from| {
+                            if (fast_geo) |pt| {
+                                try to.appendSlice(a, ",\"geo_distance_meters\":{");
+                                try server.appendJsonString(a, to, from.name);
+                                try to.print(a, ":{d}}}", .{@as(i64, @intFromFloat(@round(distance(from.point, pt))))});
+                            }
+                        }
+                        if (shown) |it| {
+                            try it.ofPlain(a, to, plain_vals[0..want_fields.len]);
+                        } else {
+                            try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
                         }
                     }
-                };
-            }
-            const match = textMatch(one.score);
-            written: {
-                if (shown) |it| {
-                    if (parsed_doc) |doc| if (doc == .object) {
-                        try it.of(a, to, doc.object);
-                        break :written;
-                    };
                 }
+            } else {
+                used_fast = true;
                 try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
             }
-            try to.print(a, ",\"text_match\":{d},\"text_match_info\":{{\"best_field_score\":\"{d}\",\"best_field_weight\":15,\"fields_matched\":1,\"num_tokens_dropped\":{d},\"score\":\"{d}\",\"tokens_matched\":0,\"typo_prefix_score\":{d}}}}}", .{ match, match, one.score.missing, match, one.score.typos });
+            if (!used_fast) {
+                const parsed_doc: ?Value = std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null;
+                if (point) |from| {
+                    // How far the document's own point is, which is read from the document.
+                    if (parsed_doc) |doc| if (doc == .object) if (doc.object.get(from.name)) |at| {
+                        if (at == .array and at.array.items.len == 2) {
+                            const lat: ?f64 = switch (at.array.items[0]) {
+                                .float => |n| n,
+                                .integer => |n| @floatFromInt(n),
+                                else => null,
+                            };
+                            const lng: ?f64 = switch (at.array.items[1]) {
+                                .float => |n| n,
+                                .integer => |n| @floatFromInt(n),
+                                else => null,
+                            };
+                            if (lat != null and lng != null) {
+                                try to.appendSlice(a, ",\"geo_distance_meters\":{");
+                                try server.appendJsonString(a, to, from.name);
+                                try to.print(a, ":{d}}}", .{@as(i64, @intFromFloat(@round(distance(from.point, .{ lat.?, lng.? }))))});
+                            }
+                        }
+                    };
+                }
+                written: {
+                    if (shown) |it| {
+                        if (parsed_doc) |doc| if (doc == .object) {
+                            try it.of(a, to, doc.object);
+                            break :written;
+                        };
+                    }
+                    try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
+                }
+            }
+            const match = textMatch(one.score);
+            try to.appendSlice(a, ",\"text_match\":");
+            try server.appendU64(a, to, match);
+            try to.appendSlice(a, ",\"text_match_info\":{\"best_field_score\":\"");
+            try server.appendU64(a, to, match);
+            try to.appendSlice(a, "\",\"best_field_weight\":15,\"fields_matched\":1,\"num_tokens_dropped\":");
+            try server.appendU64(a, to, one.score.missing);
+            try to.appendSlice(a, ",\"score\":\"");
+            try server.appendU64(a, to, match);
+            try to.appendSlice(a, "\",\"tokens_matched\":0,\"typo_prefix_score\":");
+            try server.appendU64(a, to, one.score.typos);
+            try to.appendSlice(a, "}}");
         }
     };
 
@@ -3062,7 +3268,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         if (at > 0) try buf.append(arena, ',');
         try buf.appendSlice(arena, if (one.ranged) |range_at| range_parts[range_at] else plain_parts[one.plain]);
     }
-    const documents = entry.collection.stats().documents;
+    const documents = result.total_docs;
+    try buf.ensureUnusedCapacity(arena, result.hits.len * 320 + 256);
     if (group_field) |name| {
         try buf.print(arena, "],\"found\":{d},\"found_docs\":{d},\"grouped_hits\":[", .{ result.found_groups, result.found });
         for (result.groups, 0..) |group, at| {

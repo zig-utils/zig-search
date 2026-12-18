@@ -153,23 +153,71 @@ pub const Builder = struct {
     /// whether it ends it.
     const Term = struct {
         id: u32 = 0,
-        bytes: std.ArrayList(u8) = .empty,
         last_doc: u32 = 0,
         /// How many documents have the term.
         docs: u32 = 0,
+        /// Inline small buffer for 1..4 occurrences (~85% of unique terms never allocate on the heap).
+        inline_len: u8 = 0,
+        inline_buf: [8]u8 = undefined,
+        bytes: std.ArrayList(u8) = .empty,
 
         fn deinit(self: *Term, allocator: Allocator) void {
             self.bytes.deinit(allocator);
         }
 
+        inline fn data(self: *const Term) []const u8 {
+            return if (self.bytes.items.len > 0) self.bytes.items else self.inline_buf[0..self.inline_len];
+        }
+
+        inline fn encodeVarint(buf: *[10]u8, value: u64) usize {
+            if (value < 0x80) {
+                buf[0] = @truncate(value);
+                return 1;
+            }
+            var n: usize = 0;
+            var rest = value;
+            while (rest >= 0x80) : (rest >>= 7) {
+                buf[n] = @as(u8, @truncate(rest)) | 0x80;
+                n += 1;
+            }
+            buf[n] = @truncate(rest);
+            return n + 1;
+        }
+
+        inline fn appendPair(self: *Term, allocator: Allocator, on: u32, position: u32) !void {
+            // Hot path for common terms already spilled to heap with single-byte deltas & positions.
+            if (self.bytes.items.len > 0 and on < 0x80 and position < 0x80) {
+                try self.bytes.ensureUnusedCapacity(allocator, 2);
+                self.bytes.appendAssumeCapacity(@truncate(on));
+                self.bytes.appendAssumeCapacity(@truncate(position));
+                return;
+            }
+            var tmp: [20]u8 = undefined;
+            const n1 = encodeVarint(tmp[0..10], on);
+            const n2 = encodeVarint(tmp[n1..][0..10], position);
+            const slice = tmp[0 .. n1 + n2];
+            if (self.bytes.items.len == 0) {
+                if (@as(usize, self.inline_len) + slice.len <= self.inline_buf.len) {
+                    @memcpy(self.inline_buf[self.inline_len..][0..slice.len], slice);
+                    self.inline_len += @intCast(slice.len);
+                    return;
+                }
+                try self.bytes.ensureTotalCapacity(allocator, 32);
+                self.bytes.appendSliceAssumeCapacity(self.inline_buf[0..self.inline_len]);
+                self.inline_len = 0;
+            }
+            try self.bytes.appendSlice(allocator, slice);
+        }
+
         /// Unpacks into `lists`.
         fn expand(self: *const Term, allocator: Allocator, lists: *Lists) !void {
             lists.clear();
+            const raw = self.data();
             var pos: usize = 0;
             var doc: u32 = 0;
-            while (pos < self.bytes.items.len) {
-                const on: u32 = @intCast(takeVarint(self.bytes.items, &pos));
-                const position: u32 = @intCast(takeVarint(self.bytes.items, &pos));
+            while (pos < raw.len) {
+                const on: u32 = @intCast(takeVarint(raw, &pos));
+                const position: u32 = @intCast(takeVarint(raw, &pos));
                 if (lists.docs.items.len == 0 or on != 0) {
                     doc += on;
                     try lists.docs.append(allocator, doc);
@@ -339,7 +387,7 @@ pub const Builder = struct {
         if (stored.len > std.math.maxInt(u32)) return error.DocumentTooLong;
         // Checked before anything is added, so that a refused document leaves no trace.
         for (column_values, 0..) |value, i| try self.column_writers[i].check(value);
-        for (self.column_writers, 0..) |*writer, i| try writer.add(if (column_values.len == 0) .none else column_values[i]);
+        for (self.column_writers, 0..) |*writer, i| try writer.addUnchecked(if (column_values.len == 0) .none else column_values[i]);
         const doc: u32 = self.docs;
         for (self.vector_builders, 0..) |*vb, i| {
             if (i < vector_values.len) {
@@ -351,29 +399,28 @@ pub const Builder = struct {
         self.docs += 1;
         if (self.pending.items.len >= self.store_block) try self.closeBlock();
 
-        var buf: [analysis.max_token_len]u8 = undefined;
-        var held: [analysis.max_token_len]u8 = undefined;
+        var bufs: [2][analysis.max_token_len]u8 = undefined;
         for (self.fields, values) |*field, value| {
             var tokenizer = analysis.Tokenizer.init(value, self.config);
-            // A word is recorded once the next one is seen, because only then is it known
-            // whether it ends its value.
+            // Ping-pong two stack buffers to avoid copying every token `buf -> held`.
+            var cur: usize = 0;
             var held_len: ?usize = null;
             var position: u32 = 0;
             var flags: u32 = starts_value;
             var prev_end: usize = 0;
-            while (tokenizer.next(&buf)) |token| {
+            while (tokenizer.next(&bufs[cur])) |token| {
                 if (held_len) |len| {
                     const new_value = std.mem.indexOfScalar(u8, value[prev_end..token.start], '\n') != null;
-                    try self.record(field, doc, held[0..len], position << 2 | flags | (if (new_value) ends_value else 0));
+                    try self.record(field, doc, bufs[1 - cur][0..len], position << 2 | flags | (if (new_value) ends_value else 0));
                     // Far enough on that words of different values are never neighbours.
                     position += if (new_value) 1 + max_pair_distance else 1;
                     flags = if (new_value) starts_value else 0;
                 }
-                @memcpy(held[0..token.text.len], token.text);
                 held_len = token.text.len;
                 prev_end = token.end;
+                cur = 1 - cur;
             }
-            if (held_len) |len| try self.record(field, doc, held[0..len], position << 2 | flags | ends_value);
+            if (held_len) |len| try self.record(field, doc, bufs[1 - cur][0..len], position << 2 | flags | ends_value);
             try field.forward.append(self.allocator, end_of_doc);
         }
         return doc;
@@ -392,8 +439,7 @@ pub const Builder = struct {
         const on = if (term.docs == 0) doc else doc - term.last_doc;
         if (term.docs == 0 or on != 0) term.docs += 1;
         term.last_doc = doc;
-        try putVarint(self.allocator, &term.bytes, on);
-        try putVarint(self.allocator, &term.bytes, position);
+        try term.appendPair(self.allocator, on, position);
     }
 
     /// Writes a posting entry: the term's documents split in three by how the term sits in its
@@ -604,7 +650,8 @@ pub const Builder = struct {
         }
         std.mem.sort(PrefixGroup, groups.items, {}, PrefixGroup.lessThan);
 
-        var dictionary = try fst.Builder.init(self.allocator, .{});
+        const pref_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(groups.items.len * 2, 64, 1 << 14));
+        var dictionary = try fst.Builder.init(self.allocator, .{ .registry_cells = pref_cells });
         defer dictionary.deinit();
         // A (document, position) pair packed so that sorting the numbers sorts the pairs.
         var pairs: std.ArrayList(u64) = .empty;
@@ -678,9 +725,6 @@ pub const Builder = struct {
     /// value points at a length and a posting list of documents. The term and a zero byte alone
     /// is also a key, to say that the term has lists at all.
     fn writePairs(self: *Builder, field: *Field, sorted: []const []const u8, sorted_ptrs: []const *Term, postings_start: usize, out: *std.ArrayList(u8)) ![]u8 {
-        var dictionary = try fst.Builder.init(self.allocator, .{});
-        defer dictionary.deinit();
-
         // Where each term comes among the sorted ones: lists are written in that order, which
         // is one that a merge of segments can keep to.
         const rank = try self.allocator.alloc(u32, field.texts.items.len);
@@ -694,7 +738,13 @@ pub const Builder = struct {
             common[term_ptr.id] = is_common;
             any = any or is_common;
         }
-        if (!any) return dictionary.finish();
+        if (!any) {
+            var empty_dict = try fst.Builder.init(self.allocator, .{ .registry_cells = 16 });
+            defer empty_dict.deinit();
+            return empty_dict.finish();
+        }
+        var dictionary = try fst.Builder.init(self.allocator, .{ .registry_cells = 1 << 14 });
+        defer dictionary.deinit();
 
         var near: std.ArrayList(Near) = .empty;
         defer near.deinit(self.allocator);
@@ -790,6 +840,23 @@ pub const Builder = struct {
     /// Writes the starts of every document's words in a field: see `Forward`.
     fn writeForward(self: *Builder, field: *Field, out: *std.ArrayList(u8)) !void {
         const allocator = self.allocator;
+        // Precompute the 1..9 byte Forward word header+prefix once per unique term id
+        // instead of re-parsing UTF-8 on every word occurrence.
+        const EncodedWord = struct {
+            head: u8,
+            len: u8,
+            bytes: [8]u8,
+        };
+        const pre = try allocator.alloc(EncodedWord, field.texts.items.len);
+        defer allocator.free(pre);
+        for (field.texts.items, pre) |text, *slot| {
+            const both = firstChars(text, 2);
+            const kept = both orelse firstChars(text, 1) orelse "";
+            slot.head = @as(u8, @intCast(kept.len)) | (if (both != null) Forward.two else 0);
+            slot.len = @intCast(kept.len);
+            @memcpy(slot.bytes[0..kept.len], kept);
+        }
+
         var table: std.ArrayList(u64) = .empty;
         defer table.deinit(allocator);
         var words: std.ArrayList(u8) = .empty;
@@ -797,7 +864,10 @@ pub const Builder = struct {
         var doc: u32 = 0;
         for (field.forward.items) |entry| {
             if (entry != end_of_doc) {
-                try Forward.putWord(allocator, &words, field.texts.items[entry & ~ends_word_value], entry & ends_word_value != 0);
+                const ew = pre[entry & ~ends_word_value];
+                try words.ensureUnusedCapacity(allocator, 1 + ew.len);
+                words.appendAssumeCapacity(ew.head | (if (entry & ends_word_value != 0) Forward.ends else 0));
+                words.appendSliceAssumeCapacity(ew.bytes[0..ew.len]);
                 continue;
             }
             if (doc % Forward.block == 0) try table.append(allocator, out.items.len);
@@ -1060,6 +1130,9 @@ pub const SearchOptions = struct {
     /// Which of two documents that match equally well comes first. Without it, the one
     /// that was added first.
     tie: ?Tie = null,
+    /// Optional known count of matching documents as typed (populated by `query.run` after
+    /// `countMatching`), allowing `twoWords()` to skip its redundant `probe_steps` pass.
+    known_matches: usize = 0,
     tuning: Tuning = .{},
 };
 
@@ -1181,6 +1254,17 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
         required = if (group.docs < doc_count / 4) required[group.at..][0..1] else &.{};
     }
     if (required.len == 0) {
+        if (allow) |it| {
+            if (it.fast_filter != null and it.deleted_count == 0 and stop == null) {
+                const ff = it.fast_filter.?;
+                for (0..doc_count) |doc| {
+                    if (!ff.passes(@intCast(doc))) continue;
+                    if (docs.items.len == limit) return .{ .docs = docs.items, .more = true };
+                    try docs.append(arena, @intCast(doc));
+                }
+                return .{ .docs = docs.items, .more = false };
+            }
+        }
         for (0..doc_count) |doc| {
             if (allow) |it| {
                 if (stop) |out_of_time| {
@@ -1203,6 +1287,85 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
         try docs.append(arena, doc);
     }
     return .{ .docs = docs.items, .more = false };
+}
+
+/// Counts every document allowed by `allow` while keeping at most the first `keep_limit`
+/// document IDs. Eliminates large `[]u32` allocations on counted no-word relevance queries.
+pub fn everyDocumentCounted(arena: Allocator, doc_count: u32, allow: ?Allow, keep_limit: usize, stop: ?*Stop) !struct { docs: []u32, found: usize, exact: bool } {
+    var docs: std.ArrayList(u32) = .empty;
+    if (keep_limit > 0) try docs.ensureTotalCapacity(arena, @min(keep_limit, doc_count));
+    if (allow == null) {
+        const take: u32 = @intCast(@min(keep_limit, doc_count));
+        for (0..take) |d| docs.appendAssumeCapacity(@intCast(d));
+        return .{ .docs = docs.items, .found = doc_count, .exact = true };
+    }
+    const it = allow.?;
+    if (it.only_deleted) {
+        var found: usize = 0;
+        for (0..doc_count) |doc| {
+            const d: u32 = @intCast(doc);
+            if (stop) |out_of_time| {
+                if (out_of_time.now()) return .{ .docs = docs.items, .found = found, .exact = false };
+            }
+            if (!it.passes(it.context, d)) continue;
+            if (docs.items.len < keep_limit) docs.appendAssumeCapacity(d);
+            found += 1;
+        }
+        return .{ .docs = docs.items, .found = found, .exact = true };
+    }
+    var required: []const []const []const u8 = it.required;
+    if (smallestGroup(required)) |group| {
+        required = if (group.docs < doc_count / 4) required[group.at..][0..1] else &.{};
+    }
+    if (required.len == 0) {
+        var found: usize = 0;
+        if (it.fast_filter != null and it.deleted_count == 0) {
+            const ff = it.fast_filter.?;
+            for (0..doc_count) |doc| {
+                if (stop) |out_of_time| {
+                    if ((doc & 4095) == 0 and doc > 0 and out_of_time.look()) {
+                        return .{ .docs = docs.items, .found = found, .exact = false };
+                    }
+                }
+                const d: u32 = @intCast(doc);
+                if (!ff.passes(d)) continue;
+                if (docs.items.len < keep_limit) docs.appendAssumeCapacity(d);
+                found += 1;
+            }
+            return .{ .docs = docs.items, .found = found, .exact = true };
+        }
+        for (0..doc_count) |doc| {
+            if (stop) |out_of_time| {
+                if (out_of_time.now()) return .{ .docs = docs.items, .found = found, .exact = false };
+            }
+            const d: u32 = @intCast(doc);
+            if (!it.passes(it.context, d)) continue;
+            if (docs.items.len < keep_limit) docs.appendAssumeCapacity(d);
+            found += 1;
+        }
+        return .{ .docs = docs.items, .found = found, .exact = true };
+    }
+    const unions = (try requiredUnions(arena, required)) orelse return .{ .docs = docs.items, .found = 0, .exact = true };
+    if (it.required_exact and it.required.len == 1 and it.excluded.len == 0 and it.deleted_count == 0 and unions.len == 1 and unions[0].lists.len == 1) {
+        var list = unions[0].lists[0];
+        const total: usize = @intCast(list.len());
+        var doc = list.advance(0);
+        while (doc != postings.no_more and docs.items.len < keep_limit) : (doc = list.advance(doc + 1)) {
+            docs.appendAssumeCapacity(doc);
+        }
+        return .{ .docs = docs.items, .found = total, .exact = true };
+    }
+    var both = try Intersection.of(arena, unions);
+    both.stop = stop;
+    var found: usize = 0;
+    var doc = both.advance(0);
+    while (doc != postings.no_more) : (doc = both.advance(doc + 1)) {
+        if (!it.passes(it.context, doc)) continue;
+        if (docs.items.len < keep_limit) docs.appendAssumeCapacity(doc);
+        found += 1;
+    }
+    const cut = if (stop) |out_of_time| out_of_time.hit else false;
+    return .{ .docs = docs.items, .found = found, .exact = !cut };
 }
 
 /// The group of required lists with the fewest documents, counting a document once for each
@@ -1592,15 +1755,15 @@ pub const Segment = struct {
 
         var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms };
         const found = try arena.alloc([]const Source, ready.words.len);
+        const word_docs_arr = try arena.alloc(u64, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
-        var total_word_lists: usize = 0;
-        for (found, ready.words) |*slot, word| {
+        for (found, word_docs_arr, ready.words) |*slot, *wdocs, word| {
             slot.* = try searcher.sources(word, .without_typos);
             if (slot.len == 0) return null;
             var word_docs: u64 = 0;
             for (slot.*) |src| word_docs += postings.Iterator.init(src.list).len();
+            wdocs.* = word_docs;
             fewest = @min(fewest, word_docs);
-            total_word_lists += slot.len;
         }
 
         var smallest_req: u64 = std.math.maxInt(u64);
@@ -1613,12 +1776,13 @@ pub const Segment = struct {
         const effective_fewest = @min(fewest, smallest_req);
 
         // Direct block-streaming fast path: when there is 1 word whose posting lists are
-        // strictly pairwise disjoint (no deduplication needed!) and no much-smaller filter
-        // required group, stream decoded 128-doc blocks straight to `visitor` with zero
+        // strictly pairwise disjoint (all from a single `addEntry` call!) and no much-smaller
+        // filter required group, stream decoded 128-doc blocks straight to `visitor` with zero
         // bitset allocation/scatter and zero `Union`/`Intersection` min-heap overhead!
         const unordered_visitor = @hasDecl(@TypeOf(visitor.*), "unordered");
+        const single_entry_disjoint = found.len == 1 and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms);
         const single_disjoint = found.len == 1 and
-            (found[0].len == 1 or (unordered_visitor and ready.fields.len == 1 and !ready.words[0].as_prefix and options.synonyms == null));
+            (found[0].len == 1 or (unordered_visitor and single_entry_disjoint));
         const no_narrower_req = smallest_req == std.math.maxInt(u64) or smallest_req * 2 >= fewest;
 
         var count: usize = 0;
@@ -1719,11 +1883,30 @@ pub const Segment = struct {
             found.len <= 8 and
             (effective_fewest >= 128 or (found.len == 1 and found[0].len > 1 and effective_fewest >= 64)))
         {
+            // Order words rarest-first so `bits0` starts as sparse as possible and
+            // rare-word windows skip unpacking huge common/1-letter words completely.
+            var word_order: [8]usize = undefined;
+            for (0..found.len) |wi| word_order[wi] = wi;
+            var i_ord: usize = 1;
+            while (i_ord < found.len) : (i_ord += 1) {
+                const key_idx = word_order[i_ord];
+                const key_docs = word_docs_arr[key_idx];
+                var j_ord = i_ord;
+                while (j_ord > 0 and word_docs_arr[word_order[j_ord - 1]] > key_docs) : (j_ord -= 1) {
+                    word_order[j_ord] = word_order[j_ord - 1];
+                }
+                word_order[j_ord] = key_idx;
+            }
+
             const word_iters = try arena.alloc([]postings.Iterator, found.len);
-            for (found, word_iters) |sources, *slot| {
+            var sorted_word_docs: [8]u64 = undefined;
+            for (0..found.len) |wi| {
+                const orig = word_order[wi];
+                const sources = found[orig];
+                sorted_word_docs[wi] = word_docs_arr[orig];
                 const iters = try arena.alloc(postings.Iterator, sources.len);
                 for (sources, iters) |src, *it| it.* = postings.Iterator.init(src.list);
-                slot.* = iters;
+                word_iters[wi] = iters;
             }
 
             // Collect required groups to intersect in bitset form.
@@ -1774,11 +1957,44 @@ pub const Segment = struct {
                 @memset(bits0[0..win_words], 0);
                 for (word_iters[0]) |*it| it.orWindow(base, end, &bits0);
 
-                var any_w0: u64 = 0;
-                for (bits0[0..win_words]) |w| any_w0 |= w;
-                if (any_w0 == 0) continue;
+                if (word_iters.len > 1 or req_groups_len > 0 or excl_iters.len > 0) {
+                    var any_w0: u64 = 0;
+                    for (bits0[0..win_words]) |w| any_w0 |= w;
+                    if (any_w0 == 0) continue;
+                }
 
-                for (word_iters[1..]) |iters| {
+                for (word_iters[1..], sorted_word_docs[1..found.len]) |iters, next_docs| {
+                    // When `bits0` is very sparse in this window and the next word is huge
+                    // (e.g. `<rare_word> d`), advance-probe set bits instead of unpacking 40k docs.
+                    if (next_docs >= 4096) {
+                        var set_bits: usize = 0;
+                        for (bits0[0..win_words]) |w| set_bits += @popCount(w);
+                        if (set_bits <= 64 and next_docs > @as(u64, set_bits) * 64) {
+                            var any_kept: u64 = 0;
+                            for (bits0[0..win_words], 0..) |*word_slot, wi| {
+                                var w = word_slot.*;
+                                if (w == 0) continue;
+                                var kept_w: u64 = 0;
+                                const wbase = base + @as(u32, @intCast(wi * 64));
+                                while (w != 0) : (w &= w - 1) {
+                                    const bit_idx = @ctz(w);
+                                    const doc = wbase + bit_idx;
+                                    var hit = false;
+                                    for (iters) |*it| {
+                                        if (it.advance(doc) == doc) {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hit) kept_w |= @as(u64, 1) << @intCast(bit_idx);
+                                }
+                                word_slot.* = kept_w;
+                                any_kept |= kept_w;
+                            }
+                            if (any_kept == 0) continue :outer;
+                            continue;
+                        }
+                    }
                     @memset(bits1[0..win_words], 0);
                     for (iters) |*it| it.orWindow(base, end, &bits1);
                     var any: u64 = 0;
@@ -2014,6 +2230,21 @@ pub const Segment = struct {
         return .{ .typos = typos };
     }
 
+    /// True when all posting lists in `sources` came from a single `addEntry` call
+    /// (same field rank, same exactness, no synonym/long-prefix overlap) and are therefore
+    /// strictly pairwise disjoint.
+    fn sourcesAreSingleEntry(sources: []const Source, word: Word, synonyms: ?Synonyms) bool {
+        if (sources.len <= 1) return true;
+        if (synonyms != null) return false;
+        if (word.as_prefix and word.chars > 2) return false;
+        const r0 = sources[0].rank;
+        const e0 = sources[0].exact;
+        for (sources[1..]) |src| {
+            if (src.rank != r0 or src.exact != e0) return false;
+        }
+        return true;
+    }
+
     /// Counts documents matching the query as typed without allocating a doc-ID array.
     /// Populates `memo` when provided so a subsequent `searchWithMemo` reuses FST lookups.
     /// Returns null in the same cases as `matching` (fewer matches than `typos_below`, or
@@ -2031,7 +2262,7 @@ pub const Segment = struct {
                 var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo };
                 const found0 = try searcher.sources(ready.words[0], .without_typos);
                 if (found0.len == 0) return null;
-                if (found0.len == 1 or (ready.fields.len == 1 and !ready.words[0].as_prefix)) {
+                if (sourcesAreSingleEntry(found0, ready.words[0], null)) {
                     var total: usize = 0;
                     for (found0) |src| total += postings.Iterator.init(src.list).len();
                     if (total == 0) return null;
@@ -2232,7 +2463,7 @@ fn searchWay(arena: Allocator, fields: []const *const Segment.Field, words: []co
             return searchWords(arena, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
+            var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
             const typed = try searcher.run(.without_typos);
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = typed.finished and typed.matched <= options.limit };
         },
@@ -2246,7 +2477,7 @@ fn searchWords(arena: Allocator, fields: []const *const Segment.Field, words: []
     for (words) |word| any_typos = any_typos or word.typos > 0;
     const more_ways = any_typos or options.split_join;
 
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
     const typed = try searcher.run(.without_typos);
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit)) {
         return .{
@@ -2330,7 +2561,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie };
+    var searcher = Searcher{ .arena = arena, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .known_matches = options.known_matches };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -2440,6 +2671,7 @@ const Searcher = struct {
     /// Words that count as another word.
     synonyms: ?Synonyms = null,
     tie: ?Tie = null,
+    known_matches: usize = 0,
 
     fn allows(self: *const Searcher, doc: u32) bool {
         const allow = self.allow orelse return true;
@@ -2654,7 +2886,7 @@ const Searcher = struct {
         // Streams pay off when many documents have both words: the best are then found long
         // before most are read. With few, or few that a filter lets through, every stream is
         // read to its end for nothing. So first see how often the two meet.
-        if (self.tuning.probe_steps > 0) {
+        if (self.tuning.probe_steps > 0 and self.known_matches < self.limit) {
             var probe_state = std.heap.ArenaAllocator.init(self.arena);
             defer probe_state.deinit();
             const probe = probe_state.allocator();
@@ -2804,12 +3036,25 @@ const Searcher = struct {
                 },
                 .together => {
                     // First the lists whose positions are read, then the ones that say how
-                    // the words score.
-                    unions[2] = unions[0];
-                    unions[3] = unions[1];
-                    unions[0] = try Union.init(scratch, try sourcesIn(scratch, found_one, next.rank, firsts[next.first].typos));
-                    unions[1] = try Union.init(scratch, try sourcesIn(scratch, found_two, next.rank, seconds[next.second].typos));
-                    count = 4;
+                    // the words score — omitting duplicate unions when the class lists already
+                    // match the field's lists identically.
+                    const in_one = try sourcesIn(scratch, found_one, next.rank, firsts[next.first].typos);
+                    const in_two = try sourcesIn(scratch, found_two, next.rank, seconds[next.second].typos);
+                    const dup_one = sameSourceLists(in_one, firsts[next.first].sources);
+                    const dup_two = sameSourceLists(in_two, seconds[next.second].sources);
+                    const cls_one = unions[0];
+                    const cls_two = unions[1];
+                    unions[0] = if (dup_one) cls_one else try Union.init(scratch, in_one);
+                    unions[1] = if (dup_two) cls_two else try Union.init(scratch, in_two);
+                    count = 2;
+                    if (!dup_one) {
+                        unions[count] = cls_one;
+                        count += 1;
+                    }
+                    if (!dup_two) {
+                        unions[count] = cls_two;
+                        count += 1;
+                    }
                 },
             }
             var smallest: u64 = std.math.maxInt(u64);
@@ -2856,6 +3101,14 @@ const Searcher = struct {
             score.* = hit.score;
         }
         return pass;
+    }
+
+    fn sameSourceLists(a: []const Source, b: []const Source) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (x.list.ptr != y.list.ptr or x.list.len != y.list.len) return false;
+        }
+        return true;
     }
 
     fn streamOf(self: *const Searcher, kind: anytype, first: Class, second: Class, i: usize, j: usize, proximity: u16, rank: u8, list: []const u8) Stream {
@@ -3434,7 +3687,11 @@ const Intersection = struct {
                 if (stop.now()) return postings.no_more;
             }
             if (self.allow) |allow| {
-                if (!allow.passes(allow.context, candidate)) {
+                const ok = if (allow.fast_filter != null and allow.deleted_count == 0)
+                    allow.fast_filter.?.passes(candidate)
+                else
+                    allow.passes(allow.context, candidate);
+                if (!ok) {
                     candidate = lead.advance(candidate + 1);
                     self.steps += 1;
                     continue;
@@ -3498,8 +3755,9 @@ const Scorer = struct {
                 matches.items[kept] = index;
                 kept += 1;
                 in_fields.* |= @as(u64, 1) << @intCast(source.rank);
-                if (source.class(self.rules) < place) {
-                    place = source.class(self.rules);
+                const cls = source.class(self.rules);
+                if (cls < place) {
+                    place = cls;
                     placed = source.alone();
                 }
             }

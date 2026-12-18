@@ -82,6 +82,9 @@ pub const Options = struct {
     /// first few without reading every match. It is given up after this many documents, and
     /// a sixteenth as many again for each one wanted. 0 is: never try.
     read_ahead: usize = 4096,
+    /// Optional cross-segment sort-key upper bound (`floatKey(a)` or numeric sortKey) shared
+    /// across segments in `runAll()` so later segments immediately prune worse buckets/docs.
+    cutoff_key: ?*u64 = null,
 };
 
 /// A set of documents by number: document `doc` is bit `(doc + offset) % 64` of word
@@ -294,7 +297,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // Worth it when the words are common: with rare ones, reading every match is
             // little work and most buckets would be read for nothing.
             if (as_typed.fewest >= index.doc_count / 64) {
-                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop, options.sort.len == 1);
+                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop, options.sort.len == 1, options.cutoff_key);
             }
         }
     }
@@ -316,6 +319,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             const cut = if (search.stop) |stop| stop.hit else false;
             if (total) |matched_count| {
                 search.limit = page_end;
+                search.known_matches = matched_count;
                 if (cut) {
                     var page_search = search;
                     page_search.stop = null;
@@ -330,6 +334,10 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     scores = result.scores;
                     known = matched_count;
                 }
+            } else if (search.stage != null and search.stage.?.part == .all and search.stage.?.ways[0] == .as_typed) {
+                docs = &.{};
+                scores = &.{};
+                exact = true;
             } else {
                 search.limit = std.math.maxInt(usize);
                 const result = try index.searchWithMemo(arena, text, search, &memo);
@@ -428,6 +436,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             const cut = if (search.stop) |stop| stop.hit else false;
             if (total) |matched_count| {
                 search.limit = page_end;
+                search.known_matches = matched_count;
                 if (cut) {
                     var page_search = search;
                     page_search.stop = null;
@@ -507,7 +516,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         // When there are no words and no filter, the exact count is known in O(1) so
         // bucket-ordered reads (`readInOrder`) can always run even with `count: true`.
         const can_read_in_order = !by_relevance and options.facets.len == 0 and group_column == null and page_end > 0 and (compiled == null or !options.count);
-        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1);
+        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1, options.cutoff_key);
         if (read) |in_order| {
             docs = in_order.docs;
             if (compiled == null) {
@@ -518,19 +527,53 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             }
         } else if (if (compiled) |*made| made.listed() else null) |passing| {
             // The filter is the list of its documents: nothing is asked of any other.
-            const limit = if (everything) std.math.maxInt(usize) else page_end;
-            var kept: std.ArrayList(u32) = .empty;
-            for (passing) |doc| {
-                if (options.deleted) |deleted| {
+            const has_del = if (options.deleted) |d| d.count > 0 else false;
+            if (!has_del) {
+                if (by_relevance and options.facets.len == 0 and group_column == null) {
+                    docs = passing[0..@min(page_end, passing.len)];
+                    if (options.count) {
+                        known = passing.len;
+                        exact = true;
+                    } else {
+                        exact = passing.len <= page_end;
+                    }
+                } else {
+                    docs = passing;
+                    exact = true;
+                }
+            } else if (by_relevance and options.facets.len == 0 and group_column == null and options.count) {
+                var kept: std.ArrayList(u32) = .empty;
+                try kept.ensureTotalCapacity(arena, @min(page_end, passing.len));
+                var total: usize = 0;
+                const deleted = options.deleted.?;
+                for (passing) |doc| {
                     if (deleted.has(doc)) continue;
+                    if (kept.items.len < page_end) kept.appendAssumeCapacity(doc);
+                    total += 1;
                 }
-                if (kept.items.len == limit) {
-                    exact = false;
-                    break;
+                docs = kept.items;
+                known = total;
+                exact = true;
+            } else {
+                const limit = if (everything) std.math.maxInt(usize) else page_end;
+                var kept: std.ArrayList(u32) = .empty;
+                for (passing) |doc| {
+                    if (options.deleted) |deleted| {
+                        if (deleted.has(doc)) continue;
+                    }
+                    if (kept.items.len == limit) {
+                        exact = false;
+                        break;
+                    }
+                    try kept.append(arena, doc);
                 }
-                try kept.append(arena, doc);
+                docs = kept.items;
             }
-            docs = kept.items;
+        } else if (by_relevance and options.facets.len == 0 and group_column == null and options.count) {
+            const all = try segment.everyDocumentCounted(arena, index.doc_count, allow, page_end, search.stop);
+            docs = all.docs;
+            known = all.found;
+            exact = all.exact;
         } else {
             const all = try segment.everyDocument(arena, index.doc_count, allow, if (everything) std.math.maxInt(usize) else page_end, search.stop);
             // With no filter every document matches, however few are read.
@@ -761,6 +804,7 @@ fn readInOrder(
     most: usize,
     stop: ?*segment.Stop,
     single_sort: bool,
+    cutoff_key: ?*u64,
 ) !?InOrder {
     const from = column orelse return null;
     if (from.buckets == 0) return null;
@@ -777,6 +821,7 @@ fn readInOrder(
     }
 
     const lat1_rad: f64 = if (by == .distance) by.distance.from[0] * std.math.rad_per_deg else 0;
+    const sin_lat1: f64 = if (by == .distance) @sin(lat1_rad) else 0;
     const cos_lat1: f64 = if (by == .distance) @cos(lat1_rad) else 0;
     const lng1_rad: f64 = if (by == .distance) by.distance.from[1] * std.math.rad_per_deg else 0;
 
@@ -804,14 +849,14 @@ fn readInOrder(
                 };
                 break :least if (it.descending) ~ends[1] else ends[0];
             },
-            .distance => |it| columns.floatKey(columns.atLeastA(it.from, from.bucketBox(bucket))),
+            .distance => |it| columns.floatKey(columns.atLeastAFast(it.from, cos_lat1, from.bucketBox(bucket))),
         } };
     }
-    std.mem.sort(Bucket, buckets, {}, Bucket.before);
+    std.sort.pdq(Bucket, buckets, {}, Bucket.before);
 
     // Direct top-K path for single-column/distance sort with no text words:
-    // tracks `(key, doc)` directly in a bounded max-heap and returns `docs` already sorted,
-    // avoiding allocating all visited bucket docs and computing `haversineA` a second time.
+    // streams bucket docs via `nextBlock()`, rejects >95% of geo points using integer
+    // bounding-box deltas before any float/trig math, and honors cross-segment `cutoff_key`.
     if (typed == null and single_sort) {
         const Entry = struct {
             key: u64,
@@ -824,56 +869,169 @@ fn readInOrder(
         try heap.ensureTotalCapacity(arena, wanted);
         var stopped = false;
         var looked_at: usize = 0;
-        for (buckets) |bucket| {
-            // Strict `>` ensures any bucket that could tie `heap[0].key` with a smaller `doc` is still visited.
-            if (heap.items.len == wanted and bucket.least > heap.items[0].key) {
-                stopped = true;
-                break;
+        const ext_cutoff: u64 = if (cutoff_key) |ck| (if (by == .distance or from.kind == .float) ck.* else std.math.maxInt(u64)) else std.math.maxInt(u64);
+
+        if (by == .distance) {
+            const q_lat_i64: i64 = @intFromFloat(@round(by.distance.from[0] * columns.geo_scale));
+            const q_lng_i64: i64 = @intFromFloat(@round(by.distance.from[1] * columns.geo_scale));
+            const inv_scale: f64 = 1.0 / columns.geo_scale;
+            const geo_vals = from.values;
+            var has_bbox = false;
+            var max_dlat_i64: i64 = 1_800_000_000;
+            var max_dlng_i64: i64 = 3_600_000_000;
+            var cur_bound_key: u64 = ext_cutoff;
+
+            const updateBbox = struct {
+                fn compute(bound_key: u64, lat1_r: f64, cos1: f64, dlat_out: *i64, dlng_out: *i64) bool {
+                    if (bound_key == std.math.maxInt(u64)) return false;
+                    const best_a: f64 = @bitCast(bound_key & ~(@as(u64, 1) << 63));
+                    if (!(best_a >= 0 and best_a < 0.25)) return false;
+                    const max_dlat_rad = 2.0 * std.math.asin(@sqrt(best_a));
+                    const max_dlat_deg = max_dlat_rad * std.math.deg_per_rad;
+                    dlat_out.* = @as(i64, @intFromFloat(@ceil(max_dlat_deg * columns.geo_scale))) + 4;
+                    const max_abs_lat = @min(std.math.pi / 2.0, @abs(lat1_r) + max_dlat_rad);
+                    const denom = cos1 * @cos(max_abs_lat);
+                    if (denom > 1e-6 and best_a < denom) {
+                        const max_dlng_rad = 2.0 * std.math.asin(@sqrt(best_a / denom));
+                        const max_dlng_deg = max_dlng_rad * std.math.deg_per_rad;
+                        dlng_out.* = @as(i64, @intFromFloat(@ceil(max_dlng_deg * columns.geo_scale))) + 4;
+                    } else {
+                        dlng_out.* = 3_600_000_000;
+                    }
+                    return true;
+                }
+            }.compute;
+            if (cur_bound_key != std.math.maxInt(u64)) {
+                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
             }
-            if (looked_at >= most) return null;
-            var list = postings.Iterator.init(from.bucketDocs(bucket.at));
-            var doc = list.next();
-            while (doc != postings.no_more) : (doc = list.next()) {
-                looked_at += 1;
-                if (stop) |out_of_time| {
-                    if (out_of_time.now()) return null;
+
+            var block_num: usize = 0;
+            for (buckets) |bucket| {
+                const eff_cut = if (heap.items.len == wanted) @min(heap.items[0].key, ext_cutoff) else ext_cutoff;
+                if (eff_cut != std.math.maxInt(u64) and bucket.least > eff_cut) {
+                    stopped = true;
+                    break;
                 }
-                if (allow) |it| {
-                    if (!it.passes(it.context, doc)) continue;
-                }
-                const key: u64 = switch (by) {
-                    .relevance => unreachable,
-                    .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
-                    .distance => columns.floatKey(columns.haversineA(lat1_rad, cos_lat1, lng1_rad, from.geo(doc).?)),
-                };
-                const item = Entry{ .key = key, .doc = doc };
-                if (heap.items.len < wanted) {
-                    heap.appendAssumeCapacity(item);
-                    var at = heap.items.len - 1;
-                    while (at > 0) {
-                        const parent = (at - 1) / 2;
-                        if (!Entry.better(heap.items[parent], heap.items[at])) break;
-                        std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
-                        at = parent;
+                if (looked_at >= most) return null;
+                var list = postings.Iterator.init(from.bucketDocs(bucket.at));
+                while (list.nextBlock()) |block| {
+                    looked_at += block.len;
+                    if (stop) |out_of_time| {
+                        if (block_num > 0 and (block_num & 3) == 0 and out_of_time.look()) return null;
                     }
-                } else if (Entry.better(item, heap.items[0])) {
-                    heap.items[0] = item;
-                    var at: usize = 0;
-                    while (true) {
-                        var worst = at;
-                        const l = 2 * at + 1;
-                        const r = 2 * at + 2;
-                        if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                        if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
-                        if (worst == at) break;
-                        std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
-                        at = worst;
+                    block_num += 1;
+                    for (block) |doc| {
+                        const at_off = @as(usize, doc) * 8;
+                        const pt_lat = std.mem.readInt(i32, geo_vals[at_off..][0..4], .little);
+                        const pt_lng = std.mem.readInt(i32, geo_vals[at_off + 4 ..][0..4], .little);
+                        if (has_bbox) {
+                            const dlat = @abs(@as(i64, pt_lat) - q_lat_i64);
+                            if (dlat > max_dlat_i64) continue;
+                            var dlng = @abs(@as(i64, pt_lng) - q_lng_i64);
+                            if (dlng > 1_800_000_000) dlng = 3_600_000_000 - dlng;
+                            if (dlng > max_dlng_i64) continue;
+                        }
+                        if (allow) |it| {
+                            if (!it.passes(it.context, doc)) continue;
+                        }
+                        const pt = [2]f64{ @as(f64, @floatFromInt(pt_lat)) * inv_scale, @as(f64, @floatFromInt(pt_lng)) * inv_scale };
+                        const key = columns.floatKey(columns.haversineAFast(lat1_rad, sin_lat1, cos_lat1, lng1_rad, pt));
+                        if (key > ext_cutoff) continue;
+                        const item = Entry{ .key = key, .doc = doc };
+                        if (heap.items.len < wanted) {
+                            heap.appendAssumeCapacity(item);
+                            var at = heap.items.len - 1;
+                            while (at > 0) {
+                                const parent = (at - 1) / 2;
+                                if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
+                                at = parent;
+                            }
+                            if (heap.items.len == wanted and heap.items[0].key < cur_bound_key) {
+                                cur_bound_key = heap.items[0].key;
+                                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                            }
+                        } else if (Entry.better(item, heap.items[0])) {
+                            heap.items[0] = item;
+                            var at: usize = 0;
+                            while (true) {
+                                var worst = at;
+                                const l = 2 * at + 1;
+                                const r = 2 * at + 2;
+                                if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                                if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (worst == at) break;
+                                std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                                at = worst;
+                            }
+                            if (heap.items[0].key < cur_bound_key) {
+                                cur_bound_key = heap.items[0].key;
+                                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                            }
+                        }
                     }
                 }
+            }
+            if (cutoff_key) |ck| {
+                if (heap.items.len == wanted and heap.items[0].key < ck.*) ck.* = heap.items[0].key;
+            }
+        } else {
+            const desc = by.column.descending;
+            var block_num: usize = 0;
+            for (buckets) |bucket| {
+                const eff_cut = if (heap.items.len == wanted) @min(heap.items[0].key, ext_cutoff) else ext_cutoff;
+                if (eff_cut != std.math.maxInt(u64) and bucket.least > eff_cut) {
+                    stopped = true;
+                    break;
+                }
+                if (looked_at >= most) return null;
+                var list = postings.Iterator.init(from.bucketDocs(bucket.at));
+                while (list.nextBlock()) |block| {
+                    looked_at += block.len;
+                    if (stop) |out_of_time| {
+                        if (block_num > 0 and (block_num & 3) == 0 and out_of_time.look()) return null;
+                    }
+                    block_num += 1;
+                    for (block) |doc| {
+                        if (allow) |it| {
+                            if (!it.passes(it.context, doc)) continue;
+                        }
+                        const raw = from.sortKey(doc);
+                        const key: u64 = if (desc) ~raw else raw;
+                        if (key > ext_cutoff) continue;
+                        const item = Entry{ .key = key, .doc = doc };
+                        if (heap.items.len < wanted) {
+                            heap.appendAssumeCapacity(item);
+                            var at = heap.items.len - 1;
+                            while (at > 0) {
+                                const parent = (at - 1) / 2;
+                                if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
+                                at = parent;
+                            }
+                        } else if (Entry.better(item, heap.items[0])) {
+                            heap.items[0] = item;
+                            var at: usize = 0;
+                            while (true) {
+                                var worst = at;
+                                const l = 2 * at + 1;
+                                const r = 2 * at + 2;
+                                if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
+                                if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (worst == at) break;
+                                std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
+                                at = worst;
+                            }
+                        }
+                    }
+                }
+            }
+            if (cutoff_key) |ck| {
+                if (from.kind == .float and heap.items.len == wanted and heap.items[0].key < ck.*) ck.* = heap.items[0].key;
             }
         }
         const others = from.present.len > 0 or from.outside > 0;
-        if (heap.items.len < wanted and others) return null;
+        if (heap.items.len < wanted and (from.outside > 0 or (from.present.len > 0 and ext_cutoff == std.math.maxInt(u64)))) return null;
         std.sort.pdq(Entry, heap.items, {}, struct {
             fn lt(_: void, a: Entry, b: Entry) bool {
                 return Entry.better(a, b);
@@ -1005,6 +1163,7 @@ const SortPrep = struct {
     descending: bool = false,
     width: u8 = 0,
     lat1_rad: f64 = 0,
+    sin_lat1: f64 = 0,
     cos_lat1: f64 = 0,
     lng1_rad: f64 = 0,
 
@@ -1025,6 +1184,7 @@ const SortPrep = struct {
                     .column = column.?,
                     .descending = it.descending,
                     .lat1_rad = lat1,
+                    .sin_lat1 = @sin(lat1),
                     .cos_lat1 = @cos(lat1),
                     .lng1_rad = it.from[1] * std.math.rad_per_deg,
                 };
@@ -1047,7 +1207,7 @@ const SortPrep = struct {
             },
             .distance => blk: {
                 const point = self.column.?.geo(doc) orelse break :blk missing;
-                const k = columns.floatKey(columns.haversineA(self.lat1_rad, self.cos_lat1, self.lng1_rad, point));
+                const k = columns.floatKey(columns.haversineAFast(self.lat1_rad, self.sin_lat1, self.cos_lat1, self.lng1_rad, point));
                 break :blk if (self.descending) ~k else k;
             },
             .relevance => unreachable,
@@ -1118,7 +1278,7 @@ const TopKVisitor = struct {
             },
             .distance => blk: {
                 const point = self.prep.column.?.geo(doc) orelse break :blk .{ .key = 0, .missing = true, .doc = doc };
-                const raw = columns.floatKey(columns.haversineA(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_rad, point));
+                const raw = columns.floatKey(columns.haversineAFast(self.prep.lat1_rad, self.prep.sin_lat1, self.prep.cos_lat1, self.prep.lng1_rad, point));
                 break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
             },
             .relevance => unreachable,

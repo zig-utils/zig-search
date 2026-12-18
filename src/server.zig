@@ -441,27 +441,44 @@ pub fn print(res: *http.Response, comptime fmt: []const u8, args: anytype) !void
     try res.body.print(res.gpa, fmt, args);
 }
 
-pub fn string(res: *http.Response, bytes: []const u8) !void {
-    try res.body.ensureUnusedCapacity(res.gpa, bytes.len + 2);
-    res.body.appendAssumeCapacity('"');
+pub fn appendJsonString(a: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.ensureUnusedCapacity(a, bytes.len + 2);
+    out.appendAssumeCapacity('"');
     var start: usize = 0;
     var i: usize = 0;
     while (i < bytes.len) : (i += 1) {
         const byte = bytes[i];
         if (byte >= 0x20 and byte != '"' and byte != '\\') continue;
-        if (i > start) try res.body.appendSlice(res.gpa, bytes[start..i]);
+        if (i > start) try out.appendSlice(a, bytes[start..i]);
         switch (byte) {
-            '"' => try text(res, "\\\""),
-            '\\' => try text(res, "\\\\"),
-            '\n' => try text(res, "\\n"),
-            '\r' => try text(res, "\\r"),
-            '\t' => try text(res, "\\t"),
-            else => try print(res, "\\u{x:0>4}", .{byte}),
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => try out.print(a, "\\u{x:0>4}", .{byte}),
         }
         start = i + 1;
     }
-    if (start < bytes.len) try res.body.appendSlice(res.gpa, bytes[start..]);
-    try res.body.append(res.gpa, '"');
+    if (start < bytes.len) try out.appendSlice(a, bytes[start..]);
+    try out.append(a, '"');
+}
+
+pub fn appendU64(a: Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    var buf: [20]u8 = undefined;
+    var i: usize = buf.len;
+    var n = value;
+    while (true) {
+        i -= 1;
+        buf[i] = @intCast('0' + (n % 10));
+        n /= 10;
+        if (n == 0) break;
+    }
+    try out.appendSlice(a, buf[i..]);
+}
+
+pub fn string(res: *http.Response, bytes: []const u8) !void {
+    return appendJsonString(res.gpa, &res.body, bytes);
 }
 
 pub fn float(res: *http.Response, value: f64) !void {
@@ -1079,18 +1096,48 @@ pub const Call = struct {
         return error.NotFound;
     }
 
-    fn bearer(self: *const Call) ?[]const u8 {
-        if (self.req.header("Authorization")) |value| {
-            if (value.len > 7 and std.ascii.eqlIgnoreCase(value[0..7], "Bearer ")) return std.mem.trim(u8, value[7..], " ");
+    threadlocal var cached_key_len: usize = 0;
+    threadlocal var cached_key_buf: [128]u8 = undefined;
+    threadlocal var cached_key_hash: [32]u8 = undefined;
+
+    fn hashApiKey(given: []const u8) [32]u8 {
+        if (given.len > 0 and given.len <= cached_key_buf.len) {
+            if (given.len == cached_key_len and std.mem.eql(u8, given, cached_key_buf[0..cached_key_len])) {
+                return cached_key_hash;
+            }
+            var h: [32]u8 = undefined;
+            Sha256.hash(given, &h, .{});
+            @memcpy(cached_key_buf[0..given.len], given);
+            cached_key_len = given.len;
+            cached_key_hash = h;
+            return h;
         }
-        return self.req.header("X-API-Key") orelse self.req.header("X-TYPESENSE-API-KEY");
+        var h: [32]u8 = undefined;
+        Sha256.hash(given, &h, .{});
+        return h;
+    }
+
+    fn bearer(self: *const Call) ?[]const u8 {
+        var api_key: ?[]const u8 = null;
+        var ts_key: ?[]const u8 = null;
+        for (self.req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "Authorization")) {
+                if (h.value.len > 7 and std.ascii.eqlIgnoreCase(h.value[0..7], "Bearer ")) {
+                    return std.mem.trim(u8, h.value[7..], " ");
+                }
+            } else if (api_key == null and std.ascii.eqlIgnoreCase(h.name, "X-API-Key")) {
+                api_key = h.value;
+            } else if (ts_key == null and std.ascii.eqlIgnoreCase(h.name, "X-TYPESENSE-API-KEY")) {
+                ts_key = h.value;
+            }
+        }
+        return api_key orelse ts_key;
     }
 
     /// Who the key says is asking. The node's lock is held, shared or alone.
     pub fn accessLocked(self: *Call, key_out: ?*?*Key) !Access {
         const given = self.bearer() orelse return error.Unauthorized;
-        var hash: [32]u8 = undefined;
-        Sha256.hash(given, &hash, .{});
+        const hash = hashApiKey(given);
         return self.accessLockedHashed(given, hash, key_out, true);
     }
 
@@ -1158,8 +1205,7 @@ pub const Call = struct {
     pub fn enter(self: *Call, name: []const u8, use: Use, room_for: ?*u64) !*Entry {
         // Hash the API key before acquiring `node.lock` to keep crypto out of the critical section.
         const given = self.bearer() orelse return error.Unauthorized;
-        var hash: [32]u8 = undefined;
-        Sha256.hash(given, &hash, .{});
+        const hash = hashApiKey(given);
 
         const node = self.node;
         const io = node.io;
@@ -1174,13 +1220,16 @@ pub const Call = struct {
             if (use != .search or !allows(scope.collections, name)) return error.Forbidden;
         }
         if (use == .search) {
-            const now = http.io.monotonicNs();
-            const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
-                namespace.bucket.take(io, namespace.searches_per_second, now);
-            if (!ok) {
-                add(&namespace.limited, 1);
-                add(&node.metrics.limited, 1);
-                return error.RateLimited;
+            const rate_limited = (if (key) |it| it.searches_per_second != 0 else false) or namespace.searches_per_second != 0;
+            if (rate_limited) {
+                const now = http.io.monotonicNs();
+                const ok = (if (key) |it| it.bucket.take(io, it.searches_per_second, now) else true) and
+                    namespace.bucket.take(io, namespace.searches_per_second, now);
+                if (!ok) {
+                    add(&namespace.limited, 1);
+                    add(&node.metrics.limited, 1);
+                    return error.RateLimited;
+                }
             }
             add(&namespace.searches, 1);
         }
@@ -1695,8 +1744,119 @@ pub const Call = struct {
         hybrid: ?AskedHybrid = null,
     };
 
+    fn parseAskedFast(raw: []const u8) ?Asked {
+        var i: usize = 0;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+        if (i >= raw.len or raw[i] != '{') return null;
+        i += 1;
+        var out = Asked{};
+        while (true) {
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            if (i >= raw.len) return null;
+            if (raw[i] == '}') {
+                i += 1;
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                return if (i == raw.len) out else null;
+            }
+            if (raw[i] != '"') return null;
+            i += 1;
+            const k_start = i;
+            while (i < raw.len and raw[i] != '"' and raw[i] != '\\') : (i += 1) {}
+            if (i >= raw.len or raw[i] == '\\') return null;
+            const key = raw[k_start..i];
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            if (i >= raw.len or raw[i] != ':') return null;
+            i += 1;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            if (i >= raw.len) return null;
+
+            const is_str = raw[i] == '"';
+            var str_val: []const u8 = "";
+            if (is_str) {
+                i += 1;
+                const v_start = i;
+                while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+                if (i >= raw.len or raw[i] != '"') return null;
+                str_val = raw[v_start..i];
+                i += 1;
+            }
+
+            if (std.mem.eql(u8, key, "q")) {
+                if (!is_str) return null;
+                out.q = str_val;
+            } else if (std.mem.eql(u8, key, "filter")) {
+                if (is_str) {
+                    out.filter = str_val;
+                } else if (std.mem.startsWith(u8, raw[i..], "null")) {
+                    out.filter = null;
+                    i += 4;
+                } else return null;
+            } else if (std.mem.eql(u8, key, "sort")) {
+                if (is_str) {
+                    out.sort = str_val;
+                } else if (std.mem.startsWith(u8, raw[i..], "null")) {
+                    out.sort = null;
+                    i += 4;
+                } else return null;
+            } else if (std.mem.eql(u8, key, "facets")) {
+                if (is_str) {
+                    out.facets = str_val;
+                } else if (std.mem.startsWith(u8, raw[i..], "null")) {
+                    out.facets = null;
+                    i += 4;
+                } else return null;
+            } else if (std.mem.eql(u8, key, "group_by")) {
+                if (is_str) {
+                    out.group_by = str_val;
+                } else if (std.mem.startsWith(u8, raw[i..], "null")) {
+                    out.group_by = null;
+                    i += 4;
+                } else return null;
+            } else if (std.mem.eql(u8, key, "limit") or std.mem.eql(u8, key, "offset") or std.mem.eql(u8, key, "typos") or std.mem.eql(u8, key, "group_limit") or std.mem.eql(u8, key, "timeout_ms")) {
+                if (is_str) return null;
+                const n_start = i;
+                while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+                if (i == n_start) return null;
+                const num = std.fmt.parseInt(u64, raw[n_start..i], 10) catch return null;
+                if (std.mem.eql(u8, key, "limit")) out.limit = @intCast(num) else if (std.mem.eql(u8, key, "offset")) out.offset = @intCast(num) else if (std.mem.eql(u8, key, "typos")) {
+                    if (num > 255) return null;
+                    out.typos = @intCast(num);
+                } else if (std.mem.eql(u8, key, "group_limit")) out.group_limit = @intCast(num) else out.timeout_ms = num;
+            } else if (std.mem.eql(u8, key, "count")) {
+                if (is_str) return null;
+                if (std.mem.startsWith(u8, raw[i..], "true")) {
+                    out.count = true;
+                    i += 4;
+                } else if (std.mem.startsWith(u8, raw[i..], "false")) {
+                    out.count = false;
+                    i += 5;
+                } else return null;
+            } else {
+                // Unknown field, vector, or hybrid: fall back to full JSON parser.
+                return null;
+            }
+
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+            if (i >= raw.len) return null;
+            if (raw[i] == ',') {
+                i += 1;
+                continue;
+            }
+            if (raw[i] == '}') {
+                i += 1;
+                while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
+                return if (i == raw.len) out else null;
+            }
+            return null;
+        }
+    }
+
     fn asked(self: *Call) !Asked {
-        if (self.req.method == .POST) return self.body(Asked);
+        if (self.req.method == .POST) {
+            if (parseAskedFast(self.req.body)) |fast| return fast;
+            return self.body(Asked);
+        }
         var out = Asked{};
         for (self.req.query) |param| {
             const value = param.value;
@@ -1759,6 +1919,19 @@ pub const Call = struct {
         return options;
     }
 
+    pub const ThrottledDeadline = struct {
+        deadline: http.Deadline,
+        ticks: u32 = 0,
+
+        pub fn expired(context: *const anyopaque) bool {
+            const self: *ThrottledDeadline = @ptrCast(@alignCast(@constCast(context)));
+            const t = self.ticks;
+            self.ticks +%= 1;
+            if ((t & 31) != 0) return false;
+            return self.deadline.expired();
+        }
+    };
+
     pub fn pastDeadline(context: *const anyopaque) bool {
         const deadline: *const http.Deadline = @ptrCast(@alignCast(context));
         return deadline.expired();
@@ -1797,8 +1970,8 @@ pub const Call = struct {
         }
         var options = try self.optionsOf(from);
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
-        const deadline = http.Deadline.fromNowMs(timeout);
-        options.deadline = .{ .context = &deadline, .expired = pastDeadline };
+        var throttled = ThrottledDeadline{ .deadline = http.Deadline.fromNowMs(timeout) };
+        options.deadline = .{ .context = &throttled, .expired = ThrottledDeadline.expired };
 
         // Vector kNN or Hybrid (RRF) search when `vector` is provided.
         if (from.vector) |vec| {
@@ -1848,12 +2021,25 @@ pub const Call = struct {
         var body_est: usize = 128;
         for (result.hits) |hit| body_est += hit.document.len + 96;
         try res.body.ensureUnusedCapacity(res.gpa, body_est);
-        try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ result.found, result.found_exact, result.partial });
+        try text(res, "{\"found\":");
+        try appendU64(res.gpa, &res.body, result.found);
+        try text(res, if (result.found_exact) ",\"found_exact\":true" else ",\"found_exact\":false");
+        try text(res, if (result.partial) ",\"partial\":true,\"hits\":[" else ",\"partial\":false,\"hits\":[");
         for (result.hits, 0..) |hit, at| {
             if (at > 0) try text(res, ",");
             try text(res, "{\"document\":");
             try text(res, hit.document);
-            try print(res, ",\"score\":{{\"missing\":{d},\"typos\":{d},\"proximity\":{d},\"attribute\":{d},\"inexact\":{d}}}}}", .{ hit.score.missing, hit.score.typos, hit.score.proximity, hit.score.attribute, hit.score.inexact });
+            try text(res, ",\"score\":{\"missing\":");
+            try appendU64(res.gpa, &res.body, hit.score.missing);
+            try text(res, ",\"typos\":");
+            try appendU64(res.gpa, &res.body, hit.score.typos);
+            try text(res, ",\"proximity\":");
+            try appendU64(res.gpa, &res.body, hit.score.proximity);
+            try text(res, ",\"attribute\":");
+            try appendU64(res.gpa, &res.body, hit.score.attribute);
+            try text(res, ",\"inexact\":");
+            try appendU64(res.gpa, &res.body, hit.score.inexact);
+            try text(res, "}}");
         }
         try text(res, "]");
         if (options.group_by != null) {
