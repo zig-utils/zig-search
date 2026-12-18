@@ -1589,10 +1589,6 @@ pub const Collection = struct {
     /// those of a search of one segment; `deleted` and the stage of `search` are not used.
     /// For the thread that writes: other threads call `find`.
     pub fn search(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
-        if (self.hasReadyMerge()) {
-            self.log.commit(self.options.sync) catch {};
-            self.takeUp(false) catch {};
-        }
         try self.refresh();
         return self.find(arena, text, options);
     }
