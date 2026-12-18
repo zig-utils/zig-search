@@ -83,6 +83,11 @@ pub const Pagination = struct {
     maxTotalHits: usize = 1000,
 };
 
+pub const LocalizedAttribute = struct {
+    locales: []const []const u8 = &.{},
+    attributePatterns: []const []const u8 = &.{},
+};
+
 pub const default_ranking_rules = [_][]const u8{
     "words",
     "typo",
@@ -113,6 +118,7 @@ pub const Declared = struct {
     dictionary: []const []const u8 = &.{},
     separator_tokens: []const []const u8 = &.{},
     non_separator_tokens: []const []const u8 = &.{},
+    localized_attributes: []const LocalizedAttribute = &.{},
     discovered: []const DiscoveredField = &.{},
 
     fn discoveredKind(self: Declared, name: []const u8) ?FieldKind {
@@ -617,6 +623,16 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
     for (declared.non_separator_tokens) |tok| {
         if (tok.len == 1) try syms.append(arena, tok[0]);
     }
+    var stem_lang: search.stemmer.Language = .none;
+    outer: for (declared.localized_attributes) |loc_attr| {
+        for (loc_attr.locales) |loc| {
+            const parsed = search.stemmer.Language.parse(loc) orelse continue;
+            if (parsed != .none) {
+                stem_lang = parsed;
+                break :outer;
+            }
+        }
+    }
 
     return .{
         .id = declared.primary_key orelse "id",
@@ -625,6 +641,7 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
         .text = .{
             .separators = seps.items,
             .index_symbols = syms.items,
+            .stem = stem_lang,
         },
     };
 }
@@ -2046,7 +2063,39 @@ fn getSettings(call: *Call, uid: []const u8) !void {
     try writeStringArray(call.res, d.separator_tokens);
     try server.text(call.res, ",\"nonSeparatorTokens\":");
     try writeStringArray(call.res, d.non_separator_tokens);
+    try server.text(call.res, ",\"localizedAttributes\":");
+    try writeLocalizedAttributes(call.res, d.localized_attributes);
     try server.text(call.res, "}");
+}
+
+fn writeLocalizedAttributes(res: *http.Response, items: []const LocalizedAttribute) !void {
+    if (items.len == 0) {
+        try server.text(res, "null");
+        return;
+    }
+    try server.text(res, "[");
+    for (items, 0..) |item, idx| {
+        if (idx > 0) try server.text(res, ",");
+        try server.text(res, "{\"locales\":");
+        try writeStringArray(res, item.locales);
+        try server.text(res, ",\"attributePatterns\":");
+        try writeStringArray(res, item.attributePatterns);
+        try server.text(res, "}");
+    }
+    try server.text(res, "]");
+}
+
+fn parseLocalizedAttributes(arena: Allocator, val: Value) ![]const LocalizedAttribute {
+    if (val == .null) return &.{};
+    if (val != .array) return error.InvalidBody;
+    var out: std.ArrayList(LocalizedAttribute) = .empty;
+    for (val.array.items) |item| {
+        if (item != .object) return error.InvalidBody;
+        const locales = if (item.object.get("locales")) |lv| try parseStringList(arena, lv, &.{}) else &.{};
+        const patterns = if (item.object.get("attributePatterns")) |pv| try parseStringList(arena, pv, &star_list) else &star_list;
+        try out.append(arena, .{ .locales = locales, .attributePatterns = patterns });
+    }
+    return out.items;
 }
 
 fn parseStringList(arena: Allocator, val: Value, default_val: []const []const u8) ![]const []const u8 {
@@ -2153,6 +2202,7 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
     if (obj.get("dictionary")) |v| dec.dictionary = try parseStringList(call.arena, v, &.{});
     if (obj.get("separatorTokens")) |v| dec.separator_tokens = try parseStringList(call.arena, v, &.{});
     if (obj.get("nonSeparatorTokens")) |v| dec.non_separator_tokens = try parseStringList(call.arena, v, &.{});
+    if (obj.get("localizedAttributes")) |v| dec.localized_attributes = try parseLocalizedAttributes(call.arena, v);
     dec.updated_at = now_s;
 
     const next_entry = try applyDeclared(call, entry, dec);
@@ -2207,6 +2257,7 @@ fn getSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (eql(u8, sub, "dictionary")) return writeStringArray(call.res, d.dictionary);
     if (eql(u8, sub, "separator-tokens")) return writeStringArray(call.res, d.separator_tokens);
     if (eql(u8, sub, "non-separator-tokens")) return writeStringArray(call.res, d.non_separator_tokens);
+    if (eql(u8, sub, "localized-attributes")) return writeLocalizedAttributes(call.res, d.localized_attributes);
     return error.NotFound;
 }
 
@@ -2249,6 +2300,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{})
     else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{})
     else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{})
+    else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val)
     else return error.NotFound;
 
     dec.updated_at = now_s;
@@ -2283,6 +2335,7 @@ fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{}
     else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{}
     else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{}
+    else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = &.{}
     else return error.NotFound;
 
     dec.updated_at = now_s;
