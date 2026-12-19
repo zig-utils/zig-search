@@ -199,10 +199,10 @@ const WritableIds = struct {
         return .{ .file = file, .map = map };
     }
 
-    fn finish(self: *WritableIds, io: Io, tracker: ?*power.Tracker, ids_name: []const u8) !void {
-        try self.map.write(io);
+    fn finish(self: *WritableIds, io: Io, tracker: ?*power.Tracker, ids_name: []const u8, sync: bool) !void {
+        if (sync or tracker != null) try self.map.write(io);
         self.map.destroy(io);
-        try power.sync(tracker, io, self.file, ids_name);
+        if (sync or tracker != null) try power.sync(tracker, io, self.file, ids_name);
         self.file.close(io);
     }
 
@@ -370,7 +370,7 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
                 idsPut(ids_out.map.memory, slots, slot >> 32, map.of(doc) orelse continue);
             }
         }
-        try ids_out.finish(io, tracker, ids_name);
+        try ids_out.finish(io, tracker, ids_name, true);
         finished = true;
     }
     return true;
@@ -606,7 +606,7 @@ pub const Collection = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const kept = try schema.dupe(arena.allocator());
-        var log = try wal.Log.create(allocator, io, dir, "wal-1.log", options.power);
+        var log = try wal.Log.createWithSync(allocator, io, dir, "wal-1.log", options.power, options.sync);
         errdefer log.close();
         var self = Collection{
             .allocator = allocator,
@@ -989,18 +989,23 @@ pub const Collection = struct {
     // ---- Flushing and merging ----
 
     /// The documents a new segment is made of, in order.
+    const FeedItem = struct {
+        json: []const u8,
+        hash: ?u64 = null,
+    };
+
     const Feed = struct {
         fresh: ?*const Fresh = null,
         disks: []const *Disk = &.{},
         at: usize = 0,
         doc: u32 = 0,
 
-        fn next(self: *Feed, scratch: Allocator) !?[]const u8 {
+        fn next(self: *Feed, scratch: Allocator) !?FeedItem {
             if (self.fresh) |fresh| {
                 while (self.doc < fresh.docs.items.len) {
                     const doc = self.doc;
                     self.doc += 1;
-                    if (!bitHas(fresh.deleted.items, doc)) return fresh.docs.items[doc];
+                    if (!bitHas(fresh.deleted.items, doc)) return .{ .json = fresh.docs.items[doc], .hash = fresh.id_hashes.items[doc] };
                 }
                 return null;
             }
@@ -1009,7 +1014,7 @@ pub const Collection = struct {
                 while (self.doc < disk.segment.doc_count) {
                     const doc = self.doc;
                     self.doc += 1;
-                    if (!bitHas(disk.deleted, doc)) return try disk.segment.document(scratch, doc);
+                    if (!bitHas(disk.deleted, doc)) return .{ .json = try disk.segment.document(scratch, doc) };
                 }
                 self.at += 1;
                 self.doc = 0;
@@ -1026,6 +1031,7 @@ pub const Collection = struct {
         const io = self.io;
         const id = self.next_segment;
         self.next_segment += 1;
+        errdefer self.removeFiles(id);
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{id});
         var ids_buf: [32]u8 = undefined;
@@ -1046,10 +1052,10 @@ pub const Collection = struct {
             try builder.setVectors(self.schema.vectors);
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
-            while (try feed.next(scratch.allocator())) |json| {
-                const read = try document.read(scratch.allocator(), self.schema, json);
-                _ = try builder.addFull(json, read.values, read.column_values, read.vector_values);
-                try hashes.append(allocator, idHash(read.id orelse return error.CorruptCollection));
+            while (try feed.next(scratch.allocator())) |item| {
+                const read = try document.read(scratch.allocator(), self.schema, item.json);
+                _ = try builder.addFull(item.json, read.values, read.column_values, read.vector_values);
+                try hashes.append(allocator, item.hash orelse idHash(read.id orelse return error.CorruptCollection));
                 _ = scratch.reset(.retain_capacity);
             }
             if (hashes.items.len == 0) {
@@ -1058,7 +1064,7 @@ pub const Collection = struct {
             }
             _ = try builder.finishTo();
             try writer.interface.flush();
-            try power.sync(self.options.power, io, file, name);
+            if (self.options.sync or self.options.power != null) try power.sync(self.options.power, io, file, name);
         }
         {
             // At most half full, so a search for an id that is not there soon ends.
@@ -1069,7 +1075,7 @@ pub const Collection = struct {
             for (hashes.items, 0..) |hash, doc| {
                 idsPut(ids_out.map.memory, slots, hash & 0xffff_ffff, @intCast(doc));
             }
-            try ids_out.finish(io, self.options.power, ids_name);
+            try ids_out.finish(io, self.options.power, ids_name, self.options.sync);
             finished = true;
         }
         return try Disk.open(allocator, io, self.dir, id);
@@ -1101,7 +1107,7 @@ pub const Collection = struct {
         for (hashes, 0..) |hash, doc| {
             idsPut(ids_out.map.memory, slots, hash & 0xffff_ffff, @intCast(doc));
         }
-        try ids_out.finish(self.io, self.options.power, ids_name);
+        try ids_out.finish(self.io, self.options.power, ids_name, self.options.sync);
         finished = true;
     }
 
@@ -1208,7 +1214,7 @@ pub const Collection = struct {
 
         var name_buf: [40]u8 = undefined;
         const new_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{self.wal_id + 1});
-        var new_log = try wal.Log.create(self.allocator, self.io, self.dir, new_name, self.options.power);
+        var new_log = try wal.Log.createWithSync(self.allocator, self.io, self.dir, new_name, self.options.power, self.options.sync);
         errdefer new_log.close();
         try self.writeManifest(list.items, self.wal_id + 1);
 
@@ -1499,12 +1505,12 @@ pub const Collection = struct {
             const file = try self.dir.createFile(io, manifest_tmp, .{});
             defer file.close(io);
             try file.writePositionalAll(io, out.items, 0);
-            try power.sync(self.options.power, io, file, manifest_tmp);
+            if (self.options.sync or self.options.power != null) try power.sync(self.options.power, io, file, manifest_tmp);
         }
         if (self.options.power) |tracker| try tracker.renaming(manifest_tmp, manifest_name);
         try self.dir.rename(manifest_tmp, self.dir, manifest_name, io);
         // The new name is in the directory, which is a file to be made safe like any other.
-        if (self.options.power) |tracker| try tracker.dirSynced() else syncDir(io, self.dir);
+        if (self.options.power) |tracker| try tracker.dirSynced() else if (self.options.sync) syncDir(io, self.dir);
     }
 
     fn readManifest(self: *Collection, bytes: []const u8) !void {

@@ -398,6 +398,106 @@ const Quick = struct {
         return null;
     }
 
+    /// Parses a JSON string, unescaping common sequences (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`)
+    /// into `scratch` without aborting to the full DOM parser. Falls back only on `\uXXXX` escapes.
+    fn stringAlloc(self: *Quick, scratch: Allocator) Allocator.Error!?[]const u8 {
+        const saved = self.pos;
+        if (self.string()) |plain| return plain;
+        self.pos = saved;
+        if (!self.take('"')) return null;
+        const json = self.json;
+        var pos = self.pos;
+        var out: std.ArrayList(u8) = .empty;
+        var plain_utf8 = true;
+        while (pos < json.len) {
+            const b = json[pos];
+            if (b == '"') {
+                self.pos = pos + 1;
+                if (!plain_utf8 and !std.unicode.utf8ValidateSlice(out.items)) return null;
+                return out.items;
+            }
+            if (b < 0x20) return null;
+            if (b == '\\') {
+                pos += 1;
+                if (pos >= json.len) return null;
+                const esc: u8 = switch (json[pos]) {
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => return null, // Let general parser handle \uXXXX & surrogates.
+                };
+                try out.append(scratch, esc);
+                pos += 1;
+                continue;
+            }
+            if (b >= 0x80) plain_utf8 = false;
+            try out.append(scratch, b);
+            pos += 1;
+        }
+        return null;
+    }
+
+    /// Skips a JSON string (including valid escapes) without allocating.
+    fn skipString(self: *Quick) bool {
+        if (!self.take('"')) return false;
+        const json = self.json;
+        var pos = self.pos;
+        var plain_utf8 = true;
+        const start = pos;
+        const v_quote: @Vector(16, u8) = @splat('"');
+        const v_bslash: @Vector(16, u8) = @splat('\\');
+        const v_ctrl: @Vector(16, u8) = @splat(0x20);
+        const v_high: @Vector(16, u8) = @splat(0x80);
+        while (pos + 16 <= json.len) {
+            const chunk: @Vector(16, u8) = json[pos..][0..16].*;
+            const stop = (chunk == v_quote) | (chunk == v_bslash) | (chunk < v_ctrl) | (chunk >= v_high);
+            const mask: u16 = @bitCast(stop);
+            if (mask != 0) {
+                pos += @ctz(mask);
+                if (json[pos] == '"') {
+                    self.pos = pos + 1;
+                    return true;
+                }
+                break;
+            }
+            pos += 16;
+        }
+        while (pos < json.len) {
+            const b = json[pos];
+            if (b == '"') {
+                if (!plain_utf8 and !std.unicode.utf8ValidateSlice(json[start..pos])) return false;
+                self.pos = pos + 1;
+                return true;
+            }
+            if (b < 0x20) return false;
+            if (b == '\\') {
+                pos += 1;
+                if (pos >= json.len) return false;
+                switch (json[pos]) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => pos += 1,
+                    'u' => {
+                        if (pos + 5 > json.len) return false;
+                        // Defer surrogate pairs (\uD800..\uDFFF) to the general validator.
+                        const hex = json[pos + 1 .. pos + 5];
+                        const cp = std.fmt.parseInt(u16, hex, 16) catch return false;
+                        if (cp >= 0xD800 and cp <= 0xDFFF) return false;
+                        pos += 5;
+                    },
+                    else => return false,
+                }
+                continue;
+            }
+            if (b >= 0x80) plain_utf8 = false;
+            pos += 1;
+        }
+        return false;
+    }
+
     /// Parses a JSON array of exactly `dims` finite floats (or `null`) directly into `f32`s.
     /// Returns null (triggering slow fallback) on malformed or mistyped values.
     fn vector(self: *Quick, scratch: Allocator, dims: u16) Allocator.Error!??[]const f32 {
@@ -577,10 +677,10 @@ const Quick = struct {
         return .{ .float = float };
     }
 
-    fn scalar(self: *Quick) ?std.json.Value {
+    fn scalar(self: *Quick, scratch: Allocator) Allocator.Error!?std.json.Value {
         if (self.pos >= self.json.len) return null;
         switch (self.json[self.pos]) {
-            '"' => return .{ .string = self.string() orelse return null },
+            '"' => return .{ .string = (try self.stringAlloc(scratch)) orelse return null },
             '-', '0'...'9' => return self.number(),
             't', 'f', 'n' => {
                 const rest = self.json[self.pos..];
@@ -599,7 +699,7 @@ const Quick = struct {
     fn skipScalar(self: *Quick) bool {
         if (self.pos >= self.json.len) return false;
         switch (self.json[self.pos]) {
-            '"' => return self.string() != null,
+            '"' => return self.skipString(),
             '-', '0'...'9' => return self.skipNumber(),
             't', 'f', 'n' => {
                 const rest = self.json[self.pos..];
@@ -664,12 +764,12 @@ const Quick = struct {
 
     /// A value the schema names: one of the above, or a list of them.
     fn value(self: *Quick, scratch: Allocator) Allocator.Error!?std.json.Value {
-        if (!self.take('[')) return self.scalar();
+        if (!self.take('[')) return self.scalar(scratch);
         var items = std.json.Array.init(scratch);
         self.space();
         if (self.take(']')) return .{ .array = items };
         while (true) {
-            try items.append(self.scalar() orelse return null);
+            try items.append((try self.scalar(scratch)) orelse return null);
             self.space();
             if (self.take(']')) return .{ .array = items };
             if (!self.take(',')) return null;
@@ -914,5 +1014,7 @@ test "the quick reader takes what the general parser takes" {
     var members = [1]?std.json.Value{null};
     try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":7,\"name\":[\"a\",2.5,null]}", &members, &.{}));
     try std.testing.expectEqual(@as(i64, 7), members[0].?.integer);
-    try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\nb\"}", &members, &.{}));
+    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\nb\",\"extra\":\"skip\\nme\\u0041\"}", &members, &.{}));
+    try std.testing.expectEqualStrings("a\nb", members[0].?.string);
+    try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\u0041b\"}", &members, &.{}));
 }

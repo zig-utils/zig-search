@@ -638,9 +638,11 @@ fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     var done: usize = 0;
     var skipped: usize = 0;
     var slowest: f64 = 0;
+    var batch = collection.beginBatch();
+    defer batch.end();
     while (try in.takeDelimiter('\n')) |raw| {
         if (std.mem.trim(u8, raw, " \t\r").len == 0) continue;
-        collection.put(raw) catch |err| switch (err) {
+        batch.put(raw) catch |err| switch (err) {
             error.NotAnObject, error.NoId => {
                 skipped += 1;
                 continue;
@@ -649,11 +651,14 @@ fn put(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
         };
         done += 1;
         if (done % args.batch == 0) {
+            batch.end();
             const before = std.Io.Timestamp.now(io, .awake);
             try collection.commit();
             slowest = @max(slowest, milliseconds(before, io));
+            batch = collection.beginBatch();
         }
     }
+    batch.end();
     try collection.commit();
     const put_ms = milliseconds(start, io);
     try collection.settle();

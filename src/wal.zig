@@ -76,19 +76,24 @@ pub const Log = struct {
     name_buf: [40]u8 = undefined,
     name_len: usize = 0,
 
-    /// A new, empty log. It is on disk when this returns.
+    /// A new, empty log. Synced to disk when `sync` is true or `tracker` is non-null.
     pub fn create(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, tracker: ?*power.Tracker) !Log {
+        return createWithSync(allocator, io, dir, name, tracker, true);
+    }
+
+    pub fn createWithSync(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, tracker: ?*power.Tracker, sync: bool) !Log {
         try power.creating(tracker, name);
         const file = try dir.createFile(io, name, .{ .read = true });
         errdefer file.close(io);
         try file.writePositionalAll(io, magic, 0);
-        try power.sync(tracker, io, file, name);
+        if (sync or tracker != null) try power.sync(tracker, io, file, name);
         var self = Log{ .allocator = allocator, .io = io, .file = file, .written = magic.len, .tracker = tracker };
         self.setName(name);
         return self;
     }
 
     fn setName(self: *Log, name: []const u8) void {
+        std.debug.assert(name.len <= self.name_buf.len);
         @memcpy(self.name_buf[0..name.len], name);
         self.name_len = name.len;
     }
