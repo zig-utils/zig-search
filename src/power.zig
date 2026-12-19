@@ -226,6 +226,12 @@ pub fn syncFile(io: Io, file: Io.File) !void {
     try file.sync(io);
 }
 
+pub fn syncDir(io: Io, dir: Io.Dir) void {
+    const file = dir.openFile(io, ".", .{}) catch return;
+    defer file.close(io);
+    syncFile(io, file) catch {};
+}
+
 pub fn creating(tracker: ?*Tracker, name: []const u8) !void {
     if (tracker) |t| try t.creating(name);
 }

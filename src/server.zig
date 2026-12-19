@@ -1585,6 +1585,7 @@ pub const Call = struct {
             return;
         }
         if (self.req.method != .POST) return error.MethodNotAllowed;
+        if (!node.raft_node.enabled()) return error.InvalidParameter;
 
         if (std.mem.eql(u8, action, "vote")) {
             const Body = struct { term: u64, candidate_id: u64, last_log_index: u64 = 0, last_log_term: u64 = 0 };

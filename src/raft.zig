@@ -13,6 +13,7 @@
 //! - Leader commit rule (Section 5.4.2): only entries from `current_term` advance quorum commit
 //! - Crash-safe persistence: CRC32-verified atomic temp-file + rename to `raft.bin`
 const std = @import("std");
+const power = @import("power.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -427,9 +428,17 @@ pub const Node = struct {
             }
         }
 
-        // Append entries, truncating any conflicting uncommitted suffix first.
-        for (args.entries) |incoming| {
-            if (incoming.index == 0) continue;
+        // Append entries, validating contiguous 1-based log indices and truncating any conflicting suffix.
+        for (args.entries, 0..) |incoming, offset| {
+            const expected_index = args.prev_log_index + 1 + @as(u64, @intCast(offset));
+            if (incoming.index != expected_index) {
+                return .{
+                    .term = self.current_term,
+                    .success = false,
+                    .match_index = self.lastLogIndex(),
+                    .conflict_index = self.lastLogIndex() + 1,
+                };
+            }
             if (incoming.index <= self.log.items.len) {
                 const existing = self.log.items[@intCast(incoming.index - 1)];
                 if (existing.term == incoming.term) continue;
@@ -455,14 +464,17 @@ pub const Node = struct {
             });
         }
 
+        // Raft Figure 2 Receiver Implementation Step 5:
+        // commitIndex = min(leaderCommit, index of last new entry), NOT lastLogIndex().
+        const last_new_index = args.prev_log_index + @as(u64, @intCast(args.entries.len));
         if (args.leader_commit > self.commit_index) {
-            self.commit_index = @min(args.leader_commit, self.lastLogIndex());
+            self.commit_index = @min(args.leader_commit, last_new_index);
         }
 
         return .{
             .term = self.current_term,
             .success = true,
-            .match_index = self.lastLogIndex(),
+            .match_index = last_new_index,
             .conflict_index = 0,
         };
     }
@@ -534,10 +546,17 @@ pub const Node = struct {
         }
         std.mem.writeInt(u32, out.items[8..12], std.hash.Crc32.hash(out.items[12..]), .little);
 
-        const file = try dir.createFile(io, state_tmp, .{});
-        defer file.close(io);
-        try file.writePositionalAll(io, out.items, 0);
+        {
+            const file = try dir.createFile(io, state_tmp, .{ .permissions = if (comptime @import("builtin").os.tag != .windows) .fromMode(0o600) else .default_file });
+            defer file.close(io);
+            if (comptime @import("builtin").os.tag != .windows) {
+                file.setPermissions(io, .fromMode(0o600)) catch {};
+            }
+            try file.writePositionalAll(io, out.items, 0);
+            try power.syncFile(io, file);
+        }
         try dir.rename(state_tmp, dir, state_name, io);
+        power.syncDir(io, dir);
     }
 
     /// Restores `current_term`, `voted_for`, and the Raft log from `raft.bin` if present.
@@ -581,6 +600,8 @@ pub const Node = struct {
             });
         }
         if (self.commit_index > self.lastLogIndex()) self.commit_index = self.lastLogIndex();
+        self.role = if (self.enabled() and self.peers.items.len <= 1) .leader else .follower;
+        self.leader_id = if (self.role == .leader) self.node_id else null;
     }
 };
 
