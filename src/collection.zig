@@ -2168,7 +2168,10 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     const rules = options.search.rules;
 
     const results = try arena.alloc(query.Result, views.len);
-    for (results, views) |*slot, view| {
+    for (0..views.len) |step| {
+        const vi = if (options.newest_first) views.len - 1 - step else step;
+        const view = views[vi];
+        const slot = &results[vi];
         each.deleted = view.deleted;
         if (track_score_cutoff and score_heap_len == page_end) {
             each.search.max_score_key = score_heap[0];

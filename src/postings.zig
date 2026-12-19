@@ -480,6 +480,41 @@ pub const Iterator = struct {
         return self.count;
     }
 
+    /// Resets the iterator back to its initial state without reallocating.
+    pub fn reset(self: *Iterator) void {
+        self.block = std.math.maxInt(u32);
+        self.buf_len = 0;
+        self.buf_last = 0;
+        self.index = 0;
+        self.doc = 0;
+        self.started = false;
+        self.cursor_block = std.math.maxInt(u32);
+        self.cursor_index = 0;
+        self.cursor_pos = 0;
+    }
+
+    /// Returns blocks from the tail down to block 0, each containing ascending doc IDs.
+    /// Allows O(limit) newest-first scans on a single posting list without reading earlier blocks.
+    pub inline fn prevBlock(self: *Iterator) ?[]const u32 {
+        if (!self.started) {
+            self.started = true;
+            if (self.count == 0) {
+                _ = self.finish();
+                return null;
+            }
+            const has_tail = self.count > self.full_blocks * block_len;
+            const start_block: u32 = if (has_tail) self.full_blocks else self.full_blocks - 1;
+            self.load(start_block);
+            return self.buf[0..self.buf_len];
+        }
+        if (self.block == 0 or self.block > self.full_blocks) {
+            _ = self.finish();
+            return null;
+        }
+        self.load(self.block - 1);
+        return self.buf[0..self.buf_len];
+    }
+
     /// Returns the next decoded slice of up to 128 document IDs, or null when exhausted.
     /// Avoids per-document iterator overhead for full scans over single/disjoint lists.
     pub inline fn nextBlock(self: *Iterator) ?[]const u32 {

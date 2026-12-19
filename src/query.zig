@@ -317,15 +317,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             return sortKey(self.sort[0], self.columns[0], doc, unscored, self.rules);
         }
     };
-    const Newest = struct {
-        fn before(_: *const anyopaque, a: u32, b: u32) bool {
-            return a > b;
-        }
-        fn keyOne(_: *const anyopaque, doc: u32) u128 {
-            return std.math.maxInt(u32) - doc;
-        }
-    };
     var rest: Rest = undefined;
+    search.newest_first = options.newest_first;
     if (then_other) {
         rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules, .newest_first = options.newest_first };
         search.tie = .{
@@ -335,12 +328,6 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             .column = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.columns[0] else null,
             .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
         };
-    } else if (options.newest_first and by_relevance) {
-        search.tie = .{
-            .context = &rest,
-            .before = Newest.before,
-            .key = Newest.keyOne,
-        };
     }
     const order_only = !by_relevance and options.facets.len == 0 and !has_group and !options.count and page_end > 0 and options.alternatives.len == 0;
     var read: ?InOrder = null;
@@ -349,7 +336,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // Worth it when the words are common: with rare ones, reading every match is
             // little work and most buckets would be read for nothing.
             if (as_typed.fewest >= index.doc_count / 64) {
-                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop, options.sort.len == 1, options.cutoff_key);
+                read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, &as_typed, options.read_ahead +| page_end *| (options.read_ahead / 16), search.stop, options.sort.len == 1, options.cutoff_key, options.newest_first);
             }
         }
     }
@@ -598,12 +585,12 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             // the top `page_end` docs straight from L1 bitset windows with hoisted column/geo metadata.
             const prep = SortPrep.init(options.sort[0], sort_columns[0]);
             var heap = try arena.alloc(TopKEntry, page_end);
-            var visitor = TopKVisitor{ .prep = prep, .heap = heap };
+            var visitor = TopKVisitor{ .prep = prep, .heap = heap, .newest_first = options.newest_first };
             const total = try index.visitMatching(arena, text, search, null, &visitor);
             const cut = if (search.stop) |stop| stop.hit else false;
             if (total) |matched_count| {
                 const kept = heap[0..visitor.len];
-                std.sort.pdq(TopKEntry, kept, {}, TopKEntry.lt);
+                std.sort.pdq(TopKEntry, kept, options.newest_first, TopKEntry.lt);
                 const top_docs = try arena.alloc(u32, kept.len);
                 for (kept, top_docs) |item, *slot| slot.* = item.doc;
                 docs = top_docs;
@@ -646,7 +633,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
         // When there are no words and no filter, the exact count is known in O(1) so
         // bucket-ordered reads (`readInOrder`) can always run even with `count: true`.
         const can_read_in_order = !by_relevance and options.facets.len == 0 and !has_group and page_end > 0 and (compiled == null or !options.count);
-        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1, options.cutoff_key);
+        if (can_read_in_order) read = try readInOrder(arena, index, options.sort[0], sort_columns[0], allow, page_end, null, std.math.maxInt(usize), search.stop, options.sort.len == 1, options.cutoff_key, options.newest_first);
         if (read) |in_order| {
             docs = in_order.docs;
             if (compiled == null) {
@@ -657,7 +644,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             }
         } else if (by_relevance and options.newest_first) {
             // Newest-first scan when no sort is requested (Typesense default insertion order).
-            const want_all = everything;
+            const want_all = options.facets.len > 0 or has_group;
             if (if (compiled) |*made| made.listed() else null) |passing| {
                 const has_del = if (options.deleted) |d| d.count > 0 else false;
                 if (!has_del and !want_all) {
@@ -695,6 +682,12 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     docs = kept.items;
                     if (options.count and exact) known = total;
                 }
+            } else if (!want_all and options.count) {
+                // Uses geo spatial buckets (`allow.required`) and `fast_filter` with an O(limit) ring buffer.
+                const all = try segment.everyDocumentCounted(arena, index.doc_count, allow, page_end, search.stop, true);
+                docs = all.docs;
+                known = all.found;
+                exact = all.exact;
             } else {
                 var kept: std.ArrayList(u32) = .empty;
                 var total: usize = 0;
@@ -778,7 +771,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 docs = kept.items;
             }
         } else if (by_relevance and options.facets.len == 0 and !has_group and options.count) {
-            const all = try segment.everyDocumentCounted(arena, index.doc_count, allow, page_end, search.stop);
+            const all = try segment.everyDocumentCounted(arena, index.doc_count, allow, page_end, search.stop, false);
             docs = all.docs;
             known = all.found;
             exact = all.exact;
@@ -824,8 +817,8 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
             key: u128,
             doc: u32,
             place: u32,
-            inline fn better(a: @This(), b: @This()) bool {
-                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+            inline fn better(a: @This(), b: @This(), newest_first: bool) bool {
+                return if (a.key != b.key) a.key < b.key else if (newest_first) a.doc > b.doc else a.doc < b.doc;
             }
         };
         const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
@@ -848,28 +841,28 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     var at = heap.items.len - 1;
                     while (at > 0) {
                         const parent = (at - 1) / 2;
-                        if (!Single.better(heap.items[parent], heap.items[at])) break;
+                        if (!Single.better(heap.items[parent], heap.items[at], options.newest_first)) break;
                         std.mem.swap(Single, &heap.items[parent], &heap.items[at]);
                         at = parent;
                     }
-                } else if (Single.better(item, heap.items[0])) {
+                } else if (Single.better(item, heap.items[0], options.newest_first)) {
                     heap.items[0] = item;
                     var at: usize = 0;
                     while (true) {
                         var worst = at;
                         const l = 2 * at + 1;
                         const r = 2 * at + 2;
-                        if (l < heap.items.len and Single.better(heap.items[worst], heap.items[l])) worst = l;
-                        if (r < heap.items.len and Single.better(heap.items[worst], heap.items[r])) worst = r;
+                        if (l < heap.items.len and Single.better(heap.items[worst], heap.items[l], options.newest_first)) worst = l;
+                        if (r < heap.items.len and Single.better(heap.items[worst], heap.items[r], options.newest_first)) worst = r;
                         if (worst == at) break;
                         std.mem.swap(Single, &heap.items[at], &heap.items[worst]);
                         at = worst;
                     }
                 }
             }
-            std.sort.pdq(Single, heap.items, {}, struct {
-                fn lt(_: void, a: Single, b: Single) bool {
-                    return Single.better(a, b);
+            std.sort.pdq(Single, heap.items, options.newest_first, struct {
+                fn lt(nf: bool, a: Single, b: Single) bool {
+                    return Single.better(a, b, nf);
                 }
             }.lt);
             const first = @min(options.offset, heap.items.len);
@@ -902,6 +895,7 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                 keys: []const u128,
                 width: usize,
                 docs: []const u32,
+                newest_first: bool,
 
                 fn before(self: @This(), a: u32, b: u32) bool {
                     const left = self.keys[a * self.width ..][0..self.width];
@@ -909,10 +903,10 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     for (left, right) |x, y| {
                         if (x != y) return x < y;
                     }
-                    return self.docs[a] < self.docs[b];
+                    return if (self.newest_first) self.docs[a] > self.docs[b] else self.docs[a] < self.docs[b];
                 }
             };
-            const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs };
+            const context = Context{ .keys = keys, .width = options.sort.len, .docs = docs, .newest_first = options.newest_first };
             if (!has_group and page_end < order.len) {
                 const heap = order[0..page_end];
                 var i = heap.len / 2;
@@ -1038,6 +1032,7 @@ fn readInOrder(
     stop: ?*segment.Stop,
     single_sort: bool,
     cutoff_key: ?*u64,
+    newest_first: bool,
 ) !?InOrder {
     const from = column orelse return null;
     if (from.buckets == 0) return null;
@@ -1093,8 +1088,8 @@ fn readInOrder(
         const Entry = struct {
             key: u64,
             doc: u32,
-            inline fn better(a: @This(), b: @This()) bool {
-                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+            inline fn better(a: @This(), b: @This(), nf: bool) bool {
+                return if (a.key != b.key) a.key < b.key else if (nf) a.doc > b.doc else a.doc < b.doc;
             }
         };
         var heap: std.ArrayList(Entry) = .empty;
@@ -1186,7 +1181,7 @@ fn readInOrder(
                             var at = heap.items.len - 1;
                             while (at > 0) {
                                 const parent = (at - 1) / 2;
-                                if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                if (!Entry.better(heap.items[parent], heap.items[at], newest_first)) break;
                                 std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
                                 at = parent;
                             }
@@ -1196,15 +1191,15 @@ fn readInOrder(
                             }
                         } else {
                             truncated = true;
-                            if (Entry.better(item, heap.items[0])) {
+                            if (Entry.better(item, heap.items[0], newest_first)) {
                                 heap.items[0] = item;
                                 var at: usize = 0;
                                 while (true) {
                                     var worst = at;
                                     const l = 2 * at + 1;
                                     const r = 2 * at + 2;
-                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l], newest_first)) worst = l;
+                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r], newest_first)) worst = r;
                                     if (worst == at) break;
                                     std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
                                     at = worst;
@@ -1254,21 +1249,21 @@ fn readInOrder(
                             var at = heap.items.len - 1;
                             while (at > 0) {
                                 const parent = (at - 1) / 2;
-                                if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                if (!Entry.better(heap.items[parent], heap.items[at], newest_first)) break;
                                 std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
                                 at = parent;
                             }
                         } else {
                             truncated = true;
-                            if (Entry.better(item, heap.items[0])) {
+                            if (Entry.better(item, heap.items[0], newest_first)) {
                                 heap.items[0] = item;
                                 var at: usize = 0;
                                 while (true) {
                                     var worst = at;
                                     const l = 2 * at + 1;
                                     const r = 2 * at + 2;
-                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l], newest_first)) worst = l;
+                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r], newest_first)) worst = r;
                                     if (worst == at) break;
                                     std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
                                     at = worst;
@@ -1284,9 +1279,9 @@ fn readInOrder(
         }
         const others = from.present.len > 0 or from.outside > 0;
         if (heap.items.len < wanted and (from.outside > 0 or (from.present.len > 0 and ext_cutoff == std.math.maxInt(u64)))) return null;
-        std.sort.pdq(Entry, heap.items, {}, struct {
-            fn lt(_: void, a: Entry, b: Entry) bool {
-                return Entry.better(a, b);
+        std.sort.pdq(Entry, heap.items, newest_first, struct {
+            fn lt(nf: bool, a: Entry, b: Entry) bool {
+                return Entry.better(a, b, nf);
             }
         }.lt);
         const out_docs = try arena.alloc(u32, heap.items.len);
@@ -1472,14 +1467,14 @@ const TopKEntry = struct {
     missing: bool,
     doc: u32,
 
-    inline fn better(a: TopKEntry, b: TopKEntry) bool {
+    inline fn better(a: TopKEntry, b: TopKEntry, newest_first: bool) bool {
         if (a.missing != b.missing) return !a.missing;
         if (a.key != b.key) return a.key < b.key;
-        return a.doc < b.doc;
+        return if (newest_first) a.doc > b.doc else a.doc < b.doc;
     }
 
-    fn lt(_: void, a: TopKEntry, b: TopKEntry) bool {
-        return better(a, b);
+    fn lt(newest_first: bool, a: TopKEntry, b: TopKEntry) bool {
+        return better(a, b, newest_first);
     }
 };
 
@@ -1488,6 +1483,7 @@ const TopKVisitor = struct {
     prep: SortPrep,
     heap: []TopKEntry,
     len: usize = 0,
+    newest_first: bool = false,
 
     inline fn offer(self: *TopKVisitor, item: TopKEntry) void {
         if (self.len < self.heap.len) {
@@ -1496,11 +1492,11 @@ const TopKVisitor = struct {
             self.len += 1;
             while (at > 0) {
                 const parent = (at - 1) / 2;
-                if (!TopKEntry.better(self.heap[parent], self.heap[at])) break;
+                if (!TopKEntry.better(self.heap[parent], self.heap[at], self.newest_first)) break;
                 std.mem.swap(TopKEntry, &self.heap[parent], &self.heap[at]);
                 at = parent;
             }
-        } else if (TopKEntry.better(item, self.heap[0])) {
+        } else if (TopKEntry.better(item, self.heap[0], self.newest_first)) {
             self.heap[0] = item;
             var at: usize = 0;
             const n = self.len;
@@ -1508,8 +1504,8 @@ const TopKVisitor = struct {
                 const l = 2 * at + 1;
                 if (l >= n) break;
                 const r = l + 1;
-                const child = if (r < n and TopKEntry.better(self.heap[l], self.heap[r])) r else l;
-                if (!TopKEntry.better(self.heap[at], self.heap[child])) break;
+                const child = if (r < n and TopKEntry.better(self.heap[l], self.heap[r], self.newest_first)) r else l;
+                if (!TopKEntry.better(self.heap[at], self.heap[child], self.newest_first)) break;
                 std.mem.swap(TopKEntry, &self.heap[at], &self.heap[child]);
                 at = child;
             }
@@ -2006,4 +2002,75 @@ test "text in the order of a number is read from the buckets, or not" {
     // Given up before the second is found, the page is still whole.
     const far_apart = try run(arena, &index, "lane", .{ .sort = &up, .limit = 2, .read_ahead = 2, .search = .{ .prefix = false } });
     try std.testing.expectEqualSlices(u32, &.{ 0, 31 }, far_apart.docs);
+}
+
+test "newest_first fast paths match single-word, prefix, two-word, geo, and column tie-breaks" {
+    const allocator = std.testing.allocator;
+    var builder = try segment.Builder.init(allocator, &.{ "name", "city" }, .{});
+    defer builder.deinit();
+    try builder.setColumns(&.{
+        .{ .name = "rank", .kind = .int },
+        .{ .name = "country", .kind = .keyword },
+        .{ .name = "loc", .kind = .geo },
+    });
+    const total_docs: u32 = 3000;
+    var i: u32 = 0;
+    while (i < total_docs) : (i += 1) {
+        const name = switch (i % 6) {
+            0 => "rue de rivoli",
+            1 => "rue du louvre",
+            2 => "route nationale",
+            3 => "river road",
+            4 => "avenue victor",
+            else => "main street",
+        };
+        const city = if (i % 2 == 0) "paris" else "lyon";
+        const country = if (i % 3 == 0) "FR" else "DE";
+        const loc: [2]f64 = if (i % 10 == 0) .{ 48.8566, 2.3522 } else .{ 52.5200, 13.4050 };
+        _ = try builder.addWith("d", &.{ name, city }, &.{
+            .{ .int = 100 }, // All equal rank to test tie-breaking.
+            .{ .keyword = country },
+            .{ .geo = loc },
+        });
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Dense single word ("rue") -> hits prevBlock fast path (docs 2995, 2994, 2989, 2988...).
+    const single = try run(arena, &index, "rue", .{ .limit = 4, .count = true, .newest_first = true });
+    try std.testing.expectEqual(@as(usize, 1000), single.found);
+    try std.testing.expectEqualSlices(u32, &.{ 2995, 2994, 2989, 2988 }, single.docs);
+
+    // 2. One-letter prefix ("r") -> hits reverse-window fast path (i % 6 in {0,1,2,3}).
+    const pref = try run(arena, &index, "r", .{ .limit = 4, .count = true, .newest_first = true });
+    try std.testing.expectEqual(@as(usize, 2000), pref.found);
+    try std.testing.expectEqualSlices(u32, &.{ 2997, 2996, 2995, 2994 }, pref.docs);
+
+    // 3. Two-word query ("rue d") -> hits twoWords reverse-window fast path (i % 6 in {0,1}).
+    const two = try run(arena, &index, "rue d", .{ .limit = 4, .count = true, .newest_first = true });
+    try std.testing.expectEqual(@as(usize, 1000), two.found);
+    try std.testing.expectEqualSlices(u32, &.{ 2995, 2994, 2989, 2988 }, two.docs);
+
+    // 4. Empty query + geo_radius -> hits everyDocumentCounted newest_first ring buffer (i % 10 == 0).
+    const geo_expr = try filter_mod.parse(arena, "geo_radius(loc, 48.8566, 2.3522, 15000)", null);
+    const geo = try run(arena, &index, "", .{
+        .filter = geo_expr,
+        .limit = 4,
+        .count = true,
+        .newest_first = true,
+    });
+    try std.testing.expectEqual(@as(usize, 300), geo.found);
+    try std.testing.expectEqualSlices(u32, &.{ 2990, 2980, 2970, 2960 }, geo.docs);
+
+    // 5. Single-column sort with equal keys -> breaks ties newest-first on single segment.
+    const by_rank = [_]SortBy{.{ .column = .{ .name = "rank", .descending = true } }};
+    const sorted = try run(arena, &index, "rue", .{ .sort = &by_rank, .limit = 4, .count = true, .newest_first = true });
+    try std.testing.expectEqual(@as(usize, 1000), sorted.found);
+    try std.testing.expectEqualSlices(u32, &.{ 2995, 2994, 2989, 2988 }, sorted.docs);
 }
