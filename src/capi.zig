@@ -345,6 +345,7 @@ const QueryVectorJson = struct {
     values: []const f32,
     k: ?usize = null,
     ef: usize = 96,
+    max_distance: ?f32 = null,
 };
 
 const QueryHybridJson = struct {
@@ -590,10 +591,11 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             const hres = try h.collection.hybridFind(a, parsed.q, vec.field, vec.values, .{
                 .query = opts,
                 .ef = vec.ef,
+                .max_distance = vec.max_distance,
                 .candidates = hyb.candidates,
                 .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
             });
-            try out.print(a, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{hres.found});
+            try out.print(a, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ hres.found, hres.found_exact });
             for (hres.hits, 0..) |hit, i| {
                 if (i > 0) try out.append(a, ',');
                 try out.appendSlice(a, "{\"document\":");
@@ -610,8 +612,9 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             .k = vec.k orelse opts.limit,
             .offset = opts.offset,
             .ef = vec.ef,
+            .max_distance = vec.max_distance,
         });
-        try out.print(a, "{{\"found\":{d},\"found_exact\":true,\"hits\":[", .{vres.found});
+        try out.print(a, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ vres.found, vres.found_exact });
         for (vres.hits, 0..) |hit, i| {
             if (i > 0) try out.append(a, ',');
             try out.appendSlice(a, "{\"document\":");

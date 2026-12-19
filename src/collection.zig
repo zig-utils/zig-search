@@ -1264,7 +1264,7 @@ pub const Collection = struct {
 
     /// Starts on another thread the merge that is due, if one is and none is running.
     fn startMerge(self: *Collection) !void {
-        if (self.running != null or self.schema.vectors.len > 0) return;
+        if (self.running != null) return;
         const run = self.dueForMerge() orelse return;
         const allocator = self.allocator;
         const running = try allocator.create(Running);
@@ -1398,10 +1398,6 @@ pub const Collection = struct {
         defer self.allocator.free(removed);
         for (removed, old) |*slot, disk| slot.* = if (disk.deleted_count > 0) disk.deleted else null;
         const made = made: {
-            if (self.schema.vectors.len > 0) {
-                var feed = Feed{ .disks = old };
-                break :made try self.writeSegment(&feed);
-            }
             const wrote = writeMerged(self.allocator, self.io, self.dir, self.options.power, id, old, removed) catch |err| switch (err) {
                 // A term with a byte in it that the order of neighbour lists does not allow
                 // for: the segment is built from the documents instead.
@@ -1866,11 +1862,15 @@ pub const Collection = struct {
         k: usize = 10,
         offset: usize = 0,
         ef: usize = 64,
+        max_distance: ?f32 = null,
+        deadline: ?query.Deadline = null,
     };
 
     pub const VectorResult = struct {
         hits: []const VectorHit,
         found: usize,
+        found_exact: bool = true,
+        partial: bool = false,
     };
 
     fn collectViews(self: *Collection, arena: Allocator) !std.ArrayList(View) {
@@ -1908,7 +1908,17 @@ pub const Collection = struct {
         }
     };
 
-    fn vectorFindRaw(arena: Allocator, views: []const View, field: []const u8, query_vec: []const f32, filter: ?filter_mod.Expr, want: usize, ef: usize) ![]RawVectorHit {
+    fn vectorFindRaw(
+        arena: Allocator,
+        views: []const View,
+        field: []const u8,
+        query_vec: []const f32,
+        filter: ?filter_mod.Expr,
+        want: usize,
+        ef: usize,
+        max_distance: ?f32,
+        stop: ?*vector.Stop,
+    ) ![]RawVectorHit {
         var all: std.ArrayList(RawVectorHit) = .empty;
         const Gate = struct {
             deleted: query.Deleted,
@@ -1924,6 +1934,7 @@ pub const Collection = struct {
 
         var found_field = false;
         for (views, 0..) |view, v_idx| {
+            if (stop) |s| if (s.hit) break;
             const vidx = view.segment.vectorField(field) orelse continue;
             found_field = true;
             const compiled: ?filter_mod.Filter = if (filter) |expr|
@@ -1935,6 +1946,8 @@ pub const Collection = struct {
             const hits = try vidx.search(arena, query_vec, want, .{
                 .ef = ef,
                 .allow = if (need_gate) .{ .context = &gate, .passes = Gate.passes } else null,
+                .max_distance = max_distance,
+                .stop = stop,
             });
             try all.ensureUnusedCapacity(arena, hits.len);
             for (hits) |h| {
@@ -1955,10 +1968,17 @@ pub const Collection = struct {
         defer self.guard.unlockShared(self.io);
 
         const views = try self.collectViews(arena);
-        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0 };
+        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true, .partial = false };
+
+        var vstop: vector.Stop = undefined;
+        const stop_ptr: ?*vector.Stop = if (options.deadline) |d| blk: {
+            vstop = .{ .context = d.context, .expired = d.expired };
+            break :blk &vstop;
+        } else null;
 
         const want = options.offset +| options.k;
-        const raw = try vectorFindRaw(arena, views.items, field, query_vec, options.filter, want, options.ef);
+        const raw = try vectorFindRaw(arena, views.items, field, query_vec, options.filter, want, options.ef, options.max_distance, stop_ptr);
+        const partial = if (stop_ptr) |s| s.hit else false;
 
         const total = raw.len;
         const start = @min(options.offset, total);
@@ -1973,12 +1993,13 @@ pub const Collection = struct {
             const doc_bytes = try views.items[h.view].segment.documentCached(arena, h.doc, &caches[h.view]);
             slot.* = .{ .document = doc_bytes, .distance = h.distance };
         }
-        return .{ .hits = out, .found = total };
+        return .{ .hits = out, .found = total, .found_exact = !partial and total < want, .partial = partial };
     }
 
     pub const HybridOptions = struct {
         query: query.Options = .{},
         ef: usize = 64,
+        max_distance: ?f32 = null,
         /// Candidate pool fetched from each leg before Reciprocal Rank Fusion.
         candidates: usize = 64,
         fusion: vector.FusionOptions = .{},
@@ -1987,6 +2008,8 @@ pub const Collection = struct {
     pub const HybridResult = struct {
         hits: []const vector.FusedEntry,
         found: usize,
+        found_exact: bool = true,
+        partial: bool = false,
     };
 
     /// Hybrid search: combines lexical search and filtered kNN via Reciprocal Rank Fusion.
@@ -2035,9 +2058,19 @@ pub const Collection = struct {
         if (views.items.len == 0) return .{ .hits = &.{}, .found = 0 };
 
         const pool = @max(options.candidates, options.query.offset +| options.query.limit);
+        var partial = false;
+
+        var vstop: vector.Stop = undefined;
+        const vstop_ptr: ?*vector.Stop = if (options.query.deadline) |d| blk: {
+            vstop = .{ .context = d.context, .expired = d.expired };
+            break :blk &vstop;
+        } else null;
 
         // 1. Vector leg (raw `(view, doc, distance)`, zero LZ4 decompression).
-        const vec_raw = try vectorFindRaw(arena, views.items, field, query_vec, options.query.filter, pool, options.ef);
+        const vec_raw = try vectorFindRaw(arena, views.items, field, query_vec, options.query.filter, pool, options.ef, options.max_distance, vstop_ptr);
+        if (vstop_ptr) |s| if (s.hit) {
+            partial = true;
+        };
         const vec_slice = vec_raw[0..@min(pool, vec_raw.len)];
 
         // 2. Lexical leg (raw `(view, doc)`, zero LZ4 decompression).
@@ -2059,11 +2092,13 @@ pub const Collection = struct {
             if (views.items.len == 1) {
                 lex_opts.deleted = views.items[0].deleted;
                 const qr = try query.run(arena, views.items[0].segment, text, lex_opts);
+                if (lex_opts.search.stop != null and stop.hit) partial = true;
                 try lex_docs.ensureTotalCapacity(arena, qr.docs.len);
                 for (qr.docs) |doc| lex_docs.appendAssumeCapacity(.{ .view = 0, .doc = doc });
             } else {
-                var partial = false;
-                const results = try staged(arena, views.items, text, lex_opts, pool, &partial);
+                var lex_partial = false;
+                const results = try staged(arena, views.items, text, lex_opts, pool, &lex_partial);
+                if (lex_partial or (lex_opts.search.stop != null and stop.hit)) partial = true;
                 const cands = try gatherCandidates(arena, views.items, results, lex_opts);
                 const take = @min(pool, cands.len);
                 try lex_docs.ensureTotalCapacity(arena, take);
@@ -2160,7 +2195,8 @@ pub const Collection = struct {
                 .vector_rank = w.vector_rank,
             };
         }
-        return .{ .hits = out, .found = total };
+        const exact = !partial and vec_raw.len < pool and lex_docs.items.len < pool;
+        return .{ .hits = out, .found = total, .found_exact = exact, .partial = partial };
     }
 };
 
@@ -3533,4 +3569,73 @@ test "a deadline stops faceting, sorting, and grouping over matched documents" {
     try std.testing.expect(full.found_exact);
     try std.testing.expectEqual(@as(usize, 3000), full.found);
     try std.testing.expectEqual(@as(usize, 10), full.found_groups);
+}
+
+test "vector collection merges segments directly in merge.zig and background threads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const schema = Schema{
+        .id = "id",
+        .fields = &.{"title"},
+        .columns = &.{.{ .name = "cat", .kind = .keyword }},
+        .vectors = &.{.{ .name = "emb", .dims = 4, .metric = .cosine, .quantization = .int8, .m = 8, .ef_construction = 32 }},
+    };
+    {
+        var c = try Collection.create(std.testing.allocator, std.testing.io, tmp.dir, "vecmerge", schema, .{
+            .sync = false,
+            .flush_docs = 8,
+            .merge_factor = 2,
+            .auto_merge = true,
+            .background = true,
+        });
+        defer c.close();
+
+        // Insert 24 docs across 3 flushed segments so background merge triggers.
+        for (0..24) |i| {
+            var buf: [160]u8 = undefined;
+            const angle = @as(f32, @floatFromInt(i)) * 0.1;
+            const doc = try std.fmt.bufPrint(&buf, "{{\"id\":\"d{d}\",\"title\":\"item {d}\",\"cat\":\"{s}\",\"emb\":[{d:.4},{d:.4},0.1,0.2]}}", .{
+                i, i, if (i % 2 == 0) "even" else "odd", @cos(angle), @sin(angle),
+            });
+            try c.put(doc);
+        }
+        try c.commit();
+        try c.flush();
+        try c.settle();
+
+        // Delete several docs and optimize to exercise deletion remapping in merge.zig vector path.
+        for (0..6) |i| {
+            var id_buf: [16]u8 = undefined;
+            const id = try std.fmt.bufPrint(&id_buf, "d{d}", .{i});
+            _ = try c.delete(id);
+        }
+        try c.commit();
+        try c.optimize();
+        try c.refresh();
+
+        try std.testing.expectEqual(@as(usize, 1), c.stats().segments);
+        try std.testing.expectEqual(@as(u64, 18), c.stats().documents);
+    }
+
+    // Reopen merged segment from disk and verify vector search & deleted exclusion.
+    var reopened = try Collection.open(std.testing.allocator, std.testing.io, tmp.dir, "vecmerge", .{ .sync = false });
+    defer reopened.close();
+    try reopened.refresh();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Query near d10 (angle = 1.0 rad).
+    const q = [_]f32{ @cos(@as(f32, 1.0)), @sin(@as(f32, 1.0)), 0.1, 0.2 };
+    const res = try reopened.vectorFind(arena, "emb", &q, .{ .k = 5, .ef = 32 });
+    try std.testing.expectEqual(@as(usize, 5), res.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, res.hits[0].document, "\"id\":\"d10\"") != null);
+    // Deleted doc d0 must not appear.
+    const q0 = [_]f32{ 1.0, 0.0, 0.1, 0.2 };
+    const res0 = try reopened.vectorFind(arena, "emb", &q0, .{ .k = 18, .ef = 32 });
+    for (res0.hits) |h| {
+        try std.testing.expect(std.mem.indexOf(u8, h.document, "\"id\":\"d0\"") == null);
+    }
 }

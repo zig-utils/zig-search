@@ -25,6 +25,7 @@ const segment_mod = @import("segment.zig");
 const postings = @import("postings.zig");
 const fst = @import("fst.zig");
 const columns = @import("columns.zig");
+const vector = @import("vector.zig");
 const lz4 = @import("lz4.zig");
 
 const Allocator = std.mem.Allocator;
@@ -866,6 +867,37 @@ const Merger = struct {
             try self.out.all(area.items);
         }
 
+        if (model.vectors.len > 0) {
+            try putInt(allocator, &footer, u32, @intCast(model.vectors.len));
+            for (model.vectors, 0..) |named_vec, v_idx| {
+                const tmpl = &named_vec.index;
+                var vb = vector.Builder.init(allocator, .{
+                    .name = named_vec.name,
+                    .dims = tmpl.dims,
+                    .metric = tmpl.metric,
+                    .quantization = tmpl.quantization,
+                    .m = tmpl.m,
+                    .ef_construction = 128,
+                });
+                defer vb.deinit();
+                for (self.sources, self.maps) |source, map| {
+                    const src_idx = &source.segment.vectors[v_idx].index;
+                    for (0..src_idx.count) |ni| {
+                        const node: u32 = @intCast(ni);
+                        const old_doc = src_idx.docOf(node);
+                        const new_doc = map.of(old_doc) orelse continue;
+                        try vb.addRawQuantized(new_doc, src_idx.vecAt(node));
+                    }
+                }
+                const vbytes = try vb.finish(allocator);
+                defer allocator.free(vbytes);
+                try putBytes(allocator, &footer, named_vec.name);
+                try putInt(allocator, &footer, u64, self.out.pos);
+                try putInt(allocator, &footer, u64, vbytes.len);
+                try self.out.all(vbytes);
+            }
+        }
+
         try self.out.all(footer.items);
         try self.out.int(u32, @intCast(footer.items.len));
         try self.out.all(segment_mod.magic);
@@ -885,12 +917,19 @@ pub fn merge(allocator: Allocator, sources: []const Source, maps: []const Remap,
             other.config.stem != model.config.stem or
             !std.mem.eql(u8, other.config.separators, model.config.separators) or
             !std.mem.eql(u8, other.config.index_symbols, model.config.index_symbols) or
-            other.fields.len != model.fields.len or other.columns.len != model.columns.len) return error.SegmentsDiffer;
+            other.fields.len != model.fields.len or other.columns.len != model.columns.len or
+            other.vectors.len != model.vectors.len) return error.SegmentsDiffer;
         for (other.fields, model.fields) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name)) return error.SegmentsDiffer;
         }
         for (other.columns, model.columns) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name) or a.column.kind != b.column.kind) return error.SegmentsDiffer;
+        }
+        for (other.vectors, model.vectors) |a, b| {
+            if (!std.mem.eql(u8, a.name, b.name) or
+                a.index.dims != b.index.dims or
+                a.index.metric != b.index.metric or
+                a.index.quantization != b.index.quantization) return error.SegmentsDiffer;
         }
     }
     var merger = Merger{ .allocator = allocator, .sources = sources, .maps = maps, .options = options, .out = .{ .writer = out } };

@@ -44,6 +44,8 @@ pub const Metric = enum(u8) {
 pub const Quantization = enum(u8) {
     int8 = 0,
     binary = 1,
+    f16 = 2,
+    f32 = 3,
 };
 
 pub const Spec = struct {
@@ -71,6 +73,25 @@ pub const Hit = struct {
     distance: f32,
 };
 
+/// Deadline / cancellation hook checked periodically during vector graph search and scans.
+pub const Stop = struct {
+    context: *const anyopaque,
+    expired: *const fn (context: *const anyopaque) bool,
+    hit: bool = false,
+    ticks: u32 = 0,
+
+    pub inline fn now(self: *Stop) bool {
+        if (self.hit) return true;
+        self.ticks +%= 1;
+        if (self.ticks & 63 != 0) return false;
+        if (self.expired(self.context)) {
+            self.hit = true;
+            return true;
+        }
+        return false;
+    }
+};
+
 pub const SearchOptions = struct {
     /// Beam width during layer-0 search. Higher gives higher recall at slightly higher latency.
     ef: usize = 96,
@@ -78,6 +99,10 @@ pub const SearchOptions = struct {
     allow: ?Allow = null,
     /// If filtered HNSW returns fewer than `k` hits, fall back to a quantized SIMD scan over passing docs.
     fallback_scan: bool = true,
+    /// Optional maximum distance cutoff: hits with `distance > max_distance` are excluded.
+    max_distance: ?f32 = null,
+    /// Optional cooperative deadline/cancellation handle.
+    stop: ?*Stop = null,
 };
 
 pub const Error = error{
@@ -88,10 +113,14 @@ pub const Error = error{
 /// Bytes per stored vector for a given `(dims, quantization)`.
 /// - int8: `[scale: f32, norm_sq: f32, q: [dims]i8]` padded to 4-byte alignment
 /// - binary: `[bits: ceil(dims/64) * 8 bytes]` (u64 words for SIMD popcount)
+/// - f16: `[norm_sq: f32, vals: [dims]f16]` padded to 4-byte alignment
+/// - f32: `[norm_sq: f32, vals: [dims]f32]`
 pub fn vectorStride(dims: u16, quant: Quantization) usize {
     return switch (quant) {
         .int8 => std.mem.alignForward(usize, 8 + @as(usize, dims), 4),
         .binary => ((@as(usize, dims) + 63) / 64) * 8,
+        .f16 => std.mem.alignForward(usize, 4 + @as(usize, dims) * 2, 4),
+        .f32 => 4 + @as(usize, dims) * 4,
     };
 }
 
@@ -153,6 +182,59 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
                 if (std.math.isFinite(rv) and rv >= 0) {
                     out[j / 8] |= @as(u8, 1) << @intCast(j % 8);
                 }
+            }
+        },
+        .f16 => {
+            if (raw_max_abs == 0.0) {
+                std.mem.writeInt(u32, out[0..4], @bitCast(@as(f32, 0.0)), .little);
+                return;
+            }
+            const inv_max: f64 = 1.0 / @as(f64, raw_max_abs);
+            var scaled_norm_sq: f64 = 0.0;
+            for (values) |raw_v| {
+                const v: f64 = if (std.math.isFinite(raw_v)) @as(f64, raw_v) * inv_max else 0.0;
+                scaled_norm_sq += v * v;
+            }
+            const raw_norm = @sqrt(scaled_norm_sq) * @as(f64, raw_max_abs);
+            const inv_norm: f64 = if (metric == .cosine and raw_norm > 0) 1.0 / raw_norm else 1.0;
+            const stored_norm_sq: f32 = if (metric == .cosine)
+                (if (raw_norm > 0) 1.0 else 0.0)
+            else blk: {
+                const nsq = raw_norm * raw_norm;
+                break :blk if (nsq > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(nsq);
+            };
+            std.mem.writeInt(u32, out[0..4], @bitCast(stored_norm_sq), .little);
+            const f16_max: f64 = 65504.0;
+            for (values, 0..) |raw_v, j| {
+                const v: f64 = if (std.math.isFinite(raw_v)) @as(f64, raw_v) * inv_norm else 0.0;
+                const clamped: f32 = @floatCast(std.math.clamp(v, -f16_max, f16_max));
+                const h: f16 = @floatCast(clamped);
+                std.mem.writeInt(u16, out[4 + j * 2 ..][0..2], @bitCast(h), .little);
+            }
+        },
+        .f32 => {
+            if (raw_max_abs == 0.0) {
+                std.mem.writeInt(u32, out[0..4], @bitCast(@as(f32, 0.0)), .little);
+                return;
+            }
+            const inv_max: f64 = 1.0 / @as(f64, raw_max_abs);
+            var scaled_norm_sq: f64 = 0.0;
+            for (values) |raw_v| {
+                const v: f64 = if (std.math.isFinite(raw_v)) @as(f64, raw_v) * inv_max else 0.0;
+                scaled_norm_sq += v * v;
+            }
+            const raw_norm = @sqrt(scaled_norm_sq) * @as(f64, raw_max_abs);
+            const inv_norm: f64 = if (metric == .cosine and raw_norm > 0) 1.0 / raw_norm else 1.0;
+            const stored_norm_sq: f32 = if (metric == .cosine)
+                (if (raw_norm > 0) 1.0 else 0.0)
+            else blk: {
+                const nsq = raw_norm * raw_norm;
+                break :blk if (nsq > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(nsq);
+            };
+            std.mem.writeInt(u32, out[0..4], @bitCast(stored_norm_sq), .little);
+            for (values, 0..) |raw_v, j| {
+                const v: f32 = if (std.math.isFinite(raw_v)) @floatCast(@as(f64, raw_v) * inv_norm) else 0.0;
+                std.mem.writeInt(u32, out[4 + j * 4 ..][0..4], @bitCast(v), .little);
             }
         },
     }
@@ -266,39 +348,164 @@ inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
 }
 
 /// SIMD asymmetric dot product: f32 query against quantized i8 stored vector.
-/// 4x4-lane NEON FMA accumulation saturates all 4 SIMD FMA pipes on Apple Silicon.
+/// Uses 2x8-wide vectors on x86_64 (AVX2/SSE) and 4x4-wide NEON FMA on ARM64.
 inline fn dotF32Int8(q: []const f32, doc_q: []const u8) f32 {
     const len = q.len;
-    var acc0: @Vector(4, f32) = @splat(0.0);
-    var acc1: @Vector(4, f32) = @splat(0.0);
-    var acc2: @Vector(4, f32) = @splat(0.0);
-    var acc3: @Vector(4, f32) = @splat(0.0);
     var i: usize = 0;
-    while (i + 16 <= len) : (i += 16) {
-        const raw0: @Vector(4, i8) = @bitCast(doc_q[i..][0..4].*);
-        const raw1: @Vector(4, i8) = @bitCast(doc_q[i + 4 ..][0..4].*);
-        const raw2: @Vector(4, i8) = @bitCast(doc_q[i + 8 ..][0..4].*);
-        const raw3: @Vector(4, i8) = @bitCast(doc_q[i + 12 ..][0..4].*);
-        const vq0: @Vector(4, f32) = q[i..][0..4].*;
-        const vq1: @Vector(4, f32) = q[i + 4 ..][0..4].*;
-        const vq2: @Vector(4, f32) = q[i + 8 ..][0..4].*;
-        const vq3: @Vector(4, f32) = q[i + 12 ..][0..4].*;
-        acc0 = @mulAdd(@Vector(4, f32), vq0, @as(@Vector(4, f32), @floatFromInt(raw0)), acc0);
-        acc1 = @mulAdd(@Vector(4, f32), vq1, @as(@Vector(4, f32), @floatFromInt(raw1)), acc1);
-        acc2 = @mulAdd(@Vector(4, f32), vq2, @as(@Vector(4, f32), @floatFromInt(raw2)), acc2);
-        acc3 = @mulAdd(@Vector(4, f32), vq3, @as(@Vector(4, f32), @floatFromInt(raw3)), acc3);
+    var sum: f32 = 0.0;
+    if (comptime builtin.cpu.arch == .x86_64) {
+        var acc0: @Vector(8, f32) = @splat(0.0);
+        var acc1: @Vector(8, f32) = @splat(0.0);
+        while (i + 16 <= len) : (i += 16) {
+            const raw0: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
+            const raw1: @Vector(8, i8) = @bitCast(doc_q[i + 8 ..][0..8].*);
+            const vq0: @Vector(8, f32) = q[i..][0..8].*;
+            const vq1: @Vector(8, f32) = q[i + 8 ..][0..8].*;
+            acc0 = @mulAdd(@Vector(8, f32), vq0, @as(@Vector(8, f32), @floatFromInt(raw0)), acc0);
+            acc1 = @mulAdd(@Vector(8, f32), vq1, @as(@Vector(8, f32), @floatFromInt(raw1)), acc1);
+        }
+        while (i + 8 <= len) : (i += 8) {
+            const raw0: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
+            const vq0: @Vector(8, f32) = q[i..][0..8].*;
+            acc0 = @mulAdd(@Vector(8, f32), vq0, @as(@Vector(8, f32), @floatFromInt(raw0)), acc0);
+        }
+        sum = @reduce(.Add, acc0 + acc1);
+    } else {
+        var acc0: @Vector(4, f32) = @splat(0.0);
+        var acc1: @Vector(4, f32) = @splat(0.0);
+        var acc2: @Vector(4, f32) = @splat(0.0);
+        var acc3: @Vector(4, f32) = @splat(0.0);
+        while (i + 16 <= len) : (i += 16) {
+            const raw0: @Vector(4, i8) = @bitCast(doc_q[i..][0..4].*);
+            const raw1: @Vector(4, i8) = @bitCast(doc_q[i + 4 ..][0..4].*);
+            const raw2: @Vector(4, i8) = @bitCast(doc_q[i + 8 ..][0..4].*);
+            const raw3: @Vector(4, i8) = @bitCast(doc_q[i + 12 ..][0..4].*);
+            const vq0: @Vector(4, f32) = q[i..][0..4].*;
+            const vq1: @Vector(4, f32) = q[i + 4 ..][0..4].*;
+            const vq2: @Vector(4, f32) = q[i + 8 ..][0..4].*;
+            const vq3: @Vector(4, f32) = q[i + 12 ..][0..4].*;
+            acc0 = @mulAdd(@Vector(4, f32), vq0, @as(@Vector(4, f32), @floatFromInt(raw0)), acc0);
+            acc1 = @mulAdd(@Vector(4, f32), vq1, @as(@Vector(4, f32), @floatFromInt(raw1)), acc1);
+            acc2 = @mulAdd(@Vector(4, f32), vq2, @as(@Vector(4, f32), @floatFromInt(raw2)), acc2);
+            acc3 = @mulAdd(@Vector(4, f32), vq3, @as(@Vector(4, f32), @floatFromInt(raw3)), acc3);
+        }
+        while (i + 4 <= len) : (i += 4) {
+            const vq: @Vector(4, f32) = q[i..][0..4].*;
+            const raw: @Vector(4, i8) = @bitCast(doc_q[i..][0..4].*);
+            acc0 = @mulAdd(@Vector(4, f32), vq, @as(@Vector(4, f32), @floatFromInt(raw)), acc0);
+        }
+        sum = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     }
-    while (i + 4 <= len) : (i += 4) {
-        const vq: @Vector(4, f32) = q[i..][0..4].*;
-        const raw: @Vector(4, i8) = @bitCast(doc_q[i..][0..4].*);
-        acc0 = @mulAdd(@Vector(4, f32), vq, @as(@Vector(4, f32), @floatFromInt(raw)), acc0);
-    }
-    var sum: f32 = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     while (i < len) : (i += 1) {
         const di: i8 = @bitCast(doc_q[i]);
         sum += q[i] * @as(f32, @floatFromInt(di));
     }
     return sum;
+}
+
+inline fn dotF32F16(q: []const f32, doc_f16: []const u8) f32 {
+    const len = q.len;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const raw_u16: @Vector(8, u16) = @bitCast(doc_f16[i * 2 ..][0..16].*);
+            const vf16: @Vector(8, f16) = @bitCast(raw_u16);
+            const vq: @Vector(8, f32) = q[i..][0..8].*;
+            acc0 = @mulAdd(@Vector(8, f32), vq, @as(@Vector(8, f32), @floatCast(vf16)), acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const h: f16 = @bitCast(std.mem.readInt(u16, doc_f16[i * 2 ..][0..2], .little));
+        sum += q[i] * @as(f32, @floatCast(h));
+    }
+    return sum;
+}
+
+inline fn dotF16F16(a: []const u8, b: []const u8, dims: u16) f32 {
+    const len: usize = dims;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const ra: @Vector(8, u16) = @bitCast(a[i * 2 ..][0..16].*);
+            const rb: @Vector(8, u16) = @bitCast(b[i * 2 ..][0..16].*);
+            const va: @Vector(8, f16) = @bitCast(ra);
+            const vb: @Vector(8, f16) = @bitCast(rb);
+            acc0 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @floatCast(va)), @as(@Vector(8, f32), @floatCast(vb)), acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const ha: f16 = @bitCast(std.mem.readInt(u16, a[i * 2 ..][0..2], .little));
+        const hb: f16 = @bitCast(std.mem.readInt(u16, b[i * 2 ..][0..2], .little));
+        sum += @as(f32, @floatCast(ha)) * @as(f32, @floatCast(hb));
+    }
+    return sum;
+}
+
+inline fn dotF32Bytes(q: []const f32, doc_f32: []const u8) f32 {
+    const len = q.len;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const vq: @Vector(8, f32) = q[i..][0..8].*;
+            const vd: @Vector(8, f32) = @bitCast(doc_f32[i * 4 ..][0..32].*);
+            acc0 = @mulAdd(@Vector(8, f32), vq, vd, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const d: f32 = @bitCast(std.mem.readInt(u32, doc_f32[i * 4 ..][0..4], .little));
+        sum += q[i] * d;
+    }
+    return sum;
+}
+
+inline fn dotF32F32Bytes(a: []const u8, b: []const u8, dims: u16) f32 {
+    const len: usize = dims;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const va: @Vector(8, f32) = @bitCast(a[i * 4 ..][0..32].*);
+            const vb: @Vector(8, f32) = @bitCast(b[i * 4 ..][0..32].*);
+            acc0 = @mulAdd(@Vector(8, f32), va, vb, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const va: f32 = @bitCast(std.mem.readInt(u32, a[i * 4 ..][0..4], .little));
+        const vb: f32 = @bitCast(std.mem.readInt(u32, b[i * 4 ..][0..4], .little));
+        sum += va * vb;
+    }
+    return sum;
+}
+
+inline fn asymmetricDistanceF16(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    const dot = dotF32F16(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 2]);
+    return switch (metric) {
+        .cosine => 1.0 - dot,
+        .dot => -dot,
+        .l2 => blk: {
+            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
+            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
+        },
+    };
+}
+
+inline fn asymmetricDistanceF32(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    const dot = dotF32Bytes(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 4]);
+    return switch (metric) {
+        .cosine => 1.0 - dot,
+        .dot => -dot,
+        .l2 => blk: {
+            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
+            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
+        },
+    };
 }
 
 /// Asymmetric distance from a prepared f32 query (`q_norm` normalized for cosine, `q_norm_sq` raw norm^2)
@@ -335,6 +542,30 @@ pub inline fn quantizedDistance(a: []const u8, b: []const u8, dims: u16, metric:
         },
         .binary => {
             return @floatFromInt(hammingBytes(a, b));
+        },
+        .f16 => {
+            const dot = dotF16F16(a[4..], b[4..], dims);
+            return switch (metric) {
+                .cosine => 1.0 - dot,
+                .dot => -dot,
+                .l2 => blk: {
+                    const na: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
+                    const nb: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
+                    break :blk @max(0.0, na + nb - 2.0 * dot);
+                },
+            };
+        },
+        .f32 => {
+            const dot = dotF32F32Bytes(a[4..], b[4..], dims);
+            return switch (metric) {
+                .cosine => 1.0 - dot,
+                .dot => -dot,
+                .l2 => blk: {
+                    const na: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
+                    const nb: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
+                    break :blk @max(0.0, na + nb - 2.0 * dot);
+                },
+            };
         },
     }
 }
@@ -616,13 +847,31 @@ pub const Builder = struct {
     pub fn add(self: *Builder, doc_id: u32, values: []const f32) !void {
         if (values.len != self.dims) return error.DimensionMismatch;
         const a = self.allocator;
+        const vec_start = self.vectors.items.len;
+        try self.vectors.resize(a, vec_start + self.stride);
+        quantize(values, self.metric, self.quantization, self.vectors.items[vec_start..][0..self.stride]);
+        errdefer self.vectors.shrinkRetainingCapacity(vec_start);
+        try self.insertAppended(doc_id);
+    }
+
+    /// Inserts an already-quantized vector payload (of length `self.stride`) directly into
+    /// the HNSW graph — used by `merge.zig` to merge vector sections without JSON re-parsing
+    /// or re-quantization loss.
+    pub fn addRawQuantized(self: *Builder, doc_id: u32, raw_bytes: []const u8) !void {
+        if (raw_bytes.len != self.stride) return error.DimensionMismatch;
+        const a = self.allocator;
+        const vec_start = self.vectors.items.len;
+        try self.vectors.appendSlice(a, raw_bytes);
+        errdefer self.vectors.shrinkRetainingCapacity(vec_start);
+        try self.insertAppended(doc_id);
+    }
+
+    fn insertAppended(self: *Builder, doc_id: u32) !void {
+        const a = self.allocator;
         const node_id: u32 = @intCast(self.node_to_doc.items.len);
         const level = self.sampleLevel();
 
         try self.node_to_doc.append(a, doc_id);
-        const vec_start = self.vectors.items.len;
-        try self.vectors.resize(a, vec_start + self.stride);
-        quantize(values, self.metric, self.quantization, self.vectors.items[vec_start..][0..self.stride]);
         try self.levels.append(a, level);
 
         try self.layer0.resize(a, (@as(usize, node_id) + 1) * self.l0_stride);
@@ -793,7 +1042,7 @@ pub const Builder = struct {
                         }
                     }
                 }
-            } else {
+            } else if (self.quantization == .binary) {
                 while (minHeapPop(&self.cand_q)) |c| {
                     const worst = self.res_q.items[0];
                     if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
@@ -804,6 +1053,26 @@ pub const Builder = struct {
                         if (visited[nb] == mark) continue;
                         visited[nb] = mark;
                         const d: f32 = @floatFromInt(hammingBytes(q, vecs[@as(usize, nb) * stride ..][0..stride]));
+                        if (self.res_q.items.len < ef) {
+                            try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
+                            try maxHeapPush(a, &self.res_q, .{ .node = nb, .dist = d });
+                        } else if (d < self.res_q.items[0].dist) {
+                            try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
+                            maxHeapReplaceTop(self.res_q.items, .{ .node = nb, .dist = d });
+                        }
+                    }
+                }
+            } else {
+                while (minHeapPop(&self.cand_q)) |c| {
+                    const worst = self.res_q.items[0];
+                    if (c.dist > worst.dist and self.res_q.items.len >= ef) break;
+
+                    const base = @as(usize, c.node) * l0_stride;
+                    const nbs = l0[base..][0..l0_len[c.node]];
+                    for (nbs) |nb| {
+                        if (visited[nb] == mark) continue;
+                        visited[nb] = mark;
+                        const d = quantizedDistance(q, vecs[@as(usize, nb) * stride ..][0..stride], dims, self.metric, self.quantization);
                         if (self.res_q.items.len < ef) {
                             try minHeapPush(a, &self.cand_q, .{ .node = nb, .dist = d });
                             try maxHeapPush(a, &self.res_q, .{ .node = nb, .dist = d });
@@ -919,7 +1188,7 @@ pub const Builder = struct {
                     try self.pruned.append(a, cand.node);
                 }
             }
-        } else {
+        } else if (self.quantization == .binary) {
             var chosen_ptrs: [64][*]const u8 = undefined;
             const use_cache = max_m <= chosen_ptrs.len;
             for (sorted_candidates) |cand| {
@@ -947,6 +1216,24 @@ pub const Builder = struct {
                 }
                 if (good) {
                     if (use_cache) chosen_ptrs[out.items.len] = va.ptr;
+                    try out.append(a, cand.node);
+                } else {
+                    try self.pruned.append(a, cand.node);
+                }
+            }
+        } else {
+            for (sorted_candidates) |cand| {
+                if (out.items.len >= max_m) break;
+                const va = vecs[@as(usize, cand.node) * stride ..][0..stride];
+                var good = true;
+                for (out.items) |chosen| {
+                    const vb = vecs[@as(usize, chosen) * stride ..][0..stride];
+                    if (quantizedDistance(va, vb, dims, self.metric, self.quantization) < cand.dist) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
                     try out.append(a, cand.node);
                 } else {
                     try self.pruned.append(a, cand.node);
@@ -986,10 +1273,15 @@ pub const Builder = struct {
                 };
                 self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = d });
             }
-        } else {
+        } else if (self.quantization == .binary) {
             for (nbs) |nb| {
                 const vb = vecs[@as(usize, nb) * stride ..][0..stride];
                 self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = @floatFromInt(hammingBytes(va, vb)) });
+            }
+        } else {
+            for (nbs) |nb| {
+                const vb = vecs[@as(usize, nb) * stride ..][0..stride];
+                self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = quantizedDistance(va, vb, dims, self.metric, self.quantization) });
             }
         }
         std.sort.pdq(Candidate, self.shrink_cands.items, {}, Candidate.closer);
@@ -1251,7 +1543,7 @@ pub const Index = struct {
         return self.readU32(self.off_node_to_doc + @as(usize, node) * 4);
     }
 
-    inline fn vecAt(self: *const Index, node: u32) []const u8 {
+    pub inline fn vecAt(self: *const Index, node: u32) []const u8 {
         return self.data[self.off_vectors + @as(usize, node) * self.stride ..][0..self.stride];
     }
 
@@ -1294,6 +1586,8 @@ pub const Index = struct {
         return switch (self.quantization) {
             .int8 => asymmetricDistanceInt8(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
             .binary => @floatFromInt(hammingBytes(pq.bin_bytes, self.vecAt(node))),
+            .f16 => asymmetricDistanceF16(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
+            .f32 => asymmetricDistanceF32(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
         };
     }
 
@@ -1320,7 +1614,7 @@ pub const Index = struct {
         // For very small indexes, an exact SIMD scan is both faster and 100% recall.
         const ef = @max(options.ef, k);
         if (self.count <= ef * 2) {
-            return self.exactScanPrepared(arena, pq, k, options.allow);
+            return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
         }
 
         // Greedy descent from max_level down to 1.
@@ -1395,6 +1689,7 @@ pub const Index = struct {
                     beam.items[0].dist = entry_qd;
 
                     while (minHeapPop(&candidates)) |c| {
+                        if (options.stop) |s| if (s.now()) break;
                         var worst_dist = beam.items[0].dist;
                         if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
                         const slice = self.neighborSlice(c.node, 0);
@@ -1457,7 +1752,12 @@ pub const Index = struct {
                         item.dist = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, item.node) * stride ..][0..stride], dims, metric);
                     }
                     std.sort.pdq(Candidate, beam.items, {}, Candidate.closer);
-                    const take = @min(k, beam.items.len);
+                    var take = @min(k, beam.items.len);
+                    if (options.max_distance) |md| {
+                        var keep: usize = 0;
+                        while (keep < take and beam.items[keep].dist <= md) : (keep += 1) {}
+                        take = keep;
+                    }
                     const out = try arena.alloc(Hit, take);
                     for (beam.items[0..take], out) |item, *slot| {
                         slot.* = .{ .doc = self.docOf(item.node), .distance = item.dist };
@@ -1465,6 +1765,7 @@ pub const Index = struct {
                     return out;
                 }
                 while (minHeapPop(&candidates)) |c| {
+                    if (options.stop) |s| if (s.now()) break;
                     var worst_dist = beam.items[0].dist;
                     if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
                     const slice = self.neighborSlice(c.node, 0);
@@ -1506,9 +1807,10 @@ pub const Index = struct {
                         }
                     }
                 }
-            } else {
+            } else if (self.quantization == .binary) {
                 const q_bin = pq.bin_bytes;
                 while (minHeapPop(&candidates)) |c| {
+                    if (options.stop) |s| if (s.now()) break;
                     var worst_dist = beam.items[0].dist;
                     if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
                     const slice = self.neighborSlice(c.node, 0);
@@ -1550,8 +1852,55 @@ pub const Index = struct {
                         }
                     }
                 }
+            } else {
+                while (minHeapPop(&candidates)) |c| {
+                    if (options.stop) |s| if (s.now()) break;
+                    var worst_dist = beam.items[0].dist;
+                    if (beam.items.len >= effective_ef and c.dist > worst_dist) break;
+                    const slice = self.neighborSlice(c.node, 0);
+                    var ulen: usize = 0;
+                    var j: u32 = 0;
+                    while (j < slice.len) : (j += 1) {
+                        const nb = self.neighborAt(slice.start + j);
+                        const w = nb / 64;
+                        const bit = @as(u64, 1) << @intCast(nb % 64);
+                        if (visited[w] & bit != 0) continue;
+                        visited[w] |= bit;
+                        if (ulen < unvisited.len) {
+                            unvisited[ulen] = nb;
+                            ulen += 1;
+                            @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                        } else {
+                            const d = self.distPrepared(pq, nb);
+                            if (beam.items.len < effective_ef) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            } else if (d < worst_dist) {
+                                try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                worst_dist = beam.items[0].dist;
+                            }
+                        }
+                    }
+                    for (unvisited[0..ulen]) |nb| {
+                        const d = self.distPrepared(pq, nb);
+                        if (beam.items.len < effective_ef) {
+                            try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                            try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                            worst_dist = beam.items[0].dist;
+                        } else if (d < worst_dist) {
+                            try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                            maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                            worst_dist = beam.items[0].dist;
+                        }
+                    }
+                }
             }
             while (beam.items.len > k) _ = maxHeapPop(&beam);
+            if (options.max_distance) |md| {
+                while (beam.items.len > 0 and beam.items[0].dist > md) _ = maxHeapPop(&beam);
+            }
             const out = try arena.alloc(Hit, beam.items.len);
             var i = out.len;
             while (maxHeapPop(&beam)) |item| {
@@ -1597,13 +1946,15 @@ pub const Index = struct {
                 var expansions: usize = 0;
                 const max_expansions = effective_ef * 4;
                 while (minHeapPop(&candidates)) |c| {
+                    if (options.stop) |s| if (s.now()) break;
                     const have_enough = allowed_hits.items.len >= rerank_k;
                     const target_ef = if (have_enough) ef else effective_ef;
                     if (have_enough and beam.items.len > ef) {
                         while (beam.items.len > ef) _ = maxHeapPop(&beam);
                     }
                     if (beam.items.len >= target_ef and c.dist > beam.items[0].dist) {
-                        if (have_enough or expansions >= max_expansions) break;
+                        if (expansions >= max_expansions) break;
+                        if (have_enough and c.dist > allowed_hits.items[0].dist) break;
                     }
                     expansions += 1;
 
@@ -1674,14 +2025,20 @@ pub const Index = struct {
                         }
                     }
                 }
-                if (options.fallback_scan and allowed_hits.items.len < k) {
-                    return self.exactScanPrepared(arena, pq, k, options.allow);
+                const stopped = if (options.stop) |s| s.hit else false;
+                if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
+                    return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
                 }
                 for (allowed_hits.items) |*item| {
                     item.dist = asymmetricDistanceInt8(pq.f32_vec, pq.norm_sq, data[off_vecs + @as(usize, item.node) * stride ..][0..stride], dims, metric);
                 }
                 std.sort.pdq(Candidate, allowed_hits.items, {}, Candidate.closer);
-                const take = @min(k, allowed_hits.items.len);
+                var take = @min(k, allowed_hits.items.len);
+                if (options.max_distance) |md| {
+                    var keep: usize = 0;
+                    while (keep < take and allowed_hits.items[keep].dist <= md) : (keep += 1) {}
+                    take = keep;
+                }
                 const out = try arena.alloc(Hit, take);
                 for (allowed_hits.items[0..take], out) |item, *slot| {
                     slot.* = .{ .doc = self.docOf(item.node), .distance = item.dist };
@@ -1697,13 +2054,15 @@ pub const Index = struct {
         var expansions: usize = 0;
         const max_expansions = effective_ef * 4;
         while (minHeapPop(&candidates)) |c| {
+            if (options.stop) |s| if (s.now()) break;
             const have_enough = allowed_hits.items.len >= k;
             const target_ef = if (have_enough) ef else effective_ef;
             if (have_enough and beam.items.len > ef) {
                 while (beam.items.len > ef) _ = maxHeapPop(&beam);
             }
             if (beam.items.len >= target_ef and c.dist > beam.items[0].dist) {
-                if (have_enough or expansions >= max_expansions) break;
+                if (expansions >= max_expansions) break;
+                if (have_enough and c.dist > allowed_hits.items[0].dist) break;
             }
             expansions += 1;
 
@@ -1761,10 +2120,14 @@ pub const Index = struct {
             }
         }
 
-        if (options.fallback_scan and allowed_hits.items.len < k) {
-            return self.exactScanPrepared(arena, pq, k, options.allow);
+        const stopped = if (options.stop) |s| s.hit else false;
+        if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
+            return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
         }
 
+        if (options.max_distance) |md| {
+            while (allowed_hits.items.len > 0 and allowed_hits.items[0].dist > md) _ = maxHeapPop(&allowed_hits);
+        }
         const out = try arena.alloc(Hit, allowed_hits.items.len);
         var i = out.len;
         while (maxHeapPop(&allowed_hits)) |item| {
@@ -1781,42 +2144,63 @@ pub const Index = struct {
         var stack_f32: [256]f32 = undefined;
         var stack_bin: [64]u8 = undefined;
         const pq = try self.prepareQuery(arena, query, &stack_f32, &stack_bin);
-        return self.exactScanPrepared(arena, pq, k, allow);
+        return self.exactScanPrepared(arena, pq, k, allow, null, null);
     }
 
-    fn exactScanPrepared(self: *const Index, arena: Allocator, pq: PreparedQuery, k: usize, allow: ?Allow) Allocator.Error![]Hit {
+    fn exactScanPrepared(self: *const Index, arena: Allocator, pq: PreparedQuery, k: usize, allow: ?Allow, max_distance: ?f32, stop: ?*Stop) Allocator.Error![]Hit {
         var top: std.ArrayList(Candidate) = .empty;
         try top.ensureTotalCapacity(arena, k + 1);
         const data = self.data;
         const off_vecs = self.off_vectors;
         const stride = self.stride;
-        if (self.quantization == .int8) {
-            const q_vec = pq.f32_vec;
-            const q_norm_sq = pq.norm_sq;
-            const dims = self.dims;
-            const metric = self.metric;
-            for (0..self.count) |idx| {
-                const node: u32 = @intCast(idx);
-                if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
-                const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, node) * stride ..][0..stride], dims, metric);
-                if (top.items.len < k) {
-                    try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
-                } else if (d < top.items[0].dist) {
-                    maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+        switch (self.quantization) {
+            .int8 => {
+                const q_vec = pq.f32_vec;
+                const q_norm_sq = pq.norm_sq;
+                const dims = self.dims;
+                const metric = self.metric;
+                for (0..self.count) |idx| {
+                    if (stop) |s| if (s.now()) break;
+                    const node: u32 = @intCast(idx);
+                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, node) * stride ..][0..stride], dims, metric);
+                    if (max_distance) |md| if (d > md) continue;
+                    if (top.items.len < k) {
+                        try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
+                    } else if (d < top.items[0].dist) {
+                        maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+                    }
                 }
-            }
-        } else {
-            const q_bin = pq.bin_bytes;
-            for (0..self.count) |idx| {
-                const node: u32 = @intCast(idx);
-                if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
-                const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, node) * stride ..][0..stride]));
-                if (top.items.len < k) {
-                    try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
-                } else if (d < top.items[0].dist) {
-                    maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+            },
+            .binary => {
+                const q_bin = pq.bin_bytes;
+                for (0..self.count) |idx| {
+                    if (stop) |s| if (s.now()) break;
+                    const node: u32 = @intCast(idx);
+                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, node) * stride ..][0..stride]));
+                    if (max_distance) |md| if (d > md) continue;
+                    if (top.items.len < k) {
+                        try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
+                    } else if (d < top.items[0].dist) {
+                        maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+                    }
                 }
-            }
+            },
+            .f16, .f32 => {
+                for (0..self.count) |idx| {
+                    if (stop) |s| if (s.now()) break;
+                    const node: u32 = @intCast(idx);
+                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    const d = self.distPrepared(pq, node);
+                    if (max_distance) |md| if (d > md) continue;
+                    if (top.items.len < k) {
+                        try maxHeapPush(arena, &top, .{ .node = node, .dist = d });
+                    } else if (d < top.items[0].dist) {
+                        maxHeapReplaceTop(top.items, .{ .node = node, .dist = d });
+                    }
+                }
+            },
         }
         const out = try arena.alloc(Hit, top.items.len);
         var i = out.len;
@@ -2135,5 +2519,49 @@ test "vector Index.open rejects corrupt CSR tables and quantize handles 1e25 and
         defer gpa.free(bad2);
         std.mem.writeInt(u32, bad2[idx.off_adj_offsets..][0..4], 1, .little);
         try testing.expectError(error.InvalidVectorIndex, Index.open(bad2));
+    }
+}
+
+test "vector f16 and f32 quantization, max_distance cutoff, and Stop deadline" {
+    const gpa = testing.allocator;
+    inline for ([_]Quantization{ .f16, .f32 }) |quant| {
+        var b = Builder.init(gpa, .{ .name = "v", .dims = 16, .metric = .cosine, .quantization = quant, .m = 8, .ef_construction = 32 });
+        defer b.deinit();
+        var prng = std.Random.DefaultPrng.init(42);
+        const rand = prng.random();
+        var target: [16]f32 = undefined;
+        for (&target) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+        try b.add(999, &target);
+        for (0..220) |i| {
+            var v: [16]f32 = undefined;
+            for (&v) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+            try b.add(@intCast(i), &v);
+        }
+        const bytes = try b.finish(gpa);
+        defer gpa.free(bytes);
+
+        const idx = try Index.open(bytes);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const hits = try idx.search(arena, &target, 5, .{ .ef = 48 });
+        try testing.expectEqual(@as(u32, 999), hits[0].doc);
+        try testing.expect(hits[0].distance < 0.005);
+
+        // max_distance filters out everything past 0.01.
+        const tight = try idx.search(arena, &target, 5, .{ .ef = 48, .max_distance = 0.01 });
+        try testing.expect(tight.len >= 1);
+        for (tight) |h| try testing.expect(h.distance <= 0.01);
+
+        // Stop deadline terminates search cleanly.
+        const AlwaysExpired = struct {
+            fn expired(_: *const anyopaque) bool {
+                return true;
+            }
+        };
+        var stop = Stop{ .context = undefined, .expired = AlwaysExpired.expired, .ticks = 63 };
+        _ = try idx.search(arena, &target, 5, .{ .ef = 48, .stop = &stop });
+        try testing.expect(stop.hit);
     }
 }

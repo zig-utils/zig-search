@@ -11,15 +11,28 @@ pub const Variant = enum {
     x86_64_v3,
     x86_64_v3_sha,
     aarch64_crypto,
+    aarch64_crypto_dotprod,
 };
 
 /// The best variant the running CPU supports.
 pub fn detect() Variant {
     return switch (builtin.cpu.arch) {
         .x86_64 => detectX86(),
-        .aarch64 => if (aarch64HasSha2()) .aarch64_crypto else .baseline,
+        .aarch64 => if (aarch64HasSha2()) (if (aarch64HasDotProd()) .aarch64_crypto_dotprod else .aarch64_crypto) else .baseline,
         else => .baseline,
     };
+}
+
+/// True when the running ARM64 CPU supports hardware `SDOT`/`UDOT` (`FEAT_DotProd`).
+pub fn hasArmDotProd() bool {
+    return aarch64HasDotProd();
+}
+
+/// True when the running x86_64 CPU supports AVX2 + FMA.
+pub fn hasX86Avx2() bool {
+    if (builtin.cpu.arch != .x86_64) return false;
+    const v = detectX86();
+    return v == .x86_64_v3 or v == .x86_64_v3_sha;
 }
 
 fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
@@ -67,6 +80,19 @@ fn aarch64HasSha2() bool {
             return std.os.linux.getauxval(std.elf.AT_HWCAP) & HWCAP_SHA2 != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2),
+    }
+}
+
+fn aarch64HasDotProd() bool {
+    if (builtin.cpu.arch != .aarch64) return false;
+    switch (builtin.os.tag) {
+        // Every Apple silicon CPU (M1+) implements FEAT_DotProd.
+        .macos, .ios, .tvos, .watchos, .visionos => return true,
+        .linux => {
+            const HWCAP_ASIMDDP: usize = 1 << 20;
+            return std.os.linux.getauxval(std.elf.AT_HWCAP) & HWCAP_ASIMDDP != 0;
+        },
+        else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod),
     }
 }
 

@@ -1997,6 +1997,7 @@ pub const Call = struct {
         values: []const f32,
         k: ?usize = null,
         ef: usize = 64,
+        max_distance: ?f32 = null,
     };
 
     const AskedHybrid = struct {
@@ -2257,10 +2258,12 @@ pub const Call = struct {
                 const hres = try entry.collection.hybridFind(self.arena, from.q, vec.field, vec.values, .{
                     .query = options,
                     .ef = vec.ef,
+                    .max_distance = vec.max_distance,
                     .candidates = hyb.candidates,
                     .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
                 });
-                try print(res, "{{\"found\":{d},\"found_exact\":true,\"partial\":false,\"hits\":[", .{hres.found});
+                if (hres.partial) add(&node.metrics.partial, 1);
+                try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ hres.found, hres.found_exact, hres.partial });
                 for (hres.hits, 0..) |hit, at| {
                     if (at > 0) try text(res, ",");
                     try text(res, "{\"document\":");
@@ -2270,7 +2273,7 @@ pub const Call = struct {
                     try text(res, "}");
                 }
                 try text(res, "]}\n");
-                entry.cache.put(node, hash, question, generation, res.body.items);
+                if (!hres.partial) entry.cache.put(node, hash, question, generation, res.body.items);
                 node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
                 return;
             }
@@ -2279,8 +2282,11 @@ pub const Call = struct {
                 .k = vec.k orelse options.limit,
                 .offset = options.offset,
                 .ef = vec.ef,
+                .max_distance = vec.max_distance,
+                .deadline = options.deadline,
             });
-            try print(res, "{{\"found\":{d},\"found_exact\":true,\"partial\":false,\"hits\":[", .{vres.found});
+            if (vres.partial) add(&node.metrics.partial, 1);
+            try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ vres.found, vres.found_exact, vres.partial });
             for (vres.hits, 0..) |hit, at| {
                 if (at > 0) try text(res, ",");
                 try text(res, "{\"document\":");
@@ -2288,7 +2294,7 @@ pub const Call = struct {
                 try print(res, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
             }
             try text(res, "]}\n");
-            entry.cache.put(node, hash, question, generation, res.body.items);
+            if (!vres.partial) entry.cache.put(node, hash, question, generation, res.body.items);
             node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
             return;
         }
