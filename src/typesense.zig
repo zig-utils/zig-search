@@ -104,6 +104,8 @@ pub const Declared = struct {
 pub const Meta = struct {
     arena: std.heap.ArenaAllocator,
     declared: Declared,
+    /// O(1) lookup from field name to index in `declared.fields`.
+    field_index: std.StringHashMapUnmanaged(usize) = .empty,
     /// What it was before it was changed: kept until the collection is closed, because a
     /// search may still be reading it.
     older: ?*Meta = null,
@@ -112,6 +114,7 @@ pub const Meta = struct {
         const self = try gpa.create(Meta);
         errdefer gpa.destroy(self);
         self.older = null;
+        self.field_index = .empty;
         self.arena = std.heap.ArenaAllocator.init(gpa);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
@@ -119,7 +122,18 @@ pub const Meta = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidBody,
         };
+        if (self.declared.fields.len > 0) {
+            try self.field_index.ensureTotalCapacity(a, @intCast(self.declared.fields.len));
+            for (self.declared.fields, 0..) |f, i| {
+                self.field_index.putAssumeCapacity(f.name, i);
+            }
+        }
         return self;
+    }
+
+    pub inline fn field(self: *const Meta, name: []const u8) ?Field {
+        const idx = self.field_index.get(name) orelse return null;
+        return self.declared.fields[idx];
     }
 
     pub fn destroy(self: *Meta, gpa: Allocator) void {
@@ -131,6 +145,219 @@ pub const Meta = struct {
         }
     }
 };
+
+/// Bounded in-memory buffer of search analytics hits (`popular_queries` / `nohits_queries`)
+/// so HTTP search workers never block on WAL commits or fsyncs.
+pub const AnalyticsBuffer = struct {
+    const max_keys = 4096;
+
+    mutex: http.io.Mutex = .{},
+    pending: std.atomic.Value(usize) = .init(0),
+    /// Key is `"dest_collection\x00normalized_query"`; owned by `node.gpa`.
+    counts: std.StringHashMapUnmanaged(i64) = .empty,
+
+    pub fn record(self: *AnalyticsBuffer, gpa: Allocator, dest_name: []const u8, raw_q: []const u8, delta: i64) void {
+        if (dest_name.len == 0 or raw_q.len == 0 or raw_q.len > 1024) return;
+        var key_stack: [1280]u8 = undefined;
+        const total_len = dest_name.len + 1 + raw_q.len;
+        if (total_len > key_stack.len) return;
+        @memcpy(key_stack[0..dest_name.len], dest_name);
+        key_stack[dest_name.len] = 0;
+        for (raw_q, key_stack[dest_name.len + 1 .. total_len]) |b, *slot| slot.* = std.ascii.toLower(b);
+        const key_slice = key_stack[0..total_len];
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.counts.getPtr(key_slice)) |slot| {
+            slot.* += delta;
+            return;
+        }
+        if (self.counts.count() >= max_keys) return;
+        const owned = gpa.dupe(u8, key_slice) catch return;
+        self.counts.put(gpa, owned, delta) catch {
+            gpa.free(owned);
+            return;
+        };
+        self.pending.store(self.counts.count(), .monotonic);
+    }
+
+    pub fn deinit(self: *AnalyticsBuffer, gpa: Allocator) void {
+        var it = self.counts.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        self.counts.deinit(gpa);
+        self.pending.store(0, .monotonic);
+    }
+};
+
+const PendingHit = struct {
+    dest: []const u8,
+    norm_q: []const u8,
+    delta: i64,
+};
+
+fn flushBufferedHits(node: *Node, namespace_name: []const u8, items: []const PendingHit) void {
+    if (items.len == 0) return;
+    // Sort by destination collection so each destination gets a single batched commit.
+    var sorted_arena = std.heap.ArenaAllocator.init(node.gpa);
+    defer sorted_arena.deinit();
+    const a = sorted_arena.allocator();
+    const copy = a.dupe(PendingHit, items) catch return;
+    std.sort.pdq(PendingHit, copy, {}, struct {
+        fn lt(_: void, x: PendingHit, y: PendingHit) bool {
+            return std.mem.lessThan(u8, x.dest, y.dest);
+        }
+    }.lt);
+
+    var i: usize = 0;
+    while (i < copy.len) {
+        const dest_name = copy[i].dest;
+        var j = i + 1;
+        while (j < copy.len and eql(u8, copy[j].dest, dest_name)) : (j += 1) {}
+        const group = copy[i..j];
+        i = j;
+
+        const entry: ?*Entry = blk: {
+            node.lock.lockSharedUncancelable(node.io);
+            defer node.lock.unlockShared(node.io);
+            const ns = node.namespaces.get(namespace_name) orelse break :blk null;
+            const resolved = ns.resolve(dest_name) orelse break :blk null;
+            _ = resolved.refs.fetchAdd(1, .acq_rel);
+            break :blk resolved;
+        };
+        const dest_entry = entry orelse continue;
+        defer dest_entry.release();
+
+        dest_entry.writer.lockUncancelable(node.io);
+        defer dest_entry.writer.unlock(node.io);
+        if (dest_entry.dropped.load(.acquire)) continue;
+
+        var scratch = std.heap.ArenaAllocator.init(node.gpa);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var batch = dest_entry.collection.beginBatch();
+        defer batch.end();
+        var wrote_any = false;
+        for (group) |hit| {
+            var count: i64 = hit.delta;
+            if (dest_entry.collection.get(sa, hit.norm_q) catch null) |existing| {
+                if (std.json.parseFromSliceLeaky(Value, sa, existing, .{}) catch null) |val| {
+                    if (val == .object) if (val.object.get("count")) |cv| switch (cv) {
+                        .integer => |n| count = n + hit.delta,
+                        .float => |f| count = @as(i64, @intFromFloat(f)) + hit.delta,
+                        else => {},
+                    };
+                }
+            }
+            var doc_buf: std.ArrayList(u8) = .empty;
+            doc_buf.appendSlice(sa, "{\"id\":") catch continue;
+            server.appendJsonString(sa, &doc_buf, hit.norm_q) catch continue;
+            doc_buf.appendSlice(sa, ",\"q\":") catch continue;
+            server.appendJsonString(sa, &doc_buf, hit.norm_q) catch continue;
+            doc_buf.print(sa, ",\"count\":{d}}}", .{count}) catch continue;
+            dest_entry.collection.put(doc_buf.items) catch continue;
+            wrote_any = true;
+        }
+        if (wrote_any) {
+            dest_entry.collection.commit() catch continue;
+            dest_entry.collection.refresh() catch {};
+            server.add(&dest_entry.generation, 1);
+        }
+    }
+}
+
+pub fn flushNamespaceAnalytics(node: *Node, namespace_name: []const u8) void {
+    var drained: std.StringHashMapUnmanaged(i64) = .empty;
+    {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const ns = node.namespaces.get(namespace_name) orelse return;
+        if (ns.analytics.pending.load(.monotonic) == 0) return;
+        ns.analytics.mutex.lock();
+        drained = ns.analytics.counts;
+        ns.analytics.counts = .empty;
+        ns.analytics.pending.store(0, .monotonic);
+        ns.analytics.mutex.unlock();
+    }
+    defer {
+        var kit = drained.keyIterator();
+        while (kit.next()) |k| node.gpa.free(k.*);
+        drained.deinit(node.gpa);
+    }
+    if (drained.count() == 0) return;
+    var hits: std.ArrayList(PendingHit) = .empty;
+    defer hits.deinit(node.gpa);
+    var it = drained.iterator();
+    while (it.next()) |kv| {
+        const sep = std.mem.indexOfScalar(u8, kv.key_ptr.*, 0) orelse continue;
+        hits.append(node.gpa, .{
+            .dest = kv.key_ptr.*[0..sep],
+            .norm_q = kv.key_ptr.*[sep + 1 ..],
+            .delta = kv.value_ptr.*,
+        }) catch continue;
+    }
+    flushBufferedHits(node, namespace_name, hits.items);
+}
+
+fn flushDestAnalytics(node: *Node, namespace_name: []const u8, dest_name: []const u8) void {
+    var owned_keys: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_keys.items) |k| node.gpa.free(k);
+        owned_keys.deinit(node.gpa);
+    }
+    var hits: std.ArrayList(PendingHit) = .empty;
+    defer hits.deinit(node.gpa);
+    {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const ns = node.namespaces.get(namespace_name) orelse return;
+        if (ns.analytics.pending.load(.monotonic) == 0) return;
+        ns.analytics.mutex.lock();
+        defer ns.analytics.mutex.unlock();
+        var it = ns.analytics.counts.iterator();
+        while (it.next()) |kv| {
+            const sep = std.mem.indexOfScalar(u8, kv.key_ptr.*, 0) orelse continue;
+            if (!eql(u8, kv.key_ptr.*[0..sep], dest_name)) continue;
+            owned_keys.append(node.gpa, @constCast(kv.key_ptr.*)) catch continue;
+            hits.append(node.gpa, .{
+                .dest = kv.key_ptr.*[0..sep],
+                .norm_q = kv.key_ptr.*[sep + 1 ..],
+                .delta = kv.value_ptr.*,
+            }) catch continue;
+        }
+        for (owned_keys.items) |k| _ = ns.analytics.counts.remove(k);
+        ns.analytics.pending.store(ns.analytics.counts.count(), .monotonic);
+    }
+    if (hits.items.len > 0) flushBufferedHits(node, namespace_name, hits.items);
+}
+
+pub fn flushAllAnalytics(node: *Node) void {
+    var ns_names: std.ArrayList([]const u8) = .empty;
+    defer ns_names.deinit(node.gpa);
+    {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        var it = node.namespaces.keyIterator();
+        while (it.next()) |k| {
+            const ns = node.namespaces.get(k.*) orelse continue;
+            if (ns.analytics.pending.load(.monotonic) > 0) {
+                ns_names.append(node.gpa, k.*) catch {};
+            }
+        }
+    }
+    for (ns_names.items) |ns_name| flushNamespaceAnalytics(node, ns_name);
+}
+
+fn enqueueAnalytics(node: *Node, namespace_name: []const u8, dest_name: []const u8, raw_q: []const u8, delta: i64) void {
+    var should_flush = false;
+    {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const ns = node.namespaces.get(namespace_name) orelse return;
+        ns.analytics.record(node.gpa, dest_name, raw_q, delta);
+        should_flush = ns.analytics.pending.load(.monotonic) >= 512;
+    }
+    if (should_flush) flushNamespaceAnalytics(node, namespace_name);
+}
 
 /// Reads what was kept beside a collection, when it was made through this API.
 pub fn load(node: *Node, entry: *Entry) void {
@@ -1138,6 +1365,7 @@ fn noDocument(call: *Call, id: []const u8) anyerror {
 fn getDocument(call: *Call, name: []const u8, id: []const u8) !void {
     const entry = call.enter(name, .read, null) catch |err| return noCollection(call, name, err);
     defer entry.release();
+    flushDestAnalytics(call.node, entry.namespace, entry.name);
     const found = try entry.collection.get(call.arena, id) orelse return noDocument(call, id);
     try server.text(call.res, found);
 }
@@ -2503,6 +2731,118 @@ const Params = struct {
     }
 };
 
+/// Single-pass parsed Typesense search parameters to avoid ~35 linear scans per request.
+const SearchParams = struct {
+    q: ?[]const u8 = null,
+    query_by: ?[]const u8 = null,
+    query_by_weights: ?[]const u8 = null,
+    infix: ?[]const u8 = null,
+    filter_by: ?[]const u8 = null,
+    sort_by: ?[]const u8 = null,
+    facet_by: ?[]const u8 = null,
+    facet_query: ?[]const u8 = null,
+    max_facet_values: ?[]const u8 = null,
+    group_by: ?[]const u8 = null,
+    group_limit: ?[]const u8 = null,
+    group_missing_values: ?[]const u8 = null,
+    per_page: ?[]const u8 = null,
+    page: ?[]const u8 = null,
+    limit: ?[]const u8 = null,
+    offset: ?[]const u8 = null,
+    count: ?[]const u8 = null,
+    num_typos: ?[]const u8 = null,
+    prefix: ?[]const u8 = null,
+    drop_tokens_threshold: ?[]const u8 = null,
+    typo_tokens_threshold: ?[]const u8 = null,
+    search_cutoff_ms: ?[]const u8 = null,
+    enable_overrides: ?[]const u8 = null,
+    curation_tags: ?[]const u8 = null,
+    override_tags: ?[]const u8 = null,
+    stopwords: ?[]const u8 = null,
+    enable_synonyms: ?[]const u8 = null,
+    filter_curated_hits: ?[]const u8 = null,
+    enable_highlight: ?[]const u8 = null,
+    enable_highlight_v1: ?[]const u8 = null,
+    highlight_fields: ?[]const u8 = null,
+    highlight_full_fields: ?[]const u8 = null,
+    highlight_start_tag: ?[]const u8 = null,
+    highlight_end_tag: ?[]const u8 = null,
+    highlight_affix_num_tokens: ?[]const u8 = null,
+    snippet_threshold: ?[]const u8 = null,
+    include_fields: ?[]const u8 = null,
+    exclude_fields: ?[]const u8 = null,
+    enable_analytics: ?[]const u8 = null,
+
+    inline fn put(self: *SearchParams, key: []const u8, val: []const u8) void {
+        if (key.len == 0) return;
+        switch (key[0]) {
+            'q' => {
+                if (eql(u8, key, "q")) self.q = val else if (eql(u8, key, "query_by")) self.query_by = val else if (eql(u8, key, "query_by_weights")) self.query_by_weights = val;
+            },
+            'f' => {
+                if (eql(u8, key, "filter_by")) self.filter_by = val else if (eql(u8, key, "facet_by")) self.facet_by = val else if (eql(u8, key, "facet_query")) self.facet_query = val else if (eql(u8, key, "filter_curated_hits")) self.filter_curated_hits = val;
+            },
+            's' => {
+                if (eql(u8, key, "sort_by")) self.sort_by = val else if (eql(u8, key, "search_cutoff_ms")) self.search_cutoff_ms = val else if (eql(u8, key, "stopwords")) self.stopwords = val else if (eql(u8, key, "snippet_threshold")) self.snippet_threshold = val;
+            },
+            'p' => {
+                if (eql(u8, key, "per_page")) self.per_page = val else if (eql(u8, key, "page")) self.page = val else if (eql(u8, key, "prefix")) self.prefix = val;
+            },
+            'i' => {
+                if (eql(u8, key, "infix")) self.infix = val else if (eql(u8, key, "include_fields")) self.include_fields = val;
+            },
+            'e' => {
+                if (eql(u8, key, "exclude_fields")) self.exclude_fields = val else if (eql(u8, key, "enable_overrides")) self.enable_overrides = val else if (eql(u8, key, "enable_synonyms")) self.enable_synonyms = val else if (eql(u8, key, "enable_highlight")) self.enable_highlight = val else if (eql(u8, key, "enable_highlight_v1")) self.enable_highlight_v1 = val else if (eql(u8, key, "enable_analytics")) self.enable_analytics = val;
+            },
+            'g' => {
+                if (eql(u8, key, "group_by")) self.group_by = val else if (eql(u8, key, "group_limit")) self.group_limit = val else if (eql(u8, key, "group_missing_values")) self.group_missing_values = val;
+            },
+            'h' => {
+                if (eql(u8, key, "highlight_fields")) self.highlight_fields = val else if (eql(u8, key, "highlight_full_fields")) self.highlight_full_fields = val else if (eql(u8, key, "highlight_start_tag")) self.highlight_start_tag = val else if (eql(u8, key, "highlight_end_tag")) self.highlight_end_tag = val else if (eql(u8, key, "highlight_affix_num_tokens")) self.highlight_affix_num_tokens = val;
+            },
+            'l' => {
+                if (eql(u8, key, "limit")) self.limit = val;
+            },
+            'o' => {
+                if (eql(u8, key, "offset")) self.offset = val else if (eql(u8, key, "override_tags")) self.override_tags = val;
+            },
+            'c' => {
+                if (eql(u8, key, "count")) self.count = val else if (eql(u8, key, "curation_tags")) self.curation_tags = val;
+            },
+            'n' => {
+                if (eql(u8, key, "num_typos")) self.num_typos = val;
+            },
+            'd' => {
+                if (eql(u8, key, "drop_tokens_threshold")) self.drop_tokens_threshold = val;
+            },
+            't' => {
+                if (eql(u8, key, "typo_tokens_threshold")) self.typo_tokens_threshold = val;
+            },
+            'm' => {
+                if (eql(u8, key, "max_facet_values")) self.max_facet_values = val;
+            },
+            else => {},
+        }
+    }
+
+    fn from(params: *const Params) SearchParams {
+        var sp = SearchParams{};
+        for (params.base) |one| sp.put(one.key, one.value);
+        for (params.names.items, params.values.items) |k, v| sp.put(k, v);
+        return sp;
+    }
+
+    inline fn flagVal(raw: ?[]const u8, default: bool) bool {
+        const given = raw orelse return default;
+        return eql(u8, given, "true") or eql(u8, given, "1");
+    }
+
+    inline fn numVal(raw: ?[]const u8, default: usize) !usize {
+        const given = raw orelse return default;
+        return std.fmt.parseInt(usize, given, 10) catch error.InvalidParameter;
+    }
+};
+
 /// What went wrong with one search, in Typesense's words.
 const Trouble = struct { status: u16 = 400, message: []const u8 = "" };
 
@@ -2528,6 +2868,18 @@ const Marks = struct {
     config: search.analysis.Config,
     same: ?*const Same,
     infix: bool = false,
+    v1: bool = true,
+
+    const Span = struct { start: u32, end: u32, from: u32, until: u32, hit: bool };
+
+    /// Reusable scratch buffers across hits in one search response.
+    const Scratch = struct {
+        spans: std.ArrayList(Span) = .empty,
+        matched: std.ArrayList([]const u8) = .empty,
+        by_name: std.ArrayList(u8) = .empty,
+        listed: std.ArrayList(u8) = .empty,
+        tokens_buf: std.ArrayList(u8) = .empty,
+    };
 
     const Asked = struct {
         text: []const u8,
@@ -2575,9 +2927,13 @@ const Marks = struct {
     /// One string with the words that match marked: all of it, and the part around the
     /// first of them when it is long.
     fn mark(self: *const Marks, a: Allocator, raw: []const u8) !Marked {
-        const Span = struct { start: u32, end: u32, from: u32, until: u32, hit: bool };
-        var spans: std.ArrayList(Span) = .empty;
-        var matched: std.ArrayList([]const u8) = .empty;
+        var scratch = Scratch{};
+        return self.markWith(a, raw, &scratch);
+    }
+
+    fn markWith(self: *const Marks, a: Allocator, raw: []const u8, scratch: *Scratch) !Marked {
+        scratch.spans.clearRetainingCapacity();
+        scratch.matched.clearRetainingCapacity();
         var tokens = search.analysis.Tokenizer.init(raw, self.config);
         var buf: [search.analysis.max_token_len]u8 = undefined;
         var first: ?usize = null;
@@ -2595,12 +2951,12 @@ const Marks = struct {
                     while (left > 0 and at < token.end) : (left -= 1) at += std.unicode.utf8ByteSequenceLength(raw[at]) catch 1;
                     until = @intCast(@min(at, token.end));
                 }
-                if (first == null) first = spans.items.len;
-                try matched.append(a, raw[from..until]);
+                if (first == null) first = scratch.spans.items.len;
+                try scratch.matched.append(a, raw[from..until]);
             }
-            try spans.append(a, .{ .start = token.start, .end = token.end, .from = from, .until = until, .hit = m != null });
+            try scratch.spans.append(a, .{ .start = token.start, .end = token.end, .from = from, .until = until, .hit = m != null });
         }
-        if (matched.items.len == 0) return .{ .snippet = raw, .value = raw, .matched = &.{} };
+        if (scratch.matched.items.len == 0) return .{ .snippet = raw, .value = raw, .matched = &.{} };
         const write = struct {
             fn part(marks: *const Marks, to: Allocator, text: []const u8, all: []const Span, from: usize, until: usize) ![]const u8 {
                 if (all.len == 0) return text;
@@ -2620,64 +2976,72 @@ const Marks = struct {
                 return made.items;
             }
         }.part;
-        const value = try write(self, a, raw, spans.items, 0, spans.items.len);
+        const value = try write(self, a, raw, scratch.spans.items, 0, scratch.spans.items.len);
         var snippet = value;
-        if (spans.items.len > self.threshold) if (first) |at| {
-            snippet = try write(self, a, raw, spans.items, at -| self.affix, @min(at + self.affix + 1, spans.items.len));
+        if (scratch.spans.items.len > self.threshold) if (first) |at| {
+            snippet = try write(self, a, raw, scratch.spans.items, at -| self.affix, @min(at + self.affix + 1, scratch.spans.items.len));
         };
-        return .{ .snippet = snippet, .value = value, .matched = matched.items };
+        return .{ .snippet = snippet, .value = value, .matched = scratch.matched.items };
     }
 
     /// `"highlight":{...},"highlights":[...]` of one document using pre-extracted plain string
     /// field values (zero DOM parse, zero `Stringify.valueAlloc`).
-    fn ofPlain(self: *const Marks, a: Allocator, to: *std.ArrayList(u8), vals: []const ?[]const u8) !void {
-        var by_name: std.ArrayList(u8) = .empty;
-        var listed: std.ArrayList(u8) = .empty;
+    fn ofPlain(self: *const Marks, a: Allocator, to: *std.ArrayList(u8), vals: []const ?[]const u8, scratch: *Scratch) !void {
+        scratch.by_name.clearRetainingCapacity();
+        scratch.listed.clearRetainingCapacity();
         for (self.fields, vals) |name, maybe_raw| {
             const raw = maybe_raw orelse continue;
-            const one = try self.mark(a, raw);
+            const one = try self.markWith(a, raw, scratch);
             if (one.matched.len == 0) continue;
             const in_full = for (self.full) |f| {
                 if (eql(u8, f, name)) break true;
             } else false;
-            if (by_name.items.len > 0) try by_name.append(a, ',');
-            if (listed.items.len > 0) try listed.append(a, ',');
+            if (scratch.by_name.items.len > 0) try scratch.by_name.append(a, ',');
+            if (self.v1 and scratch.listed.items.len > 0) try scratch.listed.append(a, ',');
 
-            var tokens_buf: std.ArrayList(u8) = .empty;
-            try tokens_buf.append(a, '[');
+            scratch.tokens_buf.clearRetainingCapacity();
+            try scratch.tokens_buf.append(a, '[');
             for (one.matched, 0..) |tok, ti| {
-                if (ti > 0) try tokens_buf.append(a, ',');
-                try server.appendJsonString(a, &tokens_buf, tok);
+                if (ti > 0) try scratch.tokens_buf.append(a, ',');
+                try server.appendJsonString(a, &scratch.tokens_buf, tok);
             }
-            try tokens_buf.append(a, ']');
+            try scratch.tokens_buf.append(a, ']');
 
-            try server.appendJsonString(a, &by_name, name);
-            try by_name.appendSlice(a, ":{\"matched_tokens\":");
-            try by_name.appendSlice(a, tokens_buf.items);
-            try by_name.appendSlice(a, ",\"snippet\":");
-            try server.appendJsonString(a, &by_name, one.snippet);
+            try server.appendJsonString(a, &scratch.by_name, name);
+            try scratch.by_name.appendSlice(a, ":{\"matched_tokens\":");
+            try scratch.by_name.appendSlice(a, scratch.tokens_buf.items);
+            try scratch.by_name.appendSlice(a, ",\"snippet\":");
+            try server.appendJsonString(a, &scratch.by_name, one.snippet);
 
-            try listed.appendSlice(a, "{\"field\":");
-            try server.appendJsonString(a, &listed, name);
-            try listed.appendSlice(a, ",\"matched_tokens\":");
-            try listed.appendSlice(a, tokens_buf.items);
-            try listed.appendSlice(a, ",\"snippet\":");
-            try server.appendJsonString(a, &listed, one.snippet);
+            if (self.v1) {
+                try scratch.listed.appendSlice(a, "{\"field\":");
+                try server.appendJsonString(a, &scratch.listed, name);
+                try scratch.listed.appendSlice(a, ",\"matched_tokens\":");
+                try scratch.listed.appendSlice(a, scratch.tokens_buf.items);
+                try scratch.listed.appendSlice(a, ",\"snippet\":");
+                try server.appendJsonString(a, &scratch.listed, one.snippet);
+            }
 
             if (in_full) {
-                try by_name.appendSlice(a, ",\"value\":");
-                try server.appendJsonString(a, &by_name, one.value);
-                try listed.appendSlice(a, ",\"value\":");
-                try server.appendJsonString(a, &listed, one.value);
+                try scratch.by_name.appendSlice(a, ",\"value\":");
+                try server.appendJsonString(a, &scratch.by_name, one.value);
+                if (self.v1) {
+                    try scratch.listed.appendSlice(a, ",\"value\":");
+                    try server.appendJsonString(a, &scratch.listed, one.value);
+                }
             }
-            try by_name.append(a, '}');
-            try listed.append(a, '}');
+            try scratch.by_name.append(a, '}');
+            if (self.v1) try scratch.listed.append(a, '}');
         }
         try to.appendSlice(a, ",\"highlight\":{");
-        try to.appendSlice(a, by_name.items);
-        try to.appendSlice(a, "},\"highlights\":[");
-        try to.appendSlice(a, listed.items);
-        try to.append(a, ']');
+        try to.appendSlice(a, scratch.by_name.items);
+        if (self.v1) {
+            try to.appendSlice(a, "},\"highlights\":[");
+            try to.appendSlice(a, scratch.listed.items);
+            try to.append(a, ']');
+        } else {
+            try to.append(a, '}');
+        }
     }
 
     /// Scans top-level JSON fields directly from `raw_doc` without building a `std.json.Value`
@@ -2872,7 +3236,11 @@ const Marks = struct {
                 else => continue,
             }
         }
-        try to.print(a, ",\"highlight\":{{{s}}},\"highlights\":[{s}]", .{ by_name.items, listed.items });
+        if (self.v1) {
+            try to.print(a, ",\"highlight\":{{{s}}},\"highlights\":[{s}]", .{ by_name.items, listed.items });
+        } else {
+            try to.print(a, ",\"highlight\":{{{s}}}", .{by_name.items});
+        }
     }
 };
 
@@ -3168,11 +3536,18 @@ fn substitutePlaceholders(arena: Allocator, template: []const u8, bindings: []co
 /// Runs one search and writes Typesense's answer to `buf`. When the search itself is at
 /// fault, `trouble` says how and the error is `error.InvalidParameter`. Says whether the
 /// answer is the same whenever it is asked for, until something is written.
+fn fieldLookup(meta: ?*const Meta, declared: Declared, name: []const u8) ?Field {
+    if (meta) |m| return m.field(name);
+    return declared.field(name);
+}
+
 fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8), trouble: *Trouble, extras: ?*const Extras) !bool {
     const arena = call.arena;
     const node = call.node;
     const started = http.io.monotonicNs();
-    const declared = try declaredOf(arena, entry);
+    const meta_ptr = entry.ts.load(.acquire);
+    const declared = if (meta_ptr) |m| m.declared else try declaredOf(arena, entry);
+    const sp = SearchParams.from(params);
     const problem = struct {
         fn of(t: *Trouble, a: Allocator, status: u16, comptime fmt: []const u8, args: anytype) anyerror {
             t.* = .{ .status = status, .message = std.fmt.allocPrint(a, fmt, args) catch return error.OutOfMemory };
@@ -3180,7 +3555,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         }
     }.of;
 
-    const q_given = params.get("q") orelse "*";
+    const q_given = sp.q orelse "*";
     if (q_given.len > 4096) return problem(trouble, arena, 400, "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
     var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
     var options = search.query.Options{};
@@ -3190,9 +3565,9 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const MatchedCuration = struct { rule: Curation, match: CurationMatch = .{} };
     var curated: std.ArrayList(MatchedCuration) = .empty;
     var lasting = true;
-    if (extras) |all| if (params.flag("enable_overrides", true)) {
-        const tags_given = params.get("curation_tags") orelse params.get("override_tags") orelse "";
-        const given_filter = std.mem.trim(u8, params.get("filter_by") orelse "", " \t");
+    if (extras) |all| if (SearchParams.flagVal(sp.enable_overrides, true)) {
+        const tags_given = sp.curation_tags orelse sp.override_tags orelse "";
+        const given_filter = std.mem.trim(u8, sp.filter_by orelse "", " \t");
         const now = nowSeconds(node);
         find: for (declared.curation_sets) |set| {
             for (all.curations.get(set) orelse continue) |rule| {
@@ -3238,7 +3613,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
         }
     };
-    if (params.get("stopwords")) |set_name| if (extras) |all| if (all.stops.get(set_name)) |stops| {
+    if (sp.stopwords) |set_name| if (extras) |all| if (all.stops.get(set_name)) |stops| {
         var kept: std.ArrayList(u8) = .empty;
         var pieces = std.mem.tokenizeAny(u8, q, " \t");
         while (pieces.next()) |piece| {
@@ -3255,7 +3630,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
     var same: Same = undefined;
     var with_synonyms = false;
-    if (extras) |all| if (declared.synonym_sets.len > 0 and params.flag("enable_synonyms", true)) {
+    if (extras) |all| if (declared.synonym_sets.len > 0 and SearchParams.flagVal(sp.enable_synonyms, true)) {
         with_synonyms = true;
         same = .{ .extras = all, .sets = declared.synonym_sets, .arena = arena };
         options.search.synonyms = .{ .context = &same, .of = Same.of };
@@ -3265,15 +3640,15 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     var fields: std.ArrayList([]const u8) = .empty;
     var infix_modes: std.ArrayList(search.segment.Infix) = .empty;
     var any_infix = false;
-    if (params.get("query_by")) |list| {
+    if (sp.query_by) |list| {
         var parts = std.mem.tokenizeAny(u8, list, ", ");
         while (parts.next()) |name| {
-            const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
+            const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
             if (!field.isText()) return problem(trouble, arena, 400, "Field `{s}` should be a string or a string array.", .{name});
             try fields.append(arena, name);
             try infix_modes.append(arena, .off);
         }
-        if (params.get("infix")) |infix_list| if (infix_list.len > 0) {
+        if (sp.infix) |infix_list| if (infix_list.len > 0) {
             var modes: std.ArrayList(search.segment.Infix) = .empty;
             var iparts = std.mem.tokenizeAny(u8, infix_list, ", ");
             while (iparts.next()) |raw_mode| {
@@ -3294,7 +3669,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 for (fields.items, infix_modes.items, 0..) |fname, *slot, idx| {
                     const asked_mode = if (modes.items.len == 1) modes.items[0] else modes.items[idx];
                     if (asked_mode != .off) {
-                        const field = declared.field(fname).?;
+                        const field = fieldLookup(meta_ptr, declared, fname).?;
                         if (!field.infix) {
                             return problem(trouble, arena, 400, "Could not find `{s}` in the infix index. Make sure to enable infix search on this field.", .{fname});
                         }
@@ -3304,7 +3679,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 }
             }
         };
-        if (params.get("query_by_weights")) |weights_text| {
+        if (sp.query_by_weights) |weights_text| {
             var weights: std.ArrayList(i64) = .empty;
             var weight_parts = std.mem.tokenizeAny(u8, weights_text, ", ");
             while (weight_parts.next()) |one| try weights.append(arena, std.fmt.parseInt(i64, one, 10) catch 0);
@@ -3325,39 +3700,39 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     if (any_infix) options.search.infix_modes = infix_modes.items;
 
     // The page.
-    const per_page = @min(params.number("per_page", 10) catch return problem(trouble, arena, 400, "Parameter `per_page` must be an unsigned integer.", .{}), 250);
-    const page = params.number("page", 0) catch return problem(trouble, arena, 400, "Parameter `page` must be an unsigned integer.", .{});
+    const per_page = @min(SearchParams.numVal(sp.per_page, 10) catch return problem(trouble, arena, 400, "Parameter `per_page` must be an unsigned integer.", .{}), 250);
+    const page = SearchParams.numVal(sp.page, 0) catch return problem(trouble, arena, 400, "Parameter `page` must be an unsigned integer.", .{});
     var limit = per_page;
     var offset: usize = if (page > 0) (page - 1) * per_page else 0;
-    if (params.get("limit") != null) limit = @min(params.number("limit", 10) catch return problem(trouble, arena, 400, "Parameter `limit` must be an unsigned integer.", .{}), 250);
-    if (params.get("offset") != null and page == 0) offset = params.number("offset", 0) catch return problem(trouble, arena, 400, "Parameter `offset` must be an unsigned integer.", .{});
+    if (sp.limit != null) limit = @min(SearchParams.numVal(sp.limit, 10) catch return problem(trouble, arena, 400, "Parameter `limit` must be an unsigned integer.", .{}), 250);
+    if (sp.offset != null and page == 0) offset = SearchParams.numVal(sp.offset, 0) catch return problem(trouble, arena, 400, "Parameter `offset` must be an unsigned integer.", .{});
     if (offset > node.options.max_offset) return problem(trouble, arena, 422, "Only upto {d} hits can be fetched.", .{node.options.max_offset});
     options.limit = limit;
     options.offset = offset;
-    options.count = params.flag("count", true);
+    options.count = SearchParams.flagVal(sp.count, true);
 
     // Typos, prefixes and words left out.
-    if (params.get("num_typos")) |list| {
+    if (sp.num_typos) |list| {
         var most: u8 = 0;
         var parts = std.mem.tokenizeAny(u8, list, ", ");
         while (parts.next()) |one| most = @max(most, std.fmt.parseInt(u8, one, 10) catch return problem(trouble, arena, 400, "Parameter `num_typos` must be an unsigned integer.", .{}));
         options.search.typos = @min(most, 2);
     }
-    if (params.get("prefix")) |list| {
+    if (sp.prefix) |list| {
         var any = false;
         var parts = std.mem.tokenizeAny(u8, list, ", ");
         while (parts.next()) |one| any = any or eql(u8, one, "true");
         options.search.prefix = any;
     }
-    if (params.get("drop_tokens_threshold")) |given| {
+    if (sp.drop_tokens_threshold) |given| {
         options.search.drop_words = (std.fmt.parseInt(usize, given, 10) catch 1) > 0;
     }
-    if (params.get("typo_tokens_threshold")) |given| {
+    if (sp.typo_tokens_threshold) |given| {
         options.search.typos_below = @max(std.fmt.parseInt(usize, given, 10) catch 1, 1);
     }
 
     // The filter, with a curation's and a scoped key's own before it.
-    var filter_text = params.get("filter_by") orelse "";
+    var filter_text = sp.filter_by orelse "";
     for (curated.items) |hit| if (hit.rule.filter_by.len > 0) {
         const eff_filter = try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true);
         filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ eff_filter, filter_text });
@@ -3386,7 +3761,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     var sorts: std.ArrayList(search.query.SortBy) = .empty;
     var from_point: ?struct { name: []const u8, point: [2]f64 } = null;
     const sort_given = given: {
-        const asked = params.get("sort_by") orelse "";
+        const asked = sp.sort_by orelse "";
         if (asked.len > 0) break :given asked;
         for (curated.items) |hit| {
             if (hit.rule.sort_by.len > 0) break :given try substitutePlaceholders(arena, hit.rule.sort_by, hit.match.bindings, false);
@@ -3420,13 +3795,13 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 const lat = std.fmt.parseFloat(f64, coords.next() orelse "") catch return problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name[0..open]});
                 const lng = std.fmt.parseFloat(f64, coords.next() orelse "") catch return problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name[0..open]});
                 name = name[0..open];
-                const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
+                const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
                 if (field.kind() != .geo) return problem(trouble, arena, 400, "Field `{s}` is not a geopoint.", .{name});
                 try sorts.append(arena, .{ .distance = .{ .column = name, .from = .{ lat, lng }, .descending = descending } });
                 if (from_point == null) from_point = .{ .name = name, .point = .{ lat, lng } };
                 continue;
             }
-            const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
+            const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
             const kind = field.kind() orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
             if (kind == .keyword and field.sort != true) return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
             if (kind == .geo) return problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name});
@@ -3443,10 +3818,10 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 
     // Facets and groups.
     var facets: std.ArrayList(search.query.FacetRequest) = .empty;
-    const most_values = @min(params.number("max_facet_values", 10) catch 10, 10_000);
+    const most_values = @min(SearchParams.numVal(sp.max_facet_values, 10) catch 10, 10_000);
     // `facet_query=field:text` keeps the values of one facet that have words starting so.
     var among: ?struct { field: []const u8, words: []const []const u8 } = null;
-    if (params.get("facet_query")) |given| if (std.mem.indexOfScalar(u8, given, ':')) |colon| {
+    if (sp.facet_query) |given| if (std.mem.indexOfScalar(u8, given, ':')) |colon| {
         const words = try Extras.wordsOf(arena, given[colon + 1 ..]);
         if (words.len > 0) among = .{ .field = std.mem.trim(u8, given[0..colon], " "), .words = words };
     };
@@ -3458,7 +3833,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // The facets in the order asked for: one counted by ranges, or one of `facets`.
     const Asked = struct { ranged: ?usize, plain: usize };
     var asked_facets: std.ArrayList(Asked) = .empty;
-    if (params.get("facet_by")) |list| {
+    if (sp.facet_by) |list| {
         var depth: usize = 0;
         var start: usize = 0;
         var at: usize = 0;
@@ -3475,7 +3850,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             var name = part;
             if (std.mem.indexOfScalar(u8, part, '(')) |open| {
                 name = std.mem.trim(u8, part[0..open], " ");
-                const numeric = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
+                const numeric = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
                 if (!numeric.facet or !numeric.index) return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
                 if (!numeric.isNumber() or !std.mem.endsWith(u8, part, ")")) return problem(trouble, arena, 400, "Range facet is restricted to only integer and float fields.", .{});
                 var ranges: std.ArrayList(Range) = .empty;
@@ -3501,7 +3876,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 try ranged.append(arena, .{ .field = name, .ranges = ranges.items, .stats_at = facets.items.len - 1 });
                 continue;
             }
-            const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
+            const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 404, "Could not find a facet field named `{s}` in the schema.", .{name});
             const searched = if (among) |it| eql(u8, it.field, name) else false;
             try asked_facets.append(arena, .{ .ranged = null, .plain = facets.items.len });
@@ -3516,21 +3891,21 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
     options.facets = facets.items;
     var group_fields: std.ArrayList([]const u8) = .empty;
-    if (params.get("group_by")) |list| if (list.len > 0) {
+    if (sp.group_by) |list| if (list.len > 0) {
         var parts = std.mem.tokenizeAny(u8, list, ", ");
         while (parts.next()) |name| {
-            const field = declared.field(name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
+            const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema.", .{name});
             if (!field.facet or field.kind() == null or field.kind() == .geo) return problem(trouble, arena, 400, "Group by field `{s}` should be a facet field.", .{name});
             try group_fields.append(arena, name);
         }
         if (group_fields.items.len > 0) {
             options.group_by_fields = group_fields.items;
-            options.group_limit = @max(params.number("group_limit", 3) catch 3, 1);
-            options.group_missing_values = params.flag("group_missing_values", true);
+            options.group_limit = @max(SearchParams.numVal(sp.group_limit, 3) catch 3, 1);
+            options.group_missing_values = SearchParams.flagVal(sp.group_missing_values, true);
         }
     };
 
-    const timeout = @min(params.number("search_cutoff_ms", node.options.search_timeout_ms) catch node.options.search_timeout_ms, node.options.max_search_timeout_ms);
+    const timeout = @min(SearchParams.numVal(sp.search_cutoff_ms, node.options.search_timeout_ms) catch node.options.search_timeout_ms, node.options.max_search_timeout_ms);
     var throttled = server.Call.ThrottledDeadline{ .deadline = .{ .at_ns = started +| timeout *| std.time.ns_per_ms } };
     options.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     // Documents a curation puts in a place or leaves out. The search is then asked for
@@ -3572,7 +3947,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     if (result.partial) server.add(&node.metrics.partial, 1);
     var pinned_ids: []const []const u8 = &.{};
     if (all_includes.items.len > 0) {
-        const filter_pins = params.flag("filter_curated_hits", any_filter_curated_hits);
+        const filter_pins = SearchParams.flagVal(sp.filter_curated_hits, any_filter_curated_hits);
         var list: std.ArrayList(search.collection.Hit) = .empty;
         try list.appendSlice(arena, result.hits);
         // Pins go in by place, the earliest place first.
@@ -3606,8 +3981,9 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
 
     // How the words asked for are shown in what was found.
+    const highlight_v1 = SearchParams.flagVal(sp.enable_highlight_v1, true);
     var marks: ?Marks = null;
-    if (q.len > 0 and params.flag("enable_highlight", true)) {
+    if (q.len > 0 and SearchParams.flagVal(sp.enable_highlight, true)) {
         const config = entry.collection.schema.text;
         var any_typos = false;
         for (result.hits) |h| {
@@ -3652,12 +4028,12 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             }
         }
         var shown: std.ArrayList([]const u8) = .empty;
-        if (params.get("highlight_fields")) |list| {
+        if (sp.highlight_fields) |list| {
             var parts = std.mem.tokenizeAny(u8, list, ", ");
             while (parts.next()) |name| try shown.append(arena, name);
         } else try shown.appendSlice(arena, fields.items);
         var full: std.ArrayList([]const u8) = .empty;
-        if (params.get("highlight_full_fields")) |list| {
+        if (sp.highlight_full_fields) |list| {
             var parts = std.mem.tokenizeAny(u8, list, ", ");
             while (parts.next()) |name| try full.append(arena, name);
         }
@@ -3665,20 +4041,22 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             .words = asked.items,
             .fields = shown.items,
             .full = full.items,
-            .open = params.get("highlight_start_tag") orelse "<mark>",
-            .close = params.get("highlight_end_tag") orelse "</mark>",
-            .affix = params.number("highlight_affix_num_tokens", 4) catch 4,
-            .threshold = params.number("snippet_threshold", 30) catch 30,
+            .open = sp.highlight_start_tag orelse "<mark>",
+            .close = sp.highlight_end_tag orelse "</mark>",
+            .affix = SearchParams.numVal(sp.highlight_affix_num_tokens, 4) catch 4,
+            .threshold = SearchParams.numVal(sp.snippet_threshold, 30) catch 30,
             .config = config,
             .same = if (with_synonyms) &same else null,
             .infix = any_infix,
+            .v1 = highlight_v1,
         };
     }
     const marks_ptr: ?*const Marks = if (marks) |*it| it else null;
+    var marks_scratch = Marks.Scratch{};
 
-    const shape = Shape{ .include = params.get("include_fields") orelse "", .exclude = params.get("exclude_fields") orelse "" };
+    const shape = Shape{ .include = sp.include_fields orelse "", .exclude = sp.exclude_fields orelse "" };
     const Writer = struct {
-        fn hit(a: Allocator, to: *std.ArrayList(u8), one: search.collection.Hit, as: Shape, point: anytype, pinned: []const []const u8, shown: ?*const Marks) !void {
+        fn hit(a: Allocator, to: *std.ArrayList(u8), one: search.collection.Hit, as: Shape, point: anytype, pinned: []const []const u8, shown: ?*const Marks, scratch: *Marks.Scratch, v1: bool) !void {
             try to.appendSlice(a, "{");
             if (pinned.len > 0) {
                 const id = try idOf(a, one.document) orelse "";
@@ -3710,15 +4088,15 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                             }
                         }
                         if (shown) |it| {
-                            try it.ofPlain(a, to, plain_vals[0..want_fields.len]);
+                            try it.ofPlain(a, to, plain_vals[0..want_fields.len], scratch);
                         } else {
-                            try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
+                            try to.appendSlice(a, if (v1) ",\"highlight\":{},\"highlights\":[]" else ",\"highlight\":{}");
                         }
                     }
                 }
             } else {
                 used_fast = true;
-                try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
+                try to.appendSlice(a, if (v1) ",\"highlight\":{},\"highlights\":[]" else ",\"highlight\":{}");
             }
             if (!used_fast) {
                 const parsed_doc: ?Value = std.json.parseFromSliceLeaky(Value, a, one.document, .{}) catch null;
@@ -3751,7 +4129,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                             break :written;
                         };
                     }
-                    try to.appendSlice(a, ",\"highlight\":{},\"highlights\":[]");
+                    try to.appendSlice(a, if (v1) ",\"highlight\":{},\"highlights\":[]" else ",\"highlight\":{}");
                 }
             }
             const match = textMatch(one.score);
@@ -3908,7 +4286,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             try buf.print(arena, "{{\"found\":{d},\"group_key\":{s},\"hits\":[", .{ group_found, key_buf.items });
             for (members, 0..) |one, i| {
                 if (i > 0) try buf.append(arena, ',');
-                try Writer.hit(arena, buf, one, shape, from_point, pinned_ids, marks_ptr);
+                try Writer.hit(arena, buf, one, shape, from_point, pinned_ids, marks_ptr, &marks_scratch, highlight_v1);
             }
             try buf.appendSlice(arena, "]}");
         }
@@ -3916,12 +4294,12 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         try buf.print(arena, "],\"found\":{d},\"hits\":[", .{result.found});
         for (result.hits, 0..) |one, at| {
             if (at > 0) try buf.append(arena, ',');
-            try Writer.hit(arena, buf, one, shape, from_point, pinned_ids, marks_ptr);
+            try Writer.hit(arena, buf, one, shape, from_point, pinned_ids, marks_ptr, &marks_scratch, highlight_v1);
         }
     }
     const took = http.io.monotonicNs() - started;
     node.metrics.searched(call.ctx.worker_id, took);
-    if (extras) |all| if (all.analytics_rules.len > 0 and q.len > 0 and params.flag("enable_analytics", true)) {
+    if (extras) |all| if (all.analytics_rules.len > 0 and q.len > 0 and SearchParams.flagVal(sp.enable_analytics, true)) {
         const trimmed_q = std.mem.trim(u8, q, " \t");
         if (trimmed_q.len > 0) {
             for (all.analytics_rules) |arule| {
@@ -3936,7 +4314,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 } else false;
                 if (!watches) continue;
                 lasting = false;
-                recordQueryHit(call, arule.destination_collection, trimmed_q, 1) catch {};
+                enqueueAnalytics(node, entry.namespace, arule.destination_collection, trimmed_q, 1);
             }
         }
     };
@@ -4033,7 +4411,9 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
         break :blk &all;
     };
 
-    const use_cache = node.options.cache_bytes > 0;
+    flushDestAnalytics(node, entry.namespace, entry.name);
+
+    const use_cache = node.options.cache_bytes > 0 and params.flag("use_cache", true);
     const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
     var question: std.ArrayList(u8) = .empty;
     var hash: u64 = 0;
@@ -4117,10 +4497,14 @@ fn analytics(call: *Call, rest: []const []const u8) !void {
     }
     if (eql(u8, rest[0], "flush") and rest.len == 1) {
         if (call.req.method != .POST) return error.MethodNotAllowed;
-        call.node.lock.lockSharedUncancelable(call.node.io);
-        defer call.node.lock.unlockShared(call.node.io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        const ns_name = blk: {
+            call.node.lock.lockSharedUncancelable(call.node.io);
+            defer call.node.lock.unlockShared(call.node.io);
+            const access = try call.accessLocked(null);
+            if (access.role != .admin) return error.Forbidden;
+            break :blk access.namespace;
+        };
+        flushNamespaceAnalytics(call.node, ns_name);
         return server.text(call.res, "{\"ok\":true}");
     }
     return error.NotFound;

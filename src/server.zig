@@ -69,6 +69,8 @@ pub const Options = struct {
     write_wait_ms: u64 = 5000,
     /// Threads that do what changes something. With none, the worker that read it does.
     writers: usize = 4,
+    /// Maximum number of queued write requests before returning 503 Busy.
+    max_write_queue: usize = 1024,
     /// Optional multi-writer Raft consensus configuration (disabled when `node_id == 0`).
     raft: search.raft.Config = .{},
 };
@@ -165,6 +167,8 @@ pub fn allows(collections: []const u8, name: []const u8) bool {
 }
 
 pub const Namespace = struct {
+    const SearchShard = struct { count: Counter = .init(0) };
+
     name: []const u8,
     /// Zero is no limit.
     max_collections: u32 = 0,
@@ -173,15 +177,27 @@ pub const Namespace = struct {
     collections: std.StringHashMapUnmanaged(*Entry) = .empty,
     aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
     bucket: Bucket = .{},
-    searches: Counter = .init(0),
+    search_shards: [Metrics.num_shards]SearchShard align(128) = @splat(.{}),
     documents_put: Counter = .init(0),
     documents_deleted: Counter = .init(0),
     bytes_in: Counter = .init(0),
     limited: Counter = .init(0),
     /// Synonym sets, curation sets and presets made through the Typesense API.
     extras: ?*typesense.Extras = null,
+    /// Buffered Typesense analytics hits flushed asynchronously or on demand.
+    analytics: typesense.AnalyticsBuffer = .{},
     /// Tasks made through the Meilisearch API.
     meili: ?*meilisearch.Extras = null,
+
+    pub inline fn recordSearch(self: *Namespace, worker_id: usize) void {
+        add(&self.search_shards[worker_id & (Metrics.num_shards - 1)].count, 1);
+    }
+
+    pub fn totalSearches(self: *const Namespace) u64 {
+        var sum: u64 = 0;
+        for (&self.search_shards) |*s| sum += s.count.load(.monotonic);
+        return sum;
+    }
 
     pub fn resolve(self: *const Namespace, name: []const u8) ?*Entry {
         if (self.collections.get(name)) |entry| return entry;
@@ -254,7 +270,8 @@ pub const Cache = struct {
     }
 
     pub fn put(self: *Cache, node: *Node, hash: u64, key: []const u8, generation: u64, body: []const u8) void {
-        if (key.len + body.len > largest or node.options.cache_bytes == 0) return;
+        const needed = key.len + body.len;
+        if (needed > largest or node.options.cache_bytes == 0 or needed > node.options.cache_bytes) return;
         const gpa = node.gpa;
         if (!self.has_table.load(.acquire)) {
             self.init_mutex.lockUncancelable(node.io);
@@ -266,40 +283,75 @@ pub const Cache = struct {
                 self.has_table.store(true, .release);
             }
         }
-        const stripe = &self.stripes[stripeOf(hash)];
-        stripe.lockUncancelable(node.io);
-        defer stripe.unlock(node.io);
-        const candidates = self.row(hash);
-        var slot = &candidates[0];
-        var best: u8 = 0;
-        for (candidates) |*candidate| {
-            const worth: u8 = if (candidate.hash == hash and std.mem.eql(u8, candidate.key, key))
-                4
-            else if (candidate.key.len == 0)
-                3
-            else if (candidate.generation != generation)
-                2
-            else
-                1;
-            if (worth > best or (worth == best and candidate.used < slot.used)) {
-                best = worth;
-                slot = candidate;
-            }
-        }
-        const old = slot.key.len + slot.body.len;
-        const used = node.cache_used.load(.monotonic);
-        if (used - @min(used, old) + key.len + body.len > node.options.cache_bytes) return;
+        // Allocate copies outside the stripe mutex to minimize lock hold time.
         const new_key = gpa.dupe(u8, key) catch return;
         const new_body = gpa.dupe(u8, body) catch {
             gpa.free(new_key);
             return;
         };
-        gpa.free(slot.key);
-        gpa.free(slot.body);
-        _ = node.cache_used.fetchSub(old, .monotonic);
-        add(&node.cache_used, key.len + body.len);
-        const ts = self.clock.fetchAdd(1, .monotonic) + 1;
-        slot.* = .{ .hash = hash, .generation = generation, .used = ts, .key = new_key, .body = new_body };
+
+        var freed_keys: [places][]u8 = @splat(&.{});
+        var freed_bodies: [places][]u8 = @splat(&.{});
+        var freed_count: usize = 0;
+        var inserted = false;
+        {
+            const stripe = &self.stripes[stripeOf(hash)];
+            stripe.lockUncancelable(node.io);
+            defer stripe.unlock(node.io);
+            const candidates = self.row(hash);
+            var slot = &candidates[0];
+            var best: u8 = 0;
+            for (candidates) |*candidate| {
+                const worth: u8 = if (candidate.hash == hash and std.mem.eql(u8, candidate.key, key))
+                    4
+                else if (candidate.key.len == 0)
+                    3
+                else if (candidate.generation != generation)
+                    2
+                else
+                    1;
+                if (worth > best or (worth == best and candidate.used < slot.used)) {
+                    best = worth;
+                    slot = candidate;
+                }
+            }
+            const reclaimed: usize = slot.key.len + slot.body.len;
+            var used = node.cache_used.load(.monotonic);
+            // If budget is tight, reclaim any other stale-generation entries in this row first.
+            if (used - @min(used, reclaimed) + needed > node.options.cache_bytes) {
+                for (candidates) |*candidate| {
+                    if (candidate == slot or candidate.key.len == 0 or candidate.generation == generation) continue;
+                    const stale_sz = candidate.key.len + candidate.body.len;
+                    freed_keys[freed_count] = candidate.key;
+                    freed_bodies[freed_count] = candidate.body;
+                    freed_count += 1;
+                    candidate.* = .{};
+                    _ = node.cache_used.fetchSub(stale_sz, .monotonic);
+                    used = node.cache_used.load(.monotonic);
+                    if (used - @min(used, reclaimed) + needed <= node.options.cache_bytes) break;
+                }
+            }
+            if (used - @min(used, reclaimed) + needed <= node.options.cache_bytes) {
+                if (slot.key.len > 0 or slot.body.len > 0) {
+                    freed_keys[freed_count] = slot.key;
+                    freed_bodies[freed_count] = slot.body;
+                    freed_count += 1;
+                }
+                _ = node.cache_used.fetchSub(reclaimed, .monotonic);
+                add(&node.cache_used, needed);
+                const ts = self.clock.fetchAdd(1, .monotonic) + 1;
+                slot.* = .{ .hash = hash, .generation = generation, .used = ts, .key = new_key, .body = new_body };
+                inserted = true;
+            }
+        }
+        if (!inserted) {
+            gpa.free(new_key);
+            gpa.free(new_body);
+        }
+        for (0..freed_count) |i| {
+            gpa.free(freed_keys[i]);
+            gpa.free(freed_bodies[i]);
+        }
     }
 
     fn deinit(self: *Cache, node: *Node) void {
@@ -628,8 +680,8 @@ const Job = struct {
     next: ?*Job = null,
 };
 
-fn writeLaneOf(path: []const u8) u64 {
-    var segs = std.mem.tokenizeScalar(u8, path, '/');
+fn writeLaneOf(req: *const http.Request) u64 {
+    var segs = std.mem.tokenizeScalar(u8, req.path, '/');
     const first = segs.next() orelse return 0;
     const target: ?[]const u8 = if (std.mem.eql(u8, first, "v1")) blk: {
         const second = segs.next() orelse break :blk null;
@@ -639,7 +691,20 @@ fn writeLaneOf(path: []const u8) u64 {
     else
         null;
     const name = target orelse return 0;
-    return std.hash.Wyhash.hash(0, name) | 1;
+    var hasher = std.hash.Wyhash.init(0);
+    // Include tenant/namespace discriminator so different namespaces writing same-named collections run in parallel.
+    for (req.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "x-namespace") or
+            std.ascii.eqlIgnoreCase(h.name, "x-api-key") or
+            std.ascii.eqlIgnoreCase(h.name, "x-typesense-api-key") or
+            std.ascii.eqlIgnoreCase(h.name, "authorization"))
+        {
+            hasher.update(h.value);
+            hasher.update("\x00");
+        }
+    }
+    hasher.update(name);
+    return hasher.final() | 1;
 }
 
 const Writers = struct {
@@ -647,6 +712,8 @@ const Writers = struct {
     ready: http.io.Condition = .{},
     first: ?*Job = null,
     last: ?*Job = null,
+    queued: usize = 0,
+    queued_gauge: Counter = .init(0),
     stopping: bool = false,
     threads: []std.Thread = &.{},
     /// Active collection lane per writer thread (0 = idle or non-collection write).
@@ -660,12 +727,19 @@ const Writers = struct {
         return false;
     }
 
-    fn give(self: *Writers, job: *Job) void {
+    fn give(self: *Writers, job: *Job, max_queue: usize) bool {
         self.mutex.lock();
+        if (max_queue > 0 and self.queued >= max_queue) {
+            self.mutex.unlock();
+            return false;
+        }
         if (self.last) |last| last.next = job else self.first = job;
         self.last = job;
+        self.queued += 1;
+        self.queued_gauge.store(self.queued, .monotonic);
         self.mutex.unlock();
         self.ready.broadcast();
+        return true;
     }
 
     /// Picks the earliest queued job whose collection lane is not already active on another
@@ -681,6 +755,8 @@ const Writers = struct {
                     if (prev) |p| p.next = job.next else self.first = job.next;
                     if (job.next == null) self.last = prev;
                     job.next = null;
+                    self.queued -|= 1;
+                    self.queued_gauge.store(self.queued, .monotonic);
                     self.active_lanes[slot] = job.lane;
                     return job;
                 }
@@ -811,6 +887,7 @@ pub const Node = struct {
     /// that waits for what the writers still owe.
     pub fn close(self: *Node) void {
         self.stopWriters(self.writers.threads);
+        typesense.flushAllAnalytics(self);
         self.gpa.free(self.writers.threads);
         self.gpa.free(self.writers.active_lanes);
         self.free();
@@ -850,6 +927,7 @@ pub const Node = struct {
         }
         namespace.aliases.deinit(gpa);
         if (namespace.extras) |extras| extras.release();
+        namespace.analytics.deinit(gpa);
         if (namespace.meili) |meili| meili.destroy(gpa);
         gpa.free(namespace.name);
         gpa.destroy(namespace);
@@ -1076,7 +1154,14 @@ pub const Node = struct {
             later.res.status = 500;
             return later.finish();
         };
-        self.writers.give(job);
+        if (!self.writers.give(job, self.options.max_write_queue)) {
+            later.res.status = 503;
+            later.res.content_type = "application/json;charset=utf-8";
+            later.res.addHeader("Retry-After: 1") catch {};
+            text(&later.res, "{\"error\":\"busy\",\"message\":\"Write queue full\"}\n") catch {};
+            add(&self.metrics.server_errors, 1);
+            return later.finish();
+        }
     }
 
     fn copy(later: *http.server.Later, req: *const http.Request) !*Job {
@@ -1087,7 +1172,7 @@ pub const Node = struct {
         for (query, req.query) |*to, from| to.* = .{ .key = try a.dupe(u8, from.key), .value = try a.dupe(u8, from.value) };
         const headers = try a.alloc(http.Header, req.headers.len);
         for (headers, req.headers) |*to, from| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
-        job.* = .{ .later = later, .lane = writeLaneOf(target[0..req.path.len]), .req = .{
+        job.* = .{ .later = later, .lane = writeLaneOf(req), .req = .{
             .method = req.method,
             .target = target,
             .path = target[0..req.path.len],
@@ -1395,7 +1480,7 @@ pub const Call = struct {
                         return error.RateLimited;
                     }
                 }
-                add(&namespace.searches, 1);
+                namespace.recordSearch(self.ctx.worker_id);
             }
             const resolved = namespace.resolve(name) orelse return error.NotFound;
             if (room_for) |room| {
@@ -2357,7 +2442,7 @@ pub const Call = struct {
         try string(res, namespace.name);
         try print(res, ",\"max_collections\":{d},\"max_documents\":{d},\"searches_per_second\":{d},\"collections\":{d},\"documents\":{d},\"usage\":{{\"searches\":{d},\"documents_put\":{d},\"documents_deleted\":{d},\"bytes_in\":{d},\"limited\":{d}}}}}", .{
             namespace.max_collections,                namespace.max_documents,                      namespace.searches_per_second,
-            namespace.collections.count(),            namespace.documents(),                        namespace.searches.load(.monotonic),
+            namespace.collections.count(),            namespace.documents(),                        namespace.totalSearches(),
             namespace.documents_put.load(.monotonic), namespace.documents_deleted.load(.monotonic), namespace.bytes_in.load(.monotonic),
             namespace.limited.load(.monotonic),
         });
