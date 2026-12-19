@@ -1215,22 +1215,7 @@ pub const Call = struct {
         return error.NotFound;
     }
 
-    threadlocal var cached_key_len: usize = 0;
-    threadlocal var cached_key_buf: [128]u8 = undefined;
-    threadlocal var cached_key_hash: [32]u8 = undefined;
-
     fn hashApiKey(given: []const u8) [32]u8 {
-        if (given.len > 0 and given.len <= cached_key_buf.len) {
-            if (given.len == cached_key_len and std.mem.eql(u8, given, cached_key_buf[0..cached_key_len])) {
-                return cached_key_hash;
-            }
-            var h: [32]u8 = undefined;
-            Sha256.hash(given, &h, .{});
-            @memcpy(cached_key_buf[0..given.len], given);
-            cached_key_len = given.len;
-            cached_key_hash = h;
-            return h;
-        }
         var h: [32]u8 = undefined;
         Sha256.hash(given, &h, .{});
         return h;
@@ -1333,7 +1318,7 @@ pub const Call = struct {
         if (!access.root) return error.Forbidden;
     }
 
-    pub const Use = enum { read, search, write };
+    pub const Use = enum { read, search, write, admin };
 
     /// Finds a collection for a request that reads or writes it, and counts the request. The
     /// caller releases what it is given.
@@ -1357,6 +1342,7 @@ pub const Call = struct {
             var key: ?*Key = null;
             const access = try self.accessLockedHashed(given, hash, ah.namespace, &key, false);
             if (use == .write and access.role == .search) return error.Forbidden;
+            if (use == .admin and access.role != .admin) return error.Forbidden;
             const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
             if (!allows(access.collections, name)) return error.Forbidden;
             if (self.scope) |scope| {
@@ -1659,18 +1645,21 @@ pub const Call = struct {
     }
 
     fn snapshotCollection(self: *Call, name: []const u8) !void {
+        try self.rootOnly();
         const Body = struct { path: []const u8 = "" };
         const req_body = try self.body(Body);
-        if (req_body.path.len == 0) return error.InvalidBody;
-        const entry = try self.enter(name, .write, null);
+        if (req_body.path.len == 0 or !validName(req_body.path)) return error.InvalidName;
+        const entry = try self.enter(name, .admin, null);
         defer entry.release();
         try self.lockWriter(entry);
         defer entry.writer.unlock(self.node.io);
         if (entry.dropped.load(.acquire)) return error.NotFound;
 
-        const info = try search.snapshot.create(self.arena, self.node.io, &entry.collection, std.Io.Dir.cwd(), req_body.path);
+        var rel_buf: [320]u8 = undefined;
+        const rel = try std.fmt.bufPrint(&rel_buf, ".snapshots/{s}/{s}", .{ entry.namespace, req_body.path });
+        const info = try search.snapshot.create(self.arena, self.node.io, &entry.collection, self.node.dir, rel);
         try text(self.res, "{\"path\":");
-        try string(self.res, req_body.path);
+        try string(self.res, rel);
         try print(self.res, ",\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
         for (info.files, 0..) |f, i| {
             if (i > 0) try text(self.res, ",");
@@ -1682,7 +1671,8 @@ pub const Call = struct {
     }
 
     fn manifestCollection(self: *Call, name: []const u8) !void {
-        const entry = try self.enter(name, .read, null);
+        try self.rootOnly();
+        const entry = try self.enter(name, .admin, null);
         defer entry.release();
         const info = try search.snapshot.listFiles(self.arena, self.node.io, &entry.collection);
         try print(self.res, "{{\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
@@ -1695,14 +1685,32 @@ pub const Call = struct {
         try text(self.res, "]}\n");
     }
 
-    fn segmentFile(self: *Call, name: []const u8, filename: []const u8) !void {
-        if (filename.len == 0 or std.mem.indexOfAny(u8, filename, "/\\") != null or std.mem.eql(u8, filename, "..")) {
-            return error.InvalidName;
+    fn isReplicationFile(filename: []const u8) bool {
+        if (std.mem.eql(u8, filename, "MANIFEST")) return true;
+        if (std.mem.endsWith(u8, filename, ".zseg") and filename.len > 5) {
+            for (filename[0 .. filename.len - 5]) |c| if (c < '0' or c > '9') return false;
+            return true;
         }
-        const entry = try self.enter(name, .read, null);
+        if (std.mem.endsWith(u8, filename, ".ids") and filename.len > 4) {
+            for (filename[0 .. filename.len - 4]) |c| if (c < '0' or c > '9') return false;
+            return true;
+        }
+        if (std.mem.startsWith(u8, filename, "wal-") and std.mem.endsWith(u8, filename, ".log") and filename.len > 8) {
+            for (filename[4 .. filename.len - 4]) |c| if (c < '0' or c > '9') return false;
+            return true;
+        }
+        return false;
+    }
+
+    fn segmentFile(self: *Call, name: []const u8, filename: []const u8) !void {
+        try self.rootOnly();
+        if (!isReplicationFile(filename)) return error.InvalidName;
+        const entry = try self.enter(name, .admin, null);
         defer entry.release();
-        const bytes = entry.collection.dir.readFileAlloc(self.node.io, filename, self.arena, .unlimited) catch |err| switch (err) {
+        const max_bytes: usize = 64 * 1024 * 1024;
+        const bytes = entry.collection.dir.readFileAlloc(self.node.io, filename, self.arena, .limited(max_bytes)) catch |err| switch (err) {
             error.FileNotFound => return error.NotFound,
+            error.StreamTooLong => return error.BodyTooLarge,
             else => return err,
         };
         self.res.content_type = "application/octet-stream";
@@ -3267,4 +3275,30 @@ test "hardening: node.json is 0600, expired parent keys invalidate scoped keys, 
     Sha256.hash(parent_key, &parent_hash, .{});
     node.keys.get(parent_hash).?.expires = 1; // in the past (1970)
     try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", derived, ""), &t);
+
+    // Non-root keys cannot call snapshot, manifest, or raw file download endpoints.
+    try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"default\",\"role\":\"write\"}"), &t);
+    const write_key = try keyOf(arena, t.body);
+    try expectStatus(403, try t.call(.POST, "/v1/collections/streets/snapshot", write_key, "{\"path\":\"snap1\"}"), &t);
+    try expectStatus(403, try t.call(.GET, "/v1/collections/streets/manifest", write_key, ""), &t);
+    try expectStatus(403, try t.call(.GET, "/v1/collections/streets/files/MANIFEST", write_key, ""), &t);
+
+    // Path traversal in snapshot name and non-replication filenames are rejected even for root.
+    try expectStatus(400, try t.call(.POST, "/v1/collections/streets/snapshot", "root-key", "{\"path\":\"../escape\"}"), &t);
+    try expectStatus(400, try t.call(.POST, "/v1/collections/streets/snapshot", "root-key", "{\"path\":\"/tmp/escape\"}"), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/snapshot", "root-key", "{\"path\":\"snap1\"}"), &t);
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/files/typesense.json", "root-key", ""), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/files/MANIFEST", "root-key", ""), &t);
+
+    // Typesense read-only actions (collections:get) must NOT escalate to admin.
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"description\":\"ro\",\"actions\":[\"collections:get\",\"documents:search\"],\"collections\":[\"*\"]}"), &t);
+    const ts_ro_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{});
+    const ts_ro_key = ts_ro_parsed.object.get("value").?.string;
+    try expectStatus(403, try t.call(.DELETE, "/collections/streets", ts_ro_key, ""), &t);
+
+    // Meilisearch read-only actions (indexes.get, settings.get) must NOT escalate to admin.
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"name\":\"m-ro\",\"actions\":[\"indexes.get\",\"settings.get\",\"search\"],\"indexes\":[\"*\"]}"), &t);
+    const meili_ro_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{});
+    const meili_ro_key = meili_ro_parsed.object.get("key").?.string;
+    try expectStatus(403, try t.call(.PATCH, "/indexes/streets/settings", meili_ro_key, "{\"searchableAttributes\":[\"name\"]}"), &t);
 }

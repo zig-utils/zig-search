@@ -299,16 +299,7 @@ pub fn wantsKeys(call: *Call, rest: []const []const u8) bool {
         }
     }
     if (rest.len == 1) {
-        const id = rest[0];
-        if (isUuid(id)) return true;
-        const node = call.node;
-        node.lock.lockSharedUncancelable(node.io);
-        defer node.lock.unlockShared(node.io);
-        var it = node.keys.valueIterator();
-        while (it.next()) |slot| {
-            const k = slot.*;
-            if (k.is_meili and (eql(u8, k.id, id) or eql(u8, k.secret, id))) return true;
-        }
+        if (isUuid(rest[0])) return true;
     }
     return false;
 }
@@ -393,8 +384,11 @@ fn writeFile(node: *Node, path: []const u8, bytes: []const u8) !void {
     var buf: [320]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&buf, "{s}.tmp", .{path});
     {
-        const file = try node.dir.createFile(node.io, tmp, .{});
+        const file = try node.dir.createFile(node.io, tmp, .{ .permissions = if (comptime @import("builtin").os.tag != .windows) .fromMode(0o600) else .default_file });
         defer file.close(node.io);
+        if (comptime @import("builtin").os.tag != .windows) {
+            file.setPermissions(node.io, .fromMode(0o600)) catch {};
+        }
         try file.writePositionalAll(node.io, bytes, 0);
         if (node.options.sync) try search.power.syncFile(node.io, file);
     }
@@ -873,7 +867,7 @@ fn updateIndex(call: *Call, uid: []const u8) !void {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(call, error.InvalidBody, "bad_request", "Invalid JSON body.", .{}),
     };
-    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .admin, null) catch |err| return noIndex(call, uid, err);
     var held: *Entry = entry;
     defer held.release();
     try call.lockWriter(held);
@@ -1254,7 +1248,11 @@ fn docIdString(arena: Allocator, obj: std.json.ObjectMap, pk: []const u8) !?[]co
 }
 
 fn ensureIndexForWrite(call: *Call, uid: []const u8, primary_key: ?[]const u8, room_for: *u64) !*Entry {
-    if (call.enter(uid, .write, room_for)) |entry| return entry else |err| {
+    return ensureIndexForUse(call, uid, .write, primary_key, room_for);
+}
+
+fn ensureIndexForUse(call: *Call, uid: []const u8, use: server.Call.Use, primary_key: ?[]const u8, room_for: *u64) !*Entry {
+    if (call.enter(uid, use, room_for)) |entry| return entry else |err| {
         if (err != error.NotFound) return err;
     }
     if (!server.validName(uid)) return refuse(call, error.InvalidName, "invalid_index_uid", "Index uid `{s}` is invalid.", .{uid});
@@ -1263,7 +1261,7 @@ fn ensureIndexForWrite(call: *Call, uid: []const u8, primary_key: ?[]const u8, r
     node.lock.lockUncancelable(io);
     defer node.lock.unlock(io);
     const access = try call.accessLocked(null);
-    if (access.role == .search or !server.allows(access.collections, uid)) return error.Forbidden;
+    if (access.role == .search or (use == .admin and access.role != .admin) or !server.allows(access.collections, uid)) return error.Forbidden;
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
     if (namespace.collections.get(uid)) |existing| {
         if (namespace.max_documents != 0) room_for.* = namespace.max_documents -| namespace.documents() else room_for.* = std.math.maxInt(u64);
@@ -2205,7 +2203,7 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
     if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Settings must be a JSON object.", .{});
 
     var room: u64 = 0;
-    const entry = try ensureIndexForWrite(call, uid, null, &room);
+    const entry = try ensureIndexForUse(call, uid, .admin, null, &room);
     defer entry.release();
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
@@ -2254,7 +2252,7 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
 fn resetSettings(call: *Call, uid: []const u8) !void {
     const started_ns = http.io.monotonicNs();
     const now_s = nowSeconds(call.node);
-    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .admin, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
@@ -2307,7 +2305,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
         return refuse(call, error.InvalidBody, "malformed_payload", "Invalid JSON setting value.", .{});
     };
     var room: u64 = 0;
-    const entry = try ensureIndexForWrite(call, uid, null, &room);
+    const entry = try ensureIndexForUse(call, uid, .admin, null, &room);
     defer entry.release();
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
@@ -2353,7 +2351,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
 fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     const started_ns = http.io.monotonicNs();
     const now_s = nowSeconds(call.node);
-    const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .admin, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
@@ -3170,11 +3168,15 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         search_fields = req.attributes_to_search_on;
     }
 
+    if (req.q.len > 4096) return refuse(call, error.InvalidParameter, "invalid_search_q", "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
     const numbered = req.page != null or req.hits_per_page != null;
     const hpp = req.hits_per_page orelse 20;
     const page = req.page orelse 1;
-    const eff_limit = override_limit orelse if (numbered) hpp else req.limit;
-    const eff_offset = override_offset orelse if (numbered) (page -| 1) *| hpp else req.offset;
+    const max_total = dec.pagination.maxTotalHits;
+    const raw_limit = override_limit orelse if (numbered) hpp else req.limit;
+    const raw_offset = override_offset orelse if (numbered) (page -| 1) *| hpp else req.offset;
+    const eff_limit = @min(raw_limit, @min(call.node.options.max_limit, max_total));
+    const eff_offset = @min(raw_offset, @min(call.node.options.max_offset, max_total));
 
     const effective_q = try stripStopWords(call.arena, req.q, dec.stop_words);
     const syn_ctx = SynonymLookup{ .entries = dec.synonyms };
@@ -3200,9 +3202,11 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         .count = true,
     };
 
+    var throttled = server.Call.ThrottledDeadline{
+        .deadline = .{ .at_ns = started_ns +| call.node.options.search_timeout_ms *| std.time.ns_per_ms },
+    };
     if (call.node.options.search_timeout_ms > 0) {
-        // Deadline enforced if server has a timeout configured.
-        opts.deadline = null;
+        opts.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     }
 
     const res = entry.collection.find(call.arena, effective_q, opts) catch |err| switch (err) {
@@ -3588,6 +3592,7 @@ fn multiSearch(call: *Call) !void {
     if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object.", .{});
     const queries_val = parsed.object.get("queries") orelse return refuse(call, error.InvalidBody, "missing_queries", "Parameter `queries` is required.", .{});
     if (queries_val != .array) return refuse(call, error.InvalidBody, "invalid_queries", "Parameter `queries` must be an array.", .{});
+    if (queries_val.array.items.len > 50) return refuse(call, error.InvalidParameter, "invalid_multi_search_queries", "Too many queries in multi-search (max 50).", .{});
 
     const fed_val = parsed.object.get("federation");
     const is_federated = fed_val != null and fed_val.? != .null;
@@ -3613,10 +3618,10 @@ fn multiSearch(call: *Call) !void {
     var fed_offset: usize = 0;
     if (fed_val.? == .object) {
         if (fed_val.?.object.get("limit")) |v| if (v == .integer and v.integer >= 0) {
-            fed_limit = @intCast(v.integer);
+            fed_limit = @min(@as(usize, @intCast(v.integer)), call.node.options.max_limit);
         };
         if (fed_val.?.object.get("offset")) |v| if (v == .integer and v.integer >= 0) {
-            fed_offset = @intCast(v.integer);
+            fed_offset = @min(@as(usize, @intCast(v.integer)), call.node.options.max_offset);
         };
     }
 
@@ -3692,12 +3697,17 @@ fn multiSearch(call: *Call) !void {
 fn roleOfActions(actions: []const []const u8) server.Role {
     var role: server.Role = .search;
     for (actions) |a| {
-        if (eql(u8, a, "*") or std.mem.startsWith(u8, a, "keys.") or std.mem.startsWith(u8, a, "indexes.") or std.mem.startsWith(u8, a, "settings.")) {
-            return .admin;
+        if (eql(u8, a, "search") or eql(u8, a, "documents.get") or eql(u8, a, "indexes.get") or
+            eql(u8, a, "settings.get") or eql(u8, a, "tasks.get") or eql(u8, a, "stats.get") or
+            eql(u8, a, "version") or eql(u8, a, "metrics.get") or eql(u8, a, "keys.get"))
+        {
+            continue;
         }
         if (std.mem.startsWith(u8, a, "documents.") or eql(u8, a, "tasks.cancel")) {
-            role = .write;
+            if (role == .search) role = .write;
+            continue;
         }
+        return .admin;
     }
     return role;
 }
@@ -3744,11 +3754,13 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         if (access.role != .admin) return error.Forbidden;
 
         if (rest.len == 1) {
+            var target_hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(rest[0], &target_hash, .{});
             var it = node.keys.valueIterator();
             while (it.next()) |slot| {
                 const k = slot.*;
                 if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
-                if (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0])) return describeKey(call, k);
+                if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) return describeKey(call, k);
             }
             return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
         }
@@ -3838,11 +3850,13 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         defer node.lock.unlock(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
+        var target_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(rest[0], &target_hash, .{});
         var it = node.keys.valueIterator();
         while (it.next()) |slot| {
             const k = slot.*;
             if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
-            if (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0])) {
+            if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) {
                 try k.setMeta(new_name, new_desc, nowSeconds(node));
                 try node.save();
                 return describeKey(call, k);
@@ -3856,11 +3870,14 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         defer node.lock.unlock(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
+        var target_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(rest[0], &target_hash, .{});
         var found: ?[32]u8 = null;
         var it = node.keys.valueIterator();
         while (it.next()) |slot| {
             const k = slot.*;
-            if (eql(u8, k.namespace, access.namespace) and (eql(u8, k.id, rest[0]) or eql(u8, k.secret, rest[0]))) {
+            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) {
                 found = k.hash;
                 break;
             }

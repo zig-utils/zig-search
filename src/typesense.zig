@@ -1441,7 +1441,13 @@ const NewKey = struct {
 fn roleOf(actions: []const []const u8) server.Role {
     var role: server.Role = .search;
     for (actions) |action| {
-        if (eql(u8, action, "documents:search") or eql(u8, action, "documents:get") or eql(u8, action, "documents:export")) continue;
+        if (eql(u8, action, "documents:search") or eql(u8, action, "documents:get") or eql(u8, action, "documents:export") or
+            eql(u8, action, "collections:get") or eql(u8, action, "collections:list") or
+            eql(u8, action, "aliases:get") or eql(u8, action, "aliases:list") or
+            eql(u8, action, "metrics.json:list") or eql(u8, action, "stats.json:list") or eql(u8, action, "health:get"))
+        {
+            continue;
+        }
         if (std.mem.startsWith(u8, action, "documents:")) {
             if (role == .search) role = .write;
             continue;
@@ -3176,6 +3182,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }.of;
 
     const q_given = params.get("q") orelse "*";
+    if (q_given.len > 4096) return problem(trouble, arena, 400, "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
     var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
     var options = search.query.Options{};
 
@@ -3437,7 +3444,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 
     // Facets and groups.
     var facets: std.ArrayList(search.query.FacetRequest) = .empty;
-    const most_values = params.number("max_facet_values", 10) catch 10;
+    const most_values = @min(params.number("max_facet_values", 10) catch 10, 10_000);
     // `facet_query=field:text` keeps the values of one facet that have words starting so.
     var among: ?struct { field: []const u8, words: []const []const u8 } = null;
     if (params.get("facet_query")) |given| if (std.mem.indexOfScalar(u8, given, ':')) |colon| {
@@ -3484,6 +3491,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     for ([_][]const u8{ low, high }) |bound| {
                         if (bound.len > 0) _ = std.fmt.parseFloat(f64, bound) catch return problem(trouble, arena, 400, "Facet range value is not valid.", .{});
                     }
+                    if (ranges.items.len >= 64) return problem(trouble, arena, 400, "Too many facet range buckets (max 64).", .{});
                     try ranges.append(arena, .{ .label = label, .low = low, .high = high });
                     rest = rest[to + 1 ..];
                 }
@@ -4071,6 +4079,10 @@ fn multiSearch(call: *Call) !void {
     };
     const searches = if (parsed == .object) parsed.object.get("searches") else null;
     if (searches == null or searches.? != .array) return refuse(call, error.InvalidBody, "Missing `searches` array.", .{});
+    const max_multi_searches: usize = 50;
+    if (searches.?.array.items.len > max_multi_searches) {
+        return refuse(call, error.InvalidParameter, "Too many searches in multi_search (max 50).", .{});
+    }
     if (parsed.object.get("union")) |together| {
         if (together == .bool and together.bool) return unionOf(call, searches.?.array.items, parsed.object);
     }
