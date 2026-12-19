@@ -398,9 +398,8 @@ const Merger = struct {
         }
 
         const area_start = self.out.pos;
-        var est_docs: usize = 0;
-        for (self.sources) |src| est_docs +|= src.segment.doc_count;
-        const dict_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(est_docs * 2, 64, 1 << 16));
+        const live_docs: usize = if (self.maps.len == 0) 0 else @as(usize, self.maps[self.maps.len - 1].base) + self.maps[self.maps.len - 1].live;
+        const dict_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(live_docs * 4, 64, 1 << 16));
         var dictionary = try fst.Builder.init(allocator, .{ .registry_cells = dict_cells });
         defer dictionary.deinit();
         var groups: std.ArrayList(Group) = .empty;

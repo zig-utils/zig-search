@@ -628,7 +628,7 @@ pub const Builder = struct {
                 term_ptrs.appendAssumeCapacity(ref.term);
             }
 
-            const dict_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(terms.items.len * 2, 64, 1 << 16));
+            const dict_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(@as(usize, self.docs) * 4, 64, 1 << 16));
             var dictionary = try fst.Builder.init(self.allocator, .{ .registry_cells = dict_cells });
             defer dictionary.deinit();
             for (terms.items, term_ptrs.items) |text, term_ptr| {

@@ -894,13 +894,15 @@ pub const Filter = struct {
                     const lo_inclusive: f64 = -9223372036854775808.0; // -2^63
                     if (number >= hi_exclusive) {
                         return put(arena, tests, switch (op) {
-                            .lt, .le, .ne => any_present,
+                            .ne => .all,
+                            .lt, .le => any_present,
                             .eq, .gt, .ge => .none,
                         });
                     }
                     if (number < lo_inclusive) {
                         return put(arena, tests, switch (op) {
-                            .gt, .ge, .ne => any_present,
+                            .ne => .all,
+                            .gt, .ge => any_present,
                             .eq, .lt, .le => .none,
                         });
                     }
@@ -911,7 +913,7 @@ pub const Filter = struct {
                     const ceiled = @ceil(number);
                     return put(arena, tests, switch (op) {
                         .eq => .none,
-                        .ne => any_present,
+                        .ne => .all,
                         .lt, .le => .{ .int = .{ .column = column, .op = .le, .value = @intFromFloat(floored) } },
                         .gt, .ge => if (ceiled >= hi_exclusive) .none else .{ .int = .{ .column = column, .op = .ge, .value = @intFromFloat(ceiled) } },
                     });
