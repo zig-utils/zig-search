@@ -1052,8 +1052,8 @@ pub const Builder = struct {
         // Header (24 bytes)
         @memcpy(buf[0..8], magic);
         std.mem.writeInt(u16, buf[8..10], self.dims, .little);
-        buf[10] = @intFromEnum(self.metric);
-        buf[11] = @intFromEnum(self.quantization);
+        buf[10] = @backingInt(self.metric);
+        buf[11] = @backingInt(self.quantization);
         std.mem.writeInt(u16, buf[12..14], self.m, .little);
         std.mem.writeInt(u16, buf[14..16], self.max_level, .little);
         std.mem.writeInt(u32, buf[16..20], self.entry_point, .little);

@@ -1469,7 +1469,7 @@ pub const Collection = struct {
             try putText(allocator, &out, spec.name);
             try out.append(allocator, @backingInt(spec.kind));
         }
-        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) | (@as(u8, @intFromEnum(self.schema.text.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) | (@as(u8, @backingInt(self.schema.text.stem)) << 2);
         try out.append(allocator, text_flags);
         try putText(allocator, &out, self.schema.text.separators);
         try putText(allocator, &out, self.schema.text.index_symbols);
@@ -1485,8 +1485,8 @@ pub const Collection = struct {
             for (self.schema.vectors) |spec| {
                 try putText(allocator, &out, spec.name);
                 try putInt(allocator, &out, u16, spec.dims);
-                try out.append(allocator, @intFromEnum(spec.metric));
-                try out.append(allocator, @intFromEnum(spec.quantization));
+                try out.append(allocator, @backingInt(spec.metric));
+                try out.append(allocator, @backingInt(spec.quantization));
                 try putInt(allocator, &out, u16, spec.m);
                 try putInt(allocator, &out, u16, spec.ef_construction);
             }

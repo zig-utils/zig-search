@@ -2384,17 +2384,9 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
 
     var dec = try declaredOf(call.arena, entry);
-    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = try parseStringList(call.arena, val, &star_list)
-    else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = try parseStringList(call.arena, val, &star_list)
-    else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = try parseStringList(call.arena, val, &default_ranking_rules)
-    else if (eql(u8, sub, "stop-words")) dec.stop_words = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "synonyms")) dec.synonyms = try parseSynonymsMap(call.arena, val)
-    else if (eql(u8, sub, "distinct-attribute")) {
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = try parseStringList(call.arena, val, &default_ranking_rules) else if (eql(u8, sub, "stop-words")) dec.stop_words = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "synonyms")) dec.synonyms = try parseSynonymsMap(call.arena, val) else if (eql(u8, sub, "distinct-attribute")) {
         dec.distinct_attribute = if (val == .string) val.string else if (val == .null) null else return error.InvalidBody;
-    } else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = try applyTypoTolerance(call.arena, dec.typo_tolerance, val)
-    else if (eql(u8, sub, "faceting")) {
+    } else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = try applyTypoTolerance(call.arena, dec.typo_tolerance, val) else if (eql(u8, sub, "faceting")) {
         if (val == .null) dec.faceting = .{} else if (val == .object) {
             if (val.object.get("maxValuesPerFacet")) |m| {
                 if (m == .integer and m.integer > 0) dec.faceting.maxValuesPerFacet = @intCast(m.integer);
@@ -2406,11 +2398,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
                 if (m == .integer and m.integer > 0) dec.pagination.maxTotalHits = @intCast(m.integer);
             }
         } else return error.InvalidBody;
-    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{})
-    else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val)
-    else return error.NotFound;
+    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val) else return error.NotFound;
 
     dec.updated_at = now_s;
     const next_entry = try applyDeclared(call, entry, dec);
@@ -2430,22 +2418,7 @@ fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
 
     var dec = try declaredOf(call.arena, entry);
-    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = &star_list
-    else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = &star_list
-    else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = &.{}
-    else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = &.{}
-    else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = &default_ranking_rules
-    else if (eql(u8, sub, "stop-words")) dec.stop_words = &.{}
-    else if (eql(u8, sub, "synonyms")) dec.synonyms = &.{}
-    else if (eql(u8, sub, "distinct-attribute")) dec.distinct_attribute = null
-    else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = .{}
-    else if (eql(u8, sub, "faceting")) dec.faceting = .{}
-    else if (eql(u8, sub, "pagination")) dec.pagination = .{}
-    else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{}
-    else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{}
-    else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{}
-    else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = &.{}
-    else return error.NotFound;
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = &star_list else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = &star_list else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = &.{} else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = &.{} else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = &default_ranking_rules else if (eql(u8, sub, "stop-words")) dec.stop_words = &.{} else if (eql(u8, sub, "synonyms")) dec.synonyms = &.{} else if (eql(u8, sub, "distinct-attribute")) dec.distinct_attribute = null else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = .{} else if (eql(u8, sub, "faceting")) dec.faceting = .{} else if (eql(u8, sub, "pagination")) dec.pagination = .{} else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{} else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{} else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{} else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = &.{} else return error.NotFound;
 
     dec.updated_at = now_s;
     const next_entry = try applyDeclared(call, entry, dec);
@@ -3060,7 +3033,7 @@ fn mapRankingRules(rules_list: []const []const u8) struct { rules: [5]search.seg
         else
             null;
         if (mapped) |r| {
-            const tag = @intFromEnum(r);
+            const tag = @backingInt(r);
             if (!seen[tag]) {
                 seen[tag] = true;
                 out[count] = r;
@@ -3069,7 +3042,7 @@ fn mapRankingRules(rules_list: []const []const u8) struct { rules: [5]search.seg
         }
     }
     for (search.segment.default_rules) |r| {
-        const tag = @intFromEnum(r);
+        const tag = @backingInt(r);
         if (!seen[tag]) {
             seen[tag] = true;
             out[count] = r;

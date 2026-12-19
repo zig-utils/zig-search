@@ -573,7 +573,7 @@ pub const Builder = struct {
         defer footer.deinit(self.allocator);
         var pos: u64 = magic.len + self.stored_len;
 
-        const text_flags: u8 = (@as(u8, @backingInt(self.config.split)) & 0x03) | (@as(u8, @intFromEnum(self.config.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(self.config.split)) & 0x03) | (@as(u8, @backingInt(self.config.stem)) << 2);
         try putInt(self.allocator, &footer, u8, text_flags);
         try putBytes(self.allocator, &footer, self.config.separators);
         try putBytes(self.allocator, &footer, self.config.index_symbols);

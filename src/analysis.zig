@@ -47,10 +47,7 @@ pub const Token = struct {
 const punct_lut256: [256]u8 = blk: {
     var t: [256]u8 = @splat(1); // non-ASCII sentinel for 128..255
     for (0..128) |c| {
-        if (c >= '0' and c <= '9') t[c] = @intCast(c)
-        else if (c >= 'a' and c <= 'z') t[c] = @intCast(c)
-        else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32)
-        else t[c] = 0; // separator
+        if (c >= '0' and c <= '9') t[c] = @intCast(c) else if (c >= 'a' and c <= 'z') t[c] = @intCast(c) else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32) else t[c] = 0; // separator
     }
     break :blk t;
 };
@@ -60,10 +57,7 @@ const ascii_punct_lut: [128]u8 = punct_lut256[0..128].*;
 const ascii_ws_lut: [128]u8 = blk: {
     var t: [128]u8 = @splat(1); // ignored punctuation
     for (0..128) |c| {
-        if (c >= '0' and c <= '9') t[c] = @intCast(c)
-        else if (c >= 'a' and c <= 'z') t[c] = @intCast(c)
-        else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32)
-        else if (c < 0x20 or c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) t[c] = 0; // separator
+        if (c >= '0' and c <= '9') t[c] = @intCast(c) else if (c >= 'a' and c <= 'z') t[c] = @intCast(c) else if (c >= 'A' and c <= 'Z') t[c] = @intCast(c + 32) else if (c < 0x20 or c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) t[c] = 0; // separator
     }
     break :blk t;
 };

@@ -161,9 +161,9 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
 
     // Porter2 exceptions (invariant & irregular words).
     const invariants = [_][]const u8{
-        "sky", "news", "howe", "atlas", "cosmos", "bias", "andes",
-        "inning", "outing", "canning", "herring", "earring", "proceed",
-        "exceed", "succeed",
+        "sky",     "news",   "howe",    "atlas",   "cosmos",  "bias",    "andes",
+        "inning",  "outing", "canning", "herring", "earring", "proceed", "exceed",
+        "succeed",
     };
     for (invariants) |inv| {
         if (std.mem.eql(u8, buf[0..len], inv)) return len;
@@ -326,7 +326,8 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
     // Step 4: Remove residual suffixes in R2.
     const step4_suffixes = [_][]const u8{
         "ement", "ance", "ence", "able", "ible", "ment", "ant", "ent",
-        "ism", "ate", "iti", "ous", "ive", "ize", "al", "er", "ic",
+        "ism",   "ate",  "iti",  "ous",  "ive",  "ize",  "al",  "er",
+        "ic",
     };
     var step4_matched = false;
     for (step4_suffixes) |suf| {
@@ -377,9 +378,10 @@ fn stemFrench(buf: []u8, init_len: usize) usize {
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const suffixes = [_][]const u8{
         "issements", "issement", "eusement", "ications", "ication", "ements",
-        "ations", "atrice", "ateurs", "euses", "iques", "ement", "ation",
-        "ateur", "aient", "erait", "irait", "euse", "ique", "ment", "ants",
-        "ents", "ions", "ons", "ez", "er", "ir", "es", "e", "s",
+        "ations",    "atrice",   "ateurs",   "euses",    "iques",   "ement",
+        "ation",     "ateur",    "aient",    "erait",    "irait",   "euse",
+        "ique",      "ment",     "ants",     "ents",     "ions",    "ons",
+        "ez",        "er",       "ir",       "es",       "e",       "s",
     };
     len = stripLongestInRegion(buf, len, r1, &suffixes);
     return len;
@@ -398,8 +400,9 @@ fn stemSpanish(buf: []u8, init_len: usize) usize {
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const suffixes = [_][]const u8{
         "amientos", "imientos", "amiento", "imiento", "aciones", "adores",
-        "acion", "mente", "idades", "idad", "iendo", "ando", "aron", "ante",
-        "able", "ible", "es", "os", "as", "s",
+        "acion",    "mente",    "idades",  "idad",    "iendo",   "ando",
+        "aron",     "ante",     "able",    "ible",    "es",      "os",
+        "as",       "s",
     };
     len = stripLongestInRegion(buf, len, r1, &suffixes);
     return len;
@@ -410,7 +413,8 @@ fn stemPortuguese(buf: []u8, init_len: usize) usize {
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const suffixes = [_][]const u8{
         "amentos", "imentos", "amento", "imento", "acoes", "mente", "idades",
-        "idade", "acao", "ando", "endo", "indo", "es", "os", "as", "s",
+        "idade",   "acao",    "ando",   "endo",   "indo",  "es",    "os",
+        "as",      "s",
     };
     len = stripLongestInRegion(buf, len, r1, &suffixes);
     return len;
@@ -421,7 +425,8 @@ fn stemItalian(buf: []u8, init_len: usize) usize {
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const suffixes = [_][]const u8{
         "amenti", "imenti", "amento", "imento", "azioni", "azione", "mente",
-        "ando", "endo", "are", "ere", "ire", "i", "e", "o", "a",
+        "ando",   "endo",   "are",    "ere",    "ire",    "i",      "e",
+        "o",      "a",
     };
     len = stripLongestInRegion(buf, len, r1, &suffixes);
     return len;

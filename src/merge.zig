@@ -832,7 +832,7 @@ const Merger = struct {
 
         var footer: std.ArrayList(u8) = .empty;
         defer footer.deinit(allocator);
-        const text_flags: u8 = (@as(u8, @backingInt(model.config.split)) & 0x03) | (@as(u8, @intFromEnum(model.config.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(model.config.split)) & 0x03) | (@as(u8, @backingInt(model.config.stem)) << 2);
         try putInt(allocator, &footer, u8, text_flags);
         try putBytes(allocator, &footer, model.config.separators);
         try putBytes(allocator, &footer, model.config.index_symbols);

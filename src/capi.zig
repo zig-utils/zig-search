@@ -200,23 +200,23 @@ export fn zig_search_open_v1(
     clearError();
     const path_ptr = path_c orelse {
         setError("path is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const out = out_handle orelse {
         setError("out_handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     out.* = null;
 
     const path = std.mem.span(path_ptr);
     if (path.len == 0) {
         setError("path is empty");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     }
 
     const handle = openImpl(path, schema_c) catch |err| {
-        if (last_error_buf[0] == 0) return @intFromEnum(statusFromErr(err));
-        return @intFromEnum(switch (err) {
+        if (last_error_buf[0] == 0) return @backingInt(statusFromErr(err));
+        return @backingInt(switch (err) {
             error.OutOfMemory => Status.out_of_memory,
             error.FileNotFound, error.NoCollection => Status.not_found,
             error.CollectionExists => Status.exists,
@@ -224,7 +224,7 @@ export fn zig_search_open_v1(
         });
     };
     out.* = handle;
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_close_v1(handle: ?*Handle) void {
@@ -239,11 +239,11 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ptr = json_ptr orelse {
         setError("json_ptr is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const data = ptr[0..json_len];
 
@@ -255,51 +255,51 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        batch.put(line) catch |err| return @intFromEnum(statusFromErr(err));
+        batch.put(line) catch |err| return @backingInt(statusFromErr(err));
     }
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: usize) c_int {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ptr = id_ptr orelse {
         setError("id_ptr is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     h.writer_lock.lockUncancelable(h.threaded.io());
     defer h.writer_lock.unlock(h.threaded.io());
-    _ = h.collection.delete(ptr[0..id_len]) catch |err| return @intFromEnum(statusFromErr(err));
-    return @intFromEnum(Status.ok);
+    _ = h.collection.delete(ptr[0..id_len]) catch |err| return @backingInt(statusFromErr(err));
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_commit_v1(handle: ?*Handle) c_int {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     h.writer_lock.lockUncancelable(h.threaded.io());
     defer h.writer_lock.unlock(h.threaded.io());
-    h.collection.commit() catch |err| return @intFromEnum(statusFromErr(err));
-    h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
-    return @intFromEnum(Status.ok);
+    h.collection.commit() catch |err| return @backingInt(statusFromErr(err));
+    h.collection.refresh() catch |err| return @backingInt(statusFromErr(err));
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_optimize_v1(handle: ?*Handle) c_int {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     h.writer_lock.lockUncancelable(h.threaded.io());
     defer h.writer_lock.unlock(h.threaded.io());
-    h.collection.optimize() catch |err| return @intFromEnum(statusFromErr(err));
-    h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
-    return @intFromEnum(Status.ok);
+    h.collection.optimize() catch |err| return @backingInt(statusFromErr(err));
+    h.collection.refresh() catch |err| return @backingInt(statusFromErr(err));
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_get_v1(
@@ -312,32 +312,32 @@ export fn zig_search_get_v1(
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ptr = id_ptr orelse {
         setError("id_ptr is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const oj = out_json orelse {
         setError("out_json is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ol = out_len orelse {
         setError("out_len is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     oj.* = null;
     ol.* = 0;
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const doc = (h.collection.get(arena.allocator(), ptr[0..id_len]) catch |err| return @intFromEnum(statusFromErr(err))) orelse {
-        return @intFromEnum(Status.not_found);
+    const doc = (h.collection.get(arena.allocator(), ptr[0..id_len]) catch |err| return @backingInt(statusFromErr(err))) orelse {
+        return @backingInt(Status.not_found);
     };
-    const copy = gpa.dupe(u8, doc) catch return @intFromEnum(Status.out_of_memory);
+    const copy = gpa.dupe(u8, doc) catch return @backingInt(Status.out_of_memory);
     oj.* = copy.ptr;
     ol.* = copy.len;
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 const QueryVectorJson = struct {
@@ -710,24 +710,24 @@ export fn zig_search_search_v1(
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const oj = out_json orelse {
         setError("out_json is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ol = out_len orelse {
         setError("out_len is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     oj.* = null;
     ol.* = 0;
 
     const query_bytes: []const u8 = if (query_ptr) |p| p[0..query_len] else "";
-    const result = searchImpl(h, query_bytes) catch |err| return @intFromEnum(statusFromErr(err));
+    const result = searchImpl(h, query_bytes) catch |err| return @backingInt(statusFromErr(err));
     oj.* = result.ptr;
     ol.* = result.len;
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_stats_v1(
@@ -738,15 +738,15 @@ export fn zig_search_stats_v1(
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const oj = out_json orelse {
         setError("out_json is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const ol = out_len orelse {
         setError("out_len is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     oj.* = null;
     ol.* = 0;
@@ -754,26 +754,26 @@ export fn zig_search_stats_v1(
     const st = h.collection.stats();
     const buf = std.fmt.allocPrint(gpa, "{{\"documents\":{d},\"segments\":{d},\"fresh\":{d},\"removed\":{d}}}", .{
         st.documents, st.segments, st.fresh, st.removed,
-    }) catch return @intFromEnum(Status.out_of_memory);
+    }) catch return @backingInt(Status.out_of_memory);
     oj.* = buf.ptr;
     ol.* = buf.len;
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) c_int {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const dest_ptr = dest_c orelse {
         setError("dest_path is NULL");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     };
     const dest = std.mem.span(dest_ptr);
     if (dest.len == 0) {
         setError("dest_path is empty");
-        return @intFromEnum(Status.invalid_argument);
+        return @backingInt(Status.invalid_argument);
     }
 
     h.writer_lock.lockUncancelable(h.threaded.io());
@@ -781,9 +781,9 @@ export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) c_int
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     _ = search.snapshot.create(arena.allocator(), h.threaded.io(), &h.collection, std.Io.Dir.cwd(), dest) catch |err| {
-        return @intFromEnum(statusFromErr(err));
+        return @backingInt(statusFromErr(err));
     };
-    return @intFromEnum(Status.ok);
+    return @backingInt(Status.ok);
 }
 
 test "version and collection lifecycle through the C ABI" {

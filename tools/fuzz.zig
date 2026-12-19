@@ -776,9 +776,8 @@ fn fuzzMerge(allocator: std.mem.Allocator, random: std.Random, iterations: usize
             var diff_at: usize = 0;
             while (diff_at < @min(want.len, got_b.len) and want[diff_at] == got_b[diff_at]) diff_at += 1;
             std.debug.print("FuzzMergeDiffers: stem={} want_len={d} got_len={d} first_diff={d} want_byte={?d} got_byte={?d}\n", .{
-                text_cfg.stem, want.len, got_b.len, diff_at,
-                if (diff_at < want.len) want[diff_at] else null,
-                if (diff_at < got_b.len) got_b[diff_at] else null,
+                text_cfg.stem,                                   want.len,                                          got_b.len, diff_at,
+                if (diff_at < want.len) want[diff_at] else null, if (diff_at < got_b.len) got_b[diff_at] else null,
             });
             return error.FuzzMergeDiffers;
         }

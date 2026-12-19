@@ -539,7 +539,7 @@ pub const Node = struct {
         for (self.log.items) |e| {
             try putInt(self.allocator, &out, u64, e.term);
             try putInt(self.allocator, &out, u64, e.index);
-            try out.append(self.allocator, @intFromEnum(e.kind));
+            try out.append(self.allocator, @backingInt(e.kind));
             try putBytes(self.allocator, &out, e.namespace);
             try putBytes(self.allocator, &out, e.collection);
             try putBytes(self.allocator, &out, e.payload);
