@@ -475,8 +475,7 @@ fn dropCollection(call: *Call, name: []const u8) !void {
         node.gpa.free(pair.value);
     }
     if (gone.items.len > 0) node.save() catch {};
-    entry.dropped.store(true, .release);
-    entry.release();
+    node.retireEntryLocked(entry);
 }
 
 // ---- Documents ----

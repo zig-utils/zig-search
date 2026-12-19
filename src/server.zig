@@ -334,6 +334,8 @@ pub const Entry = struct {
     /// Where the collection's files are when that is no longer under its name: one that
     /// was put aside when another took its name.
     aside: ?[]const u8 = null,
+    /// Retired `name` slices kept alive until the last reader releases this entry (prevents UAF on index swaps).
+    retired_names: std.ArrayList([]const u8) = .empty,
 
     /// Opportunistically adopts a completed background segment merge without blocking searches.
     /// Costs a single acquire atomic load (<1 ns) when no merge is pending.
@@ -367,6 +369,8 @@ pub const Entry = struct {
             } else |_| {}
         }
         if (self.aside) |path| node.gpa.free(path);
+        for (self.retired_names.items) |old| node.gpa.free(old);
+        self.retired_names.deinit(node.gpa);
         node.gpa.free(self.namespace);
         node.gpa.free(self.name);
         node.gpa.destroy(self);
@@ -713,6 +717,7 @@ pub const Node = struct {
     writers: Writers = .{},
     raft_lock: Io.Mutex = .init,
     raft_node: search.raft.Node,
+    aside_seq: Counter = .init(0),
 
     /// Opens the node kept in `path` under `parent`, or makes one there.
     pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
@@ -870,6 +875,10 @@ pub const Node = struct {
         namespace.meili = meilisearch.Extras.create(self.gpa) catch null;
         var entries = dir.iterate();
         while (try entries.next(self.io)) |found| {
+            if (found.kind == .directory and std.mem.startsWith(u8, found.name, ".aside-")) {
+                dir.deleteTree(self.io, found.name) catch {};
+                continue;
+            }
             if (found.kind != .directory or !validName(found.name)) continue;
             var collection = Collection.open(self.gpa, self.io, dir, found.name, .{ .sync = self.options.sync }) catch |err| switch (err) {
                 // A directory with no collection in it: one that was being made or dropped.
@@ -882,6 +891,32 @@ pub const Node = struct {
             typesense.load(self, entry);
             meilisearch.load(self, entry);
         }
+    }
+
+    /// Moves a dropped entry's directory to a unique `.aside-*` path before releasing the
+    /// collection name, so an in-flight reader dropping the last ref later cannot delete a
+    /// newly created collection with the same name. Caller holds `self.lock` exclusively.
+    pub fn retireEntryLocked(self: *Node, entry: *Entry) void {
+        if (entry.aside == null) {
+            const seq = self.aside_seq.fetchAdd(1, .monotonic) + 1;
+            var src_buf: [256]u8 = undefined;
+            var dst_buf: [288]u8 = undefined;
+            if (std.fmt.bufPrint(&src_buf, "{s}/{s}", .{ entry.namespace, entry.name })) |src| {
+                if (std.fmt.bufPrint(&dst_buf, "{s}/.aside-{s}-{d}", .{ entry.namespace, entry.name, seq })) |dst| {
+                    if (self.gpa.dupe(u8, dst)) |owned| {
+                        self.dir.rename(src, self.dir, dst, self.io) catch {
+                            self.gpa.free(owned);
+                            entry.dropped.store(true, .release);
+                            entry.release();
+                            return;
+                        };
+                        entry.aside = owned;
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
+        entry.dropped.store(true, .release);
+        entry.release();
     }
 
     pub fn addEntry(self: *Node, namespace: *Namespace, name: []const u8, collection: Collection) !*Entry {
@@ -1757,8 +1792,7 @@ pub const Call = struct {
             node.gpa.free(pair.value);
         }
         if (gone.items.len > 0) node.save() catch {};
-        entry.dropped.store(true, .release);
-        entry.release();
+        node.retireEntryLocked(entry);
         try text(self.res, "{\"dropped\":true}\n");
     }
 
@@ -3301,4 +3335,38 @@ test "hardening: node.json is 0600, expired parent keys invalidate scoped keys, 
     const meili_ro_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{});
     const meili_ro_key = meili_ro_parsed.object.get("key").?.string;
     try expectStatus(403, try t.call(.PATCH, "/indexes/streets/settings", meili_ro_key, "{\"searchableAttributes\":[\"name\"]}"), &t);
+}
+
+test "drop and recreate while a search holds a ref does not wipe the new collection" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "dropnode", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"old\",\"name\":\"Old Street\",\"city\":\"aarhus\",\"n\":1}\n"), &t);
+
+    // Simulate an in-flight search holding a ref to the old Entry.
+    const old_entry = blk: {
+        node.lock.lockSharedUncancelable(testing.io);
+        defer node.lock.unlockShared(testing.io);
+        const e = node.namespaces.get(default_namespace).?.collections.get("streets").?;
+        _ = e.refs.fetchAdd(1, .acq_rel);
+        break :blk e;
+    };
+
+    // Drop and immediately recreate a collection with the exact same name while old_entry is held.
+    try expectStatus(200, try t.call(.DELETE, "/v1/collections/streets", "root-key", ""), &t);
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"fresh\",\"name\":\"New Avenue\",\"city\":\"paris\",\"n\":2}\n"), &t);
+
+    // Old in-flight search finishes and releases its ref — must delete only `.aside-*`, NOT the new collection!
+    old_entry.release();
+
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/documents/fresh", "root-key", ""), &t);
+    try testing.expect(t.has("New Avenue"));
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=avenue", "root-key", ""), &t);
+    try testing.expect(t.has("fresh"));
 }

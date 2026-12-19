@@ -914,8 +914,19 @@ fn deleteIndex(call: *Call, uid: []const u8) !void {
     };
     const deleted_docs = entry.collection.stats().documents;
     _ = namespace.collections.remove(uid);
-    entry.dropped.store(true, .release);
-    entry.release();
+    // Clean up any aliases pointing at this index.
+    var gone: std.ArrayList([]const u8) = .empty;
+    var all_aliases = namespace.aliases.iterator();
+    while (all_aliases.next()) |alias| {
+        if (eql(u8, alias.value_ptr.*, uid)) try gone.append(call.arena, alias.key_ptr.*);
+    }
+    for (gone.items) |alias| {
+        const pair = namespace.aliases.fetchRemove(alias).?;
+        node.gpa.free(pair.key);
+        node.gpa.free(pair.value);
+    }
+    if (gone.items.len > 0) node.save() catch {};
+    node.retireEntryLocked(entry);
 
     const details = try std.fmt.allocPrint(call.arena, "{{\"deletedDocuments\":{d}}}", .{deleted_docs});
     const task_uid = try extras.record(node, uid, "indexDeletion", details, now_s, started_ns, null);
@@ -932,14 +943,15 @@ fn swapIndexes(call: *Call) !void {
     const io = node.io;
     const now_s = nowSeconds(node);
 
-    node.lock.lockUncancelable(io);
-    defer node.lock.unlock(io);
-    const access = try call.accessLocked(null);
-    if (access.role != .admin) return error.Forbidden;
-    const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
-    const extras = try getExtras(node, namespace);
-    var ns_dir = try node.dir.openDir(io, namespace.name, .{});
-    defer ns_dir.close(io);
+    // Verify admin auth and snapshot target namespace name before taking per-entry writer locks
+    // (preserving global lock order: entry.writer -> node.lock).
+    const ns_name = blk: {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        break :blk try call.arena.dupe(u8, access.namespace);
+    };
 
     for (pairs) |pair| {
         if (pair.indexes.len != 2) return refuse(call, error.InvalidBody, "invalid_swap_indexes", "Each swap requires exactly two index uids.", .{});
@@ -947,24 +959,76 @@ fn swapIndexes(call: *Call) !void {
         const b_name = pair.indexes[1];
         if (!server.validName(a_name) or !server.validName(b_name)) return error.InvalidName;
         if (eql(u8, a_name, b_name)) continue;
-        const a_entry = namespace.collections.get(a_name);
-        const b_entry = namespace.collections.get(b_name);
-        if (a_entry == null and b_entry == null) {
+
+        // Retain refs under shared lock so we can acquire writer mutexes in deterministic address order.
+        var a_held: ?*Entry = null;
+        var b_held: ?*Entry = null;
+        {
+            node.lock.lockSharedUncancelable(io);
+            defer node.lock.unlockShared(io);
+            const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
+            if (namespace.collections.get(a_name)) |e| {
+                _ = e.refs.fetchAdd(1, .acq_rel);
+                a_held = e;
+            }
+            if (namespace.collections.get(b_name)) |e| {
+                _ = e.refs.fetchAdd(1, .acq_rel);
+                b_held = e;
+            }
+        }
+        defer if (a_held) |e| e.release();
+        defer if (b_held) |e| e.release();
+        if (a_held == null and b_held == null) {
             return refuse(call, error.NotFound, "index_not_found", "Index `{s}` not found.", .{a_name});
         }
+
+        // Acquire writer mutexes in deterministic pointer order (prevents AB-BA deadlocks).
+        var first_w: ?*Entry = null;
+        var second_w: ?*Entry = null;
+        if (a_held != null and b_held != null) {
+            if (@intFromPtr(a_held.?) < @intFromPtr(b_held.?)) {
+                first_w = a_held;
+                second_w = b_held;
+            } else {
+                first_w = b_held;
+                second_w = a_held;
+            }
+        } else {
+            first_w = a_held orelse b_held;
+        }
+        if (first_w) |fw| try call.lockWriter(fw);
+        defer if (first_w) |fw| fw.writer.unlock(io);
+        if (second_w) |sw| try call.lockWriter(sw);
+        defer if (second_w) |sw| sw.writer.unlock(io);
+
+        node.lock.lockUncancelable(io);
+        defer node.lock.unlock(io);
+        const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
+        const a_entry = namespace.collections.get(a_name);
+        const b_entry = namespace.collections.get(b_name);
+        if (a_entry != a_held or b_entry != b_held) return error.Busy;
+        if (a_entry != null and a_entry.?.dropped.load(.acquire)) return error.NotFound;
+        if (b_entry != null and b_entry.?.dropped.load(.acquire)) return error.NotFound;
+
+        var ns_dir = try node.dir.openDir(io, namespace.name, .{});
+        defer ns_dir.close(io);
         var tmp_buf: [160]u8 = undefined;
         const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".swap-{s}", .{a_name});
         ns_dir.deleteTree(io, tmp_name) catch {};
         if (a_entry != null and b_entry != null) {
+            const new_a = try node.gpa.dupe(u8, b_name);
+            errdefer node.gpa.free(new_a);
+            const new_b = try node.gpa.dupe(u8, a_name);
+            errdefer node.gpa.free(new_b);
+            try a_entry.?.retired_names.ensureUnusedCapacity(node.gpa, 1);
+            try b_entry.?.retired_names.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(a_name, ns_dir, tmp_name, io);
             try ns_dir.rename(b_name, ns_dir, a_name, io);
             try ns_dir.rename(tmp_name, ns_dir, b_name, io);
             _ = namespace.collections.remove(a_name);
             _ = namespace.collections.remove(b_name);
-            const new_a = try node.gpa.dupe(u8, b_name);
-            const new_b = try node.gpa.dupe(u8, a_name);
-            node.gpa.free(a_entry.?.name);
-            node.gpa.free(b_entry.?.name);
+            a_entry.?.retired_names.appendAssumeCapacity(a_entry.?.name);
+            b_entry.?.retired_names.appendAssumeCapacity(b_entry.?.name);
             a_entry.?.name = new_a;
             b_entry.?.name = new_b;
             try namespace.collections.put(node.gpa, a_entry.?.name, a_entry.?);
@@ -972,23 +1036,31 @@ fn swapIndexes(call: *Call) !void {
             server.add(&a_entry.?.generation, 1);
             server.add(&b_entry.?.generation, 1);
         } else if (a_entry) |ae| {
+            const new_name = try node.gpa.dupe(u8, b_name);
+            errdefer node.gpa.free(new_name);
+            try ae.retired_names.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(a_name, ns_dir, b_name, io);
             _ = namespace.collections.remove(a_name);
-            const new_name = try node.gpa.dupe(u8, b_name);
-            node.gpa.free(ae.name);
+            ae.retired_names.appendAssumeCapacity(ae.name);
             ae.name = new_name;
             try namespace.collections.put(node.gpa, ae.name, ae);
             server.add(&ae.generation, 1);
         } else if (b_entry) |be| {
+            const new_name = try node.gpa.dupe(u8, a_name);
+            errdefer node.gpa.free(new_name);
+            try be.retired_names.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(b_name, ns_dir, a_name, io);
             _ = namespace.collections.remove(b_name);
-            const new_name = try node.gpa.dupe(u8, a_name);
-            node.gpa.free(be.name);
+            be.retired_names.appendAssumeCapacity(be.name);
             be.name = new_name;
             try namespace.collections.put(node.gpa, be.name, be);
             server.add(&be.generation, 1);
         }
     }
+    node.lock.lockUncancelable(io);
+    defer node.lock.unlock(io);
+    const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
+    const extras = try getExtras(node, namespace);
     const task_uid = try extras.record(node, null, "indexSwap", "{}", now_s, started_ns, null);
     return writeEnqueuedTask(call, task_uid, null, "indexSwap", now_s);
 }
