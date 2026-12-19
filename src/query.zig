@@ -1076,7 +1076,11 @@ fn readInOrder(
                 };
                 break :least if (it.descending) ~ends[1] else ends[0];
             },
-            .distance => |it| columns.floatKey(columns.atLeast(it.from, from.bucketBox(bucket))),
+            .distance => |it| blk: {
+                const a_low = columns.atLeastAFast(it.from, cos_lat1, from.bucketBox(bucket));
+                const m_low = 2.0 * columns.earth_radius * std.math.asin(@min(1.0, @sqrt(a_low)));
+                break :blk columns.floatKey(m_low);
+            },
         } };
     }
     std.sort.pdq(Bucket, buckets, {}, Bucket.before);

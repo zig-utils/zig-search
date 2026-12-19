@@ -159,38 +159,50 @@ fn replaceSuffix(buf: []u8, len: usize, suffix_len: usize, replacement: []const 
 fn stemEnglish(buf: []u8, init_len: usize) usize {
     var len = init_len;
 
-    // Porter2 exceptions (invariant & irregular words).
-    const invariants = [_][]const u8{
-        "sky",     "news",   "howe",    "atlas",   "cosmos",  "bias",    "andes",
-        "inning",  "outing", "canning", "herring", "earring", "proceed", "exceed",
-        "succeed",
-    };
-    for (invariants) |inv| {
-        if (std.mem.eql(u8, buf[0..len], inv)) return len;
-    }
-    const irregulars = [_]struct { []const u8, []const u8 }{
-        .{ "skis", "ski" },
-        .{ "skies", "sky" },
-        .{ "dying", "die" },
-        .{ "lying", "lie" },
-        .{ "tying", "tie" },
-        .{ "idly", "idl" },
-        .{ "gently", "gentl" },
-        .{ "ugly", "ugli" },
-        .{ "early", "earli" },
-        .{ "only", "onli" },
-        .{ "singly", "singl" },
-        .{ "running", "run" },
-        .{ "ran", "run" },
-        .{ "children", "child" },
-        .{ "mice", "mous" },
-        .{ "geese", "goos" },
-        .{ "feet", "foot" },
-        .{ "teeth", "tooth" },
-    };
-    for (irregulars) |pair| {
-        if (std.mem.eql(u8, buf[0..len], pair[0])) {
-            return replaceSuffix(buf, len, len, pair[1]);
+    // Porter2 exceptions (invariant & irregular words), dispatched by length and final byte.
+    if (len >= 3 and len <= 8) {
+        const w = buf[0..len];
+        switch (w[len - 1]) {
+            'y' => {
+                if (std.mem.eql(u8, w, "sky")) return len;
+                if (std.mem.eql(u8, w, "idly")) return replaceSuffix(buf, len, len, "idl");
+                if (std.mem.eql(u8, w, "gently")) return replaceSuffix(buf, len, len, "gentl");
+                if (std.mem.eql(u8, w, "ugly")) return replaceSuffix(buf, len, len, "ugli");
+                if (std.mem.eql(u8, w, "early")) return replaceSuffix(buf, len, len, "earli");
+                if (std.mem.eql(u8, w, "only")) return replaceSuffix(buf, len, len, "onli");
+                if (std.mem.eql(u8, w, "singly")) return replaceSuffix(buf, len, len, "singl");
+            },
+            's' => {
+                if (std.mem.eql(u8, w, "news") or std.mem.eql(u8, w, "atlas") or std.mem.eql(u8, w, "cosmos") or std.mem.eql(u8, w, "bias") or std.mem.eql(u8, w, "andes")) return len;
+                if (std.mem.eql(u8, w, "skis")) return replaceSuffix(buf, len, len, "ski");
+                if (std.mem.eql(u8, w, "skies")) return replaceSuffix(buf, len, len, "sky");
+            },
+            'e' => {
+                if (std.mem.eql(u8, w, "howe")) return len;
+                if (std.mem.eql(u8, w, "mice")) return replaceSuffix(buf, len, len, "mous");
+                if (std.mem.eql(u8, w, "geese")) return replaceSuffix(buf, len, len, "goos");
+            },
+            'g' => {
+                if (std.mem.eql(u8, w, "inning") or std.mem.eql(u8, w, "outing") or std.mem.eql(u8, w, "canning") or std.mem.eql(u8, w, "herring") or std.mem.eql(u8, w, "earring")) return len;
+                if (std.mem.eql(u8, w, "dying")) return replaceSuffix(buf, len, len, "die");
+                if (std.mem.eql(u8, w, "lying")) return replaceSuffix(buf, len, len, "lie");
+                if (std.mem.eql(u8, w, "tying")) return replaceSuffix(buf, len, len, "tie");
+                if (std.mem.eql(u8, w, "running")) return replaceSuffix(buf, len, len, "run");
+            },
+            'd' => {
+                if (std.mem.eql(u8, w, "proceed") or std.mem.eql(u8, w, "exceed") or std.mem.eql(u8, w, "succeed")) return len;
+            },
+            'n' => {
+                if (std.mem.eql(u8, w, "ran")) return replaceSuffix(buf, len, len, "run");
+                if (std.mem.eql(u8, w, "children")) return replaceSuffix(buf, len, len, "child");
+            },
+            't' => {
+                if (std.mem.eql(u8, w, "feet")) return replaceSuffix(buf, len, len, "foot");
+            },
+            'h' => {
+                if (std.mem.eql(u8, w, "teeth")) return replaceSuffix(buf, len, len, "tooth");
+            },
+            else => {},
         }
     }
 
@@ -218,40 +230,42 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
     }
 
     // Step 1b: -eed, -eedly, -ed, -edly, -ing, -ingly.
-    const step1b_long = [_]struct { []const u8, bool }{
-        .{ "eedly", true },
-        .{ "ingly", false },
-        .{ "edly", false },
-        .{ "eed", true },
-        .{ "ing", false },
-        .{ "ed", false },
-    };
-    for (step1b_long) |rule| {
-        const suf = rule[0];
-        if (len > suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
-            const stem_end = len - suf.len;
-            if (rule[1]) {
-                if (stem_end >= r1) len = replaceSuffix(buf, len, suf.len, "ee");
-            } else if (containsVowel(buf[0..stem_end])) {
-                len = stem_end;
-                if (std.mem.endsWith(u8, buf[0..len], "at") or
-                    std.mem.endsWith(u8, buf[0..len], "bl") or
-                    std.mem.endsWith(u8, buf[0..len], "iz"))
-                {
-                    if (len < buf.len) {
-                        buf[len] = 'e';
-                        len += 1;
-                    }
-                } else if (isDouble(buf[0..len])) {
-                    len -= 1;
-                } else if (isShortWord(buf[0..len], r1)) {
-                    if (len < buf.len) {
-                        buf[len] = 'e';
-                        len += 1;
+    if (len > 2 and (buf[len - 1] == 'y' or buf[len - 1] == 'd' or buf[len - 1] == 'g')) {
+        const step1b_long = [_]struct { []const u8, bool }{
+            .{ "eedly", true },
+            .{ "ingly", false },
+            .{ "edly", false },
+            .{ "eed", true },
+            .{ "ing", false },
+            .{ "ed", false },
+        };
+        for (step1b_long) |rule| {
+            const suf = rule[0];
+            if (len > suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
+                const stem_end = len - suf.len;
+                if (rule[1]) {
+                    if (stem_end >= r1) len = replaceSuffix(buf, len, suf.len, "ee");
+                } else if (containsVowel(buf[0..stem_end])) {
+                    len = stem_end;
+                    if (std.mem.endsWith(u8, buf[0..len], "at") or
+                        std.mem.endsWith(u8, buf[0..len], "bl") or
+                        std.mem.endsWith(u8, buf[0..len], "iz"))
+                    {
+                        if (len < buf.len) {
+                            buf[len] = 'e';
+                            len += 1;
+                        }
+                    } else if (isDouble(buf[0..len])) {
+                        len -= 1;
+                    } else if (isShortWord(buf[0..len], r1)) {
+                        if (len < buf.len) {
+                            buf[len] = 'e';
+                            len += 1;
+                        }
                     }
                 }
+                break;
             }
-            break;
         }
     }
 
@@ -260,86 +274,124 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
         buf[len - 1] = 'i';
     }
 
-    // Step 2: Derivational suffixes in R1 (longest match first).
-    const step2_rules = [_]struct { []const u8, []const u8 }{
-        .{ "ational", "ate" },
-        .{ "tional", "tion" },
-        .{ "ization", "ize" },
-        .{ "iveness", "ive" },
-        .{ "fulness", "ful" },
-        .{ "ousness", "ous" },
-        .{ "biliti", "ble" },
-        .{ "lessli", "less" },
-        .{ "entli", "ent" },
-        .{ "ation", "ate" },
-        .{ "alism", "al" },
-        .{ "aliti", "al" },
-        .{ "ousli", "ous" },
-        .{ "iviti", "ive" },
-        .{ "fulli", "ful" },
-        .{ "enci", "ence" },
-        .{ "anci", "ance" },
-        .{ "abli", "able" },
-        .{ "izer", "ize" },
-        .{ "ator", "ate" },
-        .{ "alli", "al" },
-        .{ "bli", "ble" },
-    };
-    var step2_matched = false;
-    for (step2_rules) |rule| {
-        if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
-            if (len - rule[0].len >= r1) {
-                len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+    // Step 2: Derivational suffixes in R1 (longest match first, dispatched by final byte).
+    if (len >= 3) {
+        const Rule2 = struct { []const u8, []const u8 };
+        const matched_rules: []const Rule2 = switch (buf[len - 1]) {
+            'l' => &.{
+                .{ "ational", "ate" },
+                .{ "tional", "tion" },
+            },
+            'n' => &.{
+                .{ "ization", "ize" },
+                .{ "ation", "ate" },
+            },
+            's' => &.{
+                .{ "iveness", "ive" },
+                .{ "fulness", "ful" },
+                .{ "ousness", "ous" },
+            },
+            'i' => &.{
+                .{ "biliti", "ble" },
+                .{ "lessli", "less" },
+                .{ "entli", "ent" },
+                .{ "aliti", "al" },
+                .{ "ousli", "ous" },
+                .{ "iviti", "ive" },
+                .{ "fulli", "ful" },
+                .{ "enci", "ence" },
+                .{ "anci", "ance" },
+                .{ "abli", "able" },
+                .{ "alli", "al" },
+                .{ "bli", "ble" },
+            },
+            'm' => &.{
+                .{ "alism", "al" },
+            },
+            'r' => &.{
+                .{ "izer", "ize" },
+                .{ "ator", "ate" },
+            },
+            else => &.{},
+        };
+        var step2_matched = false;
+        for (matched_rules) |rule| {
+            if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
+                if (len - rule[0].len >= r1) {
+                    len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+                }
+                step2_matched = true;
+                break;
             }
-            step2_matched = true;
-            break;
         }
-    }
-    if (!step2_matched and len >= 4 and std.mem.endsWith(u8, buf[0..len], "ogi") and len - 3 >= r1 and buf[len - 4] == 'l') {
-        len -= 1; // logi -> log
-    } else if (!step2_matched and len >= 3 and std.mem.endsWith(u8, buf[0..len], "li") and len - 2 >= r1 and isLiEnding(buf[len - 3])) {
-        len -= 2;
+        if (!step2_matched and buf[len - 1] == 'i') {
+            if (len >= 4 and std.mem.endsWith(u8, buf[0..len], "ogi") and len - 3 >= r1 and buf[len - 4] == 'l') {
+                len -= 1; // logi -> log
+            } else if (std.mem.endsWith(u8, buf[0..len], "li") and len - 2 >= r1 and isLiEnding(buf[len - 3])) {
+                len -= 2;
+            }
+        }
     }
 
     // Step 3: -ational, -tional, -alize, -icate, -iciti, -ical, -ful, -ness, -ative.
-    const step3_rules = [_]struct { []const u8, []const u8, bool }{
-        .{ "ational", "ate", false },
-        .{ "tional", "tion", false },
-        .{ "alize", "al", false },
-        .{ "icate", "ic", false },
-        .{ "iciti", "ic", false },
-        .{ "ative", "", true }, // requires R2
-        .{ "ical", "ic", false },
-        .{ "ness", "", false },
-        .{ "ful", "", false },
-    };
-    for (step3_rules) |rule| {
-        if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
-            const need = if (rule[2]) r2 else r1;
-            if (len - rule[0].len >= need) {
-                len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+    if (len >= 3) {
+        const Rule3 = struct { []const u8, []const u8, bool };
+        const step3_rules: []const Rule3 = switch (buf[len - 1]) {
+            'l' => &.{
+                .{ "ational", "ate", false },
+                .{ "tional", "tion", false },
+                .{ "ical", "ic", false },
+                .{ "ful", "", false },
+            },
+            'e' => &.{
+                .{ "alize", "al", false },
+                .{ "icate", "ic", false },
+                .{ "ative", "", true }, // requires R2
+            },
+            'i' => &.{
+                .{ "iciti", "ic", false },
+            },
+            's' => &.{
+                .{ "ness", "", false },
+            },
+            else => &.{},
+        };
+        for (step3_rules) |rule| {
+            if (len >= rule[0].len and std.mem.endsWith(u8, buf[0..len], rule[0])) {
+                const need = if (rule[2]) r2 else r1;
+                if (len - rule[0].len >= need) {
+                    len = replaceSuffix(buf, len, rule[0].len, rule[1]);
+                }
+                break;
             }
-            break;
         }
     }
 
     // Step 4: Remove residual suffixes in R2.
-    const step4_suffixes = [_][]const u8{
-        "ement", "ance", "ence", "able", "ible", "ment", "ant", "ent",
-        "ism",   "ate",  "iti",  "ous",  "ive",  "ize",  "al",  "er",
-        "ic",
-    };
-    var step4_matched = false;
-    for (step4_suffixes) |suf| {
-        if (len >= suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
-            if (len - suf.len >= r2) len -= suf.len;
-            step4_matched = true;
-            break;
+    if (len >= 2) {
+        const step4_suffixes: []const []const u8 = switch (buf[len - 1]) {
+            't' => &.{ "ement", "ment", "ant", "ent" },
+            'e' => &.{ "ance", "ence", "able", "ible", "ate", "ive", "ize" },
+            'm' => &.{"ism"},
+            'i' => &.{"iti"},
+            's' => &.{"ous"},
+            'l' => &.{"al"},
+            'r' => &.{"er"},
+            'c' => &.{"ic"},
+            else => &.{},
+        };
+        var step4_matched = false;
+        for (step4_suffixes) |suf| {
+            if (len >= suf.len and std.mem.endsWith(u8, buf[0..len], suf)) {
+                if (len - suf.len >= r2) len -= suf.len;
+                step4_matched = true;
+                break;
+            }
         }
-    }
-    if (!step4_matched and len >= 4 and std.mem.endsWith(u8, buf[0..len], "ion") and len - 3 >= r2) {
-        const prev = buf[len - 4];
-        if (prev == 's' or prev == 't') len -= 3;
+        if (!step4_matched and buf[len - 1] == 'n' and len >= 4 and std.mem.endsWith(u8, buf[0..len], "ion") and len - 3 >= r2) {
+            const prev = buf[len - 4];
+            if (prev == 's' or prev == 't') len -= 3;
+        }
     }
 
     // Step 5: Trailing 'e' and double 'l'.

@@ -799,14 +799,23 @@ pub const Column = struct {
         };
     }
 
-    /// Latitude and longitude in degrees.
-    pub fn geo(self: *const Column, doc: u32) ?[2]f64 {
+    /// Raw fixed-point latitude and longitude (`degrees * geo_scale`).
+    pub inline fn geoRaw(self: *const Column, doc: u32) ?[2]i32 {
         std.debug.assert(self.kind == .geo);
         if (!self.has(doc)) return null;
         const at = self.values[@as(usize, doc) * 8 ..];
         return .{
-            @as(f64, @floatFromInt(std.mem.readInt(i32, at[0..4], .little))) / geo_scale,
-            @as(f64, @floatFromInt(std.mem.readInt(i32, at[4..8], .little))) / geo_scale,
+            std.mem.readInt(i32, at[0..4], .little),
+            std.mem.readInt(i32, at[4..8], .little),
+        };
+    }
+
+    /// Latitude and longitude in degrees.
+    pub fn geo(self: *const Column, doc: u32) ?[2]f64 {
+        const raw = self.geoRaw(doc) orelse return null;
+        return .{
+            @as(f64, @floatFromInt(raw[0])) / geo_scale,
+            @as(f64, @floatFromInt(raw[1])) / geo_scale,
         };
     }
 

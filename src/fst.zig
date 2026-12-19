@@ -65,9 +65,47 @@ pub const Transition = struct {
     target: u64,
 };
 
+/// Finds `byte` in a sorted slice of distinct transition labels using linear scan (<=8),
+/// 16-byte SIMD scan (<=64), or branchless binary search (>64).
+inline fn findLabel(labels: []const u8, byte: u8) ?usize {
+    const count = labels.len;
+    if (count <= 8) {
+        for (labels, 0..) |l, i| {
+            if (l == byte) return i;
+            if (l > byte) return null;
+        }
+        return null;
+    }
+    if (count <= 64) {
+        const needle: @Vector(16, u8) = @splat(byte);
+        var pos: usize = 0;
+        while (pos + 16 <= count) : (pos += 16) {
+            const chunk: @Vector(16, u8) = labels[pos..][0..16].*;
+            const mask: u16 = @bitCast(chunk == needle);
+            if (mask != 0) return pos + @ctz(mask);
+            if (labels[pos + 15] > byte) return null;
+        }
+        while (pos < count) : (pos += 1) {
+            const l = labels[pos];
+            if (l == byte) return pos;
+            if (l > byte) return null;
+        }
+        return null;
+    }
+    var lo: usize = 0;
+    var hi: usize = count;
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        const lt = labels[mid] < byte;
+        lo = if (lt) mid + 1 else lo;
+        hi = if (lt) hi else mid;
+    }
+    if (lo < count and labels[lo] == byte) return lo;
+    return null;
+}
+
 /// A node read in place.
 pub const Node = struct {
-    data: []const u8,
     final: bool,
     final_out: u64,
     count: u16,
@@ -86,7 +124,6 @@ pub const Node = struct {
         const header = data[end];
         if (header & 0xC0 == 0xC0) {
             return .{
-                .data = data,
                 .final = false,
                 .final_out = 0,
                 .count = 1,
@@ -105,7 +142,6 @@ pub const Node = struct {
             const targets = end - 1 - addr_width;
             const outs = targets - out_width;
             return .{
-                .data = data,
                 .final = false,
                 .final_out = 0,
                 .count = 1,
@@ -133,7 +169,6 @@ pub const Node = struct {
         const targets = outs - @as(usize, count) * addr_width;
         const labels = targets - count;
         return .{
-            .data = data,
             .final = final,
             .final_out = final_out,
             .count = count,
@@ -148,36 +183,23 @@ pub const Node = struct {
     }
 
     /// The transition at `index`, in label order.
-    pub fn at(self: *const Node, index: usize) Transition {
-        const label = self.data[self.labels + index];
+    pub fn at(self: *const Node, data: []const u8, index: usize) Transition {
+        const label = data[self.labels + index];
         return switch (self.kind) {
             .one_next => .{ .label = label, .out = 0, .target = self.start - 1 },
             .one, .any => .{
                 .label = label,
-                .out = readUint(self.data, self.outs + index * self.out_width, self.out_width),
-                .target = self.start - readUint(self.data, self.targets + index * self.addr_width, self.addr_width),
+                .out = readUint(data, self.outs + index * self.out_width, self.out_width),
+                .target = self.start - readUint(data, self.targets + index * self.addr_width, self.addr_width),
             },
         };
     }
 
     /// The transition on `label`, if there is one.
-    pub fn find(self: *const Node, label: u8) ?Transition {
-        const labels = self.data[self.labels..][0..self.count];
-        if (labels.len <= 8) {
-            for (labels, 0..) |l, i| {
-                if (l == label) return self.at(i);
-                if (l > label) return null;
-            }
-            return null;
-        }
-        var lo: usize = 0;
-        var hi: usize = labels.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (labels[mid] < label) lo = mid + 1 else hi = mid;
-        }
-        if (lo < labels.len and labels[lo] == label) return self.at(lo);
-        return null;
+    pub fn find(self: *const Node, data: []const u8, label: u8) ?Transition {
+        const labels = data[self.labels..][0..self.count];
+        const idx = findLabel(labels, label) orelse return null;
+        return self.at(data, idx);
     }
 };
 
@@ -239,29 +261,7 @@ pub const Fst = struct {
             const targets = outs - count * addr_width;
             const labels_start = targets - count;
             const labels = data[labels_start..][0..count];
-            var idx: usize = undefined;
-            if (count <= 8) {
-                var found: ?usize = null;
-                for (labels, 0..) |l, i| {
-                    if (l == byte) {
-                        found = i;
-                        break;
-                    }
-                    if (l > byte) return null;
-                }
-                idx = found orelse return null;
-            } else {
-                var lo: usize = 0;
-                var hi: usize = count;
-                while (lo < hi) {
-                    const mid = lo + ((hi - lo) >> 1);
-                    const lt = labels[mid] < byte;
-                    lo = if (lt) mid + 1 else lo;
-                    hi = if (lt) hi else mid;
-                }
-                if (lo >= count or labels[lo] != byte) return null;
-                idx = lo;
-            }
+            const idx = findLabel(labels, byte) orelse return null;
             if (out_width != 0) out += readUint(data, outs + idx * out_width, out_width);
             addr = labels_start - @as(usize, @intCast(readUint(data, targets + idx * addr_width, addr_width)));
         }
@@ -385,6 +385,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
         depth: usize = 0,
         key: [max_key_len]u8 = undefined,
         started: bool = false,
+        last_state: Automaton.State = undefined,
 
         const Self = @This();
         const Frame = struct {
@@ -399,7 +400,13 @@ pub fn Stream(comptime AutomatonPtr: type) type {
             return .{ .fst = fst, .automaton = automaton };
         }
 
+        /// Automaton state for the entry most recently returned by `next()`.
+        pub inline fn currentState(self: *const Self) Automaton.State {
+            return self.last_state;
+        }
+
         pub fn next(self: *Self) ?Entry {
+            const data = self.fst.data;
             if (!self.started) {
                 self.started = true;
                 var state = self.automaton.start();
@@ -411,7 +418,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     const p = self.automaton.prefix;
                     if (p.len > max_key_len) return null;
                     for (p, 0..) |byte, i| {
-                        const t = node.find(byte) orelse return null;
+                        const t = node.find(data, byte) orelse return null;
                         self.key[i] = byte;
                         out += t.out;
                         node = self.fst.node(t.target);
@@ -420,17 +427,18 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     self.frames[0] = .{ .node = node, .next = 0, .key_len = @intCast(p.len), .out = out, .state = state };
                     self.depth = 1;
                     if (node.final) {
+                        self.last_state = state;
                         return .{ .key = self.key[0..p.len], .value = out + node.final_out };
                     }
                 } else {
                     self.frames[0] = .{ .node = node, .next = 0, .key_len = 0, .out = 0, .state = state };
                     self.depth = 1;
                     if (node.final and self.automaton.isMatch(state)) {
+                        self.last_state = state;
                         return .{ .key = self.key[0..0], .value = node.final_out };
                     }
                 }
             }
-            const data = self.fst.data;
             if (Automaton == Prefix) {
                 // Tight subtree DFS with zero automaton calls, leaf fast-return, and chain collapse.
                 while (self.depth > 0) {
@@ -439,7 +447,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         self.depth -= 1;
                         continue;
                     }
-                    const t = frame.node.at(frame.next);
+                    const t = frame.node.at(data, frame.next);
                     frame.next += 1;
                     var key_len: usize = frame.key_len;
                     self.key[key_len] = t.label;
@@ -448,7 +456,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     var child = Node.read(data, t.target);
                     // Collapse non-final single-child chains inline without pushing stack frames.
                     while (!child.final and child.count == 1 and key_len < max_key_len) {
-                        const ct = child.at(0);
+                        const ct = child.at(data, 0);
                         self.key[key_len] = ct.label;
                         key_len += 1;
                         out += ct.out;
@@ -456,6 +464,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     }
                     if (child.count == 0) {
                         if (child.final) {
+                            self.last_state = frame.state;
                             return .{ .key = self.key[0..key_len], .value = out + child.final_out };
                         }
                         continue;
@@ -463,6 +472,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(key_len), .out = out, .state = frame.state };
                     self.depth += 1;
                     if (child.final) {
+                        self.last_state = frame.state;
                         return .{ .key = self.key[0..key_len], .value = out + child.final_out };
                     }
                 }
@@ -478,7 +488,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                 // Levenshtein prefix mode once distance <= max), skip `accept()` for the subtree!
                 if (comptime @hasDecl(Automaton, "matchesAll")) {
                     if (self.automaton.matchesAll(frame.state)) {
-                        const t = frame.node.at(frame.next);
+                        const t = frame.node.at(data, frame.next);
                         frame.next += 1;
                         var key_len: usize = frame.key_len;
                         self.key[key_len] = t.label;
@@ -486,7 +496,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         var out = frame.out + t.out;
                         var child = Node.read(data, t.target);
                         while (!child.final and child.count == 1 and key_len < max_key_len) {
-                            const ct = child.at(0);
+                            const ct = child.at(data, 0);
                             self.key[key_len] = ct.label;
                             key_len += 1;
                             out += ct.out;
@@ -494,6 +504,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         }
                         if (child.count == 0) {
                             if (child.final) {
+                                self.last_state = frame.state;
                                 return .{ .key = self.key[0..key_len], .value = out + child.final_out };
                             }
                             continue;
@@ -501,6 +512,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(key_len), .out = out, .state = frame.state };
                         self.depth += 1;
                         if (child.final) {
+                            self.last_state = frame.state;
                             return .{ .key = self.key[0..key_len], .value = out + child.final_out };
                         }
                         continue;
@@ -509,7 +521,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                 if (comptime @hasDecl(Automaton, "requiredByte")) {
                     if (self.automaton.requiredByte(frame.state)) |req| {
                         frame.next = frame.node.count;
-                        const t = frame.node.find(req) orelse {
+                        const t = frame.node.find(data, req) orelse {
                             self.depth -= 1;
                             continue;
                         };
@@ -525,6 +537,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         const child = Node.read(data, t.target);
                         if (child.count == 0) {
                             if (child.final and self.automaton.isMatch(state)) {
+                                self.last_state = state;
                                 return .{ .key = self.key[0..next_len], .value = out + child.final_out };
                             }
                             continue;
@@ -532,6 +545,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(next_len), .out = out, .state = state };
                         self.depth += 1;
                         if (child.final and self.automaton.isMatch(state)) {
+                            self.last_state = state;
                             return .{ .key = self.key[0..next_len], .value = out + child.final_out };
                         }
                         continue;
@@ -543,7 +557,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                 const state = self.automaton.accept(frame.state, label);
                 if (!self.automaton.canMatch(state)) continue;
 
-                const t = frame.node.at(idx);
+                const t = frame.node.at(data, idx);
                 const key_len: usize = frame.key_len;
                 self.key[key_len] = label;
                 const next_len = key_len + 1;
@@ -551,6 +565,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                 const child = Node.read(data, t.target);
                 if (child.count == 0) {
                     if (child.final and self.automaton.isMatch(state)) {
+                        self.last_state = state;
                         return .{ .key = self.key[0..next_len], .value = out + child.final_out };
                     }
                     continue;
@@ -558,6 +573,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                 self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(next_len), .out = out, .state = state };
                 self.depth += 1;
                 if (child.final and self.automaton.isMatch(state)) {
+                    self.last_state = state;
                     return .{ .key = self.key[0..next_len], .value = out + child.final_out };
                 }
             }
@@ -724,7 +740,7 @@ pub const Builder = struct {
         if (existing.final != pending.final or existing.count != pending.trans.items.len) return false;
         if (existing.final and existing.final_out != pending.final_out) return false;
         for (pending.trans.items, 0..) |t, i| {
-            const other = existing.at(i);
+            const other = existing.at(self.out.items, i);
             if (other.label != t.label or other.out != t.out or other.target != t.target) return false;
         }
         return true;

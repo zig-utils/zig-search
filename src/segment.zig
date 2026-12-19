@@ -3051,7 +3051,10 @@ const Searcher = struct {
                 var stream = candidate.dictionary.search(&automaton);
                 while (stream.next()) |entry| {
                     if (self.stop) |stop| if (stop.now()) break;
-                    const typos = automaton.distanceOf(entry.key);
+                    const typos = if (!word.as_prefix)
+                        automaton.distance(stream.currentState())
+                    else
+                        automaton.distanceOf(entry.key);
                     if (typos == 0) continue;
                     try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = typos, .exact = false });
                 }

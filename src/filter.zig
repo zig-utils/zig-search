@@ -379,6 +379,11 @@ pub const Filter = struct {
             centre: [2]f64,
             metres: f64,
             box: [2][2]f64,
+            lat_lo: i32,
+            lat_hi: i32,
+            lng_lo: i32,
+            lng_hi: i32,
+            wraps_dateline: bool,
             lat1_rad: f64,
             cos_lat1: f64,
             lng1_deg: f64,
@@ -835,11 +840,17 @@ pub const Filter = struct {
                     const a_t = s * s;
                     break :blk .{ a_t - 1e-11, a_t + 1e-11 };
                 };
+                const box = columns.boxAround(geo.centre, geo.metres);
                 return put(arena, tests, .{ .geo_radius = .{
                     .column = column,
                     .centre = geo.centre,
                     .metres = geo.metres,
-                    .box = columns.boxAround(geo.centre, geo.metres),
+                    .box = box,
+                    .lat_lo = clampGeoI32(@floor(box[0][0] * columns.geo_scale) - 1.0, -900_000_000, 900_000_000),
+                    .lat_hi = clampGeoI32(@ceil(box[1][0] * columns.geo_scale) + 1.0, -900_000_000, 900_000_000),
+                    .lng_lo = clampGeoI32(@floor(box[0][1] * columns.geo_scale) - 1.0, -1_800_000_000, 1_800_000_000),
+                    .lng_hi = clampGeoI32(@ceil(box[1][1] * columns.geo_scale) + 1.0, -1_800_000_000, 1_800_000_000),
+                    .wraps_dateline = box[0][1] > box[1][1],
                     .lat1_rad = lat1_rad,
                     .cos_lat1 = @cos(lat1_rad),
                     .lng1_deg = lng1_deg,
@@ -1000,7 +1011,17 @@ pub const Filter = struct {
                 return false;
             },
             .geo_radius => |it| {
-                const point = it.column.geo(doc) orelse return false;
+                const raw = it.column.geoRaw(doc) orelse return false;
+                if (raw[0] < it.lat_lo or raw[0] > it.lat_hi) return false;
+                if (!it.wraps_dateline) {
+                    if (raw[1] < it.lng_lo or raw[1] > it.lng_hi) return false;
+                } else {
+                    if (raw[1] < it.lng_lo and raw[1] > it.lng_hi) return false;
+                }
+                const point: [2]f64 = .{
+                    @as(f64, @floatFromInt(raw[0])) / columns.geo_scale,
+                    @as(f64, @floatFromInt(raw[1])) / columns.geo_scale,
+                };
                 if (!inBox(point, it.box[0], it.box[1])) return false;
                 const a = columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_deg, point);
                 if (a <= it.a_min) return true;
@@ -1031,6 +1052,12 @@ pub const Filter = struct {
         return self.passes(doc);
     }
 };
+
+fn clampGeoI32(scaled: f64, lo: i32, hi: i32) i32 {
+    if (std.math.isNan(scaled) or scaled <= @as(f64, @floatFromInt(lo))) return lo;
+    if (scaled >= @as(f64, @floatFromInt(hi))) return hi;
+    return @intFromFloat(scaled);
+}
 
 /// Whether a value from `bounds[0]` to `bounds[1]` can pass the comparison.
 fn reaches(comptime T: type, bounds: [2]T, op: Op, wanted: T) bool {
