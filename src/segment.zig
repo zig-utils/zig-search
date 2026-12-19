@@ -721,7 +721,7 @@ pub const Builder = struct {
                 i = end;
             }
         }
-        std.mem.sort(PrefixGroup, groups.items, {}, PrefixGroup.lessThan);
+        std.sort.pdq(PrefixGroup, groups.items, {}, PrefixGroup.lessThan);
 
         const pref_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(groups.items.len * 2, 64, 1 << 14));
         var dictionary = try fst.Builder.init(self.allocator, .{ .registry_cells = pref_cells });
@@ -905,7 +905,7 @@ pub const Builder = struct {
                 }
             }
             // Of a term and a start that are near more than once, the nearest counts.
-            std.mem.sort(Near, here.items, {}, Near.lessThan);
+            std.sort.pdq(Near, here.items, {}, Near.lessThan);
             for (here.items, 0..) |one, i| {
                 if (i > 0 and here.items[i - 1].term == one.term and here.items[i - 1].start == one.start) continue;
                 try near.append(self.allocator, one);
@@ -949,7 +949,7 @@ pub const Builder = struct {
             try out.appendSlice(self.allocator, list.items);
             first = end;
         }
-        std.mem.sort(PairKey, keys.items, {}, PairKey.lessThan);
+        std.sort.pdq(PairKey, keys.items, {}, PairKey.lessThan);
         for (keys.items) |key| try dictionary.insert(key.key, key.offset);
         return dictionary.finish();
     }
@@ -2357,7 +2357,7 @@ pub const Segment = struct {
         // The lists only go forward.
         const order = try arena.alloc(u32, docs.len);
         for (order, 0..) |*slot, i| slot.* = @intCast(i);
-        std.mem.sort(u32, order, docs, struct {
+        std.sort.pdq(u32, order, docs, struct {
             fn lessThan(of: []const u32, a: u32, b: u32) bool {
                 return of[a] < of[b];
             }
@@ -2592,7 +2592,7 @@ pub const Segment = struct {
 
 /// The best `limit` of `found`, where a document found more than one way keeps its best score.
 fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, tie: ?Tie) !SearchResult {
-    std.mem.sort(Found, found, tie, Found.before);
+    std.sort.pdq(Found, found, tie, Found.before);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var docs: std.ArrayList(u32) = .empty;
     var scores: std.ArrayList(Score) = .empty;
@@ -3003,7 +3003,7 @@ const Searcher = struct {
 
     /// Sorts a word's posting lists best first and groups the ones that score the same.
     fn classesOf(self: *Searcher, found: []Source) ![]Class {
-        std.mem.sort(Source, found, self.rules, Source.better);
+        std.sort.pdq(Source, found, self.rules, Source.better);
         var classes: std.ArrayList(Class) = .empty;
         var first: usize = 0;
         while (first < found.len) {
@@ -3230,7 +3230,7 @@ const Searcher = struct {
                 try streams.append(self.arena, self.streamOf(.apart, first, second, i, j, max_pair_distance, 0, &.{}));
             }
         }
-        std.mem.sort(Stream, streams.items, {}, Stream.before);
+        std.sort.pdq(Stream, streams.items, {}, Stream.before);
 
         var hits: std.ArrayList(Hit) = .empty;
         var kept: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -3458,7 +3458,7 @@ const Searcher = struct {
         scores: *std.ArrayList(Score),
         taken: *std.AutoHashMapUnmanaged(u32, void),
     ) !bool {
-        std.mem.sort(Source, found, self.rules, Source.better);
+        std.sort.pdq(Source, found, self.rules, Source.better);
         var first: usize = 0;
         while (first < found.len) {
             var end = first + 1;
@@ -3741,7 +3741,7 @@ const Searcher = struct {
                             }
                         }
                     }
-                    std.mem.sort(Keyed, heap.items, {}, struct {
+                    std.sort.pdq(Keyed, heap.items, {}, struct {
                         fn lt(_: void, a: Keyed, b: Keyed) bool {
                             return Keyed.better(a, b);
                         }
@@ -3782,7 +3782,7 @@ const Searcher = struct {
                             }
                         }
                     }
-                    std.mem.sort(u32, heap.items, tie, struct {
+                    std.sort.pdq(u32, heap.items, tie, struct {
                         fn before(by: Tie, a: u32, b: u32) bool {
                             return a != b and by.before(by.context, a, b);
                         }
@@ -4075,7 +4075,7 @@ const Intersection = struct {
         }
         const order = try arena.alloc(usize, unions.items.len);
         for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, unions.items, Union.cheaper);
+        std.sort.pdq(usize, order, unions.items, Union.cheaper);
         return .{ .unions = unions.items, .order = order, .empty = empty };
     }
 
@@ -4083,7 +4083,7 @@ const Intersection = struct {
     fn of(arena: Allocator, unions: []Union) !Intersection {
         const order = try arena.alloc(usize, unions.len);
         for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, unions, Union.cheaper);
+        std.sort.pdq(usize, order, unions, Union.cheaper);
         return .{ .unions = unions, .order = order };
     }
 

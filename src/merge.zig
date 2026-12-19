@@ -475,7 +475,7 @@ const Merger = struct {
             }
         }
         for (open) |slot| if (slot) |group| try groups.append(allocator, group);
-        std.mem.sort(Group, groups.items, {}, Group.lessThan);
+        std.sort.pdq(Group, groups.items, {}, Group.lessThan);
 
         const pref_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(groups.items.len * 2, 64, 1 << 14));
         var prefixes = try fst.Builder.init(allocator, .{ .registry_cells = pref_cells });
@@ -594,7 +594,7 @@ const Merger = struct {
                             }
                         }
                         // Of a start that is near more than once, the nearest counts.
-                        std.mem.sort(Near, here.items, {}, Near.lessThan);
+                        std.sort.pdq(Near, here.items, {}, Near.lessThan);
                         for (here.items, 0..) |one, i| {
                             if (i > 0 and here.items[i - 1].start == one.start) continue;
                             try near.append(allocator, one);
@@ -657,7 +657,7 @@ const Merger = struct {
                 try self.out.varint(self.scratch.items.len);
                 try self.out.all(self.scratch.items);
             }
-            std.mem.sort(PairKey, keys.items, {}, PairKey.lessThan);
+            std.sort.pdq(PairKey, keys.items, {}, PairKey.lessThan);
             for (keys.items) |key| try dictionary.insert(key.key, key.offset);
         }
         return dictionary.finish();

@@ -2982,7 +2982,7 @@ fn candidateValuesFor(arena: Allocator, entry: *Entry, field: Field) !?[]const [
         if (s.len > 0) try vals.append(arena, s);
     }
     // Longest first so multi-word facet values (e.g. "science fiction") win over shorter prefixes.
-    std.mem.sort([]const u8, vals.items, {}, struct {
+    std.sort.pdq([]const u8, vals.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return a.len > b.len;
         }
@@ -3569,7 +3569,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         var list: std.ArrayList(search.collection.Hit) = .empty;
         try list.appendSlice(arena, result.hits);
         // Pins go in by place, the earliest place first.
-        std.mem.sort(Pin, all_includes.items, {}, struct {
+        std.sort.insertion(Pin, all_includes.items, {}, struct {
             fn before(_: void, x: Pin, y: Pin) bool {
                 return x.position < y.position;
             }
@@ -3795,7 +3795,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             };
             if (part.found > 0) try counted.append(arena, .{ .label = range.label, .count = part.found });
         }
-        std.mem.sort(Counted, counted.items, {}, struct {
+        std.sort.pdq(Counted, counted.items, {}, struct {
             fn before(_: void, a: Counted, b: Counted) bool {
                 return a.count > b.count;
             }
@@ -4624,7 +4624,7 @@ fn unionOf(call: *Call, searches: []const Value, body: std.json.ObjectMap) !void
             try hits.append(arena, .{ .search = index, .place = place, .collection = name, .written = text, .value = value });
         }
     }
-    std.mem.sort(UnionHit, hits.items, sorts, unionBefore);
+    std.sort.pdq(UnionHit, hits.items, sorts, unionBefore);
 
     try made.print(arena, "{{\"found\":{d},\"hits\":[", .{found});
     const from = @min(offset, hits.items.len);

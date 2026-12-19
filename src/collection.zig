@@ -1905,7 +1905,7 @@ pub const Collection = struct {
         }
         if (!found_field) return error.UnknownColumn;
         if (views.len > 1) {
-            std.mem.sort(RawVectorHit, all.items, {}, RawVectorHit.lt);
+            std.sort.pdq(RawVectorHit, all.items, {}, RawVectorHit.lt);
         }
         return all.items;
     }

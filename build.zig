@@ -7,21 +7,37 @@ const name = "zig-search";
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug info from release artifacts") orelse (optimize == .fast or optimize == .small);
+    const lto = b.option(bool, "lto", "Enable full link-time optimization") orelse false;
 
     // The version lives in build.zig.zon only; the library reads it from here.
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
+
+    const unwind_tables: ?std.builtin.UnwindTables = if (strip) .none else null;
+    const error_tracing: ?bool = if (strip) false else null;
+    const omit_frame_pointer: ?bool = if (strip) true else null;
 
     // The library module other Zig packages import as `search`.
     const lib_mod = b.addModule("search", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = unwind_tables,
+        .error_tracing = error_tracing,
+        .omit_frame_pointer = omit_frame_pointer,
     });
     lib_mod.addOptions("build_options", options);
 
     // The server's HTTP layer: only the executable uses it, the library does not.
     const http_mod = b.dependency("http", .{ .target = target, .optimize = optimize }).module("http");
+    if (strip) {
+        http_mod.strip = true;
+        http_mod.unwind_tables = .none;
+        http_mod.error_tracing = false;
+        http_mod.omit_frame_pointer = true;
+    }
 
     // Executable.
     const exe = b.addExecutable(.{
@@ -30,9 +46,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
+            .error_tracing = error_tracing,
+            .omit_frame_pointer = omit_frame_pointer,
             .imports = &.{ .{ .name = "search", .module = lib_mod }, .{ .name = "http", .module = http_mod } },
         }),
     });
+    if (lto) exe.lto = .full;
     b.installArtifact(exe);
 
     // What asks a running server so many searches a second: `zig build load -- <port> ...`.
@@ -42,9 +63,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/load.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = unwind_tables,
+            .error_tracing = error_tracing,
+            .omit_frame_pointer = omit_frame_pointer,
             .imports = &.{.{ .name = "http", .module = http_mod }},
         }),
     });
+    if (lto) load_exe.lto = .full;
     b.installArtifact(load_exe);
     const run_load = b.addRunArtifact(load_exe);
     run_load.addPassthruArgs();
@@ -59,13 +85,14 @@ pub fn build(b: *std.Build) void {
     const static_lib = b.addLibrary(.{
         .linkage = .static,
         .name = name,
-        .root_module = capiModule(b, target, optimize, lib_mod),
+        .root_module = capiModule(b, target, optimize, lib_mod, strip),
     });
     const shared_lib = b.addLibrary(.{
         .linkage = .dynamic,
         .name = name,
-        .root_module = capiModule(b, target, optimize, lib_mod),
+        .root_module = capiModule(b, target, optimize, lib_mod, strip),
     });
+    if (lto) shared_lib.lto = .full;
     const lib_step = b.step("lib", "Build the static and shared C ABI libraries and install the header");
     lib_step.dependOn(&b.addInstallArtifact(static_lib, .{}).step);
     lib_step.dependOn(&b.addInstallArtifact(shared_lib, .{}).step);
@@ -133,11 +160,15 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, lib_mod: *std.Build.Module) *std.Build.Module {
+fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, lib_mod: *std.Build.Module, strip: bool) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/capi.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = if (strip) .none else null,
+        .error_tracing = if (strip) false else null,
+        .omit_frame_pointer = if (strip) true else null,
         .imports = &.{.{ .name = "search", .module = lib_mod }},
     });
 }

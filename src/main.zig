@@ -746,7 +746,7 @@ fn lag(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
         _ = try collection.search(scratch.allocator(), "a", .{ .limit = 10 });
         slot.* = milliseconds(start, io);
     }
-    std.mem.sort(f64, times, {}, std.sort.asc(f64));
+    std.sort.pdq(f64, times, {}, std.sort.asc(f64));
     try out.print("one document then one search, {d} times: median {d:.3} ms, 95th percentile {d:.3} ms, slowest {d:.3} ms\n", .{ rounds, times[rounds / 2], times[rounds * 95 / 100], times[rounds - 1] });
 }
 

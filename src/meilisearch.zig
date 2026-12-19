@@ -770,7 +770,7 @@ fn listIndexes(call: *Call) !void {
         if (!server.allows(access.collections, slot.*.name)) continue;
         try entries.append(call.arena, slot.*);
     }
-    std.mem.sort(*Entry, entries.items, {}, struct {
+    std.sort.pdq(*Entry, entries.items, {}, struct {
         fn less(_: void, a: *Entry, b: *Entry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
@@ -3627,6 +3627,7 @@ fn multiSearch(call: *Call) !void {
         exec: SearchExecution,
         index_uid: []const u8,
         query_pos: usize,
+        hit_pos: usize,
         terms: []const []const u8,
     };
     var merged: std.ArrayList(MergedHit) = .empty;
@@ -3644,7 +3645,7 @@ fn multiSearch(call: *Call) !void {
         const exec = try executeSearch(call, uid_val.string, req, fetch_limit, 0);
         total_est += exec.result.found;
         const terms = try tokenizeQuery(call.arena, exec.effective_q);
-        for (exec.result.hits) |hit| {
+        for (exec.result.hits, 0..) |hit, hit_idx| {
             try merged.append(call.arena, .{
                 .score = rankingScoreOf(hit.score, req.q.len > 0),
                 .hit = hit,
@@ -3652,15 +3653,17 @@ fn multiSearch(call: *Call) !void {
                 .exec = exec,
                 .index_uid = uid_val.string,
                 .query_pos = idx,
+                .hit_pos = hit_idx,
                 .terms = terms,
             });
         }
     }
 
-    std.mem.sort(MergedHit, merged.items, {}, struct {
+    std.sort.pdq(MergedHit, merged.items, {}, struct {
         fn less(_: void, a: MergedHit, b: MergedHit) bool {
             if (a.score != b.score) return a.score > b.score;
-            return a.query_pos < b.query_pos;
+            if (a.query_pos != b.query_pos) return a.query_pos < b.query_pos;
+            return a.hit_pos < b.hit_pos;
         }
     }.less);
 

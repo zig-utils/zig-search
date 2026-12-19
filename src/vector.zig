@@ -1018,7 +1018,7 @@ pub const Builder = struct {
         for (list.items) |nb| {
             self.shrink_cands.appendAssumeCapacity(.{ .node = nb, .dist = self.distNodes(node, nb) });
         }
-        std.mem.sort(Candidate, self.shrink_cands.items, {}, Candidate.closer);
+        std.sort.pdq(Candidate, self.shrink_cands.items, {}, Candidate.closer);
 
         self.shrink_kept.clearRetainingCapacity();
         try self.selectNeighborsHeuristic(self.shrink_cands.items, max_m, &self.shrink_kept);
@@ -1894,7 +1894,7 @@ pub fn hybridFuse(
         }
     }
 
-    std.mem.sort(FusedEntry, entries.items, {}, struct {
+    std.sort.pdq(FusedEntry, entries.items, {}, struct {
         fn better(_: void, a: FusedEntry, b: FusedEntry) bool {
             if (a.score != b.score) return a.score > b.score;
             return std.mem.order(u8, a.id, b.id) == .lt;
@@ -2005,7 +2005,7 @@ test "HNSW int8 achieves recall@10 >= 0.95 on clustered 64-dim ANN dataset and s
         for (0..n_docs) |i| {
             truth[i] = .{ .doc = @intCast(i), .distance = exactF32Distance(&q, &raw_vecs[i], .cosine) };
         }
-        std.mem.sort(Hit, truth, {}, struct {
+        std.sort.pdq(Hit, truth, {}, struct {
             fn lt(_: void, a: Hit, b: Hit) bool {
                 return a.distance < b.distance;
             }

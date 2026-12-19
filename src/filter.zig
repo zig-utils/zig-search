@@ -426,7 +426,7 @@ pub const Filter = struct {
                 for (group) |list| total += @import("postings.zig").Iterator.init(list).len();
                 slot.* = .{ .group = group, .docs = total };
             }
-            std.mem.sort(Ranked, ranked, {}, Ranked.lt);
+            std.sort.pdq(Ranked, ranked, {}, Ranked.lt);
             const picked = try arena.alloc([]const []const u8, most_groups);
             for (picked, ranked[0..most_groups]) |*slot, item| slot.* = item.group;
             required = picked;
@@ -774,7 +774,7 @@ pub const Filter = struct {
                         }
                     }
                     if (nums.items.len == 0) return put(arena, tests, .none);
-                    std.mem.sort(u32, nums.items, {}, std.sort.asc(u32));
+                    std.sort.pdq(u32, nums.items, {}, std.sort.asc(u32));
                     var uniq: usize = 1;
                     for (nums.items[1..]) |v| {
                         if (v != nums.items[uniq - 1]) {
@@ -803,7 +803,7 @@ pub const Filter = struct {
                         }
                     }
                     if (all_int) {
-                        std.mem.sort(i64, ints.items, {}, std.sort.asc(i64));
+                        std.sort.pdq(i64, ints.items, {}, std.sort.asc(i64));
                         var uniq: usize = 1;
                         for (ints.items[1..]) |v| {
                             if (v != ints.items[uniq - 1]) {

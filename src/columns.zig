@@ -535,7 +535,7 @@ pub const Writer = struct {
             const end = if (doc + 1 < self.starts.items.len) self.starts.items[doc + 1] else self.held.items.len;
             numbers.clearRetainingCapacity();
             for (self.held.items[first..end]) |seen_as| try numbers.append(allocator, number_of[seen_as]);
-            std.mem.sort(u32, numbers.items, {}, std.sort.asc(u32));
+            std.sort.pdq(u32, numbers.items, {}, std.sort.asc(u32));
             for (numbers.items) |number| try putWidth(allocator, out, number, width);
         }
         try self.putLists(out, sorted);
