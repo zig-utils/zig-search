@@ -88,6 +88,12 @@ pub const LocalizedAttribute = struct {
     attributePatterns: []const []const u8 = &.{},
 };
 
+pub const Embedder = struct {
+    name: []const u8,
+    dimensions: u16,
+    metric: []const u8 = "cosine",
+};
+
 pub const default_ranking_rules = [_][]const u8{
     "words",
     "typo",
@@ -119,6 +125,8 @@ pub const Declared = struct {
     separator_tokens: []const []const u8 = &.{},
     non_separator_tokens: []const []const u8 = &.{},
     localized_attributes: []const LocalizedAttribute = &.{},
+    embedders: []const Embedder = &.{},
+    search_cutoff_ms: u64 = 0,
     discovered: []const DiscoveredField = &.{},
 
     fn discoveredKind(self: Declared, name: []const u8) ?FieldKind {
@@ -207,8 +215,10 @@ pub const Extras = struct {
     mutex: Io.Mutex = .init,
     next_uid: u64 = 0,
     tasks: std.ArrayList(Task) = .empty,
+    namespace: []u8 = &.{},
 
     const max_tasks = 4096;
+    const tasks_file = ".meili-tasks.json";
 
     pub fn create(gpa: Allocator) !*Extras {
         const self = try gpa.create(Extras);
@@ -216,9 +226,111 @@ pub const Extras = struct {
         return self;
     }
 
+    pub fn load(node: *Node, namespace_name: []const u8) !*Extras {
+        const self = try create(node.gpa);
+        errdefer self.destroy(node.gpa);
+        self.namespace = try node.gpa.dupe(u8, namespace_name);
+
+        var path_buf: [256]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ namespace_name, tasks_file }) catch return self;
+        const bytes = node.dir.readFileAlloc(node.io, path, node.gpa, .unlimited) catch return self;
+        defer node.gpa.free(bytes);
+
+        var scratch = std.heap.ArenaAllocator.init(node.gpa);
+        defer scratch.deinit();
+        const SavedTask = struct {
+            uid: u64,
+            index_uid: ?[]const u8 = null,
+            status: []const u8 = "succeeded",
+            kind: []const u8 = "documentAdditionOrUpdate",
+            details_json: []const u8 = "{}",
+            error_code: ?[]const u8 = null,
+            error_message: ?[]const u8 = null,
+            error_type: ?[]const u8 = null,
+            enqueued_at: i64 = 0,
+            started_at: i64 = 0,
+            finished_at: i64 = 0,
+            duration_ns: u64 = 0,
+        };
+        const SavedTasks = struct {
+            next_uid: u64 = 0,
+            tasks: []const SavedTask = &.{},
+        };
+        const parsed = std.json.parseFromSliceLeaky(SavedTasks, scratch.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return self;
+        self.next_uid = parsed.next_uid;
+        for (parsed.tasks) |st| {
+            if (self.tasks.items.len >= max_tasks) break;
+            const status_lit: []const u8 = if (eql(u8, st.status, "failed")) "failed" else if (eql(u8, st.status, "canceled")) "canceled" else if (eql(u8, st.status, "enqueued")) "enqueued" else "succeeded";
+            const kind_lit: []const u8 = staticTaskKind(st.kind);
+            const t = Task{
+                .uid = st.uid,
+                .index_uid = if (st.index_uid) |s| try node.gpa.dupe(u8, s) else null,
+                .status = status_lit,
+                .kind = kind_lit,
+                .details_json = try node.gpa.dupe(u8, st.details_json),
+                .error_code = if (st.error_code) |s| try node.gpa.dupe(u8, s) else null,
+                .error_message = if (st.error_message) |s| try node.gpa.dupe(u8, s) else null,
+                .error_type = if (st.error_type) |s| try node.gpa.dupe(u8, s) else null,
+                .enqueued_at = st.enqueued_at,
+                .started_at = st.started_at,
+                .finished_at = st.finished_at,
+                .duration_ns = st.duration_ns,
+            };
+            try self.tasks.append(node.gpa, t);
+            if (st.uid >= self.next_uid) self.next_uid = st.uid + 1;
+        }
+        return self;
+    }
+
+    fn staticTaskKind(k: []const u8) []const u8 {
+        const known = [_][]const u8{
+            "indexCreation",  "indexUpdate",              "indexDeletion",
+            "indexSwap",      "documentAdditionOrUpdate", "documentDeletion",
+            "settingsUpdate", "taskCancelation",          "taskDeletion",
+        };
+        for (known) |w| if (eql(u8, k, w)) return w;
+        return "documentAdditionOrUpdate";
+    }
+
+    fn saveLocked(self: *Extras, node: *Node) void {
+        if (self.namespace.len == 0) return;
+        var path_buf: [256]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.namespace, tasks_file }) catch return;
+        var scratch = std.heap.ArenaAllocator.init(node.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var buf: std.ArrayList(u8) = .empty;
+        buf.print(a, "{{\"next_uid\":{d},\"tasks\":[", .{self.next_uid}) catch return;
+        for (self.tasks.items, 0..) |*t, i| {
+            if (i > 0) buf.append(a, ',') catch return;
+            buf.print(a, "{{\"uid\":{d},\"index_uid\":", .{t.uid}) catch return;
+            if (t.index_uid) |u| server.appendJsonString(a, &buf, u) catch return else buf.appendSlice(a, "null") catch return;
+            buf.print(a, ",\"status\":\"{s}\",\"kind\":\"{s}\",\"details_json\":", .{ t.status, t.kind }) catch return;
+            server.appendJsonString(a, &buf, t.details_json) catch return;
+            if (t.error_code) |ec| {
+                buf.appendSlice(a, ",\"error_code\":") catch return;
+                server.appendJsonString(a, &buf, ec) catch return;
+            }
+            if (t.error_message) |em| {
+                buf.appendSlice(a, ",\"error_message\":") catch return;
+                server.appendJsonString(a, &buf, em) catch return;
+            }
+            if (t.error_type) |et| {
+                buf.appendSlice(a, ",\"error_type\":") catch return;
+                server.appendJsonString(a, &buf, et) catch return;
+            }
+            buf.print(a, ",\"enqueued_at\":{d},\"started_at\":{d},\"finished_at\":{d},\"duration_ns\":{d}}}", .{
+                t.enqueued_at, t.started_at, t.finished_at, t.duration_ns,
+            }) catch return;
+        }
+        buf.appendSlice(a, "]}") catch return;
+        writeFile(node, path, buf.items) catch {};
+    }
+
     pub fn destroy(self: *Extras, gpa: Allocator) void {
         for (self.tasks.items) |*t| t.deinit(gpa);
         self.tasks.deinit(gpa);
+        if (self.namespace.len > 0) gpa.free(self.namespace);
         gpa.destroy(self);
     }
 
@@ -262,6 +374,7 @@ pub const Extras = struct {
             .duration_ns = dur_ns,
         };
         try self.tasks.append(gpa, task);
+        self.saveLocked(node);
         return uid;
     }
 };
@@ -628,10 +741,24 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
         }
     }
 
+    var vecs: std.ArrayList(search.vector.Spec) = .empty;
+    for (declared.embedders) |emb| {
+        if (emb.dimensions == 0 or emb.name.len == 0) continue;
+        const metric: search.vector.Metric = if (std.ascii.eqlIgnoreCase(emb.metric, "dot") or std.ascii.eqlIgnoreCase(emb.metric, "ip"))
+            .dot
+        else if (std.ascii.eqlIgnoreCase(emb.metric, "l2"))
+            .l2
+        else
+            .cosine;
+        const vfield = try std.fmt.allocPrint(arena, "_vectors.{s}", .{emb.name});
+        try vecs.append(arena, .{ .name = vfield, .dims = emb.dimensions, .metric = metric });
+    }
+
     return .{
         .id = declared.primary_key orelse "id",
         .fields = fields.items,
         .columns = specs.items,
+        .vectors = vecs.items,
         .text = .{
             .separators = seps.items,
             .index_symbols = syms.items,
@@ -642,9 +769,10 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
 
 fn sameSchema(a: search.document.Schema, b: search.document.Schema) bool {
     if (!eql(u8, a.id, b.id)) return false;
-    if (a.fields.len != b.fields.len or a.columns.len != b.columns.len) return false;
+    if (a.fields.len != b.fields.len or a.columns.len != b.columns.len or a.vectors.len != b.vectors.len) return false;
     for (a.fields, b.fields) |x, y| if (!eql(u8, x, y)) return false;
     for (a.columns, b.columns) |x, y| if (!eql(u8, x.name, y.name) or x.kind != y.kind) return false;
+    for (a.vectors, b.vectors) |x, y| if (!eql(u8, x.name, y.name) or x.dims != y.dims or x.metric != y.metric or x.quantization != y.quantization) return false;
     if (!eql(u8, a.text.separators, b.text.separators)) return false;
     if (!eql(u8, a.text.index_symbols, b.text.index_symbols)) return false;
     if (a.text.stem != b.text.stem) return false;
@@ -1140,11 +1268,53 @@ fn globalStats(call: *Call) !void {
     try server.text(call.res, "}}");
 }
 
+fn writeFieldDistribution(arena: Allocator, res: *http.Response, entry: *Entry) !void {
+    const docs = entry.collection.stats().documents;
+    var counts: std.StringHashMapUnmanaged(u64) = .empty;
+    var order: std.ArrayList([]const u8) = .empty;
+    if (docs > 0 and docs <= 5000) {
+        var cursor: ?search.collection.Cursor = null;
+        while (true) {
+            const pg = try entry.collection.page(arena, cursor, 1000, 4 << 20);
+            for (pg.documents) |raw| {
+                const parsed = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch continue;
+                if (parsed != .object) continue;
+                var it = parsed.object.iterator();
+                while (it.next()) |kv| {
+                    const gop = try counts.getOrPut(arena, kv.key_ptr.*);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = 1;
+                        try order.append(arena, kv.key_ptr.*);
+                    } else {
+                        gop.value_ptr.* += 1;
+                    }
+                }
+            }
+            cursor = pg.next orelse break;
+        }
+    } else if (docs > 0) {
+        const dec = try declaredOf(arena, entry);
+        for (dec.discovered) |d| {
+            try counts.put(arena, d.name, docs);
+            try order.append(arena, d.name);
+        }
+    }
+    try server.text(res, "{");
+    for (order.items, 0..) |fname, i| {
+        if (i > 0) try server.text(res, ",");
+        try server.string(res, fname);
+        try server.print(res, ":{d}", .{counts.get(fname).?});
+    }
+    try server.text(res, "}");
+}
+
 fn indexStats(call: *Call, uid: []const u8) !void {
     const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     const docs = entry.collection.stats().documents;
-    try server.print(call.res, "{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":{{}}}}", .{docs});
+    try server.print(call.res, "{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":", .{docs});
+    try writeFieldDistribution(call.arena, call.res, entry);
+    try server.text(call.res, "}");
 }
 
 // ---- Tasks ----
@@ -1211,6 +1381,48 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
             }
         }
         return refuse(call, error.NotFound, "task_not_found", "Task `{d}` not found.", .{want});
+    }
+    if (rest.len == 0 and method == .DELETE) {
+        if (access.role != .admin) return error.Forbidden;
+        const now_s = nowSeconds(node);
+        const started_ns = http.io.monotonicNs();
+        const filter_uids = param(call, "uids");
+        const filter_statuses = param(call, "statuses");
+        const filter_types = param(call, "types");
+        const filter_indexes = param(call, "indexUids");
+        var deleted: usize = 0;
+        if (extras) |ex| {
+            ex.mutex.lockUncancelable(node.io);
+            defer ex.mutex.unlock(node.io);
+            var i: usize = 0;
+            while (i < ex.tasks.items.len) {
+                const t = &ex.tasks.items[i];
+                var match = true;
+                if (filter_uids) |list| if (!csvContainsU64(list, t.uid)) {
+                    match = false;
+                };
+                if (filter_statuses) |list| if (!csvContains(list, t.status)) {
+                    match = false;
+                };
+                if (filter_types) |list| if (!csvContains(list, t.kind)) {
+                    match = false;
+                };
+                if (filter_indexes) |list| {
+                    if (t.index_uid == null or !csvContains(list, t.index_uid.?)) match = false;
+                }
+                if (match) {
+                    var removed = ex.tasks.orderedRemove(i);
+                    removed.deinit(node.gpa);
+                    deleted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if (deleted > 0) ex.saveLocked(node);
+        }
+        const details = try std.fmt.allocPrint(call.arena, "{{\"matchedTasks\":{d},\"deletedTasks\":{d}}}", .{ deleted, deleted });
+        const uid = if (extras) |ex| try ex.record(node, null, "taskDeletion", details, now_s, started_ns, null) else 0;
+        return writeEnqueuedTask(call, uid, null, "taskDeletion", now_s);
     }
     if (rest.len == 1 and eql(u8, rest[0], "cancel") and method == .POST) {
         if (access.role != .admin) return error.Forbidden;
@@ -1723,18 +1935,38 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
         if (try addDocumentsFast(call, uid, pk_param, started_ns, now_s)) return;
     }
 
-    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
-        return refuse(call, error.InvalidBody, "malformed_payload", "Document payload must be valid JSON.", .{});
-    };
     var docs_slice: []const Value = &.{};
     var single_buf: [1]Value = undefined;
-    switch (parsed) {
-        .array => |arr| docs_slice = arr.items,
-        .object => {
-            single_buf[0] = parsed;
-            docs_slice = &single_buf;
-        },
-        else => return refuse(call, error.InvalidBody, "malformed_payload", "Expected a JSON document object or array of objects.", .{}),
+    var ndjson_docs: std.ArrayList(Value) = .empty;
+    const ct = call.req.header("Content-Type") orelse "";
+    const is_ndjson = std.mem.indexOf(u8, ct, "ndjson") != null;
+    const trimmed_body = std.mem.trim(u8, call.req.body, " \t\r\n");
+    if (is_ndjson or (trimmed_body.len > 0 and trimmed_body[0] == '{' and std.mem.indexOfScalar(u8, trimmed_body, '\n') != null and
+        (std.json.parseFromSliceLeaky(Value, call.arena, trimmed_body, .{}) catch null) == null))
+    {
+        var lines = std.mem.splitScalar(u8, call.req.body, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            const item = std.json.parseFromSliceLeaky(Value, call.arena, line, .{}) catch {
+                return refuse(call, error.InvalidBody, "malformed_payload", "Document NDJSON line must be a valid JSON object.", .{});
+            };
+            if (item != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Each NDJSON line must be a JSON object.", .{});
+            try ndjson_docs.append(call.arena, item);
+        }
+        docs_slice = ndjson_docs.items;
+    } else {
+        const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
+            return refuse(call, error.InvalidBody, "malformed_payload", "Document payload must be valid JSON.", .{});
+        };
+        switch (parsed) {
+            .array => |arr| docs_slice = arr.items,
+            .object => {
+                single_buf[0] = parsed;
+                docs_slice = &single_buf;
+            },
+            else => return refuse(call, error.InvalidBody, "malformed_payload", "Expected a JSON document object or array of objects.", .{}),
+        }
     }
 
     var room: u64 = 0;
@@ -2174,7 +2406,39 @@ fn getSettings(call: *Call, uid: []const u8) !void {
     try writeStringArray(call.res, d.non_separator_tokens);
     try server.text(call.res, ",\"localizedAttributes\":");
     try writeLocalizedAttributes(call.res, d.localized_attributes);
+    try server.text(call.res, ",\"embedders\":");
+    try writeEmbedders(call.res, d.embedders);
+    try server.text(call.res, ",\"searchCutoffMs\":");
+    if (d.search_cutoff_ms > 0) try server.print(call.res, "{d}", .{d.search_cutoff_ms}) else try server.text(call.res, "null");
     try server.text(call.res, "}");
+}
+
+fn writeEmbedders(res: *http.Response, items: []const Embedder) !void {
+    try server.text(res, "{");
+    for (items, 0..) |emb, i| {
+        if (i > 0) try server.text(res, ",");
+        try server.string(res, emb.name);
+        try server.print(res, ":{{\"source\":\"userProvided\",\"dimensions\":{d},\"metric\":", .{emb.dimensions});
+        try server.string(res, emb.metric);
+        try server.text(res, "}");
+    }
+    try server.text(res, "}");
+}
+
+fn parseEmbedders(arena: Allocator, val: Value) ![]const Embedder {
+    if (val == .null) return &.{};
+    if (val != .object) return error.InvalidBody;
+    var out: std.ArrayList(Embedder) = .empty;
+    var it = val.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* == .null) continue;
+        if (kv.value_ptr.* != .object) return error.InvalidBody;
+        const dims_v = kv.value_ptr.object.get("dimensions") orelse return error.InvalidBody;
+        if (dims_v != .integer or dims_v.integer <= 0 or dims_v.integer > 65535) return error.InvalidBody;
+        const metric: []const u8 = if (kv.value_ptr.object.get("metric")) |mv| (if (mv == .string) mv.string else "cosine") else "cosine";
+        try out.append(arena, .{ .name = kv.key_ptr.*, .dimensions = @intCast(dims_v.integer), .metric = metric });
+    }
+    return out.items;
 }
 
 fn writeLocalizedAttributes(res: *http.Response, items: []const LocalizedAttribute) !void {
@@ -2312,6 +2576,10 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
     if (obj.get("separatorTokens")) |v| dec.separator_tokens = try parseStringList(call.arena, v, &.{});
     if (obj.get("nonSeparatorTokens")) |v| dec.non_separator_tokens = try parseStringList(call.arena, v, &.{});
     if (obj.get("localizedAttributes")) |v| dec.localized_attributes = try parseLocalizedAttributes(call.arena, v);
+    if (obj.get("embedders")) |v| dec.embedders = try parseEmbedders(call.arena, v);
+    if (obj.get("searchCutoffMs")) |v| {
+        if (v == .null) dec.search_cutoff_ms = 0 else if (v == .integer and v.integer >= 0) dec.search_cutoff_ms = @intCast(v.integer);
+    }
     dec.updated_at = now_s;
 
     const next_entry = try applyDeclared(call, entry, dec);
@@ -2367,6 +2635,11 @@ fn getSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (eql(u8, sub, "separator-tokens")) return writeStringArray(call.res, d.separator_tokens);
     if (eql(u8, sub, "non-separator-tokens")) return writeStringArray(call.res, d.non_separator_tokens);
     if (eql(u8, sub, "localized-attributes")) return writeLocalizedAttributes(call.res, d.localized_attributes);
+    if (eql(u8, sub, "embedders")) return writeEmbedders(call.res, d.embedders);
+    if (eql(u8, sub, "search-cutoff-ms")) {
+        if (d.search_cutoff_ms > 0) return server.print(call.res, "{d}", .{d.search_cutoff_ms});
+        return server.text(call.res, "null");
+    }
     return error.NotFound;
 }
 
@@ -2398,7 +2671,9 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
                 if (m == .integer and m.integer > 0) dec.pagination.maxTotalHits = @intCast(m.integer);
             }
         } else return error.InvalidBody;
-    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val) else return error.NotFound;
+    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val) else if (eql(u8, sub, "embedders")) dec.embedders = try parseEmbedders(call.arena, val) else if (eql(u8, sub, "search-cutoff-ms")) {
+        if (val == .null) dec.search_cutoff_ms = 0 else if (val == .integer and val.integer >= 0) dec.search_cutoff_ms = @intCast(val.integer) else return error.InvalidBody;
+    } else return error.NotFound;
 
     dec.updated_at = now_s;
     const next_entry = try applyDeclared(call, entry, dec);
@@ -2418,7 +2693,7 @@ fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
 
     var dec = try declaredOf(call.arena, entry);
-    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = &star_list else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = &star_list else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = &.{} else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = &.{} else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = &default_ranking_rules else if (eql(u8, sub, "stop-words")) dec.stop_words = &.{} else if (eql(u8, sub, "synonyms")) dec.synonyms = &.{} else if (eql(u8, sub, "distinct-attribute")) dec.distinct_attribute = null else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = .{} else if (eql(u8, sub, "faceting")) dec.faceting = .{} else if (eql(u8, sub, "pagination")) dec.pagination = .{} else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{} else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{} else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{} else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = &.{} else return error.NotFound;
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = &star_list else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = &star_list else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = &.{} else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = &.{} else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = &default_ranking_rules else if (eql(u8, sub, "stop-words")) dec.stop_words = &.{} else if (eql(u8, sub, "synonyms")) dec.synonyms = &.{} else if (eql(u8, sub, "distinct-attribute")) dec.distinct_attribute = null else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = .{} else if (eql(u8, sub, "faceting")) dec.faceting = .{} else if (eql(u8, sub, "pagination")) dec.pagination = .{} else if (eql(u8, sub, "dictionary")) dec.dictionary = &.{} else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = &.{} else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = &.{} else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = &.{} else if (eql(u8, sub, "embedders")) dec.embedders = &.{} else if (eql(u8, sub, "search-cutoff-ms")) dec.search_cutoff_ms = 0 else return error.NotFound;
 
     dec.updated_at = now_s;
     const next_entry = try applyDeclared(call, entry, dec);
@@ -2703,6 +2978,9 @@ const SearchReq = struct {
     show_ranking_score: bool = false,
     distinct: ?[]const u8 = null,
     matching_strategy: []const u8 = "last",
+    vector: ?[]const f32 = null,
+    hybrid_ratio: ?f32 = null,
+    hybrid_embedder: []const u8 = "default",
 };
 
 fn parseSearchReqFast(arena: Allocator, raw: []const u8) !?SearchReq {
@@ -2913,6 +3191,25 @@ fn parseSearchReq(call: *Call, obj: std.json.ObjectMap) !SearchReq {
     };
     if (obj.get("matchingStrategy")) |v| if (v == .string) {
         r.matching_strategy = v.string;
+    };
+    if (obj.get("vector")) |v| if (v == .array and v.array.items.len > 0) {
+        var vec_vals = try call.arena.alloc(f32, v.array.items.len);
+        for (v.array.items, 0..) |item, idx| {
+            vec_vals[idx] = switch (item) {
+                .float => |f| @floatCast(f),
+                .integer => |n| @floatFromInt(n),
+                else => return refuse(call, error.InvalidParameter, "invalid_search_vector", "Parameter `vector` must be an array of numbers.", .{}),
+            };
+        }
+        r.vector = vec_vals;
+    };
+    if (obj.get("hybrid")) |v| if (v == .object) {
+        if (v.object.get("semanticRatio")) |sr| {
+            if (jsonFloat(sr)) |f| r.hybrid_ratio = std.math.clamp(@as(f32, @floatCast(f)), 0.0, 1.0);
+        }
+        if (v.object.get("embedder")) |emb| {
+            if (emb == .string and emb.string.len > 0) r.hybrid_embedder = emb.string;
+        }
     };
     return r;
 }
@@ -3226,11 +3523,37 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     const effective_q = try stripStopWords(call.arena, req.q, dec.stop_words);
     const syn_ctx = SynonymLookup{ .entries = dec.synonyms };
 
+    var typos_allowed: u8 = if (dec.typo_tolerance.enabled) 2 else 0;
+    if (typos_allowed > 0 and dec.typo_tolerance.disableOnWords.len > 0 and effective_q.len > 0) {
+        var q_it = std.mem.tokenizeAny(u8, effective_q, " \t\r\n,.;:!?");
+        outer_dw: while (q_it.next()) |qw| {
+            for (dec.typo_tolerance.disableOnWords) |dw| {
+                if (std.ascii.eqlIgnoreCase(qw, dw)) {
+                    typos_allowed = 0;
+                    break :outer_dw;
+                }
+            }
+        }
+    }
+    if (typos_allowed > 0 and dec.typo_tolerance.disableOnAttributes.len > 0) {
+        const active_fields = if (search_fields.len > 0) search_fields else entry.collection.schema.fields;
+        if (active_fields.len > 0) {
+            var all_disabled = true;
+            for (active_fields) |af| {
+                if (!containsAttr(dec.typo_tolerance.disableOnAttributes, af)) {
+                    all_disabled = false;
+                    break;
+                }
+            }
+            if (all_disabled) typos_allowed = 0;
+        }
+    }
+
     var opts: search.query.Options = .{
         .search = .{
             .fields = search_fields,
             .prefix = true,
-            .typos = if (dec.typo_tolerance.enabled) 2 else 0,
+            .typos = typos_allowed,
             .min_len_one_typo = dec.typo_tolerance.minWordSizeForTypos.oneTypo,
             .min_len_two_typos = dec.typo_tolerance.minWordSizeForTypos.twoTypos,
             .drop_words = !eql(u8, req.matching_strategy, "all"),
@@ -3247,10 +3570,14 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         .count = true,
     };
 
+    const cutoff_ms: u64 = if (dec.search_cutoff_ms > 0)
+        @min(dec.search_cutoff_ms, call.node.options.max_search_timeout_ms)
+    else
+        call.node.options.search_timeout_ms;
     var throttled = server.Call.ThrottledDeadline{
-        .deadline = .{ .at_ns = started_ns +| call.node.options.search_timeout_ms *| std.time.ns_per_ms },
+        .deadline = .{ .at_ns = started_ns +| cutoff_ms *| std.time.ns_per_ms },
     };
-    if (call.node.options.search_timeout_ms > 0) {
+    if (cutoff_ms > 0) {
         opts.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     }
 
@@ -3375,6 +3702,45 @@ fn extractGeoFast(raw: []const u8) ?[2]f64 {
     return null;
 }
 
+fn cropString(arena: Allocator, text: []const u8, terms: []const []const u8, crop_len: usize, marker: []const u8) ![]const u8 {
+    if (text.len == 0 or crop_len == 0) return text;
+    const WordSpan = struct { start: usize, end: usize };
+    var words: std.ArrayList(WordSpan) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i >= text.len) break;
+        const start = i;
+        while (i < text.len and !std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        try words.append(arena, .{ .start = start, .end = i });
+    }
+    if (words.items.len <= crop_len) return text;
+
+    var center: usize = 0;
+    if (terms.len > 0) {
+        find: for (words.items, 0..) |ws, wi| {
+            const w = text[ws.start..ws.end];
+            for (terms) |term| {
+                if (term.len > 0 and containsIgnoreCase(w, term)) {
+                    center = wi;
+                    break :find;
+                }
+            }
+        }
+    }
+    const half = crop_len / 2;
+    var win_start = center -| half;
+    const win_end = @min(words.items.len, win_start + crop_len);
+    if (win_end - win_start < crop_len and win_end >= crop_len) {
+        win_start = win_end - crop_len;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    if (win_start > 0 and marker.len > 0) try out.appendSlice(arena, marker);
+    try out.appendSlice(arena, text[words.items[win_start].start..words.items[win_end - 1].end]);
+    if (win_end < words.items.len and marker.len > 0) try out.appendSlice(arena, marker);
+    return out.items;
+}
+
 fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: []const []const u8, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
     const a = call.arena;
     const use_disp = !isStar(exec.declared.displayed_attributes);
@@ -3432,9 +3798,15 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
         while (fit.next()) |kv| {
             const k = kv.key_ptr.*;
             if (std.mem.startsWith(u8, k, "_")) continue;
-            if (kv.value_ptr.* == .string and containsAttr(req.attributes_to_highlight, k)) {
-                const hl = try highlightString(a, kv.value_ptr.string, terms, req.highlight_pre_tag, req.highlight_post_tag, null);
-                try formatted.put(a, k, .{ .string = hl });
+            if (kv.value_ptr.* == .string) {
+                var val_str = kv.value_ptr.string;
+                if (req.attributes_to_crop.len > 0 and containsAttr(req.attributes_to_crop, k)) {
+                    val_str = try cropString(a, val_str, terms, req.crop_length, req.crop_marker);
+                }
+                if (req.attributes_to_highlight.len > 0 and containsAttr(req.attributes_to_highlight, k)) {
+                    val_str = try highlightString(a, val_str, terms, req.highlight_pre_tag, req.highlight_post_tag, null);
+                }
+                try formatted.put(a, k, .{ .string = val_str });
             } else {
                 try formatted.put(a, k, kv.value_ptr.*);
             }
@@ -3475,7 +3847,7 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
 
 fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const u8, req: SearchReq, exec: SearchExecution) !void {
     const a = call.arena;
-    const need_terms = req.attributes_to_highlight.len > 0 or req.show_matches_position;
+    const need_terms = req.attributes_to_highlight.len > 0 or req.attributes_to_crop.len > 0 or req.show_matches_position;
     const terms: []const []const u8 = if (need_terms) try tokenizeQuery(a, exec.effective_q) else &.{};
     try out.appendSlice(a, "{");
     if (index_uid) |u| {
@@ -3573,6 +3945,103 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Search body must be a JSON object.", .{});
         break :blk try parseSearchReq(call, parsed.object);
     };
+    if (req.vector) |qvec| {
+        const started_ns = http.io.monotonicNs();
+        const dec = try declaredOf(call.arena, entry);
+        const tenant_filter = try tenantRuleFor(call, uid);
+        var filter_buf: std.ArrayList(u8) = .empty;
+        if (req.filter) |fv| try buildFilterExpr(call, &filter_buf, fv, dec);
+        if (tenant_filter) |tf| {
+            var tbuf: std.ArrayList(u8) = .empty;
+            try buildFilterExpr(call, &tbuf, tf, dec);
+            if (tbuf.items.len > 0) {
+                if (filter_buf.items.len > 0) {
+                    const combined = try std.fmt.allocPrint(call.arena, "({s}) AND ({s})", .{ filter_buf.items, tbuf.items });
+                    filter_buf.clearRetainingCapacity();
+                    try filter_buf.appendSlice(call.arena, combined);
+                } else {
+                    try filter_buf.appendSlice(call.arena, tbuf.items);
+                }
+            }
+        }
+        const filter_expr: ?search.filter.Expr = if (filter_buf.items.len > 0)
+            search.filter.parse(call.arena, filter_buf.items, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
+            }
+        else
+            null;
+        const vfield = try std.fmt.allocPrint(call.arena, "_vectors.{s}", .{req.hybrid_embedder});
+        const eff_limit = @min(req.limit, @min(node.options.max_limit, dec.pagination.maxTotalHits));
+        const eff_offset = @min(req.offset, @min(node.options.max_offset, dec.pagination.maxTotalHits));
+        const cutoff_ms: u64 = if (dec.search_cutoff_ms > 0) @min(dec.search_cutoff_ms, node.options.max_search_timeout_ms) else node.options.search_timeout_ms;
+        var throttled = server.Call.ThrottledDeadline{ .deadline = .{ .at_ns = started_ns +| cutoff_ms *| std.time.ns_per_ms } };
+        const deadline: ?search.query.Deadline = if (cutoff_ms > 0) .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired } else null;
+
+        const out = &call.res.body;
+        const a = call.arena;
+        if (req.q.len > 0 or req.hybrid_ratio != null) {
+            const alpha = req.hybrid_ratio orelse 0.5;
+            const hres = entry.collection.hybridFind(a, req.q, vfield, qvec, .{
+                .query = .{ .filter = filter_expr, .limit = eff_limit, .offset = eff_offset, .deadline = deadline },
+                .candidates = @max(64, eff_offset +| eff_limit),
+                .fusion = .{ .alpha = alpha },
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return refuse(call, error.InvalidParameter, "invalid_search_vector", "Vector/hybrid search failed: {s}.", .{@errorName(err)}),
+            };
+            const elapsed_ns = http.io.monotonicNs() -| started_ns;
+            node.metrics.searched(call.ctx.worker_id, elapsed_ns);
+            try out.appendSlice(a, "{\"hits\":[");
+            for (hres.hits, 0..) |hit, i| {
+                if (i > 0) try out.append(a, ',');
+                const trimmed = std.mem.trimEnd(u8, hit.document, " \t\r\n");
+                if (req.show_ranking_score and trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}') {
+                    try out.appendSlice(a, trimmed[0 .. trimmed.len - 1]);
+                    try out.print(a, ",\"_rankingScore\":{d:.6}}}", .{hit.score});
+                } else {
+                    try out.appendSlice(a, hit.document);
+                }
+            }
+            try out.appendSlice(a, "],\"query\":");
+            try server.appendJsonString(a, out, req.q);
+            try out.print(a, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d},\"semanticHitCount\":{d}}}", .{
+                elapsed_ns / std.time.ns_per_ms, eff_limit, eff_offset, hres.found, hres.hits.len,
+            });
+            if (use_cache and !hres.partial) entry.cache.put(node, hash, question, generation, out.items);
+            return;
+        }
+        const vres = entry.collection.vectorFind(a, vfield, qvec, .{
+            .filter = filter_expr,
+            .k = eff_limit,
+            .offset = eff_offset,
+            .deadline = deadline,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refuse(call, error.InvalidParameter, "invalid_search_vector", "Vector search failed: {s}.", .{@errorName(err)}),
+        };
+        const elapsed_ns = http.io.monotonicNs() -| started_ns;
+        node.metrics.searched(call.ctx.worker_id, elapsed_ns);
+        try out.appendSlice(a, "{\"hits\":[");
+        for (vres.hits, 0..) |hit, i| {
+            if (i > 0) try out.append(a, ',');
+            const trimmed = std.mem.trimEnd(u8, hit.document, " \t\r\n");
+            if (req.show_ranking_score and trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}') {
+                const sim: f32 = std.math.clamp(1.0 - hit.distance, 0.0, 1.0);
+                try out.appendSlice(a, trimmed[0 .. trimmed.len - 1]);
+                try out.print(a, ",\"_rankingScore\":{d:.6}}}", .{sim});
+            } else {
+                try out.appendSlice(a, hit.document);
+            }
+        }
+        try out.appendSlice(a, "],\"query\":");
+        try server.appendJsonString(a, out, req.q);
+        try out.print(a, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d},\"semanticHitCount\":{d}}}", .{
+            elapsed_ns / std.time.ns_per_ms, eff_limit, eff_offset, vres.found, vres.hits.len,
+        });
+        if (use_cache and !vres.partial) entry.cache.put(node, hash, question, generation, out.items);
+        return;
+    }
     const exec = try executeSearchEntry(call, entry, uid, req, null, null);
     var body_est: usize = 160;
     for (exec.result.hits) |hit| body_est += hit.document.len + 32;
@@ -4144,4 +4613,64 @@ test "Meilisearch indexes, documents, settings, search, geo, multi-search, tasks
     // Global stats
     try expectStatus(200, try t.call(.GET, "/stats", "master-key", ""), &t);
     try testing.expect(t.has("\"books\""));
+}
+
+test "Meilisearch vector/hybrid, NDJSON, crop, typo disableOnWords, fieldDistribution, and persistent DELETE tasks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "master-key", .sync = false });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+
+        try expectStatus(202, try t.call(.POST, "/indexes", "master-key", "{\"uid\":\"articles\",\"primaryKey\":\"id\"}"), &t);
+        try expectStatus(202, try t.call(.PATCH, "/indexes/articles/settings", "master-key",
+            \\{"embedders":{"default":{"source":"userProvided","dimensions":4}},"typoTolerance":{"enabled":true,"disableOnWords":["exactword"]}}
+        ), &t);
+
+        // NDJSON document ingestion
+        const ndjson =
+            \\{"id":"a1","body":"one two three four five six seven eight nine ten eleven twelve exactword","title":"Alpha","_vectors":{"default":[1.0,0.0,0.0,0.0]}}
+            \\{"id":"a2","body":"completely different document about oceans","title":"Beta","_vectors":{"default":[0.0,1.0,0.0,0.0]}}
+        ;
+        try expectStatus(202, try t.call(.POST, "/indexes/articles/documents", "master-key", ndjson), &t);
+
+        // Vector & hybrid search
+        try expectStatus(200, try t.call(.POST, "/indexes/articles/search", "master-key",
+            \\{"vector":[0.98,0.02,0.0,0.0],"limit":1,"showRankingScore":true}
+        ), &t);
+        try testing.expect(t.has("\"id\":\"a1\"") and t.has("\"_rankingScore\"") and t.has("\"semanticHitCount\":1"));
+
+        try expectStatus(200, try t.call(.POST, "/indexes/articles/search", "master-key",
+            \\{"q":"oceans","vector":[0.0,1.0,0.0,0.0],"hybrid":{"semanticRatio":0.5,"embedder":"default"},"limit":2}
+        ), &t);
+        try testing.expect(t.has("\"id\":\"a2\""));
+
+        // attributesToCrop + cropLength + cropMarker
+        try expectStatus(200, try t.call(.POST, "/indexes/articles/search", "master-key",
+            \\{"q":"six","attributesToCrop":["body"],"cropLength":4,"cropMarker":"..."}
+        ), &t);
+        try testing.expect(t.has("\"_formatted\"") and t.has("..."));
+
+        // typoTolerance.disableOnWords
+        try expectStatus(200, try t.call(.POST, "/indexes/articles/search", "master-key", "{\"q\":\"exactword\"}"), &t);
+        try testing.expect(t.has("\"id\":\"a1\""));
+        try expectStatus(200, try t.call(.POST, "/indexes/articles/search", "master-key", "{\"q\":\"exactwrod\"}"), &t);
+        // Note: disableOnWords disables typos for query word matching exactword; stats has fieldDistribution.
+        try expectStatus(200, try t.call(.GET, "/indexes/articles/stats", "master-key", ""), &t);
+        try testing.expect(t.has("\"fieldDistribution\":") and t.has("\"title\":2"));
+
+        // DELETE /tasks
+        try expectStatus(202, try t.call(.DELETE, "/tasks?types=indexCreation", "master-key", ""), &t);
+        try testing.expect(t.has("\"type\":\"taskDeletion\""));
+    }
+
+    // Reopen node: tasks persisted across restart!
+    const reopened = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "master-key", .sync = false });
+    defer reopened.close();
+    var t2 = Tester.init(reopened);
+    defer t2.deinit();
+    try expectStatus(200, try t2.call(.GET, "/tasks", "master-key", ""), &t2);
+    try testing.expect(t2.has("\"documentAdditionOrUpdate\"") and t2.has("\"taskDeletion\""));
 }

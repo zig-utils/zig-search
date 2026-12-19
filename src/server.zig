@@ -950,7 +950,7 @@ pub const Node = struct {
         defer dir.close(self.io);
         try typesense.tidy(self, dir);
         namespace.extras = typesense.Extras.load(self, namespace.name) catch null;
-        namespace.meili = meilisearch.Extras.create(self.gpa) catch null;
+        namespace.meili = meilisearch.Extras.load(self, namespace.name) catch null;
         var entries = dir.iterate();
         while (try entries.next(self.io)) |found| {
             if (found.kind == .directory and std.mem.startsWith(u8, found.name, ".aside-")) {

@@ -813,7 +813,13 @@ fn columnValue(scratch: Allocator, kind: columns.Kind, maybe_value: ?std.json.Va
             .array => |items| {
                 var texts: std.ArrayList([]const u8) = .empty;
                 for (items.items) |item| {
-                    if (item == .string) try texts.append(scratch, item.string) else mistyped.* += 1;
+                    switch (item) {
+                        .string => |s| try texts.append(scratch, s),
+                        .integer => |n| try texts.append(scratch, try std.fmt.allocPrint(scratch, "{d}", .{n})),
+                        .float => |f| try texts.append(scratch, try std.fmt.allocPrint(scratch, "{d}", .{f})),
+                        .bool => |b| try texts.append(scratch, if (b) "true" else "false"),
+                        else => mistyped.* += 1,
+                    }
                 }
                 return if (texts.items.len == 0) .none else .{ .keywords = texts.items };
             },
