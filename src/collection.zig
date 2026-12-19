@@ -2393,10 +2393,10 @@ fn anySegmentMatches(arena: Allocator, views: []const View, text: []const u8, op
     return anyFound(res);
 }
 
-fn planAlternative(arena: Allocator, views: []const View, qtext: []const u8, options: query.Options) !query.AlternativePlan {
+fn planAlternative(arena: Allocator, views: []const View, qtext: []const u8, options: query.Options, page_end: usize) !query.AlternativePlan {
     const outline = try views[0].segment.outline(arena, qtext, options.search) orelse return .{ .way = .as_typed, .promote_infix = false };
     const any_typos = any(outline.typos);
-    const threshold = options.search.typos_below;
+    const threshold = @min(options.search.typos_below, @max(page_end, 1));
     const way = try wayFor(arena, views, qtext, options, .all, any_typos, threshold);
     if (!segment_mod.hasInfix(options.search, .fallback)) return .{ .way = way, .promote_infix = false };
     // Check whether any segment matches `qtext` without infix before promoting `.fallback -> .always`.
@@ -2416,9 +2416,9 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
         var no_drop = options;
         no_drop.search.drop_words = false;
         const plans = try arena.alloc(query.AlternativePlan, options.alternatives.len + 1);
-        plans[0] = try planAlternative(arena, views, text, no_drop);
+        plans[0] = try planAlternative(arena, views, text, no_drop, page_end);
         for (options.alternatives, 0..) |alt, i| {
-            plans[i + 1] = try planAlternative(arena, views, alt, no_drop);
+            plans[i + 1] = try planAlternative(arena, views, alt, no_drop, page_end);
         }
         no_drop.alternative_plans = plans;
         const results = try runAll(arena, views, text, no_drop, null, page_end);

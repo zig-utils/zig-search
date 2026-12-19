@@ -719,7 +719,24 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
     if (indexedDocs !== ndjson.length) {
       throw new Error(`zig-search indexed ${indexedDocs} docs, expected ${ndjson.length}`)
     }
-    await Bun.sleep(300)
+    // Wait for background segment merges to settle (2 stable readings, max 3s) before recording disk/RSS.
+    let prevSegs = -1
+    let stableReads = 0
+    const settleDeadline = performance.now() + 3000
+    while (performance.now() < settleDeadline) {
+      const sr = await fetch(`${url}/v1/collections/streets`, { headers })
+      const sj = sr.ok ? await sr.json() as any : {}
+      const segs = Number(sj.segments ?? 0)
+      if (segs === prevSegs) {
+        stableReads += 1
+        if (stableReads >= 2) break
+      }
+      else {
+        prevSegs = segs
+        stableReads = 0
+      }
+      await Bun.sleep(150)
+    }
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
@@ -966,6 +983,7 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
 
 async function waitForMeiliTask(url: string, headers: Record<string, string>, taskUid: number, timeoutMs = 300_000) {
   const deadline = performance.now() + timeoutMs
+  let delayMs = 1
   while (performance.now() < deadline) {
     const r = await fetch(`${url}/tasks/${taskUid}`, { headers })
     if (!r.ok) throw new Error(`Meilisearch task poll failed: ${await r.text()}`)
@@ -974,7 +992,8 @@ async function waitForMeiliTask(url: string, headers: Record<string, string>, ta
     if (task.status === 'failed' || task.status === 'canceled') {
       throw new Error(`Meilisearch task ${taskUid} ${task.status}: ${JSON.stringify(task.error)}`)
     }
-    await Bun.sleep(10)
+    await Bun.sleep(delayMs)
+    delayMs = Math.min(delayMs * 2, 16)
   }
   throw new Error(`Meilisearch task ${taskUid} timed out after ${timeoutMs}ms`)
 }
@@ -1212,7 +1231,24 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
     if (indexedDocs !== ndjson.length) {
       throw new Error(`zig-search (Typesense API) indexed ${indexedDocs} docs, expected ${ndjson.length}`)
     }
-    await Bun.sleep(300)
+    // Wait for background segment merges to settle (2 stable readings, max 3s) before recording disk/RSS.
+    let prevSegs = -1
+    let stableReads = 0
+    const settleDeadline = performance.now() + 3000
+    while (performance.now() < settleDeadline) {
+      const sr = await fetch(`${url}/v1/collections/streets`, { headers })
+      const sj = sr.ok ? await sr.json() as any : {}
+      const segs = Number(sj.segments ?? 0)
+      if (segs === prevSegs) {
+        stableReads += 1
+        if (stableReads >= 2) break
+      }
+      else {
+        prevSegs = segs
+        stableReads = 0
+      }
+      await Bun.sleep(150)
+    }
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)
@@ -1364,7 +1400,24 @@ async function benchZigSearchMeilisearchApi(args: Args, meiliNdjson: string[], m
     if (indexedDocs !== meiliNdjson.length) {
       throw new Error(`zig-search (Meilisearch API) indexed ${indexedDocs} docs, expected ${meiliNdjson.length}`)
     }
-    await Bun.sleep(300)
+    // Wait for background segment merges to settle (2 stable readings, max 3s) before recording disk/RSS.
+    let prevSegs = -1
+    let stableReads = 0
+    const settleDeadline = performance.now() + 3000
+    while (performance.now() < settleDeadline) {
+      const sr = await fetch(`${url}/v1/collections/streets`, { headers })
+      const sj = sr.ok ? await sr.json() as any : {}
+      const segs = Number(sj.segments ?? 0)
+      if (segs === prevSegs) {
+        stableReads += 1
+        if (stableReads >= 2) break
+      }
+      else {
+        prevSegs = segs
+        stableReads = 0
+      }
+      await Bun.sleep(150)
+    }
 
     const rssAfterImportBytes = processRssBytes(proc.pid!)
     const diskBytes = dirSizeBytes(dir)

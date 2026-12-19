@@ -12,6 +12,7 @@ pub fn main(init: std.process.Init) !void {
     const random = prng.random();
 
     try fuzzTokenizer(random, iterations);
+    try fuzzFilterRaw(init.gpa, random, iterations);
     try fuzzPostings(init.gpa, random, iterations / 20 + 1);
     try fuzzFst(init.gpa, random, iterations / 50 + 1);
     try fuzzLz4(init.gpa, random, iterations / 20 + 1);
@@ -21,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzCollection(init.gpa, init.io, random, iterations / 400 + 1);
     try fuzzPower(init.gpa, init.io, random, iterations / 100 + 1);
     try fuzzVector(init.gpa, random, iterations / 200 + 1);
+    try fuzzRaft(init.gpa, init.io, random, iterations / 500 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -1523,6 +1525,14 @@ fn collectionDoc(arena: std.mem.Allocator, random: std.Random, id: []const u8) !
         }
         try out.append(arena, ']');
     }
+    if (random.uintLessThan(u8, 4) != 0) {
+        try out.print(arena, ",\"emb\":[{d:.3},{d:.3},{d:.3},{d:.3}]", .{
+            random.floatNorm(f32),
+            random.floatNorm(f32),
+            random.floatNorm(f32),
+            random.floatNorm(f32),
+        });
+    }
     try out.append(arena, '}');
     return out.items;
 }
@@ -1559,6 +1569,10 @@ fn fuzzCollection(allocator: std.mem.Allocator, io: std.Io, random: std.Random, 
             .{ .split = .whitespace, .separators = "-." },
             .{ .index_symbols = "+#" },
         })[random.uintLessThan(usize, 5)];
+        const vec_specs = [_]search.vector.Spec{
+            .{ .name = "emb", .dims = 4, .metric = .cosine, .quantization = .int8, .m = 8, .ef_construction = 32 },
+        };
+        schema.vectors = if (random.boolean()) &vec_specs else &.{};
         const options = search.collection.Options{
             .sync = false,
             .flush_docs = 1 + random.uintLessThan(usize, 12),
@@ -1908,6 +1922,22 @@ fn fuzzCollectionQuery(
 
     const got = try collection.search(arena, text.items, options);
 
+    // Also exercise vectorFind across multi-segment merges/deletes once `search` has refreshed the view.
+    if (schema.vectors.len > 0 and model.docs.items.len > 0 and random.uintLessThan(u8, 3) == 0) {
+        const qv = [4]f32{ random.floatNorm(f32), random.floatNorm(f32), random.floatNorm(f32), random.floatNorm(f32) };
+        const vres = try collection.vectorFind(arena, "emb", &qv, .{ .k = 5, .ef = 24 });
+        for (vres.hits) |vhit| {
+            var exists = false;
+            for (model.docs.items) |doc| {
+                if (std.mem.eql(u8, doc.json, vhit.document)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) return error.FuzzCollectionVectorGhost;
+        }
+    }
+
     const fail = struct {
         fn because(what: anyerror, query_text: []const u8, filter: []const u8, with: query.Options) anyerror {
             std.debug.print("collection query '{s}' filter '{s}' sort {any} facets {d} group {?s} gfields {d} gmiss {} infix {} alts {d} without {d} only {} offset {d} limit {d} count {} prefix {} typos {d} below {d} drop {} sj {}\n", .{
@@ -2031,8 +2061,14 @@ fn fuzzVector(allocator: std.mem.Allocator, random: std.Random, iterations: usiz
             1 => .dot,
             else => .l2,
         };
-        const quant: vector.Quantization = if (random.uintLessThan(u8, 4) == 0) .binary else .int8;
-        const n: usize = 1 + random.uintLessThan(usize, 80);
+        const quant: vector.Quantization = switch (random.uintLessThan(u8, 4)) {
+            0 => .int8,
+            1 => .binary,
+            2 => .f16,
+            else => .f32,
+        };
+        // Exercise HNSW graph traversal (> 64 vectors) on every iteration!
+        const n: usize = 100 + random.uintLessThan(usize, 300);
 
         var builder = vector.Builder.init(allocator, .{
             .name = "v",
@@ -2073,12 +2109,221 @@ fn fuzzVector(allocator: std.mem.Allocator, random: std.Random, iterations: usiz
         for (got) |h| {
             if (!allow.passes(allow.context, h.doc)) return error.FuzzVectorFilterViolation;
         }
-        // Damaged bytes must be rejected cleanly without crashing.
+        // Damaged header, truncated prefixes, and interior byte flips must never panic or read OOB.
         if (bytes.len > 16) {
             const bad = try arena.dupe(u8, bytes);
             bad[0] ^= 0xff;
             if (vector.Index.open(bad)) |_| return error.FuzzVectorCorruptAccepted else |_| {}
             _ = vector.Index.open(bytes[0 .. bytes.len / 2]) catch {};
+
+            // Interior byte mutations (header fields, CSR offsets, neighbor lists, payloads).
+            for (0..6) |_| {
+                const mut = try arena.dupe(u8, bytes);
+                for (0..1 + random.uintLessThan(usize, 4)) |_| {
+                    mut[random.uintLessThan(usize, mut.len)] = random.int(u8);
+                }
+                if (vector.Index.open(mut)) |mut_idx| {
+                    _ = mut_idx.search(arena, buf, 4, .{ .ef = 16 }) catch {};
+                } else |_| {}
+            }
+        }
+    }
+}
+
+/// Arbitrary bytes and grammar-mutated filter expressions must parse or return an error cleanly,
+/// never panicking, overflowing the stack, or reading out of bounds.
+fn fuzzFilterRaw(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const tokens = [_][]const u8{
+        "country",     "rank",     "at",      "tags", "AND", "OR",   "NOT", "(",  ")",      "[",    "]",    ",",
+        "=",           "!=",       ">",       ">=",   "<",   "<=",   "IN",  "TO", "EXISTS", "IS",   "NULL", "EMPTY",
+        "geo_radius(", "geo_box(", "\"str\"", "'s'",  "123", "-4.5", " ",   "\t", "\n",     "\\\"",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var raw: [256]u8 = undefined;
+    var expr_buf: std.ArrayList(u8) = .empty;
+    defer expr_buf.deinit(allocator);
+
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        if (random.boolean()) {
+            const len = random.uintLessThan(usize, raw.len + 1);
+            random.bytes(raw[0..len]);
+            _ = search.filter.parse(arena, raw[0..len], null) catch {};
+        } else {
+            expr_buf.clearRetainingCapacity();
+            const n_toks = 1 + random.uintLessThan(usize, 48);
+            for (0..n_toks) |_| {
+                try expr_buf.appendSlice(allocator, tokens[random.uintLessThan(usize, tokens.len)]);
+                if (random.boolean()) try expr_buf.append(allocator, ' ');
+            }
+            _ = search.filter.parse(arena, expr_buf.items, null) catch {};
+        }
+    }
+}
+
+/// Deterministic 3-node Raft cluster fuzzer: random elections, Pre-Votes, proposals, drops,
+/// reorders, partitions, compactions, and crash restarts verifying Election Safety, Log Matching,
+/// and State Machine Safety on every step.
+fn fuzzRaft(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterations: usize) !void {
+    const raft = search.raft;
+    const specs = [_]raft.PeerSpec{
+        .{ .id = 1, .url = "http://127.0.0.1:19101" },
+        .{ .id = 2, .url = "http://127.0.0.1:19102" },
+        .{ .id = 3, .url = "http://127.0.0.1:19103" },
+    };
+    var parent = try std.Io.Dir.cwd().createDirPathOpen(io, ".zig-cache/tmp/fuzz-raft", .{});
+    defer parent.close(io);
+
+    const Committed = struct { term: u64, kind: raft.CommandKind, payload: []u8 };
+
+    for (0..iterations) |_| {
+        var nodes: [3]raft.Node = undefined;
+        var dirs: [3]std.Io.Dir = undefined;
+        const names = [_][]const u8{ "n1", "n2", "n3" };
+        for (0..3) |i| {
+            parent.deleteTree(io, names[i]) catch {};
+            dirs[i] = try parent.createDirPathOpen(io, names[i], .{});
+            nodes[i] = try raft.Node.init(allocator, .{ .node_id = i + 1, .peers = &specs });
+        }
+        defer for (0..3) |i| {
+            nodes[i].deinit();
+            dirs[i].close(io);
+        };
+
+        var committed_truth = std.AutoHashMapUnmanaged(u64, Committed){};
+        defer {
+            var it = committed_truth.valueIterator();
+            while (it.next()) |v| allocator.free(v.payload);
+            committed_truth.deinit(allocator);
+        }
+        var term_leaders = std.AutoHashMapUnmanaged(u64, u64){};
+        defer term_leaders.deinit(allocator);
+
+        var partitioned: [3]bool = .{ false, false, false };
+        var seq: u64 = 0;
+        for (0..120) |_| {
+            const action = random.uintLessThan(u8, 100);
+            const i = random.uintLessThan(usize, 3);
+            if (action < 12) {
+                // Pre-Vote probe (never disrupts terms).
+                const pv = nodes[i].startPreVote();
+                for (0..3) |j| {
+                    if (j == i or partitioned[i] or partitioned[j]) continue;
+                    if (random.uintLessThan(u8, 5) == 0) continue; // random drop
+                    const before_term = nodes[j].current_term;
+                    const before_vote = nodes[j].voted_for;
+                    _ = nodes[j].handleRequestVote(pv);
+                    if (nodes[j].current_term != before_term or nodes[j].voted_for != before_vote) {
+                        return error.FuzzRaftPreVoteMutated;
+                    }
+                }
+            } else if (action < 24) {
+                // Start real election and deliver RequestVote to reachable peers.
+                const rv = nodes[i].startElection();
+                try nodes[i].save(io, dirs[i]);
+                for (0..3) |j| {
+                    if (j == i or partitioned[i] or partitioned[j]) continue;
+                    if (random.uintLessThan(u8, 4) == 0) continue; // drop
+                    const rep = nodes[j].handleRequestVote(rv);
+                    try nodes[j].save(io, dirs[j]);
+                    if (random.uintLessThan(u8, 4) != 0) {
+                        _ = nodes[i].handleVoteReply(j + 1, rep);
+                    }
+                }
+            } else if (action < 52) {
+                // Propose on leader if node i is leader.
+                if (nodes[i].role == .leader) {
+                    seq += 1;
+                    var pbuf: [32]u8 = undefined;
+                    const payload = std.fmt.bufPrint(&pbuf, "{{\"id\":\"{d}\"}}", .{seq}) catch unreachable;
+                    const kind: raft.CommandKind = if (random.boolean()) .upsert_doc else .delete_doc;
+                    _ = try nodes[i].propose(kind, "default", "items", payload);
+                    try nodes[i].save(io, dirs[i]);
+                }
+            } else if (action < 85) {
+                // Replicate AppendEntries from leader i to random peer j.
+                if (nodes[i].role == .leader) {
+                    const j = (i + 1 + random.uintLessThan(usize, 2)) % 3;
+                    if (!partitioned[i] and !partitioned[j]) {
+                        const ae = try nodes[i].buildAppendEntries(j + 1);
+                        const rep = try nodes[j].handleAppendEntries(ae);
+                        try nodes[j].save(io, dirs[j]);
+                        if (random.uintLessThan(u8, 5) != 0) {
+                            nodes[i].handleAppendReply(j + 1, rep);
+                        }
+                    }
+                }
+            } else if (action < 92) {
+                // Toggle partition or heal all.
+                if (random.boolean()) {
+                    partitioned = .{ false, false, false };
+                } else {
+                    partitioned = .{ false, false, false };
+                    partitioned[i] = true;
+                }
+            } else if (action < 96) {
+                // Compact applied log on node i.
+                if (nodes[i].last_applied > nodes[i].base_index) {
+                    nodes[i].compact(nodes[i].last_applied);
+                    try nodes[i].save(io, dirs[i]);
+                }
+            } else {
+                // Crash-restart node i from raft.bin.
+                try nodes[i].save(io, dirs[i]);
+                nodes[i].deinit();
+                nodes[i] = try raft.Node.init(allocator, .{ .node_id = i + 1, .peers = &specs });
+                try nodes[i].load(io, dirs[i]);
+            }
+
+            // Invariant 1: Election Safety (at most 1 leader per term).
+            for (0..3) |k| {
+                if (nodes[k].role == .leader) {
+                    const gop = try term_leaders.getOrPut(allocator, nodes[k].current_term);
+                    if (gop.found_existing) {
+                        if (gop.value_ptr.* != nodes[k].node_id) return error.FuzzRaftElectionSafety;
+                    } else {
+                        gop.value_ptr.* = nodes[k].node_id;
+                    }
+                }
+            }
+
+            // Invariant 2: State Machine Safety (committed entries at index idx match across all nodes).
+            for (0..3) |k| {
+                for (nodes[k].takeCommitted()) |entry| {
+                    const gop = try committed_truth.getOrPut(allocator, entry.index);
+                    if (gop.found_existing) {
+                        if (gop.value_ptr.term != entry.term or
+                            gop.value_ptr.kind != entry.kind or
+                            !std.mem.eql(u8, gop.value_ptr.payload, entry.payload))
+                        {
+                            return error.FuzzRaftStateMachineSafety;
+                        }
+                    } else {
+                        gop.value_ptr.* = .{
+                            .term = entry.term,
+                            .kind = entry.kind,
+                            .payload = try allocator.dupe(u8, entry.payload),
+                        };
+                    }
+                }
+            }
+
+            // Invariant 3: Log Matching (identical index & term across two nodes => identical payload).
+            for (0..3) |a_idx| {
+                for (a_idx + 1..3) |b_idx| {
+                    for (nodes[a_idx].log.items) |ea| {
+                        if (ea.index <= nodes[b_idx].base_index or ea.index > nodes[b_idx].lastLogIndex()) continue;
+                        const eb = nodes[b_idx].log.items[@intCast(ea.index - nodes[b_idx].base_index - 1)];
+                        if (ea.term == eb.term) {
+                            if (ea.kind != eb.kind or !std.mem.eql(u8, ea.payload, eb.payload)) {
+                                return error.FuzzRaftLogMatching;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

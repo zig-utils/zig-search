@@ -43,6 +43,9 @@ jobs:
       - run: zig build fuzz -Dfuzz-iterations=20000
       - run: zig build lib -Doptimize=fast
       - run: bun test ts
+      - name: Crash-recovery smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: python3 tools/crash_loop.py ./zig-out/bin/zig-search /tmp/zs-crash-smoke 15 42 --no-sync
 
   variants:
     name: CPU variant ${{ matrix.cpu }}
@@ -56,6 +59,7 @@ jobs:
           - { runner: ubuntu-latest, cpu: x86-64-v3, target: x86_64-linux, mcpu: x86_64_v3 }
           - { runner: ubuntu-latest, cpu: x86-64-v3+sha, target: x86_64-linux, mcpu: x86_64_v3+sha }
           - { runner: ubuntu-24.04-arm, cpu: aarch64+crypto, target: aarch64-linux, mcpu: generic+aes+sha2 }
+          - { runner: ubuntu-24.04-arm, cpu: aarch64+dotprod, target: aarch64-linux, mcpu: generic+aes+sha2+dotprod }
     steps:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
