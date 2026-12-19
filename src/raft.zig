@@ -67,6 +67,9 @@ pub const RequestVoteArgs = struct {
     candidate_id: u64,
     last_log_index: u64,
     last_log_term: u64,
+    /// When true, this is a Raft Pre-Vote probe: voters check term and log freshness without
+    /// stepping down, incrementing their term, or recording `voted_for`.
+    pre_vote: bool = false,
 };
 
 pub const RequestVoteReply = struct {
@@ -99,12 +102,14 @@ pub const Status = struct {
     leader_url: ?[]const u8,
     commit_index: u64,
     last_applied: u64,
+    base_index: u64 = 0,
     log_len: u64,
     quorum_size: usize,
     peer_count: usize,
 };
 
-const state_magic = "ZSRAFT01";
+const state_magic_v1 = "ZSRAFT01";
+const state_magic = "ZSRAFT02";
 const state_name = "raft.bin";
 const state_tmp = "raft.bin.tmp";
 
@@ -135,10 +140,13 @@ pub const Node = struct {
     leader_id: ?u64 = null,
     commit_index: u64 = 0,
     last_applied: u64 = 0,
+    /// Index and term of the latest compacted snapshot prefix (`log.items[i].index == base_index + i + 1`).
+    base_index: u64 = 0,
+    base_term: u64 = 0,
     election_timeout_ms: u32 = 300,
     heartbeat_interval_ms: u32 = 100,
     peers: std.ArrayList(Peer) = .empty,
-    /// 1-indexed Raft log: `log.items[i]` has `index == i + 1`.
+    /// Log entries after `base_index`: `log.items[i]` has `index == base_index + i + 1`.
     log: std.ArrayList(LogEntry) = .empty,
 
     pub fn init(allocator: Allocator, cfg: Config) !Node {
@@ -199,18 +207,21 @@ pub const Node = struct {
     }
 
     pub fn lastLogIndex(self: *const Node) u64 {
-        return @intCast(self.log.items.len);
+        return self.base_index + @as(u64, @intCast(self.log.items.len));
     }
 
     pub fn lastLogTerm(self: *const Node) u64 {
-        if (self.log.items.len == 0) return 0;
+        if (self.log.items.len == 0) return self.base_term;
         return self.log.items[self.log.items.len - 1].term;
     }
 
     pub fn termAt(self: *const Node, index: u64) ?u64 {
         if (index == 0) return 0;
-        if (index > self.log.items.len) return null;
-        return self.log.items[@intCast(index - 1)].term;
+        if (index == self.base_index) return self.base_term;
+        if (index < self.base_index) return null;
+        const off = index - self.base_index - 1;
+        if (off >= self.log.items.len) return null;
+        return self.log.items[@intCast(off)].term;
     }
 
     pub fn leaderUrl(self: *const Node) ?[]const u8 {
@@ -231,9 +242,21 @@ pub const Node = struct {
             .leader_url = self.leaderUrl(),
             .commit_index = self.commit_index,
             .last_applied = self.last_applied,
+            .base_index = self.base_index,
             .log_len = self.lastLogIndex(),
             .quorum_size = self.quorumSize(),
             .peer_count = self.clusterSize(),
+        };
+    }
+
+    /// Builds a Pre-Vote probe for `current_term + 1` without mutating term, role, or `voted_for`.
+    pub fn startPreVote(self: *const Node) RequestVoteArgs {
+        return .{
+            .term = self.current_term + 1,
+            .candidate_id = self.node_id,
+            .last_log_index = self.lastLogIndex(),
+            .last_log_term = self.lastLogTerm(),
+            .pre_vote = true,
         };
     }
 
@@ -284,8 +307,20 @@ pub const Node = struct {
         for (self.peers.items) |*p| p.vote_granted = false;
     }
 
-    /// Handles an incoming `RequestVote` RPC from a peer candidate.
+    /// Handles an incoming `RequestVote` (or `pre_vote`) RPC from a peer candidate.
     pub fn handleRequestVote(self: *Node, args: RequestVoteArgs) RequestVoteReply {
+        const my_last_term = self.lastLogTerm();
+        const my_last_index = self.lastLogIndex();
+        // Raft Section 5.4.1 Election Restriction: candidate log must be at least as up-to-date.
+        const up_to_date = (args.last_log_term > my_last_term) or
+            (args.last_log_term == my_last_term and args.last_log_index >= my_last_index);
+
+        if (args.pre_vote) {
+            // Pre-Vote never mutates term, role, or voted_for so partitioned nodes cannot disrupt the cluster.
+            const ok = args.term >= self.current_term and up_to_date;
+            return .{ .term = self.current_term, .vote_granted = ok };
+        }
+
         if (args.term < self.current_term) {
             return .{ .term = self.current_term, .vote_granted = false };
         }
@@ -294,12 +329,6 @@ pub const Node = struct {
         }
 
         const can_vote = self.voted_for == null or self.voted_for.? == args.candidate_id;
-        const my_last_term = self.lastLogTerm();
-        const my_last_index = self.lastLogIndex();
-        // Raft Section 5.4.1 Election Restriction: candidate log must be at least as up-to-date.
-        const up_to_date = (args.last_log_term > my_last_term) or
-            (args.last_log_term == my_last_term and args.last_log_index >= my_last_index);
-
         if (can_vote and up_to_date) {
             self.voted_for = args.candidate_id;
             return .{ .term = self.current_term, .vote_granted = true };
@@ -366,13 +395,13 @@ pub const Node = struct {
         var next_idx: u64 = self.lastLogIndex() + 1;
         for (self.peers.items) |p| {
             if (p.id == peer_id) {
-                next_idx = @max(@as(u64, 1), p.next_index);
+                next_idx = @max(self.base_index + 1, p.next_index);
                 break;
             }
         }
         const prev_index = next_idx - 1;
-        const prev_term = self.termAt(prev_index) orelse 0;
-        const start_slice: usize = @min(@as(usize, @intCast(prev_index)), self.log.items.len);
+        const prev_term = self.termAt(prev_index) orelse self.base_term;
+        const start_slice: usize = @min(@as(usize, @intCast(prev_index - self.base_index)), self.log.items.len);
         return .{
             .term = self.current_term,
             .leader_id = self.node_id,
@@ -404,31 +433,50 @@ pub const Node = struct {
 
         // Consistency check: log must contain entry at prev_log_index with prev_log_term.
         if (args.prev_log_index > 0) {
-            const local_term = self.termAt(args.prev_log_index);
-            if (local_term == null) {
-                return .{
-                    .term = self.current_term,
-                    .success = false,
-                    .match_index = self.lastLogIndex(),
-                    .conflict_index = self.lastLogIndex() + 1,
-                };
-            }
-            if (local_term.? != args.prev_log_term) {
-                // Fast conflict backtrack to the first index of the conflicting term.
-                var conflict = args.prev_log_index;
-                while (conflict > 1 and self.termAt(conflict - 1).? == local_term.?) {
-                    conflict -= 1;
+            if (args.prev_log_index < self.base_index) {
+                // Prefix already compacted & committed; reject if entries don't reach base_index.
+                const end_idx = args.prev_log_index + @as(u64, @intCast(args.entries.len));
+                if (end_idx <= self.base_index) {
+                    if (args.leader_commit > self.commit_index) {
+                        self.commit_index = @min(args.leader_commit, self.base_index);
+                    }
+                    return .{
+                        .term = self.current_term,
+                        .success = true,
+                        .match_index = self.base_index,
+                        .conflict_index = 0,
+                    };
                 }
-                return .{
-                    .term = self.current_term,
-                    .success = false,
-                    .match_index = conflict - 1,
-                    .conflict_index = conflict,
-                };
+            } else {
+                const local_term = self.termAt(args.prev_log_index);
+                if (local_term == null) {
+                    return .{
+                        .term = self.current_term,
+                        .success = false,
+                        .match_index = self.lastLogIndex(),
+                        .conflict_index = self.lastLogIndex() + 1,
+                    };
+                }
+                if (local_term.? != args.prev_log_term) {
+                    // Fast conflict backtrack to the first index of the conflicting term (never below base_index + 1).
+                    var conflict = args.prev_log_index;
+                    const floor = self.base_index + 1;
+                    while (conflict > floor) {
+                        const prev_t = self.termAt(conflict - 1) orelse break;
+                        if (prev_t != local_term.?) break;
+                        conflict -= 1;
+                    }
+                    return .{
+                        .term = self.current_term,
+                        .success = false,
+                        .match_index = conflict - 1,
+                        .conflict_index = conflict,
+                    };
+                }
             }
         }
 
-        // Append entries, validating contiguous 1-based log indices and truncating any conflicting suffix.
+        // Append entries, validating contiguous log indices and truncating any conflicting suffix.
         for (args.entries, 0..) |incoming, offset| {
             const expected_index = args.prev_log_index + 1 + @as(u64, @intCast(offset));
             if (incoming.index != expected_index) {
@@ -439,12 +487,13 @@ pub const Node = struct {
                     .conflict_index = self.lastLogIndex() + 1,
                 };
             }
-            if (incoming.index <= self.log.items.len) {
-                const existing = self.log.items[@intCast(incoming.index - 1)];
+            if (incoming.index <= self.base_index) continue;
+            const slot: usize = @intCast(incoming.index - self.base_index - 1);
+            if (slot < self.log.items.len) {
+                const existing = self.log.items[slot];
                 if (existing.term == incoming.term) continue;
                 // Conflict: remove existing entry and everything after it.
-                const cut: usize = @intCast(incoming.index - 1);
-                while (self.log.items.len > cut) {
+                while (self.log.items.len > slot) {
                     self.freeEntry(self.log.pop().?);
                 }
             }
@@ -519,14 +568,34 @@ pub const Node = struct {
     /// Returns newly committed entries (`last_applied < index <= commit_index`) and
     /// advances `last_applied`. Caller applies them to the local storage engine.
     pub fn takeCommitted(self: *Node) []const LogEntry {
+        if (self.last_applied < self.base_index) self.last_applied = self.base_index;
         if (self.last_applied >= self.commit_index) return &.{};
-        const start: usize = @intCast(self.last_applied);
-        const end: usize = @min(@as(usize, @intCast(self.commit_index)), self.log.items.len);
-        self.last_applied = @intCast(end);
+        const start: usize = @intCast(self.last_applied - self.base_index);
+        const end: usize = @min(@as(usize, @intCast(self.commit_index - self.base_index)), self.log.items.len);
+        if (start >= end) return &.{};
+        self.last_applied = self.base_index + @as(u64, @intCast(end));
         return self.log.items[start..end];
     }
 
-    /// Persists `current_term`, `voted_for`, and the full Raft log atomically to `raft.bin`.
+    /// Discards applied log entries up through `up_to_index` (clamped to `min(commit_index, last_applied)`),
+    /// keeping `raft.bin` bounded across long cluster lifetimes.
+    pub fn compact(self: *Node, up_to_index: u64) void {
+        const target = @min(up_to_index, @min(self.commit_index, self.last_applied));
+        if (target <= self.base_index) return;
+        const drop_count: usize = @min(@as(usize, @intCast(target - self.base_index)), self.log.items.len);
+        if (drop_count == 0) return;
+        const new_base_term = self.log.items[drop_count - 1].term;
+        for (self.log.items[0..drop_count]) |entry| self.freeEntry(entry);
+        const rem = self.log.items.len - drop_count;
+        if (rem > 0) {
+            std.mem.copyForwards(LogEntry, self.log.items[0..rem], self.log.items[drop_count..]);
+        }
+        self.log.items.len = rem;
+        self.base_index += @as(u64, @intCast(drop_count));
+        self.base_term = new_base_term;
+    }
+
+    /// Persists `current_term`, `voted_for`, `commit_index`, compaction base, and the uncompacted Raft log atomically to `raft.bin`.
     pub fn save(self: *const Node, io: Io, dir: Io.Dir) !void {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
@@ -535,6 +604,8 @@ pub const Node = struct {
         try putInt(self.allocator, &out, u64, self.current_term);
         try putInt(self.allocator, &out, u64, self.voted_for orelse 0);
         try putInt(self.allocator, &out, u64, self.commit_index);
+        try putInt(self.allocator, &out, u64, self.base_index);
+        try putInt(self.allocator, &out, u64, self.base_term);
         try putInt(self.allocator, &out, u32, @intCast(self.log.items.len));
         for (self.log.items) |e| {
             try putInt(self.allocator, &out, u64, e.term);
@@ -559,14 +630,17 @@ pub const Node = struct {
         power.syncDir(io, dir);
     }
 
-    /// Restores `current_term`, `voted_for`, and the Raft log from `raft.bin` if present.
+    /// Restores `current_term`, `voted_for`, compaction base, and the Raft log from `raft.bin` if present.
     pub fn load(self: *Node, io: Io, dir: Io.Dir) !void {
         const bytes = dir.readFileAlloc(io, state_name, self.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
         defer self.allocator.free(bytes);
-        if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..8], state_magic)) return error.CorruptRaftState;
+        if (bytes.len < 12) return error.CorruptRaftState;
+        const is_v2 = std.mem.eql(u8, bytes[0..8], state_magic);
+        const is_v1 = std.mem.eql(u8, bytes[0..8], state_magic_v1);
+        if (!is_v1 and !is_v2) return error.CorruptRaftState;
         if (std.hash.Crc32.hash(bytes[12..]) != std.mem.readInt(u32, bytes[8..12], .little)) return error.CorruptRaftState;
 
         var pos: usize = 12;
@@ -574,6 +648,8 @@ pub const Node = struct {
         const voted = try takeInt(bytes, &pos, u64);
         self.voted_for = if (voted == 0) null else voted;
         self.commit_index = try takeInt(bytes, &pos, u64);
+        self.base_index = if (is_v2) try takeInt(bytes, &pos, u64) else 0;
+        self.base_term = if (is_v2) try takeInt(bytes, &pos, u64) else 0;
         const count = try takeInt(bytes, &pos, u32);
         for (self.log.items) |entry| self.freeEntry(entry);
         self.log.clearRetainingCapacity();
@@ -599,8 +675,10 @@ pub const Node = struct {
                 .payload = pay,
             });
         }
+        if (self.commit_index < self.base_index) self.commit_index = self.base_index;
         if (self.commit_index > self.lastLogIndex()) self.commit_index = self.lastLogIndex();
-        self.role = if (self.enabled() and self.peers.items.len <= 1) .leader else .follower;
+        self.last_applied = self.base_index;
+        self.role = if (self.enabled() and self.remotePeerCount() == 0) .leader else .follower;
         self.leader_id = if (self.role == .leader) self.node_id else null;
     }
 };
@@ -740,4 +818,66 @@ test "Raft state and log survive crash-recovery save and load" {
     try std.testing.expectEqual(@as(u64, 1), reloaded.lastLogIndex());
     try std.testing.expectEqualStrings("books", reloaded.log.items[0].collection);
     try std.testing.expectEqualStrings("{\"id\":\"42\",\"title\":\"Raft\"}", reloaded.log.items[0].payload);
+}
+
+test "Raft log compaction bounds memory/disk and Pre-Vote does not disrupt cluster term" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const specs = [_]PeerSpec{
+        .{ .id = 1, .url = "http://127.0.0.1:9101" },
+        .{ .id = 2, .url = "http://127.0.0.1:9102" },
+        .{ .id = 3, .url = "http://127.0.0.1:9103" },
+    };
+    var n1 = try Node.init(allocator, .{ .node_id = 1, .peers = &specs });
+    defer n1.deinit();
+    var n2 = try Node.init(allocator, .{ .node_id = 2, .peers = &specs });
+    defer n2.deinit();
+    var n3 = try Node.init(allocator, .{ .node_id = 3, .peers = &specs });
+    defer n3.deinit();
+
+    // Elect node 1 in term 1.
+    const rv = n1.startElection();
+    try std.testing.expect(n1.handleVoteReply(2, n2.handleRequestVote(rv)));
+    try std.testing.expectEqual(Role.leader, n1.role);
+
+    // Propose and replicate 5 entries across n1 and n2.
+    for (0..5) |_| {
+        _ = try n1.propose(.upsert_doc, "default", "items", "{\"id\":\"x\"}");
+    }
+    const ae = try n1.buildAppendEntries(2);
+    const rep = try n2.handleAppendEntries(ae);
+    try std.testing.expect(rep.success);
+    n1.handleAppendReply(2, rep);
+    try std.testing.expectEqual(@as(u64, 5), n1.commit_index);
+
+    // Apply & compact first 4 entries on n1.
+    try std.testing.expectEqual(@as(usize, 5), n1.takeCommitted().len);
+    n1.compact(4);
+    try std.testing.expectEqual(@as(u64, 4), n1.base_index);
+    try std.testing.expectEqual(@as(u64, 1), n1.base_term);
+    try std.testing.expectEqual(@as(usize, 1), n1.log.items.len);
+    try std.testing.expectEqual(@as(u64, 5), n1.lastLogIndex());
+    try std.testing.expectEqual(@as(?u64, 1), n1.termAt(4));
+    try std.testing.expectEqual(@as(?u64, null), n1.termAt(3));
+
+    // Persist compacted log and verify reload preserves base_index/base_term and suffix.
+    try n1.save(io, tmp.dir);
+    var reloaded = try Node.init(allocator, .{ .node_id = 1, .peers = &specs });
+    defer reloaded.deinit();
+    try reloaded.load(io, tmp.dir);
+    try std.testing.expectEqual(@as(u64, 4), reloaded.base_index);
+    try std.testing.expectEqual(@as(u64, 1), reloaded.base_term);
+    try std.testing.expectEqual(@as(u64, 5), reloaded.lastLogIndex());
+    try std.testing.expectEqual(@as(usize, 1), reloaded.log.items.len);
+
+    // Partitioned stale node 3 sends Pre-Vote with higher term: n1 rejects WITHOUT stepping down or bumping term!
+    var pv = n3.startPreVote();
+    pv.term = 99;
+    const pv_reply = n1.handleRequestVote(pv);
+    try std.testing.expect(!pv_reply.vote_granted);
+    try std.testing.expectEqual(@as(u64, 1), n1.current_term);
+    try std.testing.expectEqual(Role.leader, n1.role);
 }

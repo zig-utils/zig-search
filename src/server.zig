@@ -799,6 +799,10 @@ pub const Node = struct {
     writers: Writers = .{},
     raft_lock: Io.Mutex = .init,
     raft_node: search.raft.Node,
+    raft_auth: []u8 = &.{},
+    raft_stopping: std.atomic.Value(bool) = .init(false),
+    raft_last_contact_ns: Counter = .init(0),
+    raft_thread: ?std.Thread = null,
     aside_seq: Counter = .init(0),
     req_seq: Counter = .init(0),
 
@@ -820,7 +824,11 @@ pub const Node = struct {
             .raft_node = raft_node,
         };
         Sha256.hash(options.admin_key, &self.admin_hash, .{});
+        if (self.raft_node.enabled()) {
+            self.raft_auth = try gpa.dupe(u8, options.admin_key);
+        }
         self.options.admin_key = "";
+        self.raft_last_contact_ns.store(self.started_ns, .monotonic);
         errdefer self.free();
         if (self.raft_node.enabled()) {
             try self.raft_node.load(io, dir);
@@ -879,6 +887,12 @@ pub const Node = struct {
             }
             self.writers.threads = threads;
         }
+        if (self.raft_node.enabled()) {
+            self.applyRaftCommitted();
+            if (self.raft_node.remotePeerCount() > 0) {
+                self.raft_thread = try std.Thread.spawn(.{}, raftLoop, .{self});
+            }
+        }
         return self;
     }
 
@@ -893,6 +907,11 @@ pub const Node = struct {
     /// Closes every collection. No request may be running: the server is stopped first, and
     /// that waits for what the writers still owe.
     pub fn close(self: *Node) void {
+        self.raft_stopping.store(true, .release);
+        if (self.raft_thread) |t| {
+            t.join();
+            self.raft_thread = null;
+        }
         self.stopWriters(self.writers.threads);
         typesense.flushAllAnalytics(self);
         self.gpa.free(self.writers.threads);
@@ -910,6 +929,7 @@ pub const Node = struct {
         var keys = self.keys.valueIterator();
         while (keys.next()) |slot| freeKey(gpa, slot.*);
         self.keys.deinit(gpa);
+        if (self.raft_auth.len > 0) gpa.free(self.raft_auth);
         self.raft_node.deinit();
     }
 
@@ -1135,6 +1155,7 @@ pub const Node = struct {
 
     /// Whether a request changes something, and so may wait for a drive or for its turn.
     fn changes(req: *const http.Request) bool {
+        if (std.mem.startsWith(u8, req.path, "/v1/raft/")) return false;
         return switch (req.method) {
             .GET, .HEAD, .OPTIONS => false,
             else => !std.mem.endsWith(u8, req.path, "/search") and
@@ -1298,6 +1319,408 @@ pub const Node = struct {
             }
         }
         if (res.status >= 500) add(&self.metrics.server_errors, 1) else if (res.status >= 400) add(&self.metrics.client_errors, 1);
+    }
+
+    // ---- Raft Background Ticker, HTTP Peer Transport & State-Machine Apply ----
+
+    const PeerResponse = struct {
+        status: u16,
+        body: []const u8,
+    };
+
+    fn parsePeerUrl(url: []const u8) ?http.Address {
+        var rest = url;
+        if (std.mem.startsWith(u8, rest, "http://")) {
+            rest = rest[7..];
+        } else if (std.mem.startsWith(u8, rest, "https://")) {
+            return null;
+        }
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| rest = rest[0..slash];
+        const colon = std.mem.lastIndexOfScalar(u8, rest, ':') orelse return null;
+        const host = rest[0..colon];
+        const port = std.fmt.parseInt(u16, rest[colon + 1 ..], 10) catch return null;
+        var ip: [4]u8 = undefined;
+        if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+            ip = .{ 127, 0, 0, 1 };
+        } else {
+            var parts = std.mem.splitScalar(u8, host, '.');
+            for (&ip) |*octet| octet.* = std.fmt.parseInt(u8, parts.next() orelse return null, 10) catch return null;
+            if (parts.next() != null) return null;
+        }
+        return .{ .ip = ip, .port = port };
+    }
+
+    fn httpExchange(
+        arena: Allocator,
+        addr: http.Address,
+        method: []const u8,
+        target: []const u8,
+        auth_value: []const u8,
+        namespace_header: ?[]const u8,
+        content_type: []const u8,
+        body: []const u8,
+        timeout_ms: u32,
+    ) !PeerResponse {
+        const stream = try http.io.Stream.connect(addr);
+        defer stream.close();
+        if (comptime @import("builtin").os.tag != .windows) {
+            const tv = std.posix.timeval{
+                .sec = @intCast(timeout_ms / 1000),
+                .usec = @intCast((timeout_ms % 1000) * 1000),
+            };
+            const tv_bytes = std.mem.asBytes(&tv);
+            std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
+            std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
+        }
+
+        var req_buf: std.ArrayList(u8) = .empty;
+        try req_buf.print(arena, "{s} {s} HTTP/1.1\r\nHost: {d}.{d}.{d}.{d}:{d}\r\nConnection: close\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{
+            method, target, addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3], addr.port, content_type, body.len,
+        });
+        if (auth_value.len > 0) {
+            try req_buf.print(arena, "Authorization: {s}\r\n", .{auth_value});
+        }
+        if (namespace_header) |ns| {
+            try req_buf.print(arena, "X-Namespace: {s}\r\n", .{ns});
+        }
+        try req_buf.appendSlice(arena, "\r\n");
+        try req_buf.appendSlice(arena, body);
+        try stream.writeAll(req_buf.items);
+
+        var raw: std.ArrayList(u8) = .empty;
+        var chunk: [8192]u8 = undefined;
+        while (raw.items.len < 8 * 1024 * 1024) {
+            const n = stream.read(&chunk) catch break;
+            if (n == 0) break;
+            try raw.appendSlice(arena, chunk[0..n]);
+        }
+        const head_end = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.InvalidResponse;
+        const status_line_end = std.mem.indexOf(u8, raw.items[0..head_end], "\r\n") orelse head_end;
+        const status_line = raw.items[0..status_line_end];
+        const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.InvalidResponse;
+        const after_sp1 = status_line[sp1 + 1 ..];
+        const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
+        const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return error.InvalidResponse;
+        return .{ .status = status, .body = raw.items[head_end + 4 ..] };
+    }
+
+    fn raftLoop(self: *Node) void {
+        var last_hb_ns: u64 = 0;
+        while (!self.raft_stopping.load(.acquire)) {
+            const now = http.io.monotonicNs();
+            var role: search.raft.Role = .follower;
+            var term: u64 = 0;
+            var election_ms: u64 = 300;
+            var heartbeat_ms: u64 = 100;
+            var needs_replicate = false;
+            var should_compact = false;
+            var node_id: u64 = 0;
+            {
+                self.raft_lock.lockUncancelable(self.io);
+                defer self.raft_lock.unlock(self.io);
+                role = self.raft_node.role;
+                term = self.raft_node.current_term;
+                node_id = self.raft_node.node_id;
+                election_ms = @max(@as(u64, 60), self.raft_node.election_timeout_ms);
+                heartbeat_ms = @max(@as(u64, 20), self.raft_node.heartbeat_interval_ms);
+                needs_replicate = (role == .leader) and
+                    (self.raft_node.commit_index < self.raft_node.lastLogIndex() or
+                        (now -| last_hb_ns) >= heartbeat_ms * std.time.ns_per_ms);
+                should_compact = self.raft_node.last_applied > self.raft_node.base_index + 256;
+            }
+            if (needs_replicate) {
+                last_hb_ns = now;
+                self.raftReplicateRound();
+            } else if (role != .leader) {
+                // Staggered election timeout in [T, 2T) keyed by node_id and term to avoid split votes.
+                const jitter_ms = ((node_id *% 97 +% term *% 37) % election_ms);
+                const timeout_ns = (election_ms + jitter_ms) * std.time.ns_per_ms;
+                const last_contact = self.raft_last_contact_ns.load(.monotonic);
+                if (now -| last_contact >= timeout_ns) {
+                    self.raft_last_contact_ns.store(now, .monotonic);
+                    self.raftRunElection();
+                }
+            }
+            if (should_compact) {
+                self.raft_lock.lockUncancelable(self.io);
+                self.raft_node.compact(self.raft_node.last_applied);
+                self.raft_node.save(self.io, self.dir) catch {};
+                self.raft_lock.unlock(self.io);
+            }
+            self.applyRaftCommitted();
+            http.io.sleepMs(20);
+        }
+    }
+
+    fn raftRunElection(self: *Node) void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const PeerTarget = struct { id: u64, addr: http.Address };
+        var targets: std.ArrayList(PeerTarget) = .empty;
+        var pre_vote: search.raft.RequestVoteArgs = undefined;
+        var quorum: usize = 1;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            if (self.raft_node.role == .leader) return;
+            pre_vote = self.raft_node.startPreVote();
+            quorum = self.raft_node.quorumSize();
+            for (self.raft_node.peers.items) |p| {
+                if (p.id == self.raft_node.node_id) continue;
+                if (parsePeerUrl(p.url)) |addr| {
+                    targets.append(a, .{ .id = p.id, .addr = addr }) catch continue;
+                }
+            }
+        }
+        const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{self.raft_auth}) catch return;
+
+        // Phase 1: Pre-Vote probe (never increments cluster terms when partitioned).
+        const pv_body = std.fmt.allocPrint(a, "{{\"term\":{d},\"candidate_id\":{d},\"last_log_index\":{d},\"last_log_term\":{d},\"pre_vote\":true}}", .{
+            pre_vote.term, pre_vote.candidate_id, pre_vote.last_log_index, pre_vote.last_log_term,
+        }) catch return;
+        const VoteJson = struct { term: u64, vote_granted: bool };
+        var pre_grants: usize = 1;
+        for (targets.items) |t| {
+            if (self.raft_stopping.load(.acquire)) return;
+            const resp = httpExchange(a, t.addr, "POST", "/v1/raft/vote", auth_hdr, null, "application/json", pv_body, 250) catch continue;
+            if (resp.status != 200) continue;
+            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
+            if (parsed.vote_granted) pre_grants += 1;
+        }
+        if (pre_grants < quorum) return;
+
+        // Phase 2: Real election in incremented term.
+        var req_vote: search.raft.RequestVoteArgs = undefined;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            if (self.raft_node.role == .leader) return;
+            req_vote = self.raft_node.startElection();
+            self.raft_node.save(self.io, self.dir) catch {};
+        }
+        const rv_body = std.fmt.allocPrint(a, "{{\"term\":{d},\"candidate_id\":{d},\"last_log_index\":{d},\"last_log_term\":{d},\"pre_vote\":false}}", .{
+            req_vote.term, req_vote.candidate_id, req_vote.last_log_index, req_vote.last_log_term,
+        }) catch return;
+        var won = false;
+        for (targets.items) |t| {
+            if (self.raft_stopping.load(.acquire)) return;
+            const resp = httpExchange(a, t.addr, "POST", "/v1/raft/vote", auth_hdr, null, "application/json", rv_body, 250) catch continue;
+            if (resp.status != 200) continue;
+            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
+            self.raft_lock.lockUncancelable(self.io);
+            const became = self.raft_node.handleVoteReply(t.id, .{ .term = parsed.term, .vote_granted = parsed.vote_granted });
+            self.raft_lock.unlock(self.io);
+            if (became) {
+                won = true;
+                break;
+            }
+        }
+        if (won) self.raftReplicateRound();
+    }
+
+    fn raftReplicateRound(self: *Node) void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const RpcTask = struct { id: u64, addr: http.Address, body: []const u8 };
+        var tasks: std.ArrayList(RpcTask) = .empty;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            if (self.raft_node.role != .leader) return;
+            for (self.raft_node.peers.items) |p| {
+                if (p.id == self.raft_node.node_id) continue;
+                const addr = parsePeerUrl(p.url) orelse continue;
+                const ae = self.raft_node.buildAppendEntries(p.id) catch continue;
+                var body_buf: std.ArrayList(u8) = .empty;
+                body_buf.print(a, "{{\"term\":{d},\"leader_id\":{d},\"prev_log_index\":{d},\"prev_log_term\":{d},\"leader_commit\":{d},\"entries\":[", .{
+                    ae.term, ae.leader_id, ae.prev_log_index, ae.prev_log_term, ae.leader_commit,
+                }) catch continue;
+                // Cap batch per RPC at 64 entries so a lagging follower catches up in bounded frames.
+                const limit = @min(ae.entries.len, 64);
+                for (ae.entries[0..limit], 0..) |e, i| {
+                    if (i > 0) body_buf.append(a, ',') catch continue;
+                    body_buf.print(a, "{{\"term\":{d},\"index\":{d},\"kind\":\"{s}\",\"namespace\":", .{ e.term, e.index, @tagName(e.kind) }) catch continue;
+                    appendJsonString(a, &body_buf, e.namespace) catch continue;
+                    body_buf.appendSlice(a, ",\"collection\":") catch continue;
+                    appendJsonString(a, &body_buf, e.collection) catch continue;
+                    body_buf.appendSlice(a, ",\"payload\":") catch continue;
+                    appendJsonString(a, &body_buf, e.payload) catch continue;
+                    body_buf.append(a, '}') catch continue;
+                }
+                body_buf.appendSlice(a, "]}") catch continue;
+                tasks.append(a, .{ .id = p.id, .addr = addr, .body = body_buf.items }) catch continue;
+            }
+        }
+
+        const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{self.raft_auth}) catch return;
+        const AppendJson = struct { term: u64, success: bool, match_index: u64 = 0, conflict_index: u64 = 0 };
+        var advanced = false;
+        for (tasks.items) |task| {
+            if (self.raft_stopping.load(.acquire)) return;
+            const resp = httpExchange(a, task.addr, "POST", "/v1/raft/append", auth_hdr, null, "application/json", task.body, 500) catch continue;
+            if (resp.status != 200) continue;
+            const parsed = std.json.parseFromSliceLeaky(AppendJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
+            self.raft_lock.lockUncancelable(self.io);
+            const prev_commit = self.raft_node.commit_index;
+            self.raft_node.handleAppendReply(task.id, .{
+                .term = parsed.term,
+                .success = parsed.success,
+                .match_index = parsed.match_index,
+                .conflict_index = parsed.conflict_index,
+            });
+            if (self.raft_node.commit_index > prev_commit) {
+                advanced = true;
+                self.raft_node.save(self.io, self.dir) catch {};
+            }
+            self.raft_lock.unlock(self.io);
+        }
+        if (advanced) self.applyRaftCommitted();
+    }
+
+    /// Applies any newly committed Raft log entries deterministically to local storage.
+    fn applyRaftCommitted(self: *Node) void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const Cloned = struct {
+            kind: search.raft.CommandKind,
+            namespace: []const u8,
+            collection: []const u8,
+            payload: []const u8,
+        };
+        var batch: std.ArrayList(Cloned) = .empty;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            const committed = self.raft_node.takeCommitted();
+            if (committed.len == 0) return;
+            for (committed) |e| {
+                batch.append(a, .{
+                    .kind = e.kind,
+                    .namespace = a.dupe(u8, e.namespace) catch continue,
+                    .collection = a.dupe(u8, e.collection) catch continue,
+                    .payload = a.dupe(u8, e.payload) catch continue,
+                }) catch continue;
+            }
+        }
+        for (batch.items) |cmd| {
+            self.applyRaftCommand(a, cmd.kind, cmd.namespace, cmd.collection, cmd.payload);
+        }
+    }
+
+    fn applyRaftCommand(self: *Node, arena: Allocator, kind: search.raft.CommandKind, ns_name: []const u8, col_name: []const u8, payload: []const u8) void {
+        const io = self.io;
+        switch (kind) {
+            .noop => {},
+            .create_collection => {
+                const new = std.json.parseFromSliceLeaky(Call.NewCollection, arena, payload, .{ .ignore_unknown_fields = true }) catch return;
+                const specs = arena.alloc(search.columns.Spec, new.columns.len) catch return;
+                for (specs, new.columns) |*spec, column| {
+                    const col_kind = std.meta.stringToEnum(search.columns.Kind, column.type) orelse return;
+                    spec.* = .{ .name = column.name, .kind = col_kind };
+                }
+                const vec_specs = arena.alloc(search.vector.Spec, new.vectors.len) catch return;
+                for (vec_specs, new.vectors) |*vspec, v| {
+                    const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse return;
+                    const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse return;
+                    vspec.* = .{ .name = v.name, .dims = v.dims, .metric = metric, .quantization = quant, .m = v.m, .ef_construction = v.ef_construction };
+                }
+                const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return;
+                const stem = search.stemmer.Language.parse(new.text.stem) orelse return;
+                const schema = search.collection.Schema{
+                    .id = new.id,
+                    .fields = new.fields,
+                    .columns = specs,
+                    .vectors = vec_specs,
+                    .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem, .cjk_bigrams = new.text.cjk_bigrams },
+                };
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                const namespace = self.namespaces.get(ns_name) orelse (self.addNamespace(ns_name) catch return);
+                if (namespace.collections.contains(col_name)) return;
+                var dir = self.dir.openDir(io, namespace.name, .{}) catch return;
+                defer dir.close(io);
+                dir.deleteTree(io, col_name) catch {};
+                var collection = Collection.create(self.gpa, io, dir, col_name, schema, .{ .sync = self.options.sync }) catch return;
+                _ = self.addEntry(namespace, col_name, collection) catch {
+                    collection.close();
+                    return;
+                };
+            },
+            .drop_collection => {
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                const namespace = self.namespaces.get(ns_name) orelse return;
+                const removed = namespace.collections.fetchRemove(col_name) orelse return;
+                self.retireEntryLocked(removed.value);
+            },
+            .upsert_doc => {
+                const entry = blk: {
+                    self.lock.lockSharedUncancelable(io);
+                    defer self.lock.unlockShared(io);
+                    const ns = self.namespaces.get(ns_name) orelse return;
+                    const resolved = ns.resolve(col_name) orelse return;
+                    _ = resolved.refs.fetchAdd(1, .acq_rel);
+                    break :blk resolved;
+                };
+                defer entry.release();
+                entry.writer.lockUncancelable(io);
+                defer entry.writer.unlock(io);
+                if (entry.dropped.load(.acquire)) return;
+                var batch = entry.collection.beginBatch();
+                defer batch.end();
+                var lines = std.mem.splitScalar(u8, payload, '\n');
+                while (lines.next()) |raw| {
+                    const line = std.mem.trim(u8, raw, " \t\r");
+                    if (line.len == 0) continue;
+                    batch.put(line) catch {};
+                }
+                batch.end();
+                entry.collection.commit() catch {};
+                entry.collection.refresh() catch {};
+                add(&entry.generation, 1);
+            },
+            .delete_doc => {
+                const entry = blk: {
+                    self.lock.lockSharedUncancelable(io);
+                    defer self.lock.unlockShared(io);
+                    const ns = self.namespaces.get(ns_name) orelse return;
+                    const resolved = ns.resolve(col_name) orelse return;
+                    _ = resolved.refs.fetchAdd(1, .acq_rel);
+                    break :blk resolved;
+                };
+                defer entry.release();
+                entry.writer.lockUncancelable(io);
+                defer entry.writer.unlock(io);
+                if (entry.dropped.load(.acquire)) return;
+                _ = entry.collection.delete(payload) catch {};
+                entry.collection.commit() catch {};
+                entry.collection.refresh() catch {};
+                add(&entry.generation, 1);
+            },
+            .set_alias => {
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                const ns = self.namespaces.get(ns_name) orelse return;
+                self.setAlias(ns, col_name, payload) catch return;
+                self.save() catch {};
+            },
+            .delete_alias => {
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                const ns = self.namespaces.get(ns_name) orelse return;
+                if (ns.aliases.fetchRemove(col_name)) |pair| {
+                    self.gpa.free(pair.key);
+                    self.gpa.free(pair.value);
+                    self.save() catch {};
+                }
+            },
+        }
     }
 };
 
@@ -1680,6 +2103,27 @@ pub const Call = struct {
 
         const node = self.node;
         const io = node.io;
+        if (node.raft_node.enabled()) {
+            const ns_name = blk: {
+                node.lock.lockSharedUncancelable(io);
+                defer node.lock.unlockShared(io);
+                const access = try self.accessLocked(null);
+                if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
+                break :blk access.namespace;
+            };
+            switch (try self.raftForwardOrPropose(.create_collection, ns_name, name, self.req.body)) {
+                .forwarded => return,
+                .committed => {
+                    self.res.status = 201;
+                    try text(self.res, "{\"name\":");
+                    try string(self.res, name);
+                    try text(self.res, "}\n");
+                    return;
+                },
+                .standalone => {},
+            }
+        }
+
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
         const access = try self.accessLocked(null);
@@ -1739,6 +2183,82 @@ pub const Call = struct {
 
     // ---- Multi-Writer Raft Consensus (/v1/raft/*) ----
 
+    const RaftOutcome = enum { standalone, forwarded, committed };
+
+    /// When Raft consensus is enabled on this node:
+    /// - Followers transparently forward the HTTP write to the current leader and copy its response.
+    /// - The leader appends to its Raft log, replicates until a quorum commits, and applies locally.
+    fn raftForwardOrPropose(
+        self: *Call,
+        kind: search.raft.CommandKind,
+        ns_name: []const u8,
+        col_name: []const u8,
+        payload: []const u8,
+    ) !RaftOutcome {
+        const node = self.node;
+        if (!node.raft_node.enabled()) return .standalone;
+        const io = node.io;
+
+        var target_idx: u64 = 0;
+        var quorum: usize = 1;
+        var forward_url: ?[]const u8 = null;
+        {
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
+            if (node.raft_node.role == .leader) {
+                target_idx = try node.raft_node.propose(kind, ns_name, col_name, payload);
+                try node.raft_node.save(io, node.dir);
+                quorum = node.raft_node.quorumSize();
+            } else {
+                const lurl = node.raft_node.leaderUrl() orelse return error.Busy;
+                forward_url = try self.arena.dupe(u8, lurl);
+            }
+        }
+
+        if (forward_url) |lurl| {
+            const addr = Node.parsePeerUrl(lurl) orelse return error.Busy;
+            const ah = self.authHeaders();
+            const auth_hdr = if (ah.token) |tok|
+                try std.fmt.allocPrint(self.arena, "Bearer {s}", .{tok})
+            else
+                "";
+            const resp = Node.httpExchange(
+                self.arena,
+                addr,
+                @tagName(self.req.method),
+                self.req.target,
+                auth_hdr,
+                ah.namespace,
+                "application/json",
+                self.req.body,
+                @intCast(@min(node.options.write_wait_ms, 30_000)),
+            ) catch return error.Busy;
+            self.res.status = resp.status;
+            try text(self.res, resp.body);
+            return .forwarded;
+        }
+
+        if (quorum > 1) {
+            const deadline = http.io.Deadline.fromNowMs(node.options.write_wait_ms);
+            while (true) {
+                node.raftReplicateRound();
+                var committed = false;
+                var still_leader = false;
+                {
+                    node.raft_lock.lockUncancelable(io);
+                    defer node.raft_lock.unlock(io);
+                    committed = node.raft_node.commit_index >= target_idx;
+                    still_leader = node.raft_node.role == .leader;
+                }
+                if (committed) break;
+                if (!still_leader or deadline.expired()) return error.Busy;
+                http.io.sleepMs(5);
+            }
+        }
+        node.applyRaftCommitted();
+        return .committed;
+    }
+
     fn raftRoutes(self: *Call, rest: []const []const u8) !void {
         if (rest.len != 1) return error.NotFound;
         const action = rest[0];
@@ -1749,11 +2269,11 @@ pub const Call = struct {
             defer node.lock.unlockShared(io);
             try self.rootOnly();
         }
-        node.raft_lock.lockUncancelable(io);
-        defer node.raft_lock.unlock(io);
 
         if (std.mem.eql(u8, action, "status")) {
             if (self.req.method != .GET) return error.MethodNotAllowed;
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
             const st = node.raft_node.status();
             try print(self.res, "{{\"enabled\":{},\"node_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":", .{
                 st.enabled, st.node_id, @tagName(st.role), st.term,
@@ -1761,8 +2281,8 @@ pub const Call = struct {
             if (st.leader_id) |lid| try print(self.res, "{d}", .{lid}) else try text(self.res, "null");
             try text(self.res, ",\"leader_url\":");
             if (st.leader_url) |lurl| try string(self.res, lurl) else try text(self.res, "null");
-            try print(self.res, ",\"commit_index\":{d},\"last_applied\":{d},\"log_len\":{d},\"quorum_size\":{d},\"peer_count\":{d}}}\n", .{
-                st.commit_index, st.last_applied, st.log_len, st.quorum_size, st.peer_count,
+            try print(self.res, ",\"commit_index\":{d},\"last_applied\":{d},\"base_index\":{d},\"log_len\":{d},\"quorum_size\":{d},\"peer_count\":{d}}}\n", .{
+                st.commit_index, st.last_applied, st.base_index, st.log_len, st.quorum_size, st.peer_count,
             });
             return;
         }
@@ -1770,15 +2290,21 @@ pub const Call = struct {
         if (!node.raft_node.enabled()) return error.InvalidParameter;
 
         if (std.mem.eql(u8, action, "vote")) {
-            const Body = struct { term: u64, candidate_id: u64, last_log_index: u64 = 0, last_log_term: u64 = 0 };
+            const Body = struct { term: u64, candidate_id: u64, last_log_index: u64 = 0, last_log_term: u64 = 0, pre_vote: bool = false };
             const b = try self.body(Body);
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
             const reply = node.raft_node.handleRequestVote(.{
                 .term = b.term,
                 .candidate_id = b.candidate_id,
                 .last_log_index = b.last_log_index,
                 .last_log_term = b.last_log_term,
+                .pre_vote = b.pre_vote,
             });
-            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            if (!b.pre_vote) {
+                if (reply.vote_granted) node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
+                try node.raft_node.save(io, node.dir);
+            }
             try print(self.res, "{{\"term\":{d},\"vote_granted\":{}}}\n", .{ reply.term, reply.vote_granted });
             return;
         }
@@ -1812,23 +2338,36 @@ pub const Call = struct {
                     .payload = src.payload,
                 };
             }
-            const reply = try node.raft_node.handleAppendEntries(.{
-                .term = b.term,
-                .leader_id = b.leader_id,
-                .prev_log_index = b.prev_log_index,
-                .prev_log_term = b.prev_log_term,
-                .entries = entries,
-                .leader_commit = b.leader_commit,
-            });
-            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            const reply = blk: {
+                node.raft_lock.lockUncancelable(io);
+                defer node.raft_lock.unlock(io);
+                const r = try node.raft_node.handleAppendEntries(.{
+                    .term = b.term,
+                    .leader_id = b.leader_id,
+                    .prev_log_index = b.prev_log_index,
+                    .prev_log_term = b.prev_log_term,
+                    .entries = entries,
+                    .leader_commit = b.leader_commit,
+                });
+                if (r.success or b.term >= node.raft_node.current_term) {
+                    node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
+                }
+                if (b.entries.len > 0 or r.success) {
+                    try node.raft_node.save(io, node.dir);
+                }
+                break :blk r;
+            };
+            node.applyRaftCommitted();
             try print(self.res, "{{\"term\":{d},\"success\":{},\"match_index\":{d},\"conflict_index\":{d}}}\n", .{
                 reply.term, reply.success, reply.match_index, reply.conflict_index,
             });
             return;
         }
         if (std.mem.eql(u8, action, "election")) {
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
             const req_vote = node.raft_node.startElection();
-            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try node.raft_node.save(io, node.dir);
             try print(self.res, "{{\"term\":{d},\"candidate_id\":{d},\"role\":\"{s}\",\"last_log_index\":{d},\"last_log_term\":{d}}}\n", .{
                 req_vote.term, req_vote.candidate_id, @tagName(node.raft_node.role), req_vote.last_log_index, req_vote.last_log_term,
             });
@@ -1843,6 +2382,8 @@ pub const Call = struct {
             };
             const b = try self.body(Body);
             const kind = std.meta.stringToEnum(search.raft.CommandKind, b.kind) orelse return error.InvalidBody;
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
             const index = node.raft_node.propose(kind, b.namespace, b.collection, b.payload) catch |err| switch (err) {
                 error.NotLeader => {
                     self.res.status = 409;
@@ -1853,7 +2394,7 @@ pub const Call = struct {
                 },
                 else => return err,
             };
-            if (node.raft_node.enabled()) try node.raft_node.save(io, node.dir);
+            try node.raft_node.save(io, node.dir);
             try print(self.res, "{{\"index\":{d},\"term\":{d},\"commit_index\":{d},\"role\":\"{s}\"}}\n", .{
                 index, node.raft_node.current_term, node.raft_node.commit_index, @tagName(node.raft_node.role),
             });
@@ -1987,6 +2528,23 @@ pub const Call = struct {
 
     fn dropCollection(self: *Call, name: []const u8) !void {
         const node = self.node;
+        if (node.raft_node.enabled()) {
+            const ns_name = blk: {
+                node.lock.lockSharedUncancelable(node.io);
+                defer node.lock.unlockShared(node.io);
+                const access = try self.accessLocked(null);
+                if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
+                break :blk access.namespace;
+            };
+            switch (try self.raftForwardOrPropose(.drop_collection, ns_name, name, "")) {
+                .forwarded => return,
+                .committed => {
+                    try text(self.res, "{\"dropped\":true}\n");
+                    return;
+                },
+                .standalone => {},
+            }
+        }
         node.lock.lockUncancelable(node.io);
         defer node.lock.unlock(node.io);
         const access = try self.accessLocked(null);
@@ -2021,6 +2579,29 @@ pub const Call = struct {
     }
 
     fn putDocuments(self: *Call, name: []const u8) !void {
+        if (self.node.raft_node.enabled()) {
+            const ns_name = blk: {
+                self.node.lock.lockSharedUncancelable(self.node.io);
+                defer self.node.lock.unlockShared(self.node.io);
+                const access = try self.accessLocked(null);
+                if (access.role == .search or !allows(access.collections, name)) return error.Forbidden;
+                break :blk access.namespace;
+            };
+            switch (try self.raftForwardOrPropose(.upsert_doc, ns_name, name, self.req.body)) {
+                .forwarded => return,
+                .committed => {
+                    var put_n: u64 = 0;
+                    var lines = std.mem.splitScalar(u8, self.req.body, '\n');
+                    while (lines.next()) |raw| {
+                        if (std.mem.trim(u8, raw, " \t\r").len > 0) put_n += 1;
+                    }
+                    self.counted(ns_name, put_n, 0);
+                    try print(self.res, "{{\"put\":{d},\"failed\":0,\"refused\":0,\"errors\":[]}}\n", .{put_n});
+                    return;
+                },
+                .standalone => {},
+            }
+        }
         var room: u64 = 0;
         const entry = try self.enter(name, .write, &room);
         defer entry.release();
@@ -2102,6 +2683,24 @@ pub const Call = struct {
     }
 
     fn deleteDocument(self: *Call, name: []const u8, id: []const u8) !void {
+        if (self.node.raft_node.enabled()) {
+            const ns_name = blk: {
+                self.node.lock.lockSharedUncancelable(self.node.io);
+                defer self.node.lock.unlockShared(self.node.io);
+                const access = try self.accessLocked(null);
+                if (access.role == .search or !allows(access.collections, name)) return error.Forbidden;
+                break :blk access.namespace;
+            };
+            switch (try self.raftForwardOrPropose(.delete_doc, ns_name, name, id)) {
+                .forwarded => return,
+                .committed => {
+                    self.counted(ns_name, 0, 1);
+                    try text(self.res, "{\"deleted\":true}\n");
+                    return;
+                },
+                .standalone => {},
+            }
+        }
         const entry = try self.enter(name, .write, null);
         defer entry.release();
         var deleted = false;
@@ -3740,4 +4339,158 @@ test "ops: /ready, CORS preflight, X-Request-Id, optimize, cache clear, Promethe
     // Typesense /stats.json reports live non-zero search/total RPS.
     try expectStatus(200, try t.call(.GET, "/stats.json", "root-key", ""), &t);
     try testing.expect(!t.has("\"search_requests_per_second\":0,"));
+}
+
+test "raft live 3-node loopback HTTP cluster elects leader, forwards follower writes, and replicates across all nodes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Reserve 3 free loopback ports cleanly.
+    var ports: [3]u16 = undefined;
+    {
+        var listeners: [3]http.io.Listener = undefined;
+        for (0..3) |i| {
+            listeners[i] = try http.io.Listener.listen(http.Address.loopback_any_port, .{});
+            ports[i] = try listeners[i].port();
+        }
+        for (listeners) |l| l.close();
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var urls: [3][]const u8 = undefined;
+    var specs: [3]search.raft.PeerSpec = undefined;
+    for (0..3) |i| {
+        urls[i] = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{ports[i]});
+        specs[i] = .{ .id = i + 1, .url = urls[i] };
+    }
+
+    var nodes: [3]*Node = undefined;
+    var servers: [3]http.Server = undefined;
+    const dirs = [_][]const u8{ "raft1", "raft2", "raft3" };
+    for (0..3) |i| {
+        nodes[i] = try Node.open(testing.allocator, testing.io, tmp.dir, dirs[i], .{
+            .admin_key = "cluster-root",
+            .sync = false,
+            .writers = 1,
+            .raft = .{
+                .node_id = i + 1,
+                .peers = &specs,
+                .election_timeout_ms = 120,
+                .heartbeat_interval_ms = 40,
+            },
+        });
+        servers[i] = http.Server.init(testing.allocator, .{
+            .address = http.Address.loopback(ports[i]),
+            .threads = 2,
+            .request_timeout_ms = 5000,
+        }, nodes[i].handler());
+        try servers[i].start();
+    }
+    defer {
+        for (0..3) |i| servers[i].stop();
+        for (0..3) |i| nodes[i].close();
+    }
+
+    // Wait up to 4 seconds for automatic leader election across the 3 nodes.
+    var leader_idx: ?usize = null;
+    var follower_idx: ?usize = null;
+    const elect_deadline = http.io.Deadline.fromNowMs(4000);
+    while (!elect_deadline.expired()) {
+        leader_idx = null;
+        follower_idx = null;
+        var leaders: usize = 0;
+        for (0..3) |i| {
+            nodes[i].raft_lock.lockUncancelable(testing.io);
+            const role = nodes[i].raft_node.role;
+            const lid = nodes[i].raft_node.leader_id;
+            nodes[i].raft_lock.unlock(testing.io);
+            if (role == .leader) {
+                leaders += 1;
+                leader_idx = i;
+            } else if (lid != null) {
+                follower_idx = i;
+            }
+        }
+        if (leaders == 1 and follower_idx != null) break;
+        http.io.sleepMs(25);
+    }
+    const li = leader_idx orelse return error.TestNoRaftLeader;
+    const fi = follower_idx orelse return error.TestNoRaftFollower;
+
+    // 1. Send PUT /v1/collections/books to a FOLLOWER: transparently forwards to leader & replicates!
+    const create_resp = try Node.httpExchange(
+        a,
+        http.Address.loopback(ports[fi]),
+        "PUT",
+        "/v1/collections/books",
+        "Bearer cluster-root",
+        null,
+        "application/json",
+        "{\"fields\":[\"title\"]}",
+        5000,
+    );
+    try testing.expectEqual(@as(u16, 201), create_resp.status);
+
+    // 2. Write doc 1 directly to LEADER, and doc 2 to FOLLOWER (forwarded to leader)!
+    const put1 = try Node.httpExchange(
+        a,
+        http.Address.loopback(ports[li]),
+        "POST",
+        "/v1/collections/books/documents",
+        "Bearer cluster-root",
+        null,
+        "application/x-ndjson",
+        "{\"id\":\"1\",\"title\":\"Consensus Algorithm\"}\n",
+        5000,
+    );
+    try testing.expectEqual(@as(u16, 200), put1.status);
+
+    const put2 = try Node.httpExchange(
+        a,
+        http.Address.loopback(ports[fi]),
+        "POST",
+        "/v1/collections/books/documents",
+        "Bearer cluster-root",
+        null,
+        "application/x-ndjson",
+        "{\"id\":\"2\",\"title\":\"Replicated Search\"}\n",
+        5000,
+    );
+    try testing.expectEqual(@as(u16, 200), put2.status);
+
+    // Wait briefly for heartbeat commit propagation to all 3 nodes, then verify EVERY node returns both docs!
+    const sync_deadline = http.io.Deadline.fromNowMs(3000);
+    while (!sync_deadline.expired()) {
+        var all_ready = true;
+        for (0..3) |i| {
+            const s1 = Node.httpExchange(a, http.Address.loopback(ports[i]), "GET", "/v1/collections/books/search?q=consensus", "Bearer cluster-root", null, "application/json", "", 2000) catch {
+                all_ready = false;
+                break;
+            };
+            const s2 = Node.httpExchange(a, http.Address.loopback(ports[i]), "GET", "/v1/collections/books/search?q=replicated", "Bearer cluster-root", null, "application/json", "", 2000) catch {
+                all_ready = false;
+                break;
+            };
+            if (s1.status != 200 or s2.status != 200 or
+                std.mem.indexOf(u8, s1.body, "Consensus Algorithm") == null or
+                std.mem.indexOf(u8, s2.body, "Replicated Search") == null)
+            {
+                all_ready = false;
+                break;
+            }
+        }
+        if (all_ready) break;
+        http.io.sleepMs(30);
+    }
+    for (0..3) |i| {
+        const s1 = try Node.httpExchange(a, http.Address.loopback(ports[i]), "GET", "/v1/collections/books/search?q=consensus", "Bearer cluster-root", null, "application/json", "", 2000);
+        try testing.expectEqual(@as(u16, 200), s1.status);
+        try testing.expect(std.mem.indexOf(u8, s1.body, "Consensus Algorithm") != null);
+        const s2 = try Node.httpExchange(a, http.Address.loopback(ports[i]), "GET", "/v1/collections/books/search?q=replicated", "Bearer cluster-root", null, "application/json", "", 2000);
+        try testing.expectEqual(@as(u16, 200), s2.status);
+        try testing.expect(std.mem.indexOf(u8, s2.body, "Replicated Search") != null);
+    }
 }
