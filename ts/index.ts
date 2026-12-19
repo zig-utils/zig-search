@@ -5,7 +5,7 @@
  * `prebuilt/<platform>/`, so repository tests run against current Zig source while
  * published packages need no Zig toolchain.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { arch, platform } from 'node:os'
 import { join } from 'node:path'
 import { CString, dlopen, FFIType, ptr, suffix, toArrayBuffer } from 'bun:ffi'
@@ -100,10 +100,27 @@ function toCStr(text: string): Uint8Array {
   return buf
 }
 
+const VALID_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+
+function assertValidName(name: string): void {
+  if (!VALID_NAME_RE.test(name) || name.includes('..')) {
+    throw new Error(`zig-search: invalid collection/alias name "${name}"`)
+  }
+}
+
+const collectionFinalizer = new FinalizationRegistry<bigint>((handle) => {
+  if (handle !== 0n) {
+    try {
+      getLib().symbols.zig_search_close_v1(handle as any)
+    }
+    catch {}
+  }
+})
+
 function readAndFree(ptrOut: BigUint64Array, lenOut: BigUint64Array): string {
-  const rawPtr = Number(ptrOut[0]!)
+  const rawPtr = ptrOut[0]!
   const rawLen = Number(lenOut[0]!)
-  if (rawPtr === 0 || rawLen === 0) return ''
+  if (rawPtr === 0n || rawLen === 0) return ''
   try {
     const view = new Uint8Array(toArrayBuffer(rawPtr as any, 0, rawLen))
     return decoder.decode(view)
@@ -137,7 +154,7 @@ export interface CollectionSchema {
   fields: string[]
   columns?: ColumnSchema[]
   vectors?: VectorSchema[]
-  text?: { split?: 'punctuation' | 'whitespace', separators?: string, symbols?: string }
+  text?: { split?: 'punctuation' | 'whitespace', separators?: string, symbols?: string, stem?: string }
   sync?: boolean
 }
 
@@ -168,22 +185,31 @@ export interface CollectionStats {
 export interface EmbeddedSearchResult<T = Record<string, unknown>> {
   found: number
   found_exact: boolean
+  partial?: boolean
+  found_groups?: number
+  groups?: Array<{ first: number, len: number, total: number }>
   hits: Array<{
     document: T
     score?: { missing: number, typos: number, proximity: number, attribute: number, inexact: number }
     vector_distance?: number
     hybrid_score?: number
   }>
-  facets?: Array<{ column: string, distinct: number, values: Array<{ value: string | number, count: number }> }>
+  facets?: Array<{
+    column: string
+    distinct: number
+    values: Array<{ value: string | number, count: number }>
+    stats?: { min: number, max: number, sum: number, avg: number, count: number }
+  }>
 }
 
 /** One embedded zig-search collection backed by a directory on disk. */
 export class EmbeddedCollection {
-  private handle: number
+  private handle: bigint
   private closed = false
 
-  private constructor(handle: number, public readonly path: string) {
+  private constructor(handle: bigint, public readonly path: string) {
     this.handle = handle
+    collectionFinalizer.register(this, handle, this)
   }
 
   static open(path: string, schema?: CollectionSchema): EmbeddedCollection {
@@ -197,10 +223,10 @@ export class EmbeddedCollection {
       ptr(outHandle),
     )
     check(status)
-    return new EmbeddedCollection(Number(outHandle[0]!), path)
+    return new EmbeddedCollection(outHandle[0]!, path)
   }
 
-  private ensureOpen(): number {
+  private ensureOpen(): bigint {
     if (this.closed) throw new Error('EmbeddedCollection is closed')
     return this.handle
   }
@@ -216,6 +242,7 @@ export class EmbeddedCollection {
   delete(id: string | number): void {
     const h = this.ensureOpen()
     const buf = encoder.encode(String(id))
+    if (buf.length === 0) throw new SearchError(Status.invalidArgument, 'id is empty')
     check(getLib().symbols.zig_search_delete_v1(h as any, ptr(buf), buf.length))
   }
 
@@ -230,6 +257,7 @@ export class EmbeddedCollection {
   get<T = Record<string, unknown>>(id: string | number): T | null {
     const h = this.ensureOpen()
     const buf = encoder.encode(String(id))
+    if (buf.length === 0) return null
     const ptrOut = new BigUint64Array(1)
     const lenOut = new BigUint64Array(1)
     const status = getLib().symbols.zig_search_get_v1(h as any, ptr(buf), buf.length, ptr(ptrOut), ptr(lenOut))
@@ -264,8 +292,13 @@ export class EmbeddedCollection {
   close(): void {
     if (this.closed) return
     this.closed = true
+    collectionFinalizer.unregister(this)
     getLib().symbols.zig_search_close_v1(this.handle as any)
-    this.handle = 0
+    this.handle = 0n
+  }
+
+  [Symbol.dispose](): void {
+    this.close()
   }
 }
 
@@ -288,7 +321,9 @@ export class EmbeddedEngine {
   }
 
   private saveAliases(): void {
-    writeFileSync(this.aliasFile, JSON.stringify(Object.fromEntries(this.aliases), null, 2))
+    const tmp = `${this.aliasFile}.tmp`
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.aliases), null, 2))
+    renameSync(tmp, this.aliasFile)
   }
 
   private resolveName(name: string): string {
@@ -297,6 +332,7 @@ export class EmbeddedEngine {
 
   collection(name: string, schema?: CollectionSchema): EmbeddedCollection {
     const real = this.resolveName(name)
+    assertValidName(real)
     let col = this.collections.get(real)
     if (!col) {
       col = EmbeddedCollection.open(join(this.dataDir, real), schema ? { sync: this.sync, ...schema } : undefined)
@@ -307,6 +343,7 @@ export class EmbeddedEngine {
 
   hasCollection(name: string): boolean {
     const real = this.resolveName(name)
+    if (!VALID_NAME_RE.test(real) || real.includes('..')) return false
     return this.collections.has(real) || existsSync(join(this.dataDir, real, 'MANIFEST'))
   }
 
@@ -323,15 +360,27 @@ export class EmbeddedEngine {
   }
 
   dropCollection(name: string): void {
-    const col = this.collections.get(name)
+    const real = this.resolveName(name)
+    assertValidName(real)
+    const col = this.collections.get(real)
     if (col) {
       col.close()
-      this.collections.delete(name)
+      this.collections.delete(real)
     }
-    rmSync(join(this.dataDir, name), { recursive: true, force: true })
+    let changed = false
+    for (const [alias, target] of [...this.aliases.entries()]) {
+      if (target === real) {
+        this.aliases.delete(alias)
+        changed = true
+      }
+    }
+    if (changed) this.saveAliases()
+    rmSync(join(this.dataDir, real), { recursive: true, force: true })
   }
 
   upsertAlias(alias: string, target: string): { alias: string, index: string } {
+    assertValidName(alias)
+    assertValidName(target)
     this.aliases.set(alias, target)
     this.saveAliases()
     return { alias, index: target }
@@ -354,5 +403,9 @@ export class EmbeddedEngine {
   close(): void {
     for (const col of this.collections.values()) col.close()
     this.collections.clear()
+  }
+
+  [Symbol.dispose](): void {
+    this.close()
   }
 }

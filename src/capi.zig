@@ -26,6 +26,7 @@ pub const Status = enum(c_int) {
 const Handle = struct {
     threaded: *std.Io.Threaded,
     collection: Collection,
+    writer_lock: std.Io.Mutex = .init,
 };
 
 threadlocal var last_error_buf: [512]u8 = @splat(0);
@@ -46,7 +47,26 @@ fn statusFromErr(err: anyerror) Status {
         error.OutOfMemory => .out_of_memory,
         error.FileNotFound, error.NoCollection => .not_found,
         error.CollectionExists => .exists,
-        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.NoFields, error.NoId, error.NotAnObject, error.DimensionMismatch => .invalid_argument,
+        error.InvalidFilter,
+        error.UnknownColumn,
+        error.WrongType,
+        error.NoFields,
+        error.NoId,
+        error.NotAnObject,
+        error.DimensionMismatch,
+        error.InvalidArgument,
+        error.SyntaxError,
+        error.UnexpectedToken,
+        error.InvalidCharacter,
+        error.Overflow,
+        error.DuplicateField,
+        error.UnexpectedEndOfInput,
+        error.InvalidNumber,
+        error.InvalidEnumTag,
+        error.MissingField,
+        error.UnknownField,
+        error.LengthMismatch,
+        => .invalid_argument,
         else => .io_error,
     };
 }
@@ -89,6 +109,89 @@ const SchemaJson = struct {
     sync: bool = true,
 };
 
+fn openImpl(path: []const u8, schema_c: ?[*:0]const u8) !*Handle {
+    const threaded = try gpa.create(std.Io.Threaded);
+    errdefer gpa.destroy(threaded);
+    threaded.* = std.Io.Threaded.init(gpa, .{ .environ = .empty });
+    errdefer threaded.deinit();
+    const io = threaded.io();
+
+    var sync_mode: bool = true;
+    var parsed_schema: ?search.collection.Schema = null;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    if (schema_c) |sp| {
+        const sbytes = std.mem.span(sp);
+        if (sbytes.len > 0) {
+            const parsed = try std.json.parseFromSliceLeaky(SchemaJson, arena.allocator(), sbytes, .{ .ignore_unknown_fields = true });
+            sync_mode = parsed.sync;
+            const cols = try arena.allocator().alloc(search.columns.Spec, parsed.columns.len);
+            for (cols, parsed.columns) |*dst, c| {
+                const kind = std.meta.stringToEnum(search.columns.Kind, c.type) orelse {
+                    setError("unknown column type");
+                    return error.InvalidArgument;
+                };
+                dst.* = .{ .name = c.name, .kind = kind };
+            }
+            const vecs = try arena.allocator().alloc(search.vector.Spec, parsed.vectors.len);
+            for (vecs, parsed.vectors) |*dst, v| {
+                const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse {
+                    setError("unknown vector metric");
+                    return error.InvalidArgument;
+                };
+                const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse {
+                    setError("unknown vector quantization");
+                    return error.InvalidArgument;
+                };
+                dst.* = .{
+                    .name = v.name,
+                    .dims = v.dims,
+                    .metric = metric,
+                    .quantization = quant,
+                    .m = v.m,
+                    .ef_construction = v.ef_construction,
+                };
+            }
+            const split = std.meta.stringToEnum(search.analysis.Split, parsed.text.split) orelse {
+                setError("unknown split mode");
+                return error.InvalidArgument;
+            };
+            const stem = search.stemmer.Language.parse(parsed.text.stem) orelse {
+                setError("unknown stem language");
+                return error.InvalidArgument;
+            };
+            parsed_schema = .{
+                .id = parsed.id,
+                .fields = parsed.fields,
+                .columns = cols,
+                .vectors = vecs,
+                .text = .{
+                    .split = split,
+                    .separators = parsed.text.separators,
+                    .index_symbols = parsed.text.symbols,
+                    .stem = stem,
+                },
+            };
+        }
+    }
+
+    const opts = search.collection.Options{ .sync = sync_mode, .background = false };
+    var col = Collection.open(gpa, io, std.Io.Dir.cwd(), path, opts) catch |err| switch (err) {
+        error.FileNotFound, error.NoCollection => blk: {
+            const schema = parsed_schema orelse return err;
+            break :blk try Collection.create(gpa, io, std.Io.Dir.cwd(), path, schema, opts);
+        },
+        else => return err,
+    };
+    errdefer col.close();
+    try col.refresh();
+
+    const handle = try gpa.create(Handle);
+    handle.* = .{ .threaded = threaded, .collection = col };
+    return handle;
+}
+
 export fn zig_search_open_v1(
     path_c: ?[*:0]const u8,
     schema_c: ?[*:0]const u8,
@@ -111,91 +214,15 @@ export fn zig_search_open_v1(
         return @intFromEnum(Status.invalid_argument);
     }
 
-    const threaded = gpa.create(std.Io.Threaded) catch return @intFromEnum(Status.out_of_memory);
-    threaded.* = std.Io.Threaded.init(gpa, .{ .environ = .empty });
-    errdefer {
-        threaded.deinit();
-        gpa.destroy(threaded);
-    }
-    const io = threaded.io();
-
-    var sync_mode: bool = true;
-    var parsed_schema: ?search.collection.Schema = null;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-
-    if (schema_c) |sp| {
-        const sbytes = std.mem.span(sp);
-        if (sbytes.len > 0) {
-            const parsed = std.json.parseFromSliceLeaky(SchemaJson, arena.allocator(), sbytes, .{ .ignore_unknown_fields = true }) catch |err| {
-                return @intFromEnum(statusFromErr(err));
-            };
-            sync_mode = parsed.sync;
-            const cols = arena.allocator().alloc(search.columns.Spec, parsed.columns.len) catch return @intFromEnum(Status.out_of_memory);
-            for (cols, parsed.columns) |*dst, c| {
-                const kind = std.meta.stringToEnum(search.columns.Kind, c.type) orelse {
-                    setError("unknown column type");
-                    return @intFromEnum(Status.invalid_argument);
-                };
-                dst.* = .{ .name = c.name, .kind = kind };
-            }
-            const vecs = arena.allocator().alloc(search.vector.Spec, parsed.vectors.len) catch return @intFromEnum(Status.out_of_memory);
-            for (vecs, parsed.vectors) |*dst, v| {
-                const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse {
-                    setError("unknown vector metric");
-                    return @intFromEnum(Status.invalid_argument);
-                };
-                const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse {
-                    setError("unknown vector quantization");
-                    return @intFromEnum(Status.invalid_argument);
-                };
-                dst.* = .{
-                    .name = v.name,
-                    .dims = v.dims,
-                    .metric = metric,
-                    .quantization = quant,
-                    .m = v.m,
-                    .ef_construction = v.ef_construction,
-                };
-            }
-            const split = std.meta.stringToEnum(search.analysis.Split, parsed.text.split) orelse {
-                setError("unknown split mode");
-                return @intFromEnum(Status.invalid_argument);
-            };
-            const stem = search.stemmer.Language.parse(parsed.text.stem) orelse {
-                setError("unknown stem language");
-                return @intFromEnum(Status.invalid_argument);
-            };
-            parsed_schema = .{
-                .id = parsed.id,
-                .fields = parsed.fields,
-                .columns = cols,
-                .vectors = vecs,
-                .text = .{
-                    .split = split,
-                    .separators = parsed.text.separators,
-                    .index_symbols = parsed.text.symbols,
-                    .stem = stem,
-                },
-            };
-        }
-    }
-
-    const opts = search.collection.Options{ .sync = sync_mode, .background = false };
-    var col = Collection.open(gpa, io, std.Io.Dir.cwd(), path, opts) catch |err| switch (err) {
-        error.FileNotFound, error.NoCollection => blk: {
-            const schema = parsed_schema orelse return @intFromEnum(statusFromErr(err));
-            break :blk Collection.create(gpa, io, std.Io.Dir.cwd(), path, schema, opts) catch |cerr| {
-                return @intFromEnum(statusFromErr(cerr));
-            };
-        },
-        else => return @intFromEnum(statusFromErr(err)),
+    const handle = openImpl(path, schema_c) catch |err| {
+        if (last_error_buf[0] == 0) return @intFromEnum(statusFromErr(err));
+        return @intFromEnum(switch (err) {
+            error.OutOfMemory => Status.out_of_memory,
+            error.FileNotFound, error.NoCollection => Status.not_found,
+            error.CollectionExists => Status.exists,
+            else => Status.invalid_argument,
+        });
     };
-    errdefer col.close();
-    col.refresh() catch |err| return @intFromEnum(statusFromErr(err));
-
-    const handle = gpa.create(Handle) catch return @intFromEnum(Status.out_of_memory);
-    handle.* = .{ .threaded = threaded, .collection = col };
     out.* = handle;
     return @intFromEnum(Status.ok);
 }
@@ -210,10 +237,18 @@ export fn zig_search_close_v1(handle: ?*Handle) void {
 
 export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: usize) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const ptr = json_ptr orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ptr = json_ptr orelse {
+        setError("json_ptr is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
     const data = ptr[0..json_len];
 
+    h.writer_lock.lockUncancelable(h.threaded.io());
+    defer h.writer_lock.unlock(h.threaded.io());
     var batch = h.collection.beginBatch();
     defer batch.end();
     var lines = std.mem.tokenizeScalar(u8, data, '\n');
@@ -227,15 +262,28 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
 
 export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: usize) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const ptr = id_ptr orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ptr = id_ptr orelse {
+        setError("id_ptr is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    h.writer_lock.lockUncancelable(h.threaded.io());
+    defer h.writer_lock.unlock(h.threaded.io());
     _ = h.collection.delete(ptr[0..id_len]) catch |err| return @intFromEnum(statusFromErr(err));
     return @intFromEnum(Status.ok);
 }
 
 export fn zig_search_commit_v1(handle: ?*Handle) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    h.writer_lock.lockUncancelable(h.threaded.io());
+    defer h.writer_lock.unlock(h.threaded.io());
     h.collection.commit() catch |err| return @intFromEnum(statusFromErr(err));
     h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
     return @intFromEnum(Status.ok);
@@ -243,7 +291,12 @@ export fn zig_search_commit_v1(handle: ?*Handle) c_int {
 
 export fn zig_search_optimize_v1(handle: ?*Handle) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    h.writer_lock.lockUncancelable(h.threaded.io());
+    defer h.writer_lock.unlock(h.threaded.io());
     h.collection.optimize() catch |err| return @intFromEnum(statusFromErr(err));
     h.collection.refresh() catch |err| return @intFromEnum(statusFromErr(err));
     return @intFromEnum(Status.ok);
@@ -257,10 +310,22 @@ export fn zig_search_get_v1(
     out_len: ?*usize,
 ) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const ptr = id_ptr orelse return @intFromEnum(Status.invalid_argument);
-    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
-    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ptr = id_ptr orelse {
+        setError("id_ptr is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const oj = out_json orelse {
+        setError("out_json is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ol = out_len orelse {
+        setError("out_len is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
     oj.* = null;
     ol.* = 0;
 
@@ -325,9 +390,6 @@ fn parseSortSpec(s: []const u8) !search.query.SortBy {
     if (s.len > 1 and s[0] == '-') return .{ .column = .{ .name = s[1..], .descending = true } };
     return .{ .column = .{ .name = s, .descending = false } };
 }
-
-threadlocal var search_arena_init = false;
-threadlocal var search_arena: std.heap.ArenaAllocator = undefined;
 
 fn appendU64(a: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
     var buf: [20]u8 = undefined;
@@ -488,12 +550,9 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
 }
 
 fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
-    if (!search_arena_init) {
-        search_arena = std.heap.ArenaAllocator.init(gpa);
-        search_arena_init = true;
-    }
-    defer _ = search_arena.reset(.{ .retain_with_limit = 1024 * 1024 });
-    const a = search_arena.allocator();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
 
     const parsed = if (query_bytes.len == 0) QueryJson{} else (try parseQueryFast(a, query_bytes)) orelse try std.json.parseFromSliceLeaky(QueryJson, a, query_bytes, .{ .ignore_unknown_fields = true });
 
@@ -587,6 +646,25 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
         try out.appendSlice(a, "}}");
     }
     try out.append(a, ']');
+    if (res.partial) {
+        try out.appendSlice(a, ",\"partial\":true");
+    }
+    if (res.groups.len > 0 or opts.group_by != null) {
+        try out.appendSlice(a, ",\"found_groups\":");
+        try appendU64(a, &out, res.found_groups);
+        try out.appendSlice(a, ",\"groups\":[");
+        for (res.groups, 0..) |g, gi| {
+            if (gi > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"first\":");
+            try appendU64(a, &out, g.first);
+            try out.appendSlice(a, ",\"len\":");
+            try appendU64(a, &out, g.len);
+            try out.appendSlice(a, ",\"total\":");
+            try appendU64(a, &out, if (g.total > 0) g.total else g.len);
+            try out.append(a, '}');
+        }
+        try out.append(a, ']');
+    }
     if (res.facets.len > 0) {
         try out.appendSlice(a, ",\"facets\":[");
         for (res.facets, 0..) |facet, fi| {
@@ -602,13 +680,19 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
                 switch (fv.value) {
                     .keyword => |s| try appendJsonStr(a, &out, s),
                     .int => |n| try out.print(a, "{d}", .{n}),
-                    .float => |f| try out.print(a, "{d}", .{f}),
+                    .float => |f| if (std.math.isFinite(f)) try out.print(a, "{d}", .{f}) else try out.appendSlice(a, "null"),
                 }
                 try out.appendSlice(a, ",\"count\":");
                 try appendU64(a, &out, fv.count);
                 try out.append(a, '}');
             }
-            try out.appendSlice(a, "]}");
+            try out.append(a, ']');
+            if (facet.stats) |st| if (st.count > 0) {
+                try out.print(a, ",\"stats\":{{\"min\":{d},\"max\":{d},\"sum\":{d},\"avg\":{d},\"count\":{d}}}", .{
+                    st.min, st.max, st.sum, st.sum / @as(f64, @floatFromInt(st.count)), st.count,
+                });
+            };
+            try out.append(a, '}');
         }
         try out.append(a, ']');
     }
@@ -624,9 +708,18 @@ export fn zig_search_search_v1(
     out_len: ?*usize,
 ) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
-    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const oj = out_json orelse {
+        setError("out_json is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ol = out_len orelse {
+        setError("out_len is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
     oj.* = null;
     ol.* = 0;
 
@@ -643,9 +736,18 @@ export fn zig_search_stats_v1(
     out_len: ?*usize,
 ) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const oj = out_json orelse return @intFromEnum(Status.invalid_argument);
-    const ol = out_len orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const oj = out_json orelse {
+        setError("out_json is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const ol = out_len orelse {
+        setError("out_len is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
     oj.* = null;
     ol.* = 0;
 
@@ -660,11 +762,22 @@ export fn zig_search_stats_v1(
 
 export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) c_int {
     clearError();
-    const h = handle orelse return @intFromEnum(Status.invalid_argument);
-    const dest_ptr = dest_c orelse return @intFromEnum(Status.invalid_argument);
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
+    const dest_ptr = dest_c orelse {
+        setError("dest_path is NULL");
+        return @intFromEnum(Status.invalid_argument);
+    };
     const dest = std.mem.span(dest_ptr);
-    if (dest.len == 0) return @intFromEnum(Status.invalid_argument);
+    if (dest.len == 0) {
+        setError("dest_path is empty");
+        return @intFromEnum(Status.invalid_argument);
+    }
 
+    h.writer_lock.lockUncancelable(h.threaded.io());
+    defer h.writer_lock.unlock(h.threaded.io());
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     _ = search.snapshot.create(arena.allocator(), h.threaded.io(), &h.collection, std.Io.Dir.cwd(), dest) catch |err| {
