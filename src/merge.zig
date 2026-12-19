@@ -833,7 +833,9 @@ const Merger = struct {
 
         var footer: std.ArrayList(u8) = .empty;
         defer footer.deinit(allocator);
-        const text_flags: u8 = (@as(u8, @backingInt(model.config.split)) & 0x03) | (@as(u8, @backingInt(model.config.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(model.config.split)) & 0x03) |
+            ((@as(u8, @backingInt(model.config.stem)) & 0x1F) << 2) |
+            (@as(u8, @intFromBool(model.config.cjk_bigrams)) << 7);
         try putInt(allocator, &footer, u8, text_flags);
         try putBytes(allocator, &footer, model.config.separators);
         try putBytes(allocator, &footer, model.config.index_symbols);
@@ -915,6 +917,7 @@ pub fn merge(allocator: Allocator, sources: []const Source, maps: []const Remap,
         const other = source.segment;
         if (other.config.split != model.config.split or
             other.config.stem != model.config.stem or
+            other.config.cjk_bigrams != model.config.cjk_bigrams or
             !std.mem.eql(u8, other.config.separators, model.config.separators) or
             !std.mem.eql(u8, other.config.index_symbols, model.config.index_symbols) or
             other.fields.len != model.fields.len or other.columns.len != model.columns.len or

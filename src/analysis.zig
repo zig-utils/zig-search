@@ -30,6 +30,9 @@ pub const Config = struct {
     index_symbols: []const u8 = "",
     /// Optional in-place morphological stemmer language (`.none` disables stemming).
     stem: StemLanguage = .none,
+    /// When true, runs of 2+ consecutive CJK ideographs emit overlapping 2-character bigrams
+    /// (e.g. "東京都" -> "東京", "京都") while isolated ideographs still emit as unigrams.
+    cjk_bigrams: bool = false,
 };
 
 pub const Token = struct {
@@ -238,13 +241,36 @@ pub const Tokenizer = struct {
                     if (started) end = self.offset;
                 },
                 .ideograph => {
-                    // Each ideograph is a token of its own; it also ends the word before it.
+                    // Each ideograph ends the word before it.
                     if (started) break;
-                    self.offset += decoded.len;
+                    const first_end = at + decoded.len;
                     started = true;
                     start = at;
-                    end = self.offset;
                     len = encode(cp, buf[0..]);
+                    if (self.config.cjk_bigrams and first_end < self.input.len) {
+                        const next_dec = decode(self.input[first_end..]);
+                        const next_cp = canonical(next_dec.cp);
+                        if (self.classify(next_cp) == .ideograph) {
+                            const second_end = first_end + next_dec.len;
+                            len += encode(next_cp, buf[len..]);
+                            end = second_end;
+                            // Advance by 1 ideograph if a 3rd ideograph follows (overlapping bigram);
+                            // otherwise consume both so no stray trailing unigram is emitted.
+                            if (second_end < self.input.len) {
+                                const third_dec = decode(self.input[second_end..]);
+                                if (self.classify(canonical(third_dec.cp)) == .ideograph) {
+                                    self.offset = first_end;
+                                } else {
+                                    self.offset = second_end;
+                                }
+                            } else {
+                                self.offset = second_end;
+                            }
+                            break;
+                        }
+                    }
+                    self.offset = first_end;
+                    end = first_end;
                     break;
                 },
                 .letter => {
@@ -663,6 +689,14 @@ test "Greek, Cyrillic and Armenian are lower-cased" {
 test "ideographs are one token each" {
     try expectTokens("東京都 tokyo", .{}, &.{ "東", "京", "都", "tokyo" });
     try expectTokens("abc東def", .{}, &.{ "abc", "東", "def" });
+}
+
+test "cjk_bigrams emits overlapping bigrams and keeps isolated unigrams" {
+    const cfg = Config{ .cjk_bigrams = true };
+    try expectTokens("東京都 tokyo", cfg, &.{ "東京", "京都", "tokyo" });
+    try expectTokens("東京", cfg, &.{"東京"});
+    try expectTokens("abc東def", cfg, &.{ "abc", "東", "def" });
+    try expectTokens("東京都渋谷区", cfg, &.{ "東京", "京都", "都渋", "渋谷", "谷区" });
 }
 
 test "full-width forms read as ASCII" {

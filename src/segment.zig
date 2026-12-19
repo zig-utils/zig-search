@@ -278,6 +278,7 @@ pub const Builder = struct {
             .separators = try a.dupe(u8, config.separators),
             .index_symbols = try a.dupe(u8, config.index_symbols),
             .stem = config.stem,
+            .cjk_bigrams = config.cjk_bigrams,
         };
         // The arena is copied into the result last, once nothing more is allocated through `a`.
         return .{ .allocator = allocator, .arena = arena, .config = kept, .fields = fields };
@@ -425,7 +426,9 @@ pub const Builder = struct {
             var prev_end: usize = 0;
             while (tokenizer.next(&bufs[cur])) |token| {
                 if (held_len) |len| {
-                    const new_value = if (token.start == prev_end + 1 and value[prev_end] == ' ')
+                    const new_value = if (token.start <= prev_end)
+                        false
+                    else if (token.start == prev_end + 1 and value[prev_end] == ' ')
                         false
                     else
                         std.mem.indexOfScalar(u8, value[prev_end..token.start], '\n') != null;
@@ -573,7 +576,9 @@ pub const Builder = struct {
         defer footer.deinit(self.allocator);
         var pos: u64 = magic.len + self.stored_len;
 
-        const text_flags: u8 = (@as(u8, @backingInt(self.config.split)) & 0x03) | (@as(u8, @backingInt(self.config.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(self.config.split)) & 0x03) |
+            ((@as(u8, @backingInt(self.config.stem)) & 0x1F) << 2) |
+            (@as(u8, @intFromBool(self.config.cjk_bigrams)) << 7);
         try putInt(self.allocator, &footer, u8, text_flags);
         try putBytes(self.allocator, &footer, self.config.separators);
         try putBytes(self.allocator, &footer, self.config.index_symbols);
@@ -1286,6 +1291,9 @@ pub const SearchOptions = struct {
     /// earlier segments already hold `limit` hits): no doc with `score.keyBy(rules) >= max_score_key`
     /// can enter the page.
     max_score_key: u64 = std.math.maxInt(u64),
+    /// When true, break equal-rule relevance ties using BM25 TF×IDF scoring and drop the most
+    /// common (lowest-IDF) words first when falling back on multi-word queries.
+    bm25: bool = false,
     tuning: Tuning = .{},
 };
 
@@ -1319,6 +1327,8 @@ pub const Stage = struct {
 pub const Outline = struct {
     /// For each word, whether it is long enough to be looked for with typos.
     typos: []const bool,
+    /// True when the query contains at least one multi-word quoted phrase (`"..."`).
+    has_phrases: bool = false,
 };
 
 /// Says which documents a search may return.
@@ -1665,6 +1675,8 @@ pub const Score = struct {
     attribute: u16,
     /// Words that did not match a term exactly.
     inexact: u8,
+    /// Optional BM25 TF×IDF tie-break penalty (0 when BM25 is off; lower = higher BM25 score).
+    bm25_penalty: u16 = 0,
 
     /// One number that orders scores by the default rules: a smaller key is a better match.
     pub fn key(self: Score) u64 {
@@ -1673,17 +1685,17 @@ pub const Score = struct {
 
     /// One number that orders scores with the rules in the order given.
     pub fn keyBy(self: Score, rules: [5]Rule) u64 {
-        var packed_key: u64 = self.missing;
+        var packed_key: u64 = @min(self.missing, 63);
         for (rules) |rule| {
             packed_key = switch (rule) {
-                .typos => packed_key << 8 | self.typos,
-                .proximity => packed_key << 16 | self.proximity,
-                .exactness => packed_key << 8 | self.inexact,
-                .position => packed_key << 8 | self.edges,
-                .attribute => packed_key << 16 | self.attribute,
+                .typos => (packed_key << 7) | @min(self.typos, 127),
+                .proximity => (packed_key << 8) | @min(self.proximity, 255),
+                .exactness => (packed_key << 6) | @min(self.inexact, 63),
+                .position => (packed_key << 7) | @min(self.edges, 127),
+                .attribute => (packed_key << 12) | @min(self.attribute, 4095),
             };
         }
-        return packed_key;
+        return (packed_key << 16) | self.bm25_penalty;
     }
 };
 
@@ -1741,7 +1753,8 @@ pub const Segment = struct {
 
         const text_flags = try footer.int(u8);
         const split = std.enums.fromInt(analysis.Split, text_flags & 0x03) orelse return error.InvalidSegment;
-        const stem = std.enums.fromInt(analysis.StemLanguage, text_flags >> 2) orelse return error.InvalidSegment;
+        const stem = std.enums.fromInt(analysis.StemLanguage, (text_flags >> 2) & 0x1F) orelse return error.InvalidSegment;
+        const cjk_bigrams = (text_flags & 0x80) != 0;
         const separators = try footer.bytes();
         const index_symbols = try footer.bytes();
         const doc_count = try footer.int(u32);
@@ -1790,7 +1803,7 @@ pub const Segment = struct {
         } else &.{};
         return .{
             .data = data,
-            .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem },
+            .config = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem, .cjk_bigrams = cjk_bigrams },
             .doc_count = doc_count,
             .stored = stored,
             .blocks = blocks,
@@ -1898,6 +1911,7 @@ pub const Segment = struct {
     const Prepared = struct {
         fields: []const *const Field,
         words: []Word,
+        has_phrases: bool = false,
     };
 
     /// The fields to search and the words of the query: null when there is nothing to search.
@@ -1920,24 +1934,75 @@ pub const Segment = struct {
         if (searched.items.len > max_search_fields) return error.TooManyFields;
 
         var words: std.ArrayList(Word) = .empty;
-        var tokenizer = analysis.Tokenizer.init(query, self.config);
+        var has_phrases = false;
+        var last_quoted = false;
         var buf: [analysis.max_token_len]u8 = undefined;
-        while (tokenizer.next(&buf)) |token| {
-            if (words.items.len == max_query_words) break;
-            const chars = charCount(token.text);
-            const typos: u8 = if (chars > levenshtein.max_word_len)
-                0
-            else if (chars >= options.min_len_two_typos)
-                @min(options.typos, 2)
-            else if (chars >= options.min_len_one_typo)
-                @min(options.typos, 1)
-            else
-                0;
-            try words.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars, .typos = typos });
+        if (std.mem.indexOfScalar(u8, query, '"') == null) {
+            var tokenizer = analysis.Tokenizer.init(query, self.config);
+            while (tokenizer.next(&buf)) |token| {
+                if (words.items.len == max_query_words) break;
+                const chars = charCount(token.text);
+                const typos: u8 = if (chars > levenshtein.max_word_len)
+                    0
+                else if (chars >= options.min_len_two_typos)
+                    @min(options.typos, 2)
+                else if (chars >= options.min_len_one_typo)
+                    @min(options.typos, 1)
+                else
+                    0;
+                try words.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars, .typos = typos });
+            }
+        } else {
+            var pos: usize = 0;
+            var next_group: u8 = 1;
+            while (pos < query.len and words.items.len < max_query_words) {
+                const q1 = std.mem.indexOfScalarPos(u8, query, pos, '"');
+                const plain_end = q1 orelse query.len;
+                if (plain_end > pos) {
+                    var tokenizer = analysis.Tokenizer.init(query[pos..plain_end], self.config);
+                    while (tokenizer.next(&buf)) |token| {
+                        if (words.items.len == max_query_words) break;
+                        const chars = charCount(token.text);
+                        const typos: u8 = if (chars > levenshtein.max_word_len)
+                            0
+                        else if (chars >= options.min_len_two_typos)
+                            @min(options.typos, 2)
+                        else if (chars >= options.min_len_one_typo)
+                            @min(options.typos, 1)
+                        else
+                            0;
+                        try words.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars, .typos = typos });
+                        last_quoted = false;
+                    }
+                }
+                const open_idx = q1 orelse break;
+                const close_idx = std.mem.indexOfScalarPos(u8, query, open_idx + 1, '"') orelse {
+                    pos = open_idx + 1;
+                    continue;
+                };
+                const inner = query[open_idx + 1 .. close_idx];
+                const before_count = words.items.len;
+                var tokenizer = analysis.Tokenizer.init(inner, self.config);
+                while (tokenizer.next(&buf)) |token| {
+                    if (words.items.len == max_query_words) break;
+                    const chars = charCount(token.text);
+                    try words.append(arena, .{
+                        .text = try arena.dupe(u8, token.text),
+                        .chars = chars,
+                        .typos = 0,
+                        .phrase_group = next_group,
+                    });
+                    last_quoted = true;
+                }
+                const added = words.items.len - before_count;
+                if (added >= 2) has_phrases = true;
+                if (added > 0 and next_group < 255) next_group += 1;
+                pos = close_idx + 1;
+            }
         }
         if (words.items.len == 0) return null;
-        if (options.prefix) words.items[words.items.len - 1].as_prefix = true;
-        return .{ .fields = searched.items, .words = words.items };
+        if (options.prefix and !last_quoted) words.items[words.items.len - 1].as_prefix = true;
+        return .{ .fields = searched.items, .words = words.items, .has_phrases = has_phrases };
     }
 
     /// Clears deleted bits in `[base, base + bits.len * 64)` from `bits` in O(words).
@@ -1977,6 +2042,7 @@ pub const Segment = struct {
         visitor: anytype,
     ) !?usize {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
+        if (ready.has_phrases) return null;
         var more_ways = options.split_join;
         for (ready.words) |word| more_ways = more_ways or word.typos > 0;
         if (options.stage) |stage| {
@@ -2403,6 +2469,7 @@ pub const Segment = struct {
     /// comes to the documents in an order of its own. Null when no document can match it so.
     pub fn typed(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Typed {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
+        if (ready.has_phrases) return null;
         var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
@@ -2440,6 +2507,9 @@ pub const Segment = struct {
         }
         var scorer = try Scorer.init(arena, main.unions[0..n], repeats);
         scorer.rules = options.rules;
+        if (options.bm25) {
+            scorer.idf = try computeIdf(arena, self.doc_count, found);
+        }
         // The lists only go forward.
         const order = try arena.alloc(u32, docs.len);
         for (order, 0..) |*slot, i| slot.* = @intCast(i);
@@ -2463,7 +2533,7 @@ pub const Segment = struct {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
         const typos = try arena.alloc(bool, ready.words.len);
         for (typos, ready.words) |*slot, word| slot.* = word.typos > 0;
-        return .{ .typos = typos };
+        return .{ .typos = typos, .has_phrases = ready.has_phrases };
     }
 
     /// True when all posting lists in `sources` came from a single `addEntry` call
@@ -2490,6 +2560,7 @@ pub const Segment = struct {
         // O(1) fast path for single unfiltered word with pairwise-disjoint posting lists.
         if (options.allow == null and options.synonyms == null) {
             const ready = (try self.prepare(arena, query, options)) orelse return null;
+            if (ready.has_phrases) return null;
             if (ready.words.len == 1) {
                 var more_ways = options.split_join or ready.words[0].typos > 0;
                 if (options.stage) |stage| {
@@ -2529,6 +2600,7 @@ pub const Segment = struct {
     pub fn countAsTypedUpTo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, target: usize) !usize {
         if (target == 0) return 0;
         const ready = (try self.prepare(arena, query, options)) orelse return 0;
+        if (ready.has_phrases) return 0;
         if (options.allow) |allow| {
             for (allow.required) |group| {
                 if (group.len == 0) return 0;
@@ -2642,7 +2714,7 @@ pub const Segment = struct {
             const infix_whole = try searchWords(arena, self.doc_count, searched, all, promoted, &infix_memo);
             if (infix_whole.docs.len > 0) return infix_whole;
         }
-        if (all.len == 1 or !options.drop_words) return whole;
+        if (all.len == 1 or !options.drop_words or ready.has_phrases) return whole;
         if (options.stop) |stop| if (stop.look()) return whole;
 
         // Nothing has every word. First try leaving out any one of them.
@@ -2662,13 +2734,44 @@ pub const Segment = struct {
         }
         if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete, options.tie, options.newest_first);
 
-        // Then leave out more and more from the end. A word that was typed in full stays a
+        // When BM25 is enabled, drop highest-DF (most common) or unmatched (0-DF) words first
+        // so rare informative tokens are preserved over common stop-words.
+        var drop_order: ?[]usize = null;
+        if (options.bm25 and all.len > 2) {
+            var probe = Searcher{ .arena = arena, .doc_count = self.doc_count, .fields = searched, .words = all, .limit = 1, .rules = options.rules, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
+            const dfs = try arena.alloc(u64, all.len);
+            const idx = try arena.alloc(usize, all.len);
+            for (all, 0..) |w, i| {
+                idx[i] = i;
+                const srcs = try probe.sources(w, .without_typos);
+                var df: u64 = 0;
+                for (srcs) |s| df += postings.Iterator.init(s.list).len();
+                // Zero-DF words match nothing as typed, so drop them first (rank as maxInt).
+                dfs[i] = if (df == 0) std.math.maxInt(u64) else df;
+            }
+            std.sort.pdq(usize, idx, dfs, struct {
+                fn lt(d: []const u64, a: usize, b: usize) bool {
+                    if (d[a] != d[b]) return d[a] < d[b];
+                    return a < b;
+                }
+            }.lt);
+            drop_order = idx;
+        }
+
+        // Then leave out more and more words. A word that was typed in full stays a
         // whole word: only the last word typed can be the start of one.
         var kept = all.len - 1;
         while (kept > 1) {
             if (options.stop) |stop| if (stop.look()) return none;
             kept -= 1;
-            const result = try searchWords(arena, self.doc_count, searched, all[0..kept], options, memo);
+            const subset: []const Word = if (drop_order) |ord| blk: {
+                const keep_idx = try arena.dupe(usize, ord[0..kept]);
+                std.sort.pdq(usize, keep_idx, {}, std.sort.asc(usize));
+                const sub = try arena.alloc(Word, kept);
+                for (keep_idx, 0..) |orig, i| sub[i] = all[orig];
+                break :blk sub;
+            } else all[0..kept];
+            const result = try searchWords(arena, self.doc_count, searched, subset, options, memo);
             if (result.docs.len == 0 and kept > 1) continue;
             for (result.scores) |*score| score.missing += @intCast(all.len - kept);
             return result;
@@ -2707,6 +2810,13 @@ fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, tie: ?
     return .{ .docs = docs.items, .scores = scores.items, .exhaustive = complete and !more };
 }
 
+fn wordsHavePhrases(words: []const Word) bool {
+    for (1..words.len) |i| {
+        if (words[i].phrase_group != 0 and words[i].phrase_group == words[i - 1].phrase_group) return true;
+    }
+    return false;
+}
+
 /// The best documents for these words, looked for one way and no other.
 fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo, way: Way) !SearchResult {
     switch (way) {
@@ -2718,7 +2828,7 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
             return searchWords(arena, doc_count, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
+            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25 };
             const typed = try searcher.run(.without_typos);
             const cut = if (options.stop) |stop| stop.hit else false;
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = !cut and typed.finished and typed.matched <= options.limit };
@@ -2729,11 +2839,13 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
 /// The best documents for these words: as typed when enough match that way, and otherwise with
 /// typos, and with a space taken out or put in.
 fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo) !SearchResult {
+    const has_phrases = wordsHavePhrases(words);
     var any_typos = false;
     for (words) |word| any_typos = any_typos or word.typos > 0;
-    const more_ways = any_typos or options.split_join;
+    const allow_split_join = options.split_join and !has_phrases;
+    const more_ways = any_typos or allow_split_join;
 
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = has_phrases, .bm25 = options.bm25 };
     const typed = try searcher.run(.without_typos);
     const typed_cut = if (options.stop) |stop| stop.hit else false;
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit) or typed_cut) {
@@ -2750,7 +2862,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     complete = try appendPass(arena, &found, main, 0, options) and complete;
     if (options.stop) |stop| if (stop.hit) return bestOf(arena, found.items, options.limit, false, options.tie, options.newest_first);
 
-    if (options.split_join) {
+    if (allow_split_join) {
         const n = words.len;
         // Two neighbours written as one word.
         for (0..n -| 1) |i| {
@@ -2820,7 +2932,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes, .bm25 = options.bm25 };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -2899,6 +3011,9 @@ const Word = struct {
     /// Typos this word may have.
     typos: u8,
     as_prefix: bool = false,
+    /// Non-zero when this word belongs to a quoted phrase; adjacent words with the same
+    /// non-zero `phrase_group` must appear consecutively in the same field (`pos[i+1] == pos[i]+1`).
+    phrase_group: u8 = 0,
 };
 
 /// One posting list a word can match through, and what kind of match it is.
@@ -2946,6 +3061,8 @@ const Searcher = struct {
     max_score_key: u64 = std.math.maxInt(u64),
     infix: Infix = .off,
     infix_modes: []const Infix = &.{},
+    has_phrases: bool = false,
+    bm25: bool = false,
 
     inline fn infixFor(self: *const Searcher, field_idx: usize) Infix {
         if (self.infix_modes.len > 0) {
@@ -3083,8 +3200,9 @@ const Searcher = struct {
             }
         }
         // The quick ways take a word's best list as its match. That is only right when lists
-        // with fewer typos always come first, or when no list has typos.
-        if (self.rules[0] == .typos or which == .without_typos) {
+        // with fewer typos always come first, or when no list has typos, and when neither
+        // quoted phrases nor BM25 tie-breaking need per-document position/TF scoring.
+        if (!self.has_phrases and !self.bm25 and (self.rules[0] == .typos or which == .without_typos)) {
             if (self.words.len == 1) return self.oneWord(which);
             // The two-word way stops by the order documents were added in.
             if (self.words.len == 2 and self.tie == null) {
@@ -4197,6 +4315,9 @@ const Searcher = struct {
         }
         var scorer = try Scorer.init(self.arena, main.unions[0..n], repeats);
         scorer.rules = self.rules;
+        if (self.bm25) {
+            scorer.idf = try computeIdf(self.arena, self.doc_count, found);
+        }
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
         // Use a max-heap when limit > 32 (and bounded) or append+sort when unbounded,
@@ -4214,8 +4335,12 @@ const Searcher = struct {
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
             // `main.advance` already enforced `self.allow`.
-            pass.matched += 1;
             const score = try scorer.score(candidate);
+            if (self.has_phrases and !try scorer.matchesPhrases(self.words)) {
+                candidate = main.advance(candidate + 1);
+                continue;
+            }
+            pass.matched += 1;
             const key = score.keyBy(self.rules);
             if (key < score_cap) {
                 const item = Hit{ .key = key, .doc = candidate, .score = score };
@@ -4409,6 +4534,20 @@ const Intersection = struct {
     }
 };
 
+/// Computes Robertson-Sparck Jones BM25 IDF weights per query word.
+fn computeIdf(arena: Allocator, doc_count: u32, found: []const []const Source) ![]f32 {
+    const idf = try arena.alloc(f32, found.len);
+    const n_f: f64 = @floatFromInt(@max(doc_count, 1));
+    for (found, idf) |srcs, *slot| {
+        var df: u64 = 0;
+        for (srcs) |s| df += postings.Iterator.init(s.list).len();
+        const df_clamped = @min(df, @max(@as(u64, doc_count), 1));
+        const df_f: f64 = @floatFromInt(df_clamped);
+        slot.* = @floatCast(@log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5)));
+    }
+    return idf;
+}
+
 /// Scores one document that every word matches, from the lists that are on it.
 const Scorer = struct {
     arena: Allocator,
@@ -4420,6 +4559,8 @@ const Scorer = struct {
     /// For each word, how many earlier words of the query are the same word.
     repeats: []const u8,
     rules: [5]Rule = default_rules,
+    /// Optional per-word BM25 IDF weights (non-empty when `SearchOptions.bm25` is true).
+    idf: []const f32 = &.{},
     here: std.ArrayList(u32) = .empty,
     there: std.ArrayList(u32) = .empty,
 
@@ -4490,7 +4631,79 @@ const Scorer = struct {
             }
             result.proximity += closest;
         }
+
+        // Optional BM25 TF×IDF tie-break penalty (lower = higher BM25 relevance).
+        if (self.idf.len == self.unions.len) {
+            var bm25_total: f64 = 0;
+            for (0..self.unions.len) |w| {
+                var tf: usize = 0;
+                var fields_bits = self.in_fields[w];
+                while (fields_bits != 0) : (fields_bits &= fields_bits - 1) {
+                    try self.positionsOf(w, @intCast(@ctz(fields_bits)), &self.here);
+                    tf += self.here.items.len;
+                }
+                const tf_f: f64 = @floatFromInt(@max(tf, 1));
+                bm25_total += @as(f64, self.idf[w]) * (tf_f * 2.2) / (tf_f + 1.2);
+            }
+            const scaled: u32 = @intFromFloat(@min(65535.0, @max(0.0, bm25_total * 256.0)));
+            result.bm25_penalty = @intCast(65535 - scaled);
+        }
         return result;
+    }
+
+    /// Returns true if every quoted phrase group (`words[start..end]` with the same non-zero
+    /// `phrase_group`) occurs consecutively (`pos[i + 1] == pos[i] + 1`) in at least one shared field.
+    fn matchesPhrases(self: *Scorer, words: []const Word) !bool {
+        var i: usize = 0;
+        while (i < words.len) {
+            const grp = words[i].phrase_group;
+            if (grp == 0) {
+                i += 1;
+                continue;
+            }
+            var end = i + 1;
+            while (end < words.len and words[end].phrase_group == grp) end += 1;
+            const span = end - i;
+            if (span >= 2) {
+                var shared: u64 = self.in_fields[i];
+                for (i + 1..end) |w| shared &= self.in_fields[w];
+                if (shared == 0) return false;
+                var matched_field = false;
+                while (shared != 0) : (shared &= shared - 1) {
+                    const rank: u6 = @intCast(@ctz(shared));
+                    // Gather positions for each word in the phrase in this field.
+                    const lists = try self.arena.alloc([]const u32, span);
+                    for (0..span) |k| {
+                        var tmp: std.ArrayList(u32) = .empty;
+                        try self.positionsOf(i + k, rank, &tmp);
+                        lists[k] = tmp.items;
+                    }
+                    // Check if any starting position p0 has p0+1, p0+2, ..., p0+span-1.
+                    for (lists[0]) |p0| {
+                        var ok = true;
+                        for (1..span) |k| {
+                            const target = p0 + @as(u32, @intCast(k));
+                            if (std.sort.binarySearch(u32, lists[k], target, struct {
+                                fn cmp(ctx: u32, item: u32) std.math.Order {
+                                    return std.math.order(ctx, item);
+                                }
+                            }.cmp) == null) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            matched_field = true;
+                            break;
+                        }
+                    }
+                    if (matched_field) break;
+                }
+                if (!matched_field) return false;
+            }
+            i = end;
+        }
+        return true;
     }
 
     /// The sorted positions of a word's matches in one field of the current document.
@@ -5048,4 +5261,86 @@ test "a repeated word is found where it has two places, in the better field firs
         try std.testing.expectEqual(@as(u8, 0), all.scores[1].missing);
         try std.testing.expectEqual(@as(u8, 1), all.scores[2].missing);
     }
+}
+
+test "quoted phrase queries require exact adjacent ordered tokens in one field" {
+    const allocator = std.testing.allocator;
+    var builder = try Builder.init(allocator, &.{ "title", "body" }, .{});
+    defer builder.deinit();
+    _ = try builder.add("0", &.{ "welcome to new york city", "pizza guide" });
+    _ = try builder.add("1", &.{ "york new city", "pizza guide" });
+    _ = try builder.add("2", &.{ "new big york", "pizza guide" });
+    _ = try builder.add("3", &.{ "new", "york pizza" });
+    _ = try builder.add("4", &.{ "new yorkshire terrier", "pizza" });
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var seg = try Segment.init(allocator, bytes);
+    defer seg.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Only doc 0 has adjacent ordered "new york" in a single field; "new yorkshire" is rejected because quoted words are exact.
+    const r1 = try seg.search(arena.allocator(), "\"new york\"", .{});
+    try std.testing.expectEqualSlices(u32, &.{0}, r1.docs);
+
+    // Mixed phrase + unquoted word.
+    const r2 = try seg.search(arena.allocator(), "pizza \"new york\"", .{});
+    try std.testing.expectEqualSlices(u32, &.{0}, r2.docs);
+
+    // Three-word phrase matches doc 0 only.
+    const r3 = try seg.search(arena.allocator(), "\"new york city\"", .{});
+    try std.testing.expectEqualSlices(u32, &.{0}, r3.docs);
+
+    // Non-existent phrase returns empty (never drops words from inside a phrase).
+    const r4 = try seg.search(arena.allocator(), "\"york pizza\"", .{});
+    try std.testing.expectEqualSlices(u32, &.{3}, r4.docs);
+    const r5 = try seg.search(arena.allocator(), "\"city new\"", .{});
+    try std.testing.expectEqual(@as(usize, 0), r5.docs.len);
+}
+
+test "CJK bigram indexing matches contiguous bigrams without cross-text false positives" {
+    const allocator = std.testing.allocator;
+    var builder = try Builder.init(allocator, &.{"text"}, .{ .cjk_bigrams = true });
+    defer builder.deinit();
+    _ = try builder.add("0", &.{"東京都渋谷区"});
+    _ = try builder.add("1", &.{"京都府"});
+    _ = try builder.add("2", &.{"東京と都内"}); // has 京 and 都 separately, never adjacent 京都
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var seg = try Segment.init(allocator, bytes);
+    defer seg.deinit(allocator);
+    try std.testing.expect(seg.config.cjk_bigrams);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Doc 1 ("京都府") ranks ahead of Doc 0 ("東京都渋谷区") because "京都" starts the value (edges=1 vs 2); Doc 2 is excluded.
+    const r = try seg.search(arena.allocator(), "京都", .{ .prefix = false, .typos = 0 });
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, r.docs);
+}
+
+test "BM25 tie-breaking ranks higher TF and rarer IDF ahead on equal rule scores" {
+    const allocator = std.testing.allocator;
+    var builder = try Builder.init(allocator, &.{"text"}, .{});
+    defer builder.deinit();
+    _ = try builder.add("0", &.{"alpha rust beta"}); // tf(rust)=1, middle
+    _ = try builder.add("1", &.{"alpha rust rust rust beta"}); // tf(rust)=3, middle -> better BM25
+    _ = try builder.add("2", &.{"alpha the beta"});
+    _ = try builder.add("3", &.{"alpha the gamma"});
+    _ = try builder.add("4", &.{"alpha the quantum beta"});
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var seg = try Segment.init(allocator, bytes);
+    defer seg.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Higher TF wins tie-break when `bm25 = true`.
+    const tf_res = try seg.search(arena.allocator(), "rust", .{ .prefix = false, .typos = 0, .bm25 = true });
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, tf_res.docs);
+    try std.testing.expect(tf_res.scores[0].bm25_penalty < tf_res.scores[1].bm25_penalty);
+
+    // IDF tie-break on drop_words: "the quantum" with a missing word keeps rare "quantum" over common "the".
+    const idf_res = try seg.search(arena.allocator(), "the quantum zzzmissing", .{ .prefix = false, .typos = 0, .bm25 = true });
+    try std.testing.expect(idf_res.docs.len > 0);
+    try std.testing.expectEqual(@as(u32, 4), idf_res.docs[0]);
 }

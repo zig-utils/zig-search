@@ -428,67 +428,97 @@ fn stripLongestInRegion(buf: []u8, len: usize, min_stem: usize, suffixes: []cons
 fn stemFrench(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const suffixes = [_][]const u8{
+    const stage1 = [_][]const u8{
         "issements", "issement", "eusement", "ications", "ication", "ements",
         "ations",    "atrice",   "ateurs",   "euses",    "iques",   "ement",
         "ation",     "ateur",    "aient",    "erait",    "irait",   "euse",
         "ique",      "ment",     "ants",     "ents",     "ions",    "ons",
         "ez",        "er",       "ir",       "es",       "e",       "s",
     };
-    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "isation", "ation", "ement", "ique", "euse", "al", "if", "is" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
 fn stemGerman(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const deriv = [_][]const u8{ "keiten", "heiten", "lichen", "ungen", "isch", "lich", "heit", "keit", "ung", "end", "ern", "est", "em", "en", "er", "es", "st", "e", "s" };
-    len = stripLongestInRegion(buf, len, r1, &deriv);
+    const stage1 = [_][]const u8{ "keiten", "heiten", "lichen", "ungen", "isch", "lich", "heit", "keit", "ung", "end", "ern", "est", "em", "en", "er", "es", "st", "e", "s" };
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "lich", "isch", "heit", "keit", "ung", "ig", "ik" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
 fn stemSpanish(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const suffixes = [_][]const u8{
+    const stage1 = [_][]const u8{
         "amientos", "imientos", "amiento", "imiento", "aciones", "adores",
         "acion",    "mente",    "idades",  "idad",    "iendo",   "ando",
         "aron",     "ante",     "able",    "ible",    "es",      "os",
         "as",       "s",
     };
-    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "acion", "idad", "ador", "able", "ible", "ante", "al", "a" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
 fn stemPortuguese(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const suffixes = [_][]const u8{
+    const stage1 = [_][]const u8{
         "amentos", "imentos", "amento", "imento", "acoes", "mente", "idades",
         "idade",   "acao",    "ando",   "endo",   "indo",  "es",    "os",
         "as",      "s",
     };
-    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "acao", "idade", "avel", "ivel", "al", "a" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
 fn stemItalian(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const suffixes = [_][]const u8{
+    const stage1 = [_][]const u8{
         "amenti", "imenti", "amento", "imento", "azioni", "azione", "mente",
         "ando",   "endo",   "are",    "ere",    "ire",    "i",      "e",
         "o",      "a",
     };
-    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "azion", "abil", "ibil", "izz", "al", "e" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
 fn stemDutch(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
-    const suffixes = [_][]const u8{ "heden", "heid", "lijk", "baar", "ing", "en", "se", "s" };
-    len = stripLongestInRegion(buf, len, r1, &suffixes);
+    const stage1 = [_][]const u8{ "heden", "elijk", "heid", "lijk", "baar", "ing", "en", "se", "s" };
+    const after1 = stripLongestInRegion(buf, len, r1, &stage1);
+    len = after1;
+    if (len < init_len and len > r1) {
+        const stage2 = [_][]const u8{ "elijk", "lijk", "heid", "baar", "ing", "ig" };
+        len = stripLongestInRegion(buf, len, r1, &stage2);
+    }
     return len;
 }
 
@@ -535,4 +565,15 @@ test "european languages stem common inflections and parse ISO codes" {
     try std.testing.expectEqualStrings("livr", stemAlloc(.portuguese, "livros", &buf));
     try std.testing.expectEqualStrings("parl", stemAlloc(.italian, "parlando", &buf));
     try std.testing.expectEqualStrings("werk", stemAlloc(.dutch, "werking", &buf));
+
+    // Multi-pass compound derivational + inflectional suffixes collapse cleanly.
+    try std.testing.expectEqualStrings("freund", stemAlloc(.german, "freundlichkeiten", &buf));
+    try std.testing.expectEqualStrings("freund", stemAlloc(.german, "freundlichkeit", &buf));
+    try std.testing.expectEqualStrings("freund", stemAlloc(.german, "freundlich", &buf));
+    try std.testing.expectEqualStrings("vriend", stemAlloc(.dutch, "vriendelijkheden", &buf));
+    try std.testing.expectEqualStrings("vriend", stemAlloc(.dutch, "vriendelijkheid", &buf));
+    try std.testing.expectEqualStrings("national", stemAlloc(.french, "nationalisations", &buf));
+    try std.testing.expectEqualStrings("rapid", stemAlloc(.spanish, "rapidamente", &buf));
+    try std.testing.expectEqualStrings("nacion", stemAlloc(.portuguese, "nacionalidades", &buf));
+    try std.testing.expectEqualStrings("veloc", stemAlloc(.italian, "velocemente", &buf));
 }

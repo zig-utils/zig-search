@@ -2441,7 +2441,7 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
         const infix_results = try stagedAll(arena, views, text, promoted, page_end, any(typos), enough);
         if (anyFound(infix_results)) return infix_results;
     }
-    if (n == 1 or !options.search.drop_words) return results;
+    if (n == 1 or !options.search.drop_words or outline.has_phrases) return results;
     if (late(options, partial)) return results;
 
     const ways = try arena.alloc(segment_mod.Way, n);
