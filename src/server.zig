@@ -71,6 +71,11 @@ pub const Options = struct {
     writers: usize = 4,
     /// Maximum number of queued write requests before returning 503 Busy.
     max_write_queue: usize = 1024,
+    /// Optional CORS `Access-Control-Allow-Origin` policy: empty disables CORS, `"*"` allows
+    /// any origin, or a comma-separated list of exact allowed origins.
+    cors_origins: []const u8 = "",
+    /// Log search requests slower than this many milliseconds as structured JSON to stderr (0 = off).
+    slow_query_ms: u64 = 0,
     /// Optional multi-writer Raft consensus configuration (disabled when `node_id == 0`).
     raft: search.raft.Config = .{},
 };
@@ -448,6 +453,7 @@ pub const Metrics = struct {
     documents_put: Counter = .init(0),
     documents_deleted: Counter = .init(0),
     limited: Counter = .init(0),
+    write_busy: Counter = .init(0),
     client_errors: Counter = .init(0),
     server_errors: Counter = .init(0),
 
@@ -794,6 +800,7 @@ pub const Node = struct {
     raft_lock: Io.Mutex = .init,
     raft_node: search.raft.Node,
     aside_seq: Counter = .init(0),
+    req_seq: Counter = .init(0),
 
     /// Opens the node kept in `path` under `parent`, or makes one there.
     pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
@@ -1159,6 +1166,7 @@ pub const Node = struct {
             later.res.content_type = "application/json;charset=utf-8";
             later.res.addHeader("Retry-After: 1") catch {};
             text(&later.res, "{\"error\":\"busy\",\"message\":\"Write queue full\"}\n") catch {};
+            add(&self.metrics.write_busy, 1);
             add(&self.metrics.server_errors, 1);
             return later.finish();
         }
@@ -1194,7 +1202,72 @@ pub const Node = struct {
         }
     }
 
+    fn corsAllowOrigin(policy: []const u8, req: *const http.Request) ?[]const u8 {
+        if (policy.len == 0) return null;
+        if (std.mem.eql(u8, policy, "*")) return "*";
+        var origin: ?[]const u8 = null;
+        for (req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "Origin")) {
+                origin = h.value;
+                break;
+            }
+        }
+        const got = origin orelse return null;
+        var it = std.mem.tokenizeScalar(u8, policy, ',');
+        while (it.next()) |raw| {
+            const allowed = std.mem.trim(u8, raw, " \t");
+            if (std.mem.eql(u8, allowed, "*") or std.mem.eql(u8, allowed, got)) return got;
+        }
+        return null;
+    }
+
+    fn requestIdOf(self: *Node, arena: Allocator, req: *const http.Request) []const u8 {
+        for (req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "X-Request-Id")) {
+                if (h.value.len > 0 and h.value.len <= 128) {
+                    var ok = true;
+                    for (h.value) |c| {
+                        if (c < 0x21 or c > 0x7E) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) return h.value;
+                }
+                break;
+            }
+        }
+        const seq = self.req_seq.fetchAdd(1, .monotonic) + 1;
+        return std.fmt.allocPrint(arena, "req-{x}", .{seq}) catch "req-0";
+    }
+
+    fn isSearchPath(path: []const u8) bool {
+        return std.mem.endsWith(u8, path, "/search") or
+            std.mem.endsWith(u8, path, "/multi_search") or
+            std.mem.endsWith(u8, path, "/multi-search");
+    }
+
     fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
+        const start_ns: u64 = if (self.options.slow_query_ms > 0 and isSearchPath(req.path)) http.io.monotonicNs() else 0;
+        const req_id = self.requestIdOf(res.gpa, req);
+        const allow_origin = corsAllowOrigin(self.options.cors_origins, req);
+
+        if (req.method == .OPTIONS and self.options.cors_origins.len > 0) {
+            res.status = 204;
+            if (allow_origin) |orig| {
+                if (std.fmt.allocPrint(res.gpa, "Access-Control-Allow-Origin: {s}", .{orig})) |hdr| {
+                    res.addHeader(hdr) catch {};
+                } else |_| {}
+                if (!std.mem.eql(u8, orig, "*")) res.addHeader("Vary: Origin") catch {};
+            }
+            res.addHeader("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS") catch {};
+            res.addHeader("Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-TYPESENSE-API-KEY, X-Namespace, X-Request-Id") catch {};
+            res.addHeader("Access-Control-Max-Age: 86400") catch {};
+            if (std.fmt.allocPrint(res.gpa, "X-Request-Id: {s}", .{req_id})) |hdr| res.addHeader(hdr) catch {} else |_| {}
+            res.addHeader("X-Content-Type-Options: nosniff") catch {};
+            return;
+        }
+
         var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa };
         call.route() catch |err| {
             const failure = failureOf(err);
@@ -1208,7 +1281,22 @@ pub const Node = struct {
                 res.status = 500;
             };
         };
+        if (allow_origin) |orig| {
+            if (std.fmt.allocPrint(res.gpa, "Access-Control-Allow-Origin: {s}", .{orig})) |hdr| {
+                res.addHeader(hdr) catch {};
+            } else |_| {}
+            if (!std.mem.eql(u8, orig, "*")) res.addHeader("Vary: Origin") catch {};
+        }
+        if (std.fmt.allocPrint(res.gpa, "X-Request-Id: {s}", .{req_id})) |hdr| res.addHeader(hdr) catch {} else |_| {}
         res.addHeader("X-Content-Type-Options: nosniff") catch {};
+        if (start_ns != 0) {
+            const elapsed_ms = (http.io.monotonicNs() -| start_ns) / std.time.ns_per_ms;
+            if (elapsed_ms >= self.options.slow_query_ms) {
+                std.debug.print("{{\"level\":\"warn\",\"event\":\"slow_query\",\"request_id\":\"{s}\",\"method\":\"{s}\",\"path\":\"{s}\",\"status\":{d},\"duration_ms\":{d}}}\n", .{
+                    req_id, @tagName(req.method), req.path, res.status, elapsed_ms,
+                });
+            }
+        }
         if (res.status >= 500) add(&self.metrics.server_errors, 1) else if (res.status >= 400) add(&self.metrics.client_errors, 1);
     }
 };
@@ -1275,6 +1363,7 @@ pub const Call = struct {
             // Fast path for native `/v1/...` routes: skips Meilisearch & Typesense prefix scans.
         } else {
             if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true,\"status\":\"available\"}\n");
+            if (path.len == 1 and std.mem.eql(u8, path[0], "ready")) return text(self.res, "{\"ready\":true}\n");
             if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
             if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
                 self.as_meilisearch = true;
@@ -1296,6 +1385,10 @@ pub const Call = struct {
         if (std.mem.eql(u8, what, "keys")) return self.keys(rest);
         if (std.mem.eql(u8, what, "aliases")) return self.aliases(rest);
         if (std.mem.eql(u8, what, "raft")) return self.raftRoutes(rest);
+        if (std.mem.eql(u8, what, "cache") and rest.len == 1 and std.mem.eql(u8, rest[0], "clear")) return switch (req.method) {
+            .POST => self.clearCache(),
+            else => error.MethodNotAllowed,
+        };
         if (!std.mem.eql(u8, what, "collections")) return error.NotFound;
         if (rest.len == 0) return self.listCollections();
         const name = rest[0];
@@ -1311,6 +1404,10 @@ pub const Call = struct {
         };
         if (std.mem.eql(u8, rest[1], "snapshot") and rest.len == 2) return switch (req.method) {
             .POST => self.snapshotCollection(name),
+            else => error.MethodNotAllowed,
+        };
+        if (std.mem.eql(u8, rest[1], "optimize") and rest.len == 2) return switch (req.method) {
+            .POST => self.optimizeCollection(name),
             else => error.MethodNotAllowed,
         };
         if (std.mem.eql(u8, rest[1], "manifest") and rest.len == 2) return switch (req.method) {
@@ -1529,7 +1626,7 @@ pub const Call = struct {
         m: u16 = 16,
         ef_construction: u16 = 128,
     };
-    const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "", stem: []const u8 = "none" };
+    const NewText = struct { split: []const u8 = "punctuation", separators: []const u8 = "", symbols: []const u8 = "", stem: []const u8 = "none", cjk_bigrams: bool = false };
     const NewCollection = struct {
         id: []const u8 = "id",
         fields: []const []const u8,
@@ -1578,7 +1675,7 @@ pub const Call = struct {
             .fields = new.fields,
             .columns = specs,
             .vectors = vec_specs,
-            .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem },
+            .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem, .cjk_bigrams = new.text.cjk_bigrams },
         };
 
         const node = self.node;
@@ -1630,7 +1727,7 @@ pub const Call = struct {
         try string(res, schema.text.separators);
         try text(res, ",\"symbols\":");
         try string(res, schema.text.index_symbols);
-        try print(res, ",\"stem\":\"{s}\"}}}}", .{schema.text.stem.code()});
+        try print(res, ",\"stem\":\"{s}\",\"cjk_bigrams\":{}}}}}", .{ schema.text.stem.code(), schema.text.cjk_bigrams });
     }
 
     fn describeCollection(self: *Call, name: []const u8) !void {
@@ -1763,6 +1860,37 @@ pub const Call = struct {
             return;
         }
         return error.NotFound;
+    }
+
+    fn optimizeCollection(self: *Call, name: []const u8) !void {
+        const entry = try self.enter(name, .admin, null);
+        defer entry.release();
+        try self.lockWriter(entry);
+        defer entry.writer.unlock(self.node.io);
+        if (entry.dropped.load(.acquire)) return error.NotFound;
+        try entry.collection.optimize();
+        add(&entry.generation, 1);
+        const st = entry.collection.stats();
+        try print(self.res, "{{\"optimized\":true,\"documents\":{d},\"segments\":{d}}}\n", .{ st.documents, st.segments });
+    }
+
+    fn clearCache(self: *Call) !void {
+        const node = self.node;
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const access = try self.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
+        if (access.root) {
+            var ns_it = node.namespaces.valueIterator();
+            while (ns_it.next()) |ns| {
+                var col_it = ns.*.collections.valueIterator();
+                while (col_it.next()) |entry| add(&entry.*.generation, 1);
+            }
+        } else if (node.namespaces.get(access.namespace)) |ns| {
+            var col_it = ns.collections.valueIterator();
+            while (col_it.next()) |entry| add(&entry.*.generation, 1);
+        }
+        try text(self.res, "{\"cleared\":true}\n");
     }
 
     fn snapshotCollection(self: *Call, name: []const u8) !void {
@@ -2599,6 +2727,15 @@ pub const Call = struct {
 
     // ---- Numbers ----
 
+    fn processRssBytes() u64 {
+        const builtin = @import("builtin");
+        if (comptime builtin.os.tag == .windows) return 0;
+        const raw = std.posix.getrusage(0).maxrss;
+        if (raw <= 0) return 0;
+        const mult: u64 = if (comptime builtin.os.tag == .macos) 1 else 1024;
+        return @as(u64, @intCast(raw)) * mult;
+    }
+
     fn metrics(self: *Call) !void {
         const node = self.node;
         const res = self.res;
@@ -2616,15 +2753,79 @@ pub const Call = struct {
             }
         }
         const m = &node.metrics;
+        const cache_hits = m.totalCacheHits();
+        const uncached_searches = m.totalSearches();
         res.content_type = "text/plain; version=0.0.4";
-        try print(res, "zig_search_uptime_seconds {d}\n", .{(http.io.monotonicNs() - node.started_ns) / std.time.ns_per_s});
-        try print(res, "zig_search_collections {d}\nzig_search_documents {d}\n", .{ collections, documents });
-        try print(res, "zig_search_requests_total {d}\n", .{m.totalRequests()});
-        try print(res, "zig_search_client_errors_total {d}\nzig_search_server_errors_total {d}\n", .{ m.client_errors.load(.monotonic), m.server_errors.load(.monotonic) });
-        try print(res, "zig_search_rate_limited_total {d}\n", .{m.limited.load(.monotonic)});
-        try print(res, "zig_search_documents_put_total {d}\nzig_search_documents_deleted_total {d}\n", .{ m.documents_put.load(.monotonic), m.documents_deleted.load(.monotonic) });
-        try print(res, "zig_search_cache_hits_total {d}\nzig_search_cache_bytes {d}\n", .{ m.totalCacheHits(), node.cache_used.load(.monotonic) });
-        try print(res, "zig_search_partial_searches_total {d}\n", .{m.partial.load(.monotonic)});
+        try print(res,
+            \\# HELP zig_search_uptime_seconds Process uptime in seconds.
+            \\# TYPE zig_search_uptime_seconds gauge
+            \\zig_search_uptime_seconds {d}
+            \\# HELP zig_search_process_resident_memory_bytes Peak resident memory size in bytes.
+            \\# TYPE zig_search_process_resident_memory_bytes gauge
+            \\zig_search_process_resident_memory_bytes {d}
+            \\# HELP zig_search_collections Total open collections across all namespaces.
+            \\# TYPE zig_search_collections gauge
+            \\zig_search_collections {d}
+            \\# HELP zig_search_documents Total live documents across all namespaces.
+            \\# TYPE zig_search_documents gauge
+            \\zig_search_documents {d}
+            \\# HELP zig_search_requests_total Total HTTP requests handled.
+            \\# TYPE zig_search_requests_total counter
+            \\zig_search_requests_total {d}
+            \\# HELP zig_search_searches_total Total searches served (uncached plus cache hits).
+            \\# TYPE zig_search_searches_total counter
+            \\zig_search_searches_total {d}
+            \\# HELP zig_search_client_errors_total Total 4xx HTTP responses.
+            \\# TYPE zig_search_client_errors_total counter
+            \\zig_search_client_errors_total {d}
+            \\# HELP zig_search_server_errors_total Total 5xx HTTP responses.
+            \\# TYPE zig_search_server_errors_total counter
+            \\zig_search_server_errors_total {d}
+            \\# HELP zig_search_rate_limited_total Total requests rejected with 429 Too Many Requests.
+            \\# TYPE zig_search_rate_limited_total counter
+            \\zig_search_rate_limited_total {d}
+            \\# HELP zig_search_write_queue_depth Current number of queued write requests.
+            \\# TYPE zig_search_write_queue_depth gauge
+            \\zig_search_write_queue_depth {d}
+            \\# HELP zig_search_write_queue_full_total Total write requests rejected with 503 Busy because the write queue was full.
+            \\# TYPE zig_search_write_queue_full_total counter
+            \\zig_search_write_queue_full_total {d}
+            \\# HELP zig_search_documents_put_total Total documents indexed.
+            \\# TYPE zig_search_documents_put_total counter
+            \\zig_search_documents_put_total {d}
+            \\# HELP zig_search_documents_deleted_total Total documents deleted.
+            \\# TYPE zig_search_documents_deleted_total counter
+            \\zig_search_documents_deleted_total {d}
+            \\# HELP zig_search_cache_hits_total Total search responses served from cache.
+            \\# TYPE zig_search_cache_hits_total counter
+            \\zig_search_cache_hits_total {d}
+            \\# HELP zig_search_cache_bytes Current search response cache memory usage in bytes.
+            \\# TYPE zig_search_cache_bytes gauge
+            \\zig_search_cache_bytes {d}
+            \\# HELP zig_search_partial_searches_total Total searches cut short by deadline.
+            \\# TYPE zig_search_partial_searches_total counter
+            \\zig_search_partial_searches_total {d}
+            \\# HELP zig_search_search_seconds Uncached search latency histogram in seconds.
+            \\# TYPE zig_search_search_seconds histogram
+            \\
+        , .{
+            (http.io.monotonicNs() - node.started_ns) / std.time.ns_per_s,
+            processRssBytes(),
+            collections,
+            documents,
+            m.totalRequests(),
+            uncached_searches + cache_hits,
+            m.client_errors.load(.monotonic),
+            m.server_errors.load(.monotonic),
+            m.limited.load(.monotonic),
+            node.writers.queued_gauge.load(.monotonic),
+            m.write_busy.load(.monotonic),
+            m.documents_put.load(.monotonic),
+            m.documents_deleted.load(.monotonic),
+            cache_hits,
+            node.cache_used.load(.monotonic),
+            m.partial.load(.monotonic),
+        });
         var total: u64 = 0;
         for (Metrics.bounds_us, 0..) |bound, at| {
             total += m.bucketTotal(at);
@@ -2632,7 +2833,7 @@ pub const Call = struct {
         }
         total += m.bucketTotal(Metrics.bounds_us.len);
         try print(res, "zig_search_search_seconds_bucket{{le=\"+Inf\"}} {d}\n", .{total});
-        try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.totalSearchNs())) / std.time.ns_per_s, m.totalSearches() });
+        try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.totalSearchNs())) / std.time.ns_per_s, uncached_searches });
     }
 };
 
@@ -2671,6 +2872,8 @@ pub const Tester = struct {
     cached: bool = false,
     /// The `X-Next` of the answer, when it has one.
     next: ?[]const u8 = null,
+    /// Raw response extra header lines (`Name: Value`) from the last call.
+    headers: []const []const u8 = &.{},
 
     pub fn init(node: *Node) Tester {
         return .{ .node = node, .arena = http.Arena.init(node.gpa, .{}) };
@@ -2684,14 +2887,24 @@ pub const Tester = struct {
     pub fn call(self: *Tester, method: http.Method, target: []const u8, key: []const u8, body: []const u8) !u16 {
         self.arena.reset();
         const a = self.arena.allocator();
+        const hdrs = [_]http.Header{.{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{key}) }};
+        return self.callRaw(method, target, if (key.len == 0) &.{} else &hdrs, body);
+    }
+
+    pub fn callWith(self: *Tester, method: http.Method, target: []const u8, extra_headers: []const http.Header, body: []const u8) !u16 {
+        self.arena.reset();
+        return self.callRaw(method, target, extra_headers, body);
+    }
+
+    fn callRaw(self: *Tester, method: http.Method, target: []const u8, req_headers: []const http.Header, body: []const u8) !u16 {
+        const a = self.arena.allocator();
         const q = std.mem.indexOfScalar(u8, target, '?');
-        const headers = [_]http.Header{.{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{key}) }};
         const req: http.Request = .{
             .method = method,
             .target = target,
             .path = if (q) |at| target[0..at] else target,
             .query = try http.server.parseQuery(a, if (q) |at| target[at + 1 ..] else ""),
-            .headers = if (key.len == 0) &.{} else &headers,
+            .headers = req_headers,
             .body = body,
             .keep_alive = true,
         };
@@ -2702,11 +2915,22 @@ pub const Tester = struct {
         self.body = res.body.items;
         self.cached = false;
         self.next = null;
+        self.headers = res.extra_headers.items;
         for (res.extra_headers.items) |line| {
             self.cached = self.cached or std.mem.eql(u8, line, "X-Cache: hit");
             if (std.mem.startsWith(u8, line, "X-Next: ")) self.next = line[8..];
         }
         return res.status;
+    }
+
+    pub fn header(self: *const Tester, name: []const u8) ?[]const u8 {
+        for (self.headers) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
     }
 
     pub fn has(self: *const Tester, needle: []const u8) bool {
@@ -3461,4 +3685,59 @@ test "drop and recreate while a search holds a ref does not wipe the new collect
     try testing.expect(t.has("New Avenue"));
     try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=avenue", "root-key", ""), &t);
     try testing.expect(t.has("fresh"));
+}
+
+test "ops: /ready, CORS preflight, X-Request-Id, optimize, cache clear, Prometheus HELP/TYPE and Typesense stats RPS" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "opsnode", .{
+        .admin_key = "root-key",
+        .sync = false,
+        .cors_origins = "https://app.example.com,https://admin.example.com",
+        .slow_query_ms = 60_000,
+    });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    // /ready needs no auth.
+    try expectStatus(200, try t.call(.GET, "/ready", "", ""), &t);
+    try testing.expect(t.has("\"ready\":true"));
+
+    // CORS preflight & echo X-Request-Id.
+    const preflight = try t.callWith(.OPTIONS, "/v1/collections", &.{
+        .{ .name = "Origin", .value = "https://app.example.com" },
+        .{ .name = "X-Request-Id", .value = "trace-42" },
+    }, "");
+    try expectStatus(204, preflight, &t);
+    try testing.expect(std.mem.eql(u8, t.header("Access-Control-Allow-Origin") orelse "", "https://app.example.com"));
+    try testing.expect(std.mem.eql(u8, t.header("X-Request-Id") orelse "", "trace-42"));
+
+    // Create collection, put docs, search (cached), clear cache, optimize.
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"aarhus\",\"n\":3}\n"), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.header("X-Request-Id") != null);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expectEqualStrings("hit", t.header("X-Cache") orelse "");
+
+    try expectStatus(200, try t.call(.POST, "/v1/cache/clear", "root-key", ""), &t);
+    try testing.expect(t.has("\"cleared\":true"));
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.header("X-Cache") == null);
+
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/optimize", "root-key", ""), &t);
+    try testing.expect(t.has("\"optimized\":true"));
+
+    // Prometheus metrics include # HELP / # TYPE, RSS, queue depth, and total searches.
+    try expectStatus(200, try t.call(.GET, "/metrics", "root-key", ""), &t);
+    try testing.expect(t.has("# HELP zig_search_uptime_seconds"));
+    try testing.expect(t.has("# TYPE zig_search_search_seconds histogram"));
+    try testing.expect(t.has("zig_search_process_resident_memory_bytes "));
+    try testing.expect(t.has("zig_search_write_queue_depth "));
+    try testing.expect(t.has("zig_search_searches_total "));
+
+    // Typesense /stats.json reports live non-zero search/total RPS.
+    try expectStatus(200, try t.call(.GET, "/stats.json", "root-key", ""), &t);
+    try testing.expect(!t.has("\"search_requests_per_second\":0,"));
 }

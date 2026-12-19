@@ -66,5 +66,5 @@ bun run bench:embedded -- --docs 50000 --iters 100
 zig build bench -Doptimize=fast -- zig-out/bench.json
 
 # Sustained fixed-rate HTTP load test against a running zig-search server
-zig build load -Doptimize=fast -- 8108 <admin-key> streets queries.txt 1000 8 30
+zig build load -Doptimize=fast -- 8108 streets queries.txt --key <admin-key> --rps 1000 --connections 8 --seconds 30
 ```

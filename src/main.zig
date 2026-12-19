@@ -40,10 +40,12 @@ const usage =
     \\  zig-search bench <segment> <queries.txt> [limit] [typos] [--filter <filter>]
     \\
     \\  zig-search create <collection> <field[,field...]> [column:kind[,...]] [--id <key>]
-    \\      [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>]
+    \\      [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>] [--stem <lang>] [--cjk-bigrams]
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
-    \\      [--timeout-ms 1000] [--no-sync]      with ZIG_SEARCH_ADMIN_KEY set to the node's key
+    \\      [--timeout-ms 1000] [--cors-origins <origins>] [--slow-query-ms <ms>] [--no-sync]
+    \\      env: ZIG_SEARCH_ADMIN_KEY (required), ZIG_SEARCH_PORT, ZIG_SEARCH_HOST, ZIG_SEARCH_THREADS,
+    \\           ZIG_SEARCH_CACHE_MB, ZIG_SEARCH_TIMEOUT_MS, ZIG_SEARCH_CORS_ORIGINS, ZIG_SEARCH_SLOW_QUERY_MS
     \\  zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
     \\      a scoped key of the search key in ZIG_SEARCH_KEY, made without asking the node
     \\  zig-search delete <collection> <id>...
@@ -94,6 +96,10 @@ const Args = struct {
             }
             if (std.mem.eql(u8, arg, "--no-background")) {
                 self.background = false;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--cjk-bigrams")) {
+                self.text.cjk_bigrams = true;
                 continue;
             }
             if (!std.mem.startsWith(u8, arg, "--")) {
@@ -188,6 +194,16 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "help")) {
+        try out.writeAll(usage);
+        return;
+    }
+    for (rest) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try out.writeAll(usage);
+            return;
+        }
+    }
     if (std.mem.eql(u8, command, "version")) {
         try out.print("zig-search {f}\ncpu: {s}\n", .{ search.version, @tagName(cpu.detect()) });
         return;
@@ -250,6 +266,20 @@ fn usageExit(out: *std.Io.Writer) noreturn {
     std.process.exit(2);
 }
 
+fn parseHost(value: []const u8) ?[4]u8 {
+    if (std.ascii.eqlIgnoreCase(value, "localhost") or std.mem.eql(u8, value, "::1") or std.mem.eql(u8, value, "[::1]")) {
+        return .{ 127, 0, 0, 1 };
+    }
+    if (std.mem.eql(u8, value, "::") or std.mem.eql(u8, value, "[::]")) {
+        return .{ 0, 0, 0, 0 };
+    }
+    var ip: [4]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, value, '.');
+    for (&ip) |*octet| octet.* = std.fmt.parseInt(u8, parts.next() orelse return null, 10) catch return null;
+    if (parts.next() != null) return null;
+    return ip;
+}
+
 /// Serves the collections kept under a directory over HTTP until it is told to stop.
 fn scope(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) !void {
     const arena = init.arena.allocator();
@@ -260,9 +290,18 @@ fn scope(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     }
     var narrowed = server.Scope{};
     var at: usize = 0;
-    while (at + 1 < rest.len) : (at += 2) {
-        const arg = rest[at];
-        const value = rest[at + 1];
+    while (at < rest.len) : (at += 1) {
+        const raw = rest[at];
+        var arg = raw;
+        var value: []const u8 = undefined;
+        if (std.mem.indexOfScalar(u8, raw, '=')) |eq| {
+            arg = raw[0..eq];
+            value = raw[eq + 1 ..];
+        } else {
+            at += 1;
+            if (at == rest.len) return usageExit(out);
+            value = rest[at];
+        }
         if (std.mem.eql(u8, arg, "--filter")) {
             narrowed.filter = value;
         } else if (std.mem.eql(u8, arg, "--collections")) {
@@ -272,7 +311,6 @@ fn scope(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
             narrowed.expires = std.Io.Timestamp.now(init.io, .real).toSeconds() + seconds;
         } else return usageExit(out);
     }
-    if (at != rest.len) return usageExit(out);
     const json = try std.json.Stringify.valueAlloc(arena, narrowed, .{});
     try out.print("{s}\n", .{try server.scopedKey(arena, key, json)});
 }
@@ -283,33 +321,69 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     var ip: [4]u8 = .{ 127, 0, 0, 1 };
     var threads: usize = 0;
     var options = server.Options{ .admin_key = init.environ_map.get("ZIG_SEARCH_ADMIN_KEY") orelse "" };
+
+    // Environment variable defaults (CLI flags override these).
+    if (init.environ_map.get("ZIG_SEARCH_PORT")) |v| {
+        port = std.fmt.parseInt(u16, v, 10) catch return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_HOST")) |v| {
+        ip = parseHost(v) orelse return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_THREADS")) |v| {
+        threads = std.fmt.parseInt(usize, v, 10) catch return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_CACHE_MB")) |v| {
+        options.cache_bytes = (std.fmt.parseInt(usize, v, 10) catch return usageExit(out)) * 1024 * 1024;
+    }
+    if (init.environ_map.get("ZIG_SEARCH_TIMEOUT_MS")) |v| {
+        options.search_timeout_ms = std.fmt.parseInt(u64, v, 10) catch return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_CORS_ORIGINS")) |v| {
+        options.cors_origins = v;
+    }
+    if (init.environ_map.get("ZIG_SEARCH_SLOW_QUERY_MS")) |v| {
+        options.slow_query_ms = std.fmt.parseInt(u64, v, 10) catch return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_NO_SYNC")) |v| {
+        if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true")) options.sync = false;
+    }
+
     var at: usize = 0;
     while (at < rest.len) : (at += 1) {
-        const arg = rest[at];
-        if (std.mem.eql(u8, arg, "--no-sync")) {
+        const raw = rest[at];
+        if (std.mem.eql(u8, raw, "--no-sync")) {
             options.sync = false;
             continue;
         }
-        if (!std.mem.startsWith(u8, arg, "--")) {
+        if (!std.mem.startsWith(u8, raw, "--")) {
             if (data != null) return usageExit(out);
-            data = arg;
+            data = raw;
             continue;
         }
-        at += 1;
-        if (at == rest.len) return usageExit(out);
-        const value = rest[at];
+        var arg = raw;
+        var value: []const u8 = undefined;
+        if (std.mem.indexOfScalar(u8, raw, '=')) |eq| {
+            arg = raw[0..eq];
+            value = raw[eq + 1 ..];
+        } else {
+            at += 1;
+            if (at == rest.len) return usageExit(out);
+            value = rest[at];
+        }
         if (std.mem.eql(u8, arg, "--port")) {
             port = std.fmt.parseInt(u16, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--host")) {
-            var parts = std.mem.splitScalar(u8, value, '.');
-            for (&ip) |*octet| octet.* = std.fmt.parseInt(u8, parts.next() orelse return usageExit(out), 10) catch return usageExit(out);
-            if (parts.next() != null) return usageExit(out);
+            ip = parseHost(value) orelse return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--threads")) {
             threads = std.fmt.parseInt(usize, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--cache-mb")) {
             options.cache_bytes = (std.fmt.parseInt(usize, value, 10) catch return usageExit(out)) * 1024 * 1024;
         } else if (std.mem.eql(u8, arg, "--timeout-ms")) {
             options.search_timeout_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--cors-origins")) {
+            options.cors_origins = value;
+        } else if (std.mem.eql(u8, arg, "--slow-query-ms")) {
+            options.slow_query_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--raft-node-id")) {
             options.raft.node_id = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--raft-peers")) {

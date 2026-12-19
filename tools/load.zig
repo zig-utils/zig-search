@@ -50,8 +50,8 @@ const Worker = struct {
                 // wait is spent looking at the clock.
                 const spin_ns = 1 * std.time.ns_per_ms;
                 if (due - now > spin_ns) {
-                    var wait = std.c.timespec{ .sec = 0, .nsec = @intCast(@min(due - now - spin_ns, 999_999_999)) };
-                    _ = std.c.nanosleep(&wait, &wait);
+                    const sleep_ms = (due - now - spin_ns) / std.time.ns_per_ms;
+                    if (sleep_ms > 0) http.io.sleepMs(@intCast(@min(sleep_ms, 999)));
                 }
                 while (http.io.monotonicNs() < due) std.atomic.spinLoopHint();
             } else if (now - due > shared.gap_ns) self.behind += 1;
@@ -71,10 +71,20 @@ const Worker = struct {
             self.after_sent[self.done] = answered - sent;
             self.done += 1;
             if (!std.mem.startsWith(u8, answer, "HTTP/1.1 200")) self.not_ok += 1;
-            if (std.mem.indexOf(u8, answer[0..@min(answer.len, 400)], "X-Cache: hit") != null) self.from_cache += 1;
+            const head_slice = answer[0..@min(answer.len, 512)];
+            if (indexOfIgnoreCase(head_slice, "x-cache: hit") != null) self.from_cache += 1;
         }
     }
 };
+
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0 or haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
 
 fn readAnswer(stream: http.io.Stream, buf: []u8) ![]const u8 {
     var len: usize = 0;
@@ -84,9 +94,10 @@ fn readAnswer(stream: http.io.Stream, buf: []u8) ![]const u8 {
         if (n == 0) return error.EndOfStream;
         len += n;
         const head_end = std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse continue;
-        const at = std.mem.indexOf(u8, buf[0..head_end], "Content-Length: ") orelse return error.NoLength;
-        const line_end = std.mem.indexOfScalarPos(u8, buf[0..len], at, '\r').?;
-        const length = try std.fmt.parseInt(usize, buf[at + 16 .. line_end], 10);
+        const at = indexOfIgnoreCase(buf[0..head_end], "content-length:") orelse return error.NoLength;
+        const line_end = std.mem.indexOfScalarPos(u8, buf[0..head_end], at, '\r') orelse head_end;
+        const val = std.mem.trim(u8, buf[at + 15 .. line_end], " \t");
+        const length = try std.fmt.parseInt(usize, val, 10);
         const total = head_end + 4 + length;
         if (total > buf.len) return error.AnswerTooLarge;
         if (len >= total) return buf[0..total];
@@ -117,16 +128,22 @@ pub fn main(init: std.process.Init) !void {
     var ip: [4]u8 = .{ 127, 0, 0, 1 };
     var at: usize = 1;
     while (at < args.len) : (at += 1) {
-        const arg = args[at];
+        var arg: []const u8 = args[at];
         if (!std.mem.startsWith(u8, arg, "--")) {
             if (plain_count == plain.len) return error.Usage;
             plain[plain_count] = arg;
             plain_count += 1;
             continue;
         }
-        at += 1;
-        if (at == args.len) return error.Usage;
-        const value = args[at];
+        var value: []const u8 = undefined;
+        if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+            value = arg[eq + 1 ..];
+            arg = arg[0..eq];
+        } else {
+            at += 1;
+            if (at == args.len) return error.Usage;
+            value = args[at];
+        }
         if (std.mem.eql(u8, arg, "--key")) {
             key = value;
         } else if (std.mem.eql(u8, arg, "--namespace")) {
@@ -140,8 +157,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--connections")) {
             connections = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, arg, "--host")) {
-            var parts = std.mem.splitScalar(u8, value, '.');
-            for (&ip) |*octet| octet.* = try std.fmt.parseInt(u8, parts.next() orelse return error.Usage, 10);
+            if (std.ascii.eqlIgnoreCase(value, "localhost") or std.mem.eql(u8, value, "::1")) {
+                ip = .{ 127, 0, 0, 1 };
+            } else {
+                var parts = std.mem.splitScalar(u8, value, '.');
+                for (&ip) |*octet| octet.* = try std.fmt.parseInt(u8, parts.next() orelse return error.Usage, 10);
+                if (parts.next() != null) return error.Usage;
+            }
         } else return error.Usage;
     }
     if (plain_count != 3 or rps == 0 or connections == 0 or seconds == 0) {

@@ -5440,8 +5440,16 @@ fn numbers(call: *Call, stats: bool) !void {
     }
     const m = &node.metrics;
     if (stats) {
-        return out(call, "{{\"search_requests_per_second\":0,\"total_requests_per_second\":0,\"total_requests\":{d},\"cache_hits\":{d},\"rate_limited\":{d}}}", .{
-            m.totalRequests(), m.totalCacheHits(), m.limited.load(.monotonic),
+        const uptime_ns = @max(@as(u64, 1_000_000), http.io.monotonicNs() -| node.started_ns);
+        const uptime_s: f64 = @as(f64, @floatFromInt(uptime_ns)) / std.time.ns_per_s;
+        const total_req = m.totalRequests();
+        const total_searches = m.totalSearches() + m.totalCacheHits();
+        return out(call, "{{\"search_requests_per_second\":{d:.2},\"total_requests_per_second\":{d:.2},\"total_requests\":{d},\"cache_hits\":{d},\"rate_limited\":{d}}}", .{
+            @as(f64, @floatFromInt(total_searches)) / uptime_s,
+            @as(f64, @floatFromInt(total_req)) / uptime_s,
+            total_req,
+            m.totalCacheHits(),
+            m.limited.load(.monotonic),
         });
     }
     const rss = std.posix.getrusage(0).maxrss * @as(isize, if (@import("builtin").os.tag == .macos) 1 else 1024);
