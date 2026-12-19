@@ -886,6 +886,36 @@ pub const Filter = struct {
                 }
                 const number = std.fmt.parseFloat(f64, value.text) catch return error.WrongType;
                 if (std.math.isNan(number)) return error.WrongType;
+                if (column.kind == .int) {
+                    // Preserve exact 64-bit integer comparisons even when the literal is decimal
+                    // or out of i64 range (avoids f64 precision loss for integers > 2^53).
+                    const any_present = Test{ .int = .{ .column = column, .op = .ge, .value = std.math.minInt(i64) } };
+                    const hi_exclusive: f64 = 9223372036854775808.0; // 2^63
+                    const lo_inclusive: f64 = -9223372036854775808.0; // -2^63
+                    if (number >= hi_exclusive) {
+                        return put(arena, tests, switch (op) {
+                            .lt, .le, .ne => any_present,
+                            .eq, .gt, .ge => .none,
+                        });
+                    }
+                    if (number < lo_inclusive) {
+                        return put(arena, tests, switch (op) {
+                            .gt, .ge, .ne => any_present,
+                            .eq, .lt, .le => .none,
+                        });
+                    }
+                    const floored = @floor(number);
+                    if (floored == number) {
+                        return put(arena, tests, .{ .int = .{ .column = column, .op = op, .value = @intFromFloat(floored) } });
+                    }
+                    const ceiled = @ceil(number);
+                    return put(arena, tests, switch (op) {
+                        .eq => .none,
+                        .ne => any_present,
+                        .lt, .le => .{ .int = .{ .column = column, .op = .le, .value = @intFromFloat(floored) } },
+                        .gt, .ge => if (ceiled >= hi_exclusive) .none else .{ .int = .{ .column = column, .op = .ge, .value = @intFromFloat(ceiled) } },
+                    });
+                }
                 return put(arena, tests, .{ .number = .{ .column = column, .op = op, .value = number } });
             },
         }

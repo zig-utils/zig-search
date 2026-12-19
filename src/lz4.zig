@@ -21,8 +21,8 @@ const hash_bits = 13;
 /// Appends `input`, packed, to `out`. Input of up to 4 GiB.
 pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
     std.debug.assert(input.len <= std.math.maxInt(u32));
-    // Pre-reserve exact worst-case output capacity once so sequence writes never reallocate.
-    try out.ensureTotalCapacityPrecise(allocator, out.items.len + input.len + input.len / 255 + 16);
+    // Pre-reserve worst-case output capacity with geometric growth so repeated appends stay O(N).
+    try out.ensureUnusedCapacity(allocator, input.len + input.len / 255 + 16);
     if (input.len <= 8192) {
         compressTable(u16, 12, input, out);
     } else if (input.len <= std.math.maxInt(u16)) {

@@ -721,7 +721,9 @@ pub const Collection = struct {
         _ = self.scratch.reset(.retain_capacity);
         const line = std.mem.trim(u8, json, " \t\r\n");
         const id = try document.validateId(self.scratch.allocator(), self.schema, line) orelse return error.NoId;
+        const wal_mark = self.log.pending.items.len;
         try self.log.append(.put, line);
+        errdefer self.log.pending.items.len = wal_mark;
         try self.applyPut(id, line);
     }
 
@@ -742,12 +744,17 @@ pub const Collection = struct {
         /// Fast path when the caller has already validated JSON object syntax and extracted `id`.
         pub fn putValidated(self: *Batch, id: []const u8, line: []const u8) !void {
             const col = self.collection;
+            const wal_mark = col.log.pending.items.len;
             try col.log.append(.put, line);
+            errdefer col.log.pending.items.len = wal_mark;
             if (!self.locked) {
                 col.guard.lockUncancelable(col.io);
                 self.locked = true;
             }
             const hash = idHash(id);
+            try col.fresh.docs.ensureUnusedCapacity(col.allocator, 1);
+            try col.fresh.id_hashes.ensureUnusedCapacity(col.allocator, 1);
+            try col.fresh.by_id.ensureUnusedCapacity(col.allocator, 1);
             _ = try col.removeOneHashed(id, hash);
             try col.fresh.add(col.allocator, id, hash, line);
             col.dirty = true;
@@ -773,7 +780,9 @@ pub const Collection = struct {
                     if (try disk.findHashed(col.scratch.allocator(), col.schema, id, hash, disk.deleted) != null) return false;
                 }
             }
+            const wal_mark = col.log.pending.items.len;
             try col.log.append(.put, line);
+            errdefer col.log.pending.items.len = wal_mark;
             try col.fresh.add(col.allocator, id, hash, line);
             col.dirty = true;
             return true;
@@ -794,7 +803,9 @@ pub const Collection = struct {
     /// Removes the document with this id. Returns whether there was one.
     pub fn delete(self: *Collection, id: []const u8) !bool {
         _ = self.scratch.reset(.retain_capacity);
+        const wal_mark = self.log.pending.items.len;
         try self.log.append(.delete, id);
+        errdefer self.log.pending.items.len = wal_mark;
         return self.applyDelete(id);
     }
 
@@ -811,6 +822,9 @@ pub const Collection = struct {
         const hash = idHash(id);
         self.guard.lockUncancelable(self.io);
         defer self.guard.unlock(self.io);
+        try self.fresh.docs.ensureUnusedCapacity(self.allocator, 1);
+        try self.fresh.id_hashes.ensureUnusedCapacity(self.allocator, 1);
+        try self.fresh.by_id.ensureUnusedCapacity(self.allocator, 1);
         _ = try self.removeOneHashed(id, hash);
         try self.fresh.add(self.allocator, id, hash, json);
         self.dirty = true;
@@ -1409,8 +1423,20 @@ pub const Collection = struct {
         try list.appendSlice(self.allocator, self.disks.items[0..start]);
         if (made) |disk| try list.append(self.allocator, disk);
         try list.appendSlice(self.allocator, self.disks.items[start + len ..]);
-        // So that nothing waits to be shown in a segment that is about to go.
-        try self.refresh();
+        // Only refresh if unrefreshed deletes target one of the segments being replaced;
+        // otherwise avoid building a throwaway in-memory fresh segment during bulk ingestion.
+        const replaced = self.disks.items[start..][0..len];
+        var needs_refresh = false;
+        for (self.pending.items) |item| {
+            for (replaced) |disk| {
+                if (item.disk == disk) {
+                    needs_refresh = true;
+                    break;
+                }
+            }
+            if (needs_refresh) break;
+        }
+        if (needs_refresh) try self.refresh();
         try self.writeManifest(list.items, self.wal_id);
 
         self.guard.lockUncancelable(self.io);
@@ -1726,20 +1752,23 @@ pub const Collection = struct {
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
         var views: std.ArrayList(View) = .empty;
-        var total_docs: u64 = self.fresh.live();
+        var total_docs: u64 = 0;
         for (self.disks.items) |disk| {
-            total_docs += disk.live();
-            if (disk.segment.doc_count == disk.seen_count) continue;
+            const seen_live = disk.segment.doc_count - disk.seen_count;
+            total_docs += seen_live;
+            if (seen_live == 0) continue;
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
         const fresh = &self.fresh;
         for (fresh.parts.items) |*part| {
             if (part.docs > part.seen_deleted) {
+                total_docs += part.docs - part.seen_deleted;
                 try views.append(arena, .{ .segment = &part.segment, .deleted = .{ .bits = fresh.seen.items, .count = part.seen_deleted, .offset = @intCast(part.first) } });
             }
         }
         if (fresh.tail) |*tail| {
             if (fresh.tail_docs > fresh.seen_tail) {
+                total_docs += fresh.tail_docs - fresh.seen_tail;
                 try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.parts_docs) } });
             }
         }
@@ -1840,20 +1869,23 @@ pub const Collection = struct {
 
     fn collectViews(self: *Collection, arena: Allocator) !std.ArrayList(View) {
         var views: std.ArrayList(View) = .empty;
-        var total_docs: u64 = self.fresh.live();
+        var total_docs: u64 = 0;
         for (self.disks.items) |disk| {
-            total_docs += disk.live();
-            if (disk.segment.doc_count == disk.seen_count) continue;
+            const seen_live = disk.segment.doc_count - disk.seen_count;
+            total_docs += seen_live;
+            if (seen_live == 0) continue;
             try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
         }
         const fresh = &self.fresh;
         for (fresh.parts.items) |*part| {
             if (part.docs > part.seen_deleted) {
+                total_docs += part.docs - part.seen_deleted;
                 try views.append(arena, .{ .segment = &part.segment, .deleted = .{ .bits = fresh.seen.items, .count = part.seen_deleted, .offset = @intCast(part.first) } });
             }
         }
         if (fresh.tail) |*tail| {
             if (fresh.tail_docs > fresh.seen_tail) {
+                total_docs += fresh.tail_docs - fresh.seen_tail;
                 try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.parts_docs) } });
             }
         }
@@ -2685,7 +2717,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
                 for (part.values) |value| {
                     const bits: u64 = switch (value.value) {
                         .int => |n| @bitCast(n),
-                        .float => |f| @bitCast(f),
+                        .float => |f| @bitCast(if (f == 0) @as(f64, 0.0) else f),
                         .keyword => unreachable,
                     };
                     const entry = try places.getOrPut(arena, bits);

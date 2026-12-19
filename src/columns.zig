@@ -898,7 +898,8 @@ pub const Column = struct {
 /// A number that orders floats the way the floats are ordered. NaN comes after everything else.
 pub fn floatKey(value: f64) u64 {
     if (std.math.isNan(value)) return missing_key - 1;
-    const bits: u64 = @bitCast(value);
+    const canon: f64 = if (value == 0) 0.0 else value;
+    const bits: u64 = @bitCast(canon);
     return if (bits >> 63 == 0) bits | 1 << 63 else ~bits;
 }
 

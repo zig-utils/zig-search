@@ -194,6 +194,12 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
         }
     }
 
+    // Porter2 Step 0: mark consonant 'y' (initial or after a vowel) as 'Y'.
+    if (buf[0] == 'y') buf[0] = 'Y';
+    for (1..len) |i| {
+        if (buf[i] == 'y' and isVowel(buf[i - 1])) buf[i] = 'Y';
+    }
+
     const r1 = regionR1(buf[0..len]);
     const r2 = regionR2(buf[0..len], r1);
 
@@ -343,6 +349,11 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
         }
     } else if (len > 2 and buf[len - 1] == 'l' and len - 1 >= r2 and buf[len - 2] == 'l') {
         len -= 1;
+    }
+
+    // Restore marked consonant 'Y' back to lowercase 'y'.
+    for (buf[0..len]) |*c| {
+        if (c.* == 'Y') c.* = 'y';
     }
 
     return len;

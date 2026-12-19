@@ -392,6 +392,9 @@ fn canonical(cp: u21) u21 {
 fn isCombiningMark(cp: u21) bool {
     return switch (cp) {
         0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F => true,
+        // Hebrew niqqud / cantillation marks and Arabic harakat / tatweel vowel marks.
+        0x0591...0x05BD, 0x05BF, 0x05C1...0x05C2, 0x05C4...0x05C5, 0x05C7 => true,
+        0x064B...0x065F, 0x0670 => true,
         // Zero-width joiners and the soft hyphen sit inside words without being part of them.
         0x00AD, 0x200B...0x200D, 0x2060, 0xFEFF => true,
         else => false,
@@ -565,6 +568,8 @@ pub fn fold(cp: u21) Folded {
         0x0400, 0x0402...0x040F => return Folded.one(cp + 0x50),
         0x0410...0x042F => return Folded.one(cp + 0x20),
         0x0460...0x0481, 0x048A...0x04BF, 0x04D0...0x052F => return Folded.one(cp | 1),
+        0x04C0 => return Folded.one(0x04CF),
+        0x04C1...0x04CE => return Folded.one(if ((cp & 1) == 1) cp + 1 else cp),
 
         // Armenian.
         0x0531...0x0556 => return Folded.one(cp + 0x30),

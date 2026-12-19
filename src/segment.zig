@@ -628,7 +628,8 @@ pub const Builder = struct {
                 term_ptrs.appendAssumeCapacity(ref.term);
             }
 
-            var dictionary = try fst.Builder.init(self.allocator, .{});
+            const dict_cells = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(terms.items.len * 2, 64, 1 << 16));
+            var dictionary = try fst.Builder.init(self.allocator, .{ .registry_cells = dict_cells });
             defer dictionary.deinit();
             for (terms.items, term_ptrs.items) |text, term_ptr| {
                 term_offsets.appendAssumeCapacity(area.items.len);
@@ -2472,10 +2473,11 @@ pub const Segment = struct {
         if (sources.len <= 1) return true;
         if (synonyms != null or has_infix) return false;
         if (word.as_prefix and word.chars > 2) return false;
+        if (sources[0].typos != 0) return false;
         const r0 = sources[0].rank;
         const e0 = sources[0].exact;
         for (sources[1..]) |src| {
-            if (src.rank != r0 or src.exact != e0) return false;
+            if (src.rank != r0 or src.exact != e0 or src.typos != 0) return false;
         }
         return true;
     }

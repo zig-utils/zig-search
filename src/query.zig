@@ -1719,7 +1719,8 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
             for (docs) |doc| {
                 if (stop) |s| if (s.now()) break;
                 const number = column.number(doc) orelse continue;
-                const bits: u64 = if (column.kind == .int) @bitCast(column.int(doc).?) else @bitCast(number);
+                const canon_num: f64 = if (number == 0) 0.0 else number;
+                const bits: u64 = if (column.kind == .int) @bitCast(column.int(doc).?) else @bitCast(canon_num);
                 const entry = try counts.getOrPut(arena, bits);
                 if (!entry.found_existing) entry.value_ptr.* = 0;
                 entry.value_ptr.* += 1;
