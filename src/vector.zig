@@ -96,49 +96,35 @@ pub fn vectorStride(dims: u16, quant: Quantization) usize {
 }
 
 /// Quantizes an `f32` vector into `out` (length `vectorStride(dims, quant)`).
+/// Non-finite components are sanitized to `0.0`, and components are pre-scaled by `raw_max_abs`
+/// before squaring so large floats (`|v| > 1e19`) never overflow `f32` norm calculations.
 pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: []u8) void {
     @memset(out, 0);
-    // Single-pass SIMD norm_sq + max_abs (avoids loading `values` twice).
-    var v_norm: @Vector(8, f32) = @splat(0.0);
-    var v_max: @Vector(8, f32) = @splat(0.0);
-    var i: usize = 0;
-    while (i + 8 <= values.len) : (i += 8) {
-        const v: @Vector(8, f32) = values[i..][0..8].*;
-        v_norm = @mulAdd(@Vector(8, f32), v, v, v_norm);
-        v_max = @max(v_max, @abs(v));
-    }
-    var norm_sq: f32 = @reduce(.Add, v_norm);
-    var raw_max_abs: f32 = @reduce(.Max, v_max);
-    while (i < values.len) : (i += 1) {
-        const v = values[i];
-        norm_sq += v * v;
+    var raw_max_abs: f32 = 0.0;
+    for (values) |raw_v| {
+        const v: f32 = if (std.math.isFinite(raw_v)) raw_v else 0.0;
         const a = @abs(v);
         if (a > raw_max_abs) raw_max_abs = a;
     }
-    const inv_norm: f32 = if (metric == .cosine and norm_sq > 0) 1.0 / @sqrt(norm_sq) else 1.0;
 
     switch (quant) {
         .int8 => {
-            const max_abs = raw_max_abs * inv_norm;
-            const scale: f32 = if (max_abs > 0) max_abs / 127.0 else 1.0;
-            const factor: f32 = if (max_abs > 0) inv_norm * (127.0 / max_abs) else 0.0;
-            const q = out[8..][0..values.len];
-            var q_norm_sq: f32 = 0;
-            var j: usize = 0;
-            const v_fac: @Vector(8, f32) = @splat(factor);
-            const v_lo: @Vector(8, f32) = @splat(-127.0);
-            const v_hi: @Vector(8, f32) = @splat(127.0);
-            var v_qnorm: @Vector(8, f32) = @splat(0.0);
-            while (j + 8 <= values.len) : (j += 8) {
-                const v: @Vector(8, f32) = values[j..][0..8].*;
-                const clamped = std.math.clamp(@round(v * v_fac), v_lo, v_hi);
-                const qi: @Vector(8, i8) = @intFromFloat(clamped);
-                q[j..][0..8].* = @bitCast(qi);
-                v_qnorm = @mulAdd(@Vector(8, f32), clamped, clamped, v_qnorm);
+            if (raw_max_abs == 0.0) {
+                std.mem.writeInt(u32, out[0..4], @bitCast(@as(f32, 1.0)), .little);
+                std.mem.writeInt(u32, out[4..8], @bitCast(@as(f32, 0.0)), .little);
+                return;
             }
-            q_norm_sq = @reduce(.Add, v_qnorm);
-            while (j < values.len) : (j += 1) {
-                const clamped = std.math.clamp(@round(values[j] * factor), -127.0, 127.0);
+            const inv_max: f32 = 1.0 / raw_max_abs;
+            const scale: f32 = raw_max_abs / 127.0;
+            const factor: f32 = 127.0 * inv_max;
+            const q = out[8..][0..values.len];
+            var scaled_norm_sq: f64 = 0.0;
+            var q_norm_sq: f32 = 0.0;
+            for (values, 0..) |raw_v, j| {
+                const v: f32 = if (std.math.isFinite(raw_v)) raw_v else 0.0;
+                const sv: f64 = @as(f64, v) * @as(f64, inv_max);
+                scaled_norm_sq += sv * sv;
+                const clamped = std.math.clamp(@round(v * factor), -127.0, 127.0);
                 const qi: i8 = @intFromFloat(clamped);
                 q[j] = @bitCast(qi);
                 q_norm_sq += clamped * clamped;
@@ -146,7 +132,9 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
             // For cosine, normalize by the quantized vector's exact L2 norm so ||q * scale|| == 1.0 exactly,
             // eliminating norm-drift rounding bias with zero extra storage or query cost.
             const effective_scale: f32 = if (metric == .cosine and q_norm_sq > 0) 1.0 / @sqrt(q_norm_sq) else scale;
-            const stored_norm_sq: f32 = if (metric == .cosine) (if (q_norm_sq > 0) 1.0 else 0.0) else norm_sq;
+            const raw_norm_sq_f64 = scaled_norm_sq * @as(f64, raw_max_abs) * @as(f64, raw_max_abs);
+            const raw_norm_sq: f32 = if (raw_norm_sq_f64 > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(raw_norm_sq_f64);
+            const stored_norm_sq: f32 = if (metric == .cosine) (if (q_norm_sq > 0) 1.0 else 0.0) else raw_norm_sq;
             std.mem.writeInt(u32, out[0..4], @bitCast(effective_scale), .little);
             std.mem.writeInt(u32, out[4..8], @bitCast(stored_norm_sq), .little);
         },
@@ -155,12 +143,14 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
             while (j + 8 <= values.len) : (j += 8) {
                 var byte: u8 = 0;
                 inline for (0..8) |b| {
-                    if (values[j + b] >= 0) byte |= @as(u8, 1) << b;
+                    const rv = values[j + b];
+                    if (std.math.isFinite(rv) and rv >= 0) byte |= @as(u8, 1) << b;
                 }
                 out[j / 8] = byte;
             }
             while (j < values.len) : (j += 1) {
-                if (values[j] >= 0) {
+                const rv = values[j];
+                if (std.math.isFinite(rv) and rv >= 0) {
                     out[j / 8] |= @as(u8, 1) << @intCast(j % 8);
                 }
             }
@@ -1185,23 +1175,52 @@ pub const Index = struct {
         const max_level = std.mem.readInt(u16, data[14..16], .little);
         const entry_point = std.mem.readInt(u32, data[16..20], .little);
         const n = std.mem.readInt(u32, data[20..24], .little);
-        if (dims == 0) return error.InvalidVectorIndex;
+        if (dims == 0 or max_level > 32) return error.InvalidVectorIndex;
         if (n > 0 and entry_point >= n) return error.InvalidVectorIndex;
 
         const stride = vectorStride(dims, quant);
+        const n_usize: usize = @intCast(n);
         const off_node_to_doc: usize = 24;
-        const off_vectors = off_node_to_doc + @as(usize, n) * 4;
-        const off_levels = off_vectors + @as(usize, n) * stride;
-        const off_level_offsets = off_levels + std.mem.alignForward(usize, n, 4);
-        const off_adj_offsets = off_level_offsets + (@as(usize, n) + 1) * 4;
+        const off_vectors = std.math.add(usize, off_node_to_doc, std.math.mul(usize, n_usize, 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
+        const off_levels = std.math.add(usize, off_vectors, std.math.mul(usize, n_usize, stride) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
+        const aligned_n = std.mem.alignForward(usize, n_usize, 4);
+        const off_level_offsets = std.math.add(usize, off_levels, aligned_n) catch return error.InvalidVectorIndex;
+        const off_adj_offsets = std.math.add(usize, off_level_offsets, std.math.mul(usize, n_usize + 1, 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         if (off_adj_offsets > data.len) return error.InvalidVectorIndex;
 
-        const total_slots = std.mem.readInt(u32, data[off_level_offsets + @as(usize, n) * 4 ..][0..4], .little);
-        const off_adj_nodes = off_adj_offsets + (@as(usize, total_slots) + 1) * 4;
+        const total_slots = std.mem.readInt(u32, data[off_level_offsets + n_usize * 4 ..][0..4], .little);
+        const off_adj_nodes = std.math.add(usize, off_adj_offsets, std.math.mul(usize, @as(usize, total_slots) + 1, 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         if (off_adj_nodes > data.len) return error.InvalidVectorIndex;
 
         const total_edges = std.mem.readInt(u32, data[off_adj_offsets + @as(usize, total_slots) * 4 ..][0..4], .little);
-        if (off_adj_nodes + @as(usize, total_edges) * 4 != data.len) return error.InvalidVectorIndex;
+        const expected_end = std.math.add(usize, off_adj_nodes, std.math.mul(usize, @as(usize, total_edges), 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
+        if (expected_end != data.len) return error.InvalidVectorIndex;
+
+        // Validate CSR graph integrity once at load time so corrupt files cannot OOB-read during search.
+        var expected_slot: u32 = 0;
+        if (std.mem.readInt(u32, data[off_level_offsets..][0..4], .little) != 0) return error.InvalidVectorIndex;
+        for (0..n_usize) |node_idx| {
+            const lvl = data[off_levels + node_idx];
+            if (lvl > max_level) return error.InvalidVectorIndex;
+            expected_slot = std.math.add(u32, expected_slot, @as(u32, lvl) + 1) catch return error.InvalidVectorIndex;
+            const next_slot = std.mem.readInt(u32, data[off_level_offsets + (node_idx + 1) * 4 ..][0..4], .little);
+            if (next_slot != expected_slot) return error.InvalidVectorIndex;
+        }
+        if (expected_slot != total_slots) return error.InvalidVectorIndex;
+
+        var prev_edge: u32 = std.mem.readInt(u32, data[off_adj_offsets..][0..4], .little);
+        if (prev_edge != 0) return error.InvalidVectorIndex;
+        for (1..@as(usize, total_slots) + 1) |slot_idx| {
+            const cur_edge = std.mem.readInt(u32, data[off_adj_offsets + slot_idx * 4 ..][0..4], .little);
+            if (cur_edge < prev_edge or cur_edge > total_edges) return error.InvalidVectorIndex;
+            prev_edge = cur_edge;
+        }
+        if (prev_edge != total_edges) return error.InvalidVectorIndex;
+
+        for (0..@as(usize, total_edges)) |edge_idx| {
+            const nb = std.mem.readInt(u32, data[off_adj_nodes + edge_idx * 4 ..][0..4], .little);
+            if (nb >= n) return error.InvalidVectorIndex;
+        }
 
         return .{
             .data = data,
@@ -2080,4 +2099,41 @@ test "binary quantization and hybrid RRF fusion" {
     try testing.expectEqual(@as(usize, 3), fused.total);
     try testing.expectEqualStrings("B", fused.hits[0].id);
     try testing.expect(fused.hits[0].vector_distance != null);
+}
+
+test "vector Index.open rejects corrupt CSR tables and quantize handles 1e25 and NaN safely" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa, .{ .name = "v", .dims = 4, .metric = .cosine, .quantization = .int8 });
+    defer b.deinit();
+
+    // Large floats (> 1e19) must not overflow norm_sq to +Inf and zero out the vector.
+    const huge = [_]f32{ 1e25, 0, 0, 0 };
+    const nan_vec = [_]f32{ std.math.nan(f32), 1.0, std.math.inf(f32), 0.0 };
+    try b.add(10, &huge);
+    try b.add(20, &nan_vec);
+    const bytes = try b.finish(gpa);
+    defer gpa.free(bytes);
+
+    const idx = try Index.open(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const hits = try idx.search(arena_state.allocator(), &.{ 1.0, 0, 0, 0 }, 2, .{});
+    try testing.expectEqual(@as(u32, 10), hits[0].doc);
+    try testing.expect(std.math.isFinite(hits[0].distance));
+    try testing.expect(hits[0].distance < 0.05);
+
+    // Corrupting an adj_nodes entry to >= count must be rejected by Index.open.
+    if (idx.total_edges > 0) {
+        const bad = try gpa.dupe(u8, bytes);
+        defer gpa.free(bad);
+        std.mem.writeInt(u32, bad[idx.off_adj_nodes..][0..4], idx.count + 5, .little);
+        try testing.expectError(error.InvalidVectorIndex, Index.open(bad));
+    }
+    // Non-monotonic adj_offsets must be rejected.
+    if (idx.total_slots > 0) {
+        const bad2 = try gpa.dupe(u8, bytes);
+        defer gpa.free(bad2);
+        std.mem.writeInt(u32, bad2[idx.off_adj_offsets..][0..4], 1, .little);
+        try testing.expectError(error.InvalidVectorIndex, Index.open(bad2));
+    }
 }
