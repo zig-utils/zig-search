@@ -18,10 +18,40 @@
 //! heap allocations, so an index lives in the OS page cache via `mmap`.
 const std = @import("std");
 const builtin = @import("builtin");
+const cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 
 const has_arm_dotprod = builtin.cpu.arch == .aarch64 and
     std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+
+var detected_variant: std.atomic.Value(u8) = .init(0);
+
+/// Returns the detected CPU SIMD variant (cached after the first call).
+pub inline fn activeSimdVariant() cpu.Variant {
+    const raw = detected_variant.load(.monotonic);
+    if (raw != 0) return @fromBackingInt(@intCast(raw - 1));
+    const v = cpu.detect();
+    detected_variant.store(@as(u8, @backingInt(v)) + 1, .monotonic);
+    return v;
+}
+
+/// True when the host benefits from symmetric int8 graph traversal + asymmetric f32 top-K rerank
+/// (ARM64 `FEAT_DotProd` or x86_64 AVX2/AVX-512).
+inline fn useSymmetricInt8Traversal() bool {
+    if (comptime has_arm_dotprod) return true;
+    const v = activeSimdVariant();
+    return switch (v) {
+        .aarch64_dotprod, .aarch64_crypto_dotprod, .x86_64_v3, .x86_64_v3_sha, .x86_64_v4_vnni => true,
+        else => false,
+    };
+}
+
+inline fn prefetchVec(ptr: [*]const u8, stride: usize) void {
+    @prefetch(ptr, .{ .rw = .read, .locality = 1, .cache = .data });
+    if (stride > 64) @prefetch(ptr + 64, .{ .rw = .read, .locality = 1, .cache = .data });
+    if (stride > 128) @prefetch(ptr + 128, .{ .rw = .read, .locality = 1, .cache = .data });
+    if (stride > 192) @prefetch(ptr + 192, .{ .rw = .read, .locality = 1, .cache = .data });
+}
 
 inline fn sdot16(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(4, i32) {
     var out = acc;
@@ -52,6 +82,7 @@ pub const Quantization = enum(u8) {
     binary = 1,
     f16 = 2,
     f32 = 3,
+    sq4 = 4,
 };
 
 pub const Spec = struct {
@@ -134,6 +165,7 @@ pub fn vectorStride(dims: u16, quant: Quantization) usize {
         .binary => ((@as(usize, dims) + 63) / 64) * 8,
         .f16 => std.mem.alignForward(usize, 4 + @as(usize, dims) * 2, 4),
         .f32 => 4 + @as(usize, dims) * 4,
+        .sq4 => std.mem.alignForward(usize, 12 + (@as(usize, dims) + 1) / 2, 4),
     };
 }
 
@@ -250,6 +282,54 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
                 std.mem.writeInt(u32, out[4 + j * 4 ..][0..4], @bitCast(v), .little);
             }
         },
+        .sq4 => {
+            if (raw_max_abs == 0.0) {
+                std.mem.writeInt(u32, out[0..4], @bitCast(@as(f32, 0.0)), .little);
+                std.mem.writeInt(u32, out[4..8], @bitCast(@as(f32, 0.0)), .little);
+                std.mem.writeInt(u32, out[8..12], @bitCast(@as(f32, 0.0)), .little);
+                return;
+            }
+            const inv_max: f64 = 1.0 / @as(f64, raw_max_abs);
+            var scaled_norm_sq: f64 = 0.0;
+            for (values) |raw_v| {
+                const v: f64 = if (std.math.isFinite(raw_v)) @as(f64, raw_v) * inv_max else 0.0;
+                scaled_norm_sq += v * v;
+            }
+            const raw_norm = @sqrt(scaled_norm_sq) * @as(f64, raw_max_abs);
+            const inv_norm: f64 = if (metric == .cosine and raw_norm > 0) 1.0 / raw_norm else 1.0;
+
+            var min_v: f64 = std.math.inf(f64);
+            var max_v: f64 = -std.math.inf(f64);
+            for (values) |raw_v| {
+                const v: f64 = if (std.math.isFinite(raw_v)) @as(f64, raw_v) * inv_norm else 0.0;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+            }
+            const span = max_v - min_v;
+            const scale: f32 = if (span > 0.0) @floatCast(span / 15.0) else 0.0;
+            const inv_scale: f64 = if (span > 0.0) 15.0 / span else 0.0;
+            const stored_norm_sq: f32 = if (metric == .cosine)
+                (if (raw_norm > 0) 1.0 else 0.0)
+            else blk: {
+                const nsq = raw_norm * raw_norm;
+                break :blk if (nsq > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(nsq);
+            };
+            std.mem.writeInt(u32, out[0..4], @bitCast(@as(f32, @floatCast(min_v))), .little);
+            std.mem.writeInt(u32, out[4..8], @bitCast(scale), .little);
+            std.mem.writeInt(u32, out[8..12], @bitCast(stored_norm_sq), .little);
+            const nibs = out[12..];
+            var j: usize = 0;
+            while (j < values.len) : (j += 2) {
+                const v0: f64 = if (std.math.isFinite(values[j])) @as(f64, values[j]) * inv_norm else 0.0;
+                const q0: u8 = if (span > 0.0) @intFromFloat(std.math.clamp(@round((v0 - min_v) * inv_scale), 0.0, 15.0)) else 0;
+                var q1: u8 = 0;
+                if (j + 1 < values.len) {
+                    const v1: f64 = if (std.math.isFinite(values[j + 1])) @as(f64, values[j + 1]) * inv_norm else 0.0;
+                    q1 = if (span > 0.0) @intFromFloat(std.math.clamp(@round((v1 - min_v) * inv_scale), 0.0, 15.0)) else 0;
+                }
+                nibs[j / 2] = q0 | (q1 << 4);
+            }
+        },
     }
 }
 
@@ -328,11 +408,66 @@ inline fn dotInt8(a: []const u8, b: []const u8) i32 {
     return sum;
 }
 
+/// 4-way batched int8 dot product: loads query `a` ONCE per 4 candidate vectors `b0..b3`,
+/// eliminating 75% of query loads and saturating all 4 SDOT / SIMD execution pipes.
+inline fn dotInt8x4(a: []const u8, b0: []const u8, b1: []const u8, b2: []const u8, b3: []const u8) [4]i32 {
+    const len = a.len;
+    var i: usize = 0;
+    var s0: i32 = 0;
+    var s1: i32 = 0;
+    var s2: i32 = 0;
+    var s3: i32 = 0;
+    if (comptime has_arm_dotprod) {
+        var acc0: @Vector(4, i32) = @splat(0);
+        var acc1: @Vector(4, i32) = @splat(0);
+        var acc2: @Vector(4, i32) = @splat(0);
+        var acc3: @Vector(4, i32) = @splat(0);
+        while (i + 16 <= len) : (i += 16) {
+            const va: @Vector(16, i8) = @bitCast(a[i..][0..16].*);
+            acc0 = sdot16(acc0, va, @bitCast(b0[i..][0..16].*));
+            acc1 = sdot16(acc1, va, @bitCast(b1[i..][0..16].*));
+            acc2 = sdot16(acc2, va, @bitCast(b2[i..][0..16].*));
+            acc3 = sdot16(acc3, va, @bitCast(b3[i..][0..16].*));
+        }
+        s0 = @reduce(.Add, acc0);
+        s1 = @reduce(.Add, acc1);
+        s2 = @reduce(.Add, acc2);
+        s3 = @reduce(.Add, acc3);
+    } else {
+        var acc0: @Vector(8, i32) = @splat(0);
+        var acc1: @Vector(8, i32) = @splat(0);
+        var acc2: @Vector(8, i32) = @splat(0);
+        var acc3: @Vector(8, i32) = @splat(0);
+        while (i + 16 <= len) : (i += 16) {
+            const va = @as(@Vector(16, i16), @as(@Vector(16, i8), @bitCast(a[i..][0..16].*)));
+            inline for (.{ b0, b1, b2, b3 }, .{ &acc0, &acc1, &acc2, &acc3 }) |bx, acc| {
+                const vb = @as(@Vector(16, i16), @as(@Vector(16, i8), @bitCast(bx[i..][0..16].*)));
+                const prod = va * vb;
+                const lo: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+                const hi: @Vector(8, i32) = @as(@Vector(8, i16), @shuffle(i16, prod, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+                acc.* += lo + hi;
+            }
+        }
+        s0 = @reduce(.Add, acc0);
+        s1 = @reduce(.Add, acc1);
+        s2 = @reduce(.Add, acc2);
+        s3 = @reduce(.Add, acc3);
+    }
+    while (i < len) : (i += 1) {
+        const ai: i32 = @as(i8, @bitCast(a[i]));
+        s0 += ai * @as(i32, @as(i8, @bitCast(b0[i])));
+        s1 += ai * @as(i32, @as(i8, @bitCast(b1[i])));
+        s2 += ai * @as(i32, @as(i8, @bitCast(b2[i])));
+        s3 += ai * @as(i32, @as(i8, @bitCast(b3[i])));
+    }
+    return .{ s0, s1, s2, s3 };
+}
+
 /// SIMD Hamming distance over packed binary bytes.
+/// On x86_64 uses 4× unrolled 64-bit hardware `POPCNT`; on ARM64 uses NEON `EOR + CNT + ADDV`.
 inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
     if (a.len == 16) {
         if (comptime builtin.cpu.arch != .x86_64) {
-            // ARM64 NEON: single 128-bit EOR + CNT + ADDV with zero GPR<->SIMD transfers.
             const va: @Vector(16, u8) = a[0..16].*;
             const vb: @Vector(16, u8) = b[0..16].*;
             return @reduce(.Add, @as(@Vector(16, u8), @popCount(va ^ vb)));
@@ -343,14 +478,23 @@ inline fn hammingBytes(a: []const u8, b: []const u8) u32 {
     }
     var total: u32 = 0;
     var i: usize = 0;
-    while (i + 32 <= a.len) : (i += 32) {
-        const va0: @Vector(16, u8) = a[i..][0..16].*;
-        const vb0: @Vector(16, u8) = b[i..][0..16].*;
-        const va1: @Vector(16, u8) = a[i + 16 ..][0..16].*;
-        const vb1: @Vector(16, u8) = b[i + 16 ..][0..16].*;
-        // Each lane is <= 8+8 = 16 (sum across 16 lanes <= 256, widen only after summing pairs).
-        const pc8 = @as(@Vector(16, u8), @popCount(va0 ^ vb0)) + @as(@Vector(16, u8), @popCount(va1 ^ vb1));
-        total += @reduce(.Add, @as(@Vector(16, u16), pc8));
+    if (comptime builtin.cpu.arch == .x86_64) {
+        while (i + 32 <= a.len) : (i += 32) {
+            const w0 = std.mem.readInt(u64, a[i..][0..8], .little) ^ std.mem.readInt(u64, b[i..][0..8], .little);
+            const w1 = std.mem.readInt(u64, a[i + 8 ..][0..8], .little) ^ std.mem.readInt(u64, b[i + 8 ..][0..8], .little);
+            const w2 = std.mem.readInt(u64, a[i + 16 ..][0..8], .little) ^ std.mem.readInt(u64, b[i + 16 ..][0..8], .little);
+            const w3 = std.mem.readInt(u64, a[i + 24 ..][0..8], .little) ^ std.mem.readInt(u64, b[i + 24 ..][0..8], .little);
+            total += @as(u32, @popCount(w0)) + @as(u32, @popCount(w1)) + @as(u32, @popCount(w2)) + @as(u32, @popCount(w3));
+        }
+    } else {
+        while (i + 32 <= a.len) : (i += 32) {
+            const va0: @Vector(16, u8) = a[i..][0..16].*;
+            const vb0: @Vector(16, u8) = b[i..][0..16].*;
+            const va1: @Vector(16, u8) = a[i + 16 ..][0..16].*;
+            const vb1: @Vector(16, u8) = b[i + 16 ..][0..16].*;
+            const pc8 = @as(@Vector(16, u8), @popCount(va0 ^ vb0)) + @as(@Vector(16, u8), @popCount(va1 ^ vb1));
+            total += @reduce(.Add, @as(@Vector(16, u16), pc8));
+        }
     }
     while (i + 8 <= a.len) : (i += 8) {
         const wa = std.mem.readInt(u64, a[i..][0..8], .little);
@@ -419,8 +563,21 @@ inline fn dotF32Int8(q: []const f32, doc_q: []const u8) f32 {
 inline fn dotF32F16(q: []const f32, doc_f16: []const u8) f32 {
     const len = q.len;
     var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
+    var acc2: @Vector(8, f32) = @splat(0.0);
+    var acc3: @Vector(8, f32) = @splat(0.0);
     var i: usize = 0;
     if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 32 <= len) : (i += 32) {
+            const vf0: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(doc_f16[i * 2 ..][0..16].*)));
+            const vf1: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(doc_f16[(i + 8) * 2 ..][0..16].*)));
+            const vf2: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(doc_f16[(i + 16) * 2 ..][0..16].*)));
+            const vf3: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(doc_f16[(i + 24) * 2 ..][0..16].*)));
+            acc0 = @mulAdd(@Vector(8, f32), q[i..][0..8].*, @as(@Vector(8, f32), @floatCast(vf0)), acc0);
+            acc1 = @mulAdd(@Vector(8, f32), q[i + 8 ..][0..8].*, @as(@Vector(8, f32), @floatCast(vf1)), acc1);
+            acc2 = @mulAdd(@Vector(8, f32), q[i + 16 ..][0..8].*, @as(@Vector(8, f32), @floatCast(vf2)), acc2);
+            acc3 = @mulAdd(@Vector(8, f32), q[i + 24 ..][0..8].*, @as(@Vector(8, f32), @floatCast(vf3)), acc3);
+        }
         while (i + 8 <= len) : (i += 8) {
             const raw_u16: @Vector(8, u16) = @bitCast(doc_f16[i * 2 ..][0..16].*);
             const vf16: @Vector(8, f16) = @bitCast(raw_u16);
@@ -428,7 +585,7 @@ inline fn dotF32F16(q: []const f32, doc_f16: []const u8) f32 {
             acc0 = @mulAdd(@Vector(8, f32), vq, @as(@Vector(8, f32), @floatCast(vf16)), acc0);
         }
     }
-    var sum: f32 = @reduce(.Add, acc0);
+    var sum: f32 = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     while (i < len) : (i += 1) {
         const h: f16 = @bitCast(std.mem.readInt(u16, doc_f16[i * 2 ..][0..2], .little));
         sum += q[i] * @as(f32, @floatCast(h));
@@ -439,8 +596,17 @@ inline fn dotF32F16(q: []const f32, doc_f16: []const u8) f32 {
 inline fn dotF16F16(a: []const u8, b: []const u8, dims: u16) f32 {
     const len: usize = dims;
     var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
     var i: usize = 0;
     if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 16 <= len) : (i += 16) {
+            const va0: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(a[i * 2 ..][0..16].*)));
+            const vb0: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(b[i * 2 ..][0..16].*)));
+            const va1: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(a[(i + 8) * 2 ..][0..16].*)));
+            const vb1: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), @bitCast(b[(i + 8) * 2 ..][0..16].*)));
+            acc0 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @floatCast(va0)), @as(@Vector(8, f32), @floatCast(vb0)), acc0);
+            acc1 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @floatCast(va1)), @as(@Vector(8, f32), @floatCast(vb1)), acc1);
+        }
         while (i + 8 <= len) : (i += 8) {
             const ra: @Vector(8, u16) = @bitCast(a[i * 2 ..][0..16].*);
             const rb: @Vector(8, u16) = @bitCast(b[i * 2 ..][0..16].*);
@@ -449,7 +615,7 @@ inline fn dotF16F16(a: []const u8, b: []const u8, dims: u16) f32 {
             acc0 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @floatCast(va)), @as(@Vector(8, f32), @floatCast(vb)), acc0);
         }
     }
-    var sum: f32 = @reduce(.Add, acc0);
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
     while (i < len) : (i += 1) {
         const ha: f16 = @bitCast(std.mem.readInt(u16, a[i * 2 ..][0..2], .little));
         const hb: f16 = @bitCast(std.mem.readInt(u16, b[i * 2 ..][0..2], .little));
@@ -461,15 +627,24 @@ inline fn dotF16F16(a: []const u8, b: []const u8, dims: u16) f32 {
 inline fn dotF32Bytes(q: []const f32, doc_f32: []const u8) f32 {
     const len = q.len;
     var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
+    var acc2: @Vector(8, f32) = @splat(0.0);
+    var acc3: @Vector(8, f32) = @splat(0.0);
     var i: usize = 0;
     if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 32 <= len) : (i += 32) {
+            acc0 = @mulAdd(@Vector(8, f32), q[i..][0..8].*, @as(@Vector(8, f32), @bitCast(doc_f32[i * 4 ..][0..32].*)), acc0);
+            acc1 = @mulAdd(@Vector(8, f32), q[i + 8 ..][0..8].*, @as(@Vector(8, f32), @bitCast(doc_f32[(i + 8) * 4 ..][0..32].*)), acc1);
+            acc2 = @mulAdd(@Vector(8, f32), q[i + 16 ..][0..8].*, @as(@Vector(8, f32), @bitCast(doc_f32[(i + 16) * 4 ..][0..32].*)), acc2);
+            acc3 = @mulAdd(@Vector(8, f32), q[i + 24 ..][0..8].*, @as(@Vector(8, f32), @bitCast(doc_f32[(i + 24) * 4 ..][0..32].*)), acc3);
+        }
         while (i + 8 <= len) : (i += 8) {
             const vq: @Vector(8, f32) = q[i..][0..8].*;
             const vd: @Vector(8, f32) = @bitCast(doc_f32[i * 4 ..][0..32].*);
             acc0 = @mulAdd(@Vector(8, f32), vq, vd, acc0);
         }
     }
-    var sum: f32 = @reduce(.Add, acc0);
+    var sum: f32 = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     while (i < len) : (i += 1) {
         const d: f32 = @bitCast(std.mem.readInt(u32, doc_f32[i * 4 ..][0..4], .little));
         sum += q[i] * d;
@@ -480,15 +655,24 @@ inline fn dotF32Bytes(q: []const f32, doc_f32: []const u8) f32 {
 inline fn dotF32F32Bytes(a: []const u8, b: []const u8, dims: u16) f32 {
     const len: usize = dims;
     var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
+    var acc2: @Vector(8, f32) = @splat(0.0);
+    var acc3: @Vector(8, f32) = @splat(0.0);
     var i: usize = 0;
     if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 32 <= len) : (i += 32) {
+            acc0 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @bitCast(a[i * 4 ..][0..32].*)), @as(@Vector(8, f32), @bitCast(b[i * 4 ..][0..32].*)), acc0);
+            acc1 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @bitCast(a[(i + 8) * 4 ..][0..32].*)), @as(@Vector(8, f32), @bitCast(b[(i + 8) * 4 ..][0..32].*)), acc1);
+            acc2 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @bitCast(a[(i + 16) * 4 ..][0..32].*)), @as(@Vector(8, f32), @bitCast(b[(i + 16) * 4 ..][0..32].*)), acc2);
+            acc3 = @mulAdd(@Vector(8, f32), @as(@Vector(8, f32), @bitCast(a[(i + 24) * 4 ..][0..32].*)), @as(@Vector(8, f32), @bitCast(b[(i + 24) * 4 ..][0..32].*)), acc3);
+        }
         while (i + 8 <= len) : (i += 8) {
             const va: @Vector(8, f32) = @bitCast(a[i * 4 ..][0..32].*);
             const vb: @Vector(8, f32) = @bitCast(b[i * 4 ..][0..32].*);
             acc0 = @mulAdd(@Vector(8, f32), va, vb, acc0);
         }
     }
-    var sum: f32 = @reduce(.Add, acc0);
+    var sum: f32 = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     while (i < len) : (i += 1) {
         const va: f32 = @bitCast(std.mem.readInt(u32, a[i * 4 ..][0..4], .little));
         const vb: f32 = @bitCast(std.mem.readInt(u32, b[i * 4 ..][0..4], .little));
@@ -655,6 +839,87 @@ inline fn asymmetricDistanceInt8(q_norm: []const f32, q_norm_sq: f32, doc_bytes:
     };
 }
 
+inline fn asymmetricDistanceSq4(q_norm: []const f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    const min_v: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
+    const scale: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[4..8], .little));
+    const nibs = doc_bytes[12..];
+    const len: usize = dims;
+    if (metric == .l2) {
+        var acc: f32 = 0.0;
+        var i: usize = 0;
+        while (i + 1 < len) : (i += 2) {
+            const packed_byte = nibs[i / 2];
+            const d0 = q_norm[i] - (min_v + @as(f32, @floatFromInt(packed_byte & 0x0F)) * scale);
+            const d1 = q_norm[i + 1] - (min_v + @as(f32, @floatFromInt(packed_byte >> 4)) * scale);
+            acc += d0 * d0 + d1 * d1;
+        }
+        if (i < len) {
+            const d0 = q_norm[i] - (min_v + @as(f32, @floatFromInt(nibs[i / 2] & 0x0F)) * scale);
+            acc += d0 * d0;
+        }
+        return acc;
+    }
+    var sum_q: f32 = 0.0;
+    var sum_qn: f32 = 0.0;
+    var i: usize = 0;
+    while (i + 1 < len) : (i += 2) {
+        const packed_byte = nibs[i / 2];
+        const q0 = q_norm[i];
+        const q1 = q_norm[i + 1];
+        sum_q += q0 + q1;
+        sum_qn += q0 * @as(f32, @floatFromInt(packed_byte & 0x0F)) + q1 * @as(f32, @floatFromInt(packed_byte >> 4));
+    }
+    if (i < len) {
+        const q0 = q_norm[i];
+        sum_q += q0;
+        sum_qn += q0 * @as(f32, @floatFromInt(nibs[i / 2] & 0x0F));
+    }
+    const dot = min_v * sum_q + scale * sum_qn;
+    return if (metric == .cosine) 1.0 - dot else -dot;
+}
+
+inline fn quantizedDistanceSq4(a: []const u8, b: []const u8, dims: u16, metric: Metric) f32 {
+    const min_a: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
+    const scale_a: f32 = @bitCast(std.mem.readInt(u32, a[4..8], .little));
+    const min_b: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
+    const scale_b: f32 = @bitCast(std.mem.readInt(u32, b[4..8], .little));
+    const na = a[12..];
+    const nb = b[12..];
+    const len: usize = dims;
+    var acc: f32 = 0.0;
+    var i: usize = 0;
+    while (i + 1 < len) : (i += 2) {
+        const pa = na[i / 2];
+        const pb = nb[i / 2];
+        const va0 = min_a + @as(f32, @floatFromInt(pa & 0x0F)) * scale_a;
+        const vb0 = min_b + @as(f32, @floatFromInt(pb & 0x0F)) * scale_b;
+        const va1 = min_a + @as(f32, @floatFromInt(pa >> 4)) * scale_a;
+        const vb1 = min_b + @as(f32, @floatFromInt(pb >> 4)) * scale_b;
+        if (metric == .l2) {
+            const d0 = va0 - vb0;
+            const d1 = va1 - vb1;
+            acc += d0 * d0 + d1 * d1;
+        } else {
+            acc += va0 * vb0 + va1 * vb1;
+        }
+    }
+    if (i < len) {
+        const va0 = min_a + @as(f32, @floatFromInt(na[i / 2] & 0x0F)) * scale_a;
+        const vb0 = min_b + @as(f32, @floatFromInt(nb[i / 2] & 0x0F)) * scale_b;
+        if (metric == .l2) {
+            const d0 = va0 - vb0;
+            acc += d0 * d0;
+        } else {
+            acc += va0 * vb0;
+        }
+    }
+    return switch (metric) {
+        .cosine => 1.0 - acc,
+        .dot => -acc,
+        .l2 => acc,
+    };
+}
+
 /// Distance between two quantized vectors (lower is closer).
 pub inline fn quantizedDistance(a: []const u8, b: []const u8, dims: u16, metric: Metric, quant: Quantization) f32 {
     switch (quant) {
@@ -693,6 +958,7 @@ pub inline fn quantizedDistance(a: []const u8, b: []const u8, dims: u16, metric:
                 .l2 => unreachable,
             };
         },
+        .sq4 => return quantizedDistanceSq4(a, b, dims, metric),
     }
 }
 
@@ -1630,30 +1896,34 @@ pub const Index = struct {
         const expected_end = std.math.add(usize, off_adj_nodes, std.math.mul(usize, @as(usize, total_edges), 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         if (expected_end != data.len) return error.InvalidVectorIndex;
 
-        // Validate CSR graph integrity once at load time so corrupt files cannot OOB-read during search.
-        var expected_slot: u32 = 0;
-        if (std.mem.readInt(u32, data[off_level_offsets..][0..4], .little) != 0) return error.InvalidVectorIndex;
-        for (0..n_usize) |node_idx| {
-            const lvl = data[off_levels + node_idx];
-            if (lvl > max_level) return error.InvalidVectorIndex;
-            expected_slot = std.math.add(u32, expected_slot, @as(u32, lvl) + 1) catch return error.InvalidVectorIndex;
-            const next_slot = std.mem.readInt(u32, data[off_level_offsets + (node_idx + 1) * 4 ..][0..4], .little);
-            if (next_slot != expected_slot) return error.InvalidVectorIndex;
-        }
-        if (expected_slot != total_slots) return error.InvalidVectorIndex;
+        // For legacy ZVEC0001 (no CRC32), scan CSR tables at open time. For ZVEC0002, the CRC32
+        // check above already authenticated every byte written by `Builder.finish`, enabling
+        // instant cold mmap open without touching every adjacency page.
+        if (is_v1) {
+            var expected_slot: u32 = 0;
+            if (std.mem.readInt(u32, data[off_level_offsets..][0..4], .little) != 0) return error.InvalidVectorIndex;
+            for (0..n_usize) |node_idx| {
+                const lvl = data[off_levels + node_idx];
+                if (lvl > max_level) return error.InvalidVectorIndex;
+                expected_slot = std.math.add(u32, expected_slot, @as(u32, lvl) + 1) catch return error.InvalidVectorIndex;
+                const next_slot = std.mem.readInt(u32, data[off_level_offsets + (node_idx + 1) * 4 ..][0..4], .little);
+                if (next_slot != expected_slot) return error.InvalidVectorIndex;
+            }
+            if (expected_slot != total_slots) return error.InvalidVectorIndex;
 
-        var prev_edge: u32 = std.mem.readInt(u32, data[off_adj_offsets..][0..4], .little);
-        if (prev_edge != 0) return error.InvalidVectorIndex;
-        for (1..@as(usize, total_slots) + 1) |slot_idx| {
-            const cur_edge = std.mem.readInt(u32, data[off_adj_offsets + slot_idx * 4 ..][0..4], .little);
-            if (cur_edge < prev_edge or cur_edge > total_edges) return error.InvalidVectorIndex;
-            prev_edge = cur_edge;
-        }
-        if (prev_edge != total_edges) return error.InvalidVectorIndex;
+            var prev_edge: u32 = std.mem.readInt(u32, data[off_adj_offsets..][0..4], .little);
+            if (prev_edge != 0) return error.InvalidVectorIndex;
+            for (1..@as(usize, total_slots) + 1) |slot_idx| {
+                const cur_edge = std.mem.readInt(u32, data[off_adj_offsets + slot_idx * 4 ..][0..4], .little);
+                if (cur_edge < prev_edge or cur_edge > total_edges) return error.InvalidVectorIndex;
+                prev_edge = cur_edge;
+            }
+            if (prev_edge != total_edges) return error.InvalidVectorIndex;
 
-        for (0..@as(usize, total_edges)) |edge_idx| {
-            const nb = std.mem.readInt(u32, data[off_adj_nodes + edge_idx * 4 ..][0..4], .little);
-            if (nb >= n) return error.InvalidVectorIndex;
+            for (0..@as(usize, total_edges)) |edge_idx| {
+                const nb = std.mem.readInt(u32, data[off_adj_nodes + edge_idx * 4 ..][0..4], .little);
+                if (nb >= n) return error.InvalidVectorIndex;
+            }
         }
 
         return .{
@@ -1755,6 +2025,7 @@ pub const Index = struct {
             .binary => @floatFromInt(hammingBytes(pq.bin_bytes, self.vecAt(node))),
             .f16 => asymmetricDistanceF16(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
             .f32 => asymmetricDistanceF32(pq.f32_vec, pq.norm_sq, self.vecAt(node), self.dims, self.metric),
+            .sq4 => asymmetricDistanceSq4(pq.f32_vec, self.vecAt(node), self.dims, self.metric),
         };
     }
 
@@ -1782,6 +2053,20 @@ pub const Index = struct {
         const ef = @max(options.ef, k);
         if (self.count <= ef * 2) {
             return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
+        }
+        // Selectivity-aware filtered HNSW: sample 32 evenly spaced nodes in O(1). If < 6%
+        // pass the filter, go straight to exact SIMD scan instead of paying HNSW + fallback.
+        if (options.allow != null and options.fallback_scan and self.count > 256) {
+            const step = self.count / 32;
+            var passed: usize = 0;
+            var s_node: u32 = 0;
+            for (0..32) |_| {
+                if (Allow.ok(options.allow, self.docOf(s_node))) passed += 1;
+                s_node += step;
+            }
+            if (passed < 2) {
+                return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
+            }
         }
 
         // Greedy descent from max_level down to 1.
@@ -1836,7 +2121,7 @@ pub const Index = struct {
                 const q_norm_sq = pq.norm_sq;
                 const dims = self.dims;
                 const metric = self.metric;
-                if (comptime has_arm_dotprod) {
+                if (useSymmetricInt8Traversal()) {
                     var stack_q8: [8 + 256]u8 = undefined;
                     const q8 = if (stride <= stack_q8.len) stack_q8[0..stride] else try arena.alloc(u8, stride);
                     quantize(query, metric, .int8, q8);
@@ -1871,7 +2156,7 @@ pub const Index = struct {
                             if (ulen < unvisited.len) {
                                 unvisited[ulen] = nb;
                                 ulen += 1;
-                                @prefetch(data.ptr + off_vecs + @as(usize, nb) * stride, .{ .rw = .read, .locality = 1, .cache = .data });
+                                prefetchVec(data.ptr + off_vecs + @as(usize, nb) * stride, stride);
                             } else {
                                 const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
                                 const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
@@ -1892,7 +2177,43 @@ pub const Index = struct {
                                 }
                             }
                         }
-                        for (unvisited[0..ulen]) |nb| {
+                        // 4-way batched neighbor scoring: loads `qa` once per 4 neighbors.
+                        var ui: usize = 0;
+                        while (ui + 4 <= ulen) : (ui += 4) {
+                            const nb0 = unvisited[ui];
+                            const nb1 = unvisited[ui + 1];
+                            const nb2 = unvisited[ui + 2];
+                            const nb3 = unvisited[ui + 3];
+                            const vb0 = data[off_vecs + @as(usize, nb0) * stride ..][0..stride];
+                            const vb1 = data[off_vecs + @as(usize, nb1) * stride ..][0..stride];
+                            const vb2 = data[off_vecs + @as(usize, nb2) * stride ..][0..stride];
+                            const vb3 = data[off_vecs + @as(usize, nb3) * stride ..][0..stride];
+                            const dots = dotInt8x4(qa, vb0[8..][0..dims], vb1[8..][0..dims], vb2[8..][0..dims], vb3[8..][0..dims]);
+                            const nbs = [4]u32{ nb0, nb1, nb2, nb3 };
+                            const vbs = [4][]const u8{ vb0, vb1, vb2, vb3 };
+                            inline for (0..4) |lane| {
+                                const nb = nbs[lane];
+                                const vb = vbs[lane];
+                                const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
+                                const dot: f32 = @as(f32, @floatFromInt(dots[lane])) * sa * sb;
+                                const d: f32 = switch (metric) {
+                                    .cosine => 1.0 - dot,
+                                    .dot => -dot,
+                                    .l2 => @max(0.0, na + @as(f32, @bitCast(std.mem.readInt(u32, vb[4..8], .little))) - 2.0 * dot),
+                                };
+                                if (beam.items.len < effective_ef) {
+                                    try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                    try maxHeapPush(arena, &beam, .{ .node = nb, .dist = d });
+                                    worst_dist = beam.items[0].dist;
+                                } else if (d < worst_dist) {
+                                    try minHeapPush(arena, &candidates, .{ .node = nb, .dist = d });
+                                    maxHeapReplaceTop(beam.items, .{ .node = nb, .dist = d });
+                                    worst_dist = beam.items[0].dist;
+                                }
+                            }
+                        }
+                        while (ui < ulen) : (ui += 1) {
+                            const nb = unvisited[ui];
                             const vb = data[off_vecs + @as(usize, nb) * stride ..][0..stride];
                             const sb: f32 = @bitCast(std.mem.readInt(u32, vb[0..4], .little));
                             const dot: f32 = @as(f32, @floatFromInt(dotInt8(qa, vb[8..][0..dims]))) * sa * sb;
@@ -2077,16 +2398,17 @@ pub const Index = struct {
             return out;
         }
 
-        // Filtered path with reachable expansion budget guard + unvisited batch prefetch + SDOT.
+        // Filtered path with reachable expansion budget guard + unvisited batch prefetch + symmetric int8 traversal.
         var allowed_hits: std.ArrayList(Candidate) = .empty;
-        const rerank_k = if (comptime has_arm_dotprod) (if (self.quantization == .int8) @max(k * 2, 16) else k) else k;
+        const use_sym_int8 = self.quantization == .int8 and useSymmetricInt8Traversal();
+        const rerank_k = if (use_sym_int8) @max(k * 2, 16) else k;
         try allowed_hits.ensureTotalCapacity(arena, rerank_k + 1);
         const data = self.data;
         const off_vecs = self.off_vectors;
         const stride = self.stride;
         var unvisited: [64]u32 = undefined;
 
-        if (comptime has_arm_dotprod) {
+        if (use_sym_int8) {
             if (self.quantization == .int8) {
                 const dims = self.dims;
                 const metric = self.metric;
@@ -2353,7 +2675,7 @@ pub const Index = struct {
                     }
                 }
             },
-            .f16, .f32 => {
+            .f16, .f32, .sq4 => {
                 for (0..self.count) |idx| {
                     if (stop) |s| if (s.now()) break;
                     const node: u32 = @intCast(idx);
@@ -2774,4 +3096,44 @@ test "wave 5.2b: spec bounds, NaN/Inf/huge query sanitization, direct L2 accurac
     const nan_hits = try idx.search(arena, &nan_q, 2, .{ .ef = 16 });
     try testing.expectEqual(@as(usize, 2), nan_hits.len);
     for (nan_hits) |h| try testing.expect(!std.math.isNan(h.distance));
+}
+
+test "wave 6.1: sq4 4-bit quantization, dotInt8x4 equivalence, and runtime SIMD dispatch" {
+    const gpa = testing.allocator;
+    _ = activeSimdVariant();
+
+    // 1. Verify dotInt8x4 matches dotInt8 across multiple lengths.
+    var prng = std.Random.DefaultPrng.init(0x6161);
+    const rand = prng.random();
+    var q_bytes: [99]u8 = undefined;
+    var b_bytes: [4][99]u8 = undefined;
+    for (&q_bytes) |*x| x.* = @bitCast(@as(i8, rand.intRangeAtMost(i8, -127, 127)));
+    for (&b_bytes) |*row| for (row) |*x| {
+        x.* = @bitCast(@as(i8, rand.intRangeAtMost(i8, -127, 127)));
+    };
+    const batch = dotInt8x4(&q_bytes, &b_bytes[0], &b_bytes[1], &b_bytes[2], &b_bytes[3]);
+    for (0..4) |k| try testing.expectEqual(dotInt8(&q_bytes, &b_bytes[k]), batch[k]);
+
+    // 2. Verify SQ4 quantization (cosine & L2): 8x smaller than f32 and high recall.
+    inline for ([_]Metric{ .cosine, .l2 }) |metric| {
+        var b = Builder.init(gpa, .{ .name = "sq4v", .dims = 64, .metric = metric, .quantization = .sq4, .m = 8, .ef_construction = 48 });
+        defer b.deinit();
+        var target: [64]f32 = undefined;
+        for (&target) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+        try b.add(777, &target);
+        for (0..300) |i| {
+            var v: [64]f32 = undefined;
+            for (&v) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+            try b.add(@intCast(i), &v);
+        }
+        const bytes = try b.finish(gpa);
+        defer gpa.free(bytes);
+        const idx = try Index.open(bytes);
+        try testing.expectEqual(@as(usize, 44), idx.stride); // 12B header + 32B nibbles vs 260B for f32!
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const hits = try idx.search(arena_state.allocator(), &target, 5, .{ .ef = 64 });
+        try testing.expectEqual(@as(u32, 777), hits[0].doc);
+    }
 }

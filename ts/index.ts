@@ -145,7 +145,7 @@ export interface VectorSchema {
   name: string
   dims: number
   metric?: 'cosine' | 'dot' | 'l2'
-  quantization?: 'int8' | 'binary' | 'f16' | 'f32'
+  quantization?: 'int8' | 'binary' | 'f16' | 'f32' | 'sq4'
   m?: number
   ef_construction?: number
 }

@@ -101,7 +101,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     // The library's own tests run in the module itself, so files under src/ see each other.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
-    for ([_][]const u8{ "src/capi.zig", "src/cpu.zig", "src/main.zig" }) |path| {
+    for ([_][]const u8{ "src/capi.zig", "src/main.zig" }) |path| {
         const mod = b.createModule(.{
             .root_source_file = b.path(path),
             .target = target,

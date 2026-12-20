@@ -32,6 +32,7 @@ pub const wal = @import("wal.zig");
 pub const collection = @import("collection.zig");
 pub const merge = @import("merge.zig");
 pub const power = @import("power.zig");
+pub const cpu = @import("cpu.zig");
 pub const vector = @import("vector.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const raft = @import("raft.zig");

@@ -24,7 +24,7 @@
 //! and a kind, one of `int`, `float`, `keyword` and `geo` (an array of latitude and longitude).
 const std = @import("std");
 const search = @import("search");
-const cpu = @import("cpu.zig");
+const cpu = search.cpu;
 const http = @import("http");
 const server = @import("server.zig");
 
