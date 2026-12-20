@@ -303,6 +303,9 @@ function fileCorpus(path: string, length: number): Corpus {
       const decoder = new TextDecoder()
       let rest = ''
       let batch: string[] = []
+      let sent = 0
+      const every = 1_000_000
+      enterPhase('import')
       for await (const chunk of Bun.file(path).stream()) {
         const lines = (rest + decoder.decode(chunk, { stream: true })).split('\n')
         rest = lines.pop() ?? ''
@@ -311,6 +314,8 @@ function fileCorpus(path: string, length: number): Corpus {
           batch.push(line)
           if (batch.length >= size) {
             yield joinBatch(batch, format)
+            sent += batch.length
+            if (sent % every < size) enterPhase(`import ${sent.toLocaleString()}/${length.toLocaleString()}`)
             batch = []
           }
         }
@@ -488,6 +493,14 @@ const TARGETED_QUERIES: QuerySpec[] = [
   { id: 'geo_sort', label: 'Geo distance sort (nearest to Copenhagen)', q: '', geoSort: { lat: 55.6761, lng: 12.5683 } },
   { id: 'deep_page', label: 'Deep pagination ("rue", offset=200)', q: 'rue', offset: 200 },
 ]
+
+/** What the current engine is doing, logged on long dataset runs and named when an engine fails. */
+let currentPhase = ''
+
+function enterPhase(name: string) {
+  currentPhase = name
+  if (datasetMode) console.error(`[bench]   ${new Date().toISOString()} ${name}`)
+}
 
 /** The targeted queries for this run: the synthetic set, or one checked against a real dataset. */
 let targetedQueries: QuerySpec[] = TARGETED_QUERIES
@@ -764,6 +777,7 @@ async function runQueryBenchmarks(
   const queries: Record<string, QueryMetrics> = {}
 
   for (const tc of targetedQueries) {
+    enterPhase(`query ${tc.id}`)
     let found = 0
     let verified = true
     for (let w = 0; w < 5; w++) {
@@ -801,6 +815,7 @@ async function runQueryBenchmarks(
   }
 
   // Diverse uncached mixed workload (sequential)
+  enterPhase('mixed workload')
   for (let w = 0; w < Math.min(20, mixedQueries.length); w++) {
     await search(mixedQueries[w]!)
   }
@@ -828,6 +843,7 @@ async function runQueryBenchmarks(
   }
 
   // Concurrent throughput workload
+  enterPhase('concurrent workload')
   const concSamples: number[] = []
   let nextIdx = 0
   const concStart = performance.now()
@@ -855,6 +871,7 @@ async function runQueryBenchmarks(
   }
 
   // Live single-doc upsert + immediate visibility latency
+  enterPhase('live upserts')
   let liveUpsert: LiveWriteMetrics | null = null
   if (upsert && args.liveUpserts > 0) {
     const writeSamples: number[] = []
@@ -1814,29 +1831,20 @@ async function main() {
   const mixedQueries = buildMixedQueries(args.mixedCount, docs)
 
   const results: EngineResult[] = []
+  const failures: { engine: string, phase: string, error: string }[] = []
+  const runners: Record<string, () => Promise<EngineResult>> = {
+    'zig-search': () => benchZigSearch(args, ndjson, mixedQueries),
+    'zig-search-typesense': () => benchZigSearchTypesenseApi(args, ndjson, mixedQueries),
+    'zig-search-meilisearch': () => benchZigSearchMeilisearchApi(args, meiliNdjson, mixedQueries),
+    'typesense': () => benchTypesense(args, ndjson, mixedQueries),
+    'meilisearch': () => benchMeilisearch(args, meiliNdjson, mixedQueries),
+  }
   for (const name of args.engines) {
-    console.error(`[bench] Running ${name} (${args.docs.toLocaleString()} docs, ${args.iters} iters/query, ${args.threads} threads)...`)
-    if (name === 'zig-search') {
-      results.push(await benchZigSearch(args, ndjson, mixedQueries))
-    }
-    else if (name === 'zig-search-typesense') {
-      results.push(await benchZigSearchTypesenseApi(args, ndjson, mixedQueries))
-    }
-    else if (name === 'zig-search-meilisearch') {
-      results.push(await benchZigSearchMeilisearchApi(args, meiliNdjson, mixedQueries))
-    }
-    else if (name === 'typesense') {
-      results.push(await benchTypesense(args, ndjson, mixedQueries))
-    }
-    else if (name === 'meilisearch') {
-      results.push(await benchMeilisearch(args, meiliNdjson, mixedQueries))
-    }
-    else {
-      throw new Error(`Unknown engine "${name}". Supported: zig-search, zig-search-typesense, zig-search-meilisearch, typesense, meilisearch`)
-    }
+    if (!runners[name])
+      throw new Error(`Unknown engine "${name}". Supported: ${Object.keys(runners).join(', ')}`)
   }
 
-  const report = {
+  const buildReport = () => ({
     generatedAt: new Date().toISOString(),
     machine: {
       platform: platform(),
@@ -1866,10 +1874,29 @@ async function main() {
       ? `bun run bench/head-to-head.ts --dataset <${args.datasetName || 'dataset'} streets-*.jsonl> --iters ${args.iters} --threads ${args.threads} --engines ${args.engines.join(',')}`
       : `bun run bench/head-to-head.ts --docs ${args.docs} --iters ${args.iters} --threads ${args.threads}`,
     engines: results,
+    failures,
+  })
+  const writeReport = () => {
+    if (args.out) writeFileSync(args.out, `${JSON.stringify(buildReport(), null, 2)}\n`, 'utf8')
   }
 
+  for (const name of args.engines) {
+    console.error(`[bench] Running ${name} (${args.docs.toLocaleString()} docs, ${args.iters} iters/query, ${args.threads} threads)...`)
+    currentPhase = 'start'
+    try {
+      results.push(await runners[name]!())
+    }
+    catch (err) {
+      // One engine failing (a timeout, a crash) must not throw away the engines that finished.
+      const error = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+      failures.push({ engine: name, phase: currentPhase, error })
+      console.error(`[bench] ${name} failed during ${currentPhase}: ${error}`)
+    }
+    writeReport()
+  }
+
+  const report = buildReport()
   const json = JSON.stringify(report, null, 2)
-  if (args.out) writeFileSync(args.out, `${json}\n`, 'utf8')
   if (args.markdown) {
     console.log(renderMarkdown(results, args))
     if (!args.out) {
