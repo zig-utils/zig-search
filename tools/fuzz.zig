@@ -2368,7 +2368,7 @@ fn fuzzQuerySyntaxAndBm25(allocator: std.mem.Allocator, random: std.Random, iter
                 try b_buf.appendSlice(arena, vocab[random.uintLessThan(usize, vocab.len)]);
             }
             const json = try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\"}}", .{d});
-            _ = try builder.add(json, &.{ &.{t_buf.items}, &.{b_buf.items} });
+            _ = try builder.add(json, &.{ t_buf.items, b_buf.items });
         }
         const bytes = try builder.finish();
         defer allocator.free(bytes);
