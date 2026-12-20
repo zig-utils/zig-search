@@ -912,6 +912,12 @@ pub fn floatKey(value: f64) u64 {
     return if (bits >> 63 == 0) bits | 1 << 63 else ~bits;
 }
 
+/// Inverts a sort key for descending order while keeping NaN floats last (just before `missing_key`).
+pub inline fn invertSortKey(kind: Kind, raw: u64) u64 {
+    if (kind == .float and raw == missing_key - 1) return raw;
+    return ~raw;
+}
+
 /// Metres between two points, along the surface of a round Earth.
 pub fn distance(from: [2]f64, to: [2]f64) f64 {
     const lat1 = from[0] * std.math.rad_per_deg;

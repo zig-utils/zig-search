@@ -45,6 +45,7 @@ pub const Schema = struct {
                 .separators = try arena.dupe(u8, self.text.separators),
                 .index_symbols = try arena.dupe(u8, self.text.index_symbols),
                 .stem = self.text.stem,
+                .cjk_bigrams = self.text.cjk_bigrams,
             },
         };
     }
@@ -484,6 +485,9 @@ const Quick = struct {
                         if (pos + 5 > json.len) return false;
                         // Defer surrogate pairs (\uD800..\uDFFF) to the general validator.
                         const hex = json[pos + 1 .. pos + 5];
+                        for (hex) |hc| {
+                            if (!std.ascii.isHex(hc)) return false;
+                        }
                         const cp = std.fmt.parseInt(u16, hex, 16) catch return false;
                         if (cp >= 0xD800 and cp <= 0xDFFF) return false;
                         pos += 5;

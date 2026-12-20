@@ -1294,6 +1294,13 @@ pub const SearchOptions = struct {
     /// When true, break equal-rule relevance ties using BM25 TF×IDF scoring and drop the most
     /// common (lowest-IDF) words first when falling back on multi-word queries.
     bm25: bool = false,
+    /// When true (default), quoted spans (`"..."`) enforce adjacent ordered phrase matching.
+    /// Set to false for internal filter `HAS`/`IS` lookups where quotes are literal punctuation.
+    parse_phrases: bool = true,
+    /// Optional collection-wide document count and per-word document frequencies for consistent
+    /// cross-segment BM25 IDF scoring.
+    corpus_docs: u64 = 0,
+    corpus_dfs: []const u64 = &.{},
     tuning: Tuning = .{},
 };
 
@@ -1318,6 +1325,8 @@ pub const Stage = struct {
         without: usize,
         /// This many words from the start.
         first: usize,
+        /// Explicit sorted indices into the prepared query words (used by multi-segment BM25 IDF drop).
+        subset: []const usize,
     },
     /// With `one_out`, the way for each word left out; otherwise one way.
     ways: []const Way,
@@ -1898,6 +1907,20 @@ pub const Segment = struct {
         return whole[@intCast(before)..][0..@intCast(len)];
     }
 
+    /// Like `documentCached`, guaranteeing the returned slice lives in `arena` (duping only
+    /// uncompressed zero-copy slices so callers can safely unlock or unmap the segment).
+    pub fn documentOwned(self: *const Segment, arena: Allocator, doc: u32, cache: ?*DocCache) ![]const u8 {
+        const bytes = try self.documentCached(arena, doc, cache);
+        if (bytes.len > 0 and self.stored.len > 0) {
+            const base = @intFromPtr(self.stored.ptr);
+            const ptr = @intFromPtr(bytes.ptr);
+            if (ptr >= base and ptr < base + self.stored.len) {
+                return arena.dupe(u8, bytes);
+            }
+        }
+        return bytes;
+    }
+
     pub fn field(self: *const Segment, name: []const u8) ?*const Field {
         for (self.fields) |*candidate| {
             if (std.mem.eql(u8, candidate.name, name)) return candidate;
@@ -1937,7 +1960,7 @@ pub const Segment = struct {
         var has_phrases = false;
         var last_quoted = false;
         var buf: [analysis.max_token_len]u8 = undefined;
-        if (std.mem.indexOfScalar(u8, query, '"') == null) {
+        if (!options.parse_phrases or std.mem.indexOfScalar(u8, query, '"') == null) {
             var tokenizer = analysis.Tokenizer.init(query, self.config);
             while (tokenizer.next(&buf)) |token| {
                 if (words.items.len == max_query_words) break;
@@ -2508,7 +2531,7 @@ pub const Segment = struct {
         var scorer = try Scorer.init(arena, main.unions[0..n], repeats);
         scorer.rules = options.rules;
         if (options.bm25) {
-            scorer.idf = try computeIdf(arena, self.doc_count, found);
+            scorer.idf = try computeIdf(arena, self.doc_count, found, options.corpus_docs, options.corpus_dfs);
         }
         // The lists only go forward.
         const order = try arena.alloc(u32, docs.len);
@@ -2595,6 +2618,31 @@ pub const Segment = struct {
         return self.visitMatching(arena, query, options, memo, &counter);
     }
 
+    /// Estimates per-word document frequencies in this segment for each prepared query word
+    /// (as typed, taking the max across searched fields to avoid multi-field over-counting).
+    /// Returns null when the query prepares to nothing.
+    pub fn wordDocFreqs(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?[]u64 {
+        const ready = (try self.prepare(arena, query, options)) orelse return null;
+        var searcher = Searcher{
+            .arena = arena,
+            .doc_count = self.doc_count,
+            .fields = ready.fields,
+            .words = ready.words,
+            .limit = 1,
+            .rules = options.rules,
+            .tuning = options.tuning,
+            .synonyms = options.synonyms,
+            .infix = options.infix,
+            .infix_modes = options.infix_modes,
+        };
+        const dfs = try arena.alloc(u64, ready.words.len);
+        for (ready.words, dfs) |w, *slot| {
+            const srcs = try searcher.sources(w, .without_typos);
+            slot.* = estimateWordDf(srcs);
+        }
+        return dfs;
+    }
+
     /// Counts up to `target` documents matching the query's stage as typed, without scoring.
     /// Used by multi-segment `wayFor` to decide whether typos are needed.
     pub fn countAsTypedUpTo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, target: usize) !usize {
@@ -2621,6 +2669,15 @@ pub const Segment = struct {
                 words = rest;
             },
             .one_out => return 0,
+            .subset => |indices| {
+                if (indices.len == 0 or indices.len >= words.len) return 0;
+                const sub = try arena.alloc(Word, indices.len);
+                for (indices, 0..) |orig, i| {
+                    if (orig >= words.len) return 0;
+                    sub[i] = words[orig];
+                }
+                words = sub;
+            },
         };
 
         var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = @constCast(words), .limit = target, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
@@ -2672,7 +2729,9 @@ pub const Segment = struct {
             .all => return searchWay(arena, self.doc_count, searched, all, options, memo, stage.ways[0]),
             .first => |kept| {
                 std.debug.assert(kept > 0 and kept < all.len);
-                const result = try searchWay(arena, self.doc_count, searched, all[0..kept], options, memo, stage.ways[0]);
+                var sub_opts = options;
+                if (sub_opts.corpus_dfs.len >= kept) sub_opts.corpus_dfs = sub_opts.corpus_dfs[0..kept];
+                const result = try searchWay(arena, self.doc_count, searched, all[0..kept], sub_opts, memo, stage.ways[0]);
                 for (result.scores) |*score| score.missing += @intCast(all.len - kept);
                 return result;
             },
@@ -2681,8 +2740,29 @@ pub const Segment = struct {
                 const rest = try arena.alloc(Word, all.len - 1);
                 @memcpy(rest[0..left_out], all[0..left_out]);
                 @memcpy(rest[left_out..], all[left_out + 1 ..]);
-                const result = try searchWay(arena, self.doc_count, searched, rest, options, memo, stage.ways[0]);
+                var sub_opts = options;
+                if (sub_opts.corpus_dfs.len == all.len) {
+                    const sub_dfs = try arena.alloc(u64, all.len - 1);
+                    @memcpy(sub_dfs[0..left_out], sub_opts.corpus_dfs[0..left_out]);
+                    @memcpy(sub_dfs[left_out..], sub_opts.corpus_dfs[left_out + 1 ..]);
+                    sub_opts.corpus_dfs = sub_dfs;
+                }
+                const result = try searchWay(arena, self.doc_count, searched, rest, sub_opts, memo, stage.ways[0]);
                 for (result.scores) |*score| score.missing += 1;
+                return result;
+            },
+            .subset => |indices| {
+                std.debug.assert(indices.len > 0 and indices.len < all.len);
+                const sub = try arena.alloc(Word, indices.len);
+                for (indices, 0..) |orig, i| sub[i] = all[orig];
+                var sub_opts = options;
+                if (sub_opts.corpus_dfs.len == all.len) {
+                    const sub_dfs = try arena.alloc(u64, indices.len);
+                    for (indices, 0..) |orig, i| sub_dfs[i] = sub_opts.corpus_dfs[orig];
+                    sub_opts.corpus_dfs = sub_dfs;
+                }
+                const result = try searchWay(arena, self.doc_count, searched, sub, sub_opts, memo, stage.ways[0]);
+                for (result.scores) |*score| score.missing += @intCast(all.len - indices.len);
                 return result;
             },
             .one_out => {
@@ -2693,7 +2773,14 @@ pub const Segment = struct {
                     const rest = try arena.alloc(Word, all.len - 1);
                     @memcpy(rest[0..left_out], all[0..left_out]);
                     @memcpy(rest[left_out..], all[left_out + 1 ..]);
-                    const result = try searchWay(arena, self.doc_count, searched, rest, options, memo, stage.ways[left_out]);
+                    var sub_opts = options;
+                    if (sub_opts.corpus_dfs.len == all.len) {
+                        const sub_dfs = try arena.alloc(u64, all.len - 1);
+                        @memcpy(sub_dfs[0..left_out], sub_opts.corpus_dfs[0..left_out]);
+                        @memcpy(sub_dfs[left_out..], sub_opts.corpus_dfs[left_out + 1 ..]);
+                        sub_opts.corpus_dfs = sub_dfs;
+                    }
+                    const result = try searchWay(arena, self.doc_count, searched, rest, sub_opts, memo, stage.ways[left_out]);
                     for (result.docs, result.scores) |doc, score| {
                         var charged = score;
                         charged.missing += 1;
@@ -2744,8 +2831,7 @@ pub const Segment = struct {
             for (all, 0..) |w, i| {
                 idx[i] = i;
                 const srcs = try probe.sources(w, .without_typos);
-                var df: u64 = 0;
-                for (srcs) |s| df += postings.Iterator.init(s.list).len();
+                const df = estimateWordDf(srcs);
                 // Zero-DF words match nothing as typed, so drop them first (rank as maxInt).
                 dfs[i] = if (df == 0) std.math.maxInt(u64) else df;
             }
@@ -2828,7 +2914,7 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
             return searchWords(arena, doc_count, fields, words, forced, memo);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25 };
+            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
             const typed = try searcher.run(.without_typos);
             const cut = if (options.stop) |stop| stop.hit else false;
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = !cut and typed.finished and typed.matched <= options.limit };
@@ -2845,7 +2931,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     const allow_split_join = options.split_join and !has_phrases;
     const more_ways = any_typos or allow_split_join;
 
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = has_phrases, .bm25 = options.bm25 };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = has_phrases, .bm25 = options.bm25, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
     const typed = try searcher.run(.without_typos);
     const typed_cut = if (options.stop) |stop| stop.hit else false;
     if (!more_ways or typed.matched >= @min(options.typos_below, options.limit) or typed_cut) {
@@ -2932,7 +3018,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes, .bm25 = options.bm25 };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes, .bm25 = options.bm25, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -3063,6 +3149,8 @@ const Searcher = struct {
     infix_modes: []const Infix = &.{},
     has_phrases: bool = false,
     bm25: bool = false,
+    corpus_docs: u64 = 0,
+    corpus_dfs: []const u64 = &.{},
 
     inline fn infixFor(self: *const Searcher, field_idx: usize) Infix {
         if (self.infix_modes.len > 0) {
@@ -3340,7 +3428,7 @@ const Searcher = struct {
         for (self.fields, 0..) |candidate, at| {
             const rank: u8 = @intCast(at);
             var listed = false;
-            if (short and one.text.len + 1 + two.text.len + 1 <= key_buf.len) {
+            if (short and no_synonyms and self.infixFor(at) != .always and one.text.len + 1 + two.text.len + 1 <= key_buf.len) {
                 @memcpy(key_buf[0..one.text.len], one.text);
                 key_buf[one.text.len] = 0;
                 const marker = key_buf[0 .. one.text.len + 1];
@@ -3386,7 +3474,7 @@ const Searcher = struct {
                     }
                 }
             }
-            if (!listed and as_typed and !short and !repeat and !one.as_prefix and no_synonyms) {
+            if (!listed and as_typed and !short and !repeat and !one.as_prefix and no_synonyms and self.infixFor(at) != .always) {
                 // Use pre-indexed `pairs[one\x00 ++ start ++ distance]` as distance-ordered
                 // lower-bound filters for general 2-word common queries (e.g. "rue street").
                 // `writePairs` stores the minimum distance to any word starting with `start`,
@@ -3766,18 +3854,20 @@ const Searcher = struct {
                         const Entry = struct {
                             key: u64,
                             doc: u32,
-                            inline fn better(a: @This(), b: @This()) bool {
-                                return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                            inline fn better(a: @This(), b: @This(), newest_first: bool) bool {
+                                if (a.key != b.key) return a.key < b.key;
+                                return if (newest_first) a.doc > b.doc else a.doc < b.doc;
                             }
                         };
                         var heap: std.ArrayList(Entry) = .empty;
                         try heap.ensureTotalCapacity(self.arena, room);
                         var more = false;
                         const desc = tie.descending;
+                        const nf = self.newest_first;
                         const ff = if (self.allow) |a| a.fast_filter else null;
                         const vals = col.values;
                         const pushBlock = struct {
-                            fn run(comptime w: u8, comptime is_float: bool, comptime is_desc: bool, v: []const u8, blk_docs: []const u32, fast_f: ?FastFilter, h: *std.ArrayList(Entry), cap: usize, had_more: *bool) void {
+                            fn run(comptime w: u8, comptime is_float: bool, comptime is_desc: bool, newest_first: bool, v: []const u8, blk_docs: []const u32, fast_f: ?FastFilter, h: *std.ArrayList(Entry), cap: usize, had_more: *bool) void {
                                 var full = h.items.len == cap;
                                 var worst_key: u64 = if (full) h.items[0].key else std.math.maxInt(u64);
                                 for (blk_docs) |d| {
@@ -3793,13 +3883,13 @@ const Searcher = struct {
                                         8 => std.mem.readInt(u64, v[@as(usize, d) * 8 ..][0..8], .little),
                                         else => unreachable,
                                     };
-                                    const k: u64 = if (is_desc) ~raw else raw;
+                                    const k: u64 = if (is_desc) columns.invertSortKey(if (is_float) .float else .int, raw) else raw;
                                     if (!full) {
                                         h.appendAssumeCapacity(.{ .key = k, .doc = d });
                                         var at = h.items.len - 1;
                                         while (at > 0) {
                                             const parent = (at - 1) / 2;
-                                            if (!Entry.better(h.items[parent], h.items[at])) break;
+                                            if (!Entry.better(h.items[parent], h.items[at], newest_first)) break;
                                             std.mem.swap(Entry, &h.items[parent], &h.items[at]);
                                             at = parent;
                                         }
@@ -3811,15 +3901,15 @@ const Searcher = struct {
                                         had_more.* = true;
                                         if (k > worst_key) continue;
                                         const item = Entry{ .key = k, .doc = d };
-                                        if (!Entry.better(item, h.items[0])) continue;
+                                        if (!Entry.better(item, h.items[0], newest_first)) continue;
                                         h.items[0] = item;
                                         var at: usize = 0;
                                         while (true) {
                                             var worst = at;
                                             const l = 2 * at + 1;
                                             const r = 2 * at + 2;
-                                            if (l < h.items.len and Entry.better(h.items[worst], h.items[l])) worst = l;
-                                            if (r < h.items.len and Entry.better(h.items[worst], h.items[r])) worst = r;
+                                            if (l < h.items.len and Entry.better(h.items[worst], h.items[l], newest_first)) worst = l;
+                                            if (r < h.items.len and Entry.better(h.items[worst], h.items[r], newest_first)) worst = r;
                                             if (worst == at) break;
                                             std.mem.swap(Entry, &h.items[at], &h.items[worst]);
                                             at = worst;
@@ -3838,40 +3928,40 @@ const Searcher = struct {
                                 }
                                 blk_i += 1;
                                 if (col.kind == .float) {
-                                    if (desc) pushBlock(8, true, true, vals, block, ff, &heap, room, &more) else pushBlock(8, true, false, vals, block, ff, &heap, room, &more);
+                                    if (desc) pushBlock(8, true, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(8, true, false, nf, vals, block, ff, &heap, room, &more);
                                 } else switch (col.width) {
-                                    1 => if (desc) pushBlock(1, false, true, vals, block, ff, &heap, room, &more) else pushBlock(1, false, false, vals, block, ff, &heap, room, &more),
-                                    2 => if (desc) pushBlock(2, false, true, vals, block, ff, &heap, room, &more) else pushBlock(2, false, false, vals, block, ff, &heap, room, &more),
-                                    4 => if (desc) pushBlock(4, false, true, vals, block, ff, &heap, room, &more) else pushBlock(4, false, false, vals, block, ff, &heap, room, &more),
-                                    8 => if (desc) pushBlock(8, false, true, vals, block, ff, &heap, room, &more) else pushBlock(8, false, false, vals, block, ff, &heap, room, &more),
+                                    1 => if (desc) pushBlock(1, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(1, false, false, nf, vals, block, ff, &heap, room, &more),
+                                    2 => if (desc) pushBlock(2, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(2, false, false, nf, vals, block, ff, &heap, room, &more),
+                                    4 => if (desc) pushBlock(4, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(4, false, false, nf, vals, block, ff, &heap, room, &more),
+                                    8 => if (desc) pushBlock(8, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(8, false, false, nf, vals, block, ff, &heap, room, &more),
                                     else => {
                                         for (block) |d| {
                                             if (ff) |f| {
                                                 if (!f.passes(d)) continue;
                                             }
                                             const raw = col.sortKey(d);
-                                            const k = if (desc) ~raw else raw;
+                                            const k = if (desc) columns.invertSortKey(col.kind, raw) else raw;
                                             const item = Entry{ .key = k, .doc = d };
                                             if (heap.items.len < room) {
                                                 heap.appendAssumeCapacity(item);
                                                 var at = heap.items.len - 1;
                                                 while (at > 0) {
                                                     const parent = (at - 1) / 2;
-                                                    if (!Entry.better(heap.items[parent], heap.items[at])) break;
+                                                    if (!Entry.better(heap.items[parent], heap.items[at], nf)) break;
                                                     std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
                                                     at = parent;
                                                 }
                                             } else {
                                                 more = true;
-                                                if (!Entry.better(item, heap.items[0])) continue;
+                                                if (!Entry.better(item, heap.items[0], nf)) continue;
                                                 heap.items[0] = item;
                                                 var at: usize = 0;
                                                 while (true) {
                                                     var worst = at;
                                                     const l = 2 * at + 1;
                                                     const r = 2 * at + 2;
-                                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l])) worst = l;
-                                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r])) worst = r;
+                                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l], nf)) worst = l;
+                                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r], nf)) worst = r;
                                                     if (worst == at) break;
                                                     std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
                                                     at = worst;
@@ -3882,9 +3972,9 @@ const Searcher = struct {
                                 }
                             }
                         }
-                        std.sort.pdq(Entry, heap.items, {}, struct {
-                            fn lt(_: void, a: Entry, b: Entry) bool {
-                                return Entry.better(a, b);
+                        std.sort.pdq(Entry, heap.items, nf, struct {
+                            fn lt(newest_first: bool, a: Entry, b: Entry) bool {
+                                return Entry.better(a, b, newest_first);
                             }
                         }.lt);
                         for (heap.items) |member| {
@@ -3928,51 +4018,52 @@ const Searcher = struct {
                         key: u64,
                         missing: bool,
                         doc: u32,
-                        inline fn better(a: @This(), b: @This()) bool {
+                        inline fn better(a: @This(), b: @This(), newest_first: bool) bool {
                             if (a.missing != b.missing) return !a.missing;
                             if (a.key != b.key) return a.key < b.key;
-                            return a.doc < b.doc;
+                            return if (newest_first) a.doc > b.doc else a.doc < b.doc;
                         }
                     };
                     var heap: std.ArrayList(ColKeyed) = .empty;
                     if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
                     const desc = tie.descending;
+                    const nf = self.newest_first;
                     const no_missing = col.present.len == 0 and col.kind == .int;
                     while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                         if (!first_class and taken.contains(doc)) continue;
                         const missing = if (no_missing) false else !col.has(doc);
                         const raw = if (missing) @as(u64, 0) else col.sortKey(doc);
-                        const k = if (desc and !missing) ~raw else raw;
+                        const k = if (desc and !missing) columns.invertSortKey(col.kind, raw) else raw;
                         const item = ColKeyed{ .key = k, .missing = missing, .doc = doc };
                         if (heap.items.len < room) {
                             try heap.append(self.arena, item);
                             var at = heap.items.len - 1;
                             while (at > 0) {
                                 const parent = (at - 1) / 2;
-                                if (!ColKeyed.better(heap.items[parent], heap.items[at])) break;
+                                if (!ColKeyed.better(heap.items[parent], heap.items[at], nf)) break;
                                 std.mem.swap(ColKeyed, &heap.items[parent], &heap.items[at]);
                                 at = parent;
                             }
                         } else {
                             more = true;
-                            if (!ColKeyed.better(item, heap.items[0])) continue;
+                            if (!ColKeyed.better(item, heap.items[0], nf)) continue;
                             heap.items[0] = item;
                             var at: usize = 0;
                             while (true) {
                                 var worst = at;
                                 const l = 2 * at + 1;
                                 const r = 2 * at + 2;
-                                if (l < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[l])) worst = l;
-                                if (r < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (l < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[l], nf)) worst = l;
+                                if (r < heap.items.len and ColKeyed.better(heap.items[worst], heap.items[r], nf)) worst = r;
                                 if (worst == at) break;
                                 std.mem.swap(ColKeyed, &heap.items[at], &heap.items[worst]);
                                 at = worst;
                             }
                         }
                     }
-                    std.sort.pdq(ColKeyed, heap.items, {}, struct {
-                        fn lt(_: void, a: ColKeyed, b: ColKeyed) bool {
-                            return ColKeyed.better(a, b);
+                    std.sort.pdq(ColKeyed, heap.items, nf, struct {
+                        fn lt(newest_first: bool, a: ColKeyed, b: ColKeyed) bool {
+                            return ColKeyed.better(a, b, newest_first);
                         }
                     }.lt);
                     for (heap.items) |member| {
@@ -3984,12 +4075,14 @@ const Searcher = struct {
                     const Keyed = struct {
                         key: u128,
                         doc: u32,
-                        inline fn better(a: @This(), b: @This()) bool {
-                            return if (a.key != b.key) a.key < b.key else a.doc < b.doc;
+                        inline fn better(a: @This(), b: @This(), newest_first: bool) bool {
+                            if (a.key != b.key) return a.key < b.key;
+                            return if (newest_first) a.doc > b.doc else a.doc < b.doc;
                         }
                     };
                     var heap: std.ArrayList(Keyed) = .empty;
                     if (room <= 4096) try heap.ensureTotalCapacity(self.arena, room);
+                    const nf = self.newest_first;
                     while (doc != postings.no_more) : (doc = lists.advance(doc + 1)) {
                         if (!first_class and taken.contains(doc)) continue;
                         const k = key_fn(tie.context, doc);
@@ -4000,30 +4093,30 @@ const Searcher = struct {
                             while (at > 0) {
                                 const parent = (at - 1) / 2;
                                 // Max-heap: worst (comes last) stays at index 0.
-                                if (!Keyed.better(heap.items[parent], heap.items[at])) break;
+                                if (!Keyed.better(heap.items[parent], heap.items[at], nf)) break;
                                 std.mem.swap(Keyed, &heap.items[parent], &heap.items[at]);
                                 at = parent;
                             }
                         } else {
                             more = true;
-                            if (!Keyed.better(item, heap.items[0])) continue;
+                            if (!Keyed.better(item, heap.items[0], nf)) continue;
                             heap.items[0] = item;
                             var at: usize = 0;
                             while (true) {
                                 var worst = at;
                                 const l = 2 * at + 1;
                                 const r = 2 * at + 2;
-                                if (l < heap.items.len and Keyed.better(heap.items[worst], heap.items[l])) worst = l;
-                                if (r < heap.items.len and Keyed.better(heap.items[worst], heap.items[r])) worst = r;
+                                if (l < heap.items.len and Keyed.better(heap.items[worst], heap.items[l], nf)) worst = l;
+                                if (r < heap.items.len and Keyed.better(heap.items[worst], heap.items[r], nf)) worst = r;
                                 if (worst == at) break;
                                 std.mem.swap(Keyed, &heap.items[at], &heap.items[worst]);
                                 at = worst;
                             }
                         }
                     }
-                    std.sort.pdq(Keyed, heap.items, {}, struct {
-                        fn lt(_: void, a: Keyed, b: Keyed) bool {
-                            return Keyed.better(a, b);
+                    std.sort.pdq(Keyed, heap.items, nf, struct {
+                        fn lt(newest_first: bool, a: Keyed, b: Keyed) bool {
+                            return Keyed.better(a, b, newest_first);
                         }
                     }.lt);
                     for (heap.items) |member| {
@@ -4316,7 +4409,7 @@ const Searcher = struct {
         var scorer = try Scorer.init(self.arena, main.unions[0..n], repeats);
         scorer.rules = self.rules;
         if (self.bm25) {
-            scorer.idf = try computeIdf(self.arena, self.doc_count, found);
+            scorer.idf = try computeIdf(self.arena, self.doc_count, found, self.corpus_docs, self.corpus_dfs);
         }
         var hits: std.ArrayList(Hit) = .empty;
         var pass = Pass{};
@@ -4534,14 +4627,39 @@ const Intersection = struct {
     }
 };
 
+fn estimateWordDf(srcs: []const Source) u64 {
+    // Sum disjoint edge lists per field rank, then take the max across fields (preferring exact matches).
+    var field_exact: [max_search_fields]u64 = @splat(0);
+    var field_any: [max_search_fields]u64 = @splat(0);
+    var has_exact = false;
+    for (srcs) |s| {
+        const len = postings.Iterator.init(s.list).len();
+        if (s.exact) {
+            field_exact[s.rank] += len;
+            has_exact = true;
+        }
+        field_any[s.rank] += len;
+    }
+    var df: u64 = 0;
+    const arr = if (has_exact) &field_exact else &field_any;
+    for (arr) |cnt| df = @max(df, cnt);
+    return df;
+}
+
 /// Computes Robertson-Sparck Jones BM25 IDF weights per query word.
-fn computeIdf(arena: Allocator, doc_count: u32, found: []const []const Source) ![]f32 {
+/// Uses corpus-wide `(corpus_docs, corpus_dfs)` when provided by a multi-segment collection;
+/// otherwise estimates per-word DF by taking the maximum exact-term DF across fields (avoiding
+/// multi-field and fuzzy-expansion over-counting).
+fn computeIdf(arena: Allocator, doc_count: u32, found: []const []const Source, corpus_docs: u64, corpus_dfs: []const u64) ![]f32 {
     const idf = try arena.alloc(f32, found.len);
-    const n_f: f64 = @floatFromInt(@max(doc_count, 1));
-    for (found, idf) |srcs, *slot| {
-        var df: u64 = 0;
-        for (srcs) |s| df += postings.Iterator.init(s.list).len();
-        const df_clamped = @min(df, @max(@as(u64, doc_count), 1));
+    const total_n: u64 = if (corpus_docs > 0) corpus_docs else @max(@as(u64, doc_count), 1);
+    const n_f: f64 = @floatFromInt(total_n);
+    for (found, idf, 0..) |srcs, *slot, w| {
+        const df: u64 = if (corpus_docs > 0 and w < corpus_dfs.len)
+            corpus_dfs[w]
+        else
+            estimateWordDf(srcs);
+        const df_clamped = @min(df, total_n);
         const df_f: f64 = @floatFromInt(df_clamped);
         slot.* = @floatCast(@log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5)));
     }
@@ -5343,4 +5461,28 @@ test "BM25 tie-breaking ranks higher TF and rarer IDF ahead on equal rule scores
     const idf_res = try seg.search(arena.allocator(), "the quantum zzzmissing", .{ .prefix = false, .typos = 0, .bm25 = true });
     try std.testing.expect(idf_res.docs.len > 0);
     try std.testing.expectEqual(@as(u32, 4), idf_res.docs[0]);
+}
+
+test "twoWords honors infix = .always and takeByClass honors newest_first" {
+    const allocator = std.testing.allocator;
+    var builder = try Builder.init(allocator, &.{"text"}, .{});
+    defer builder.deinit();
+    _ = try builder.add("0", &.{"supernova starlight"});
+    _ = try builder.add("1", &.{"alpha beta"});
+    _ = try builder.add("2", &.{"alpha beta"});
+    _ = try builder.add("3", &.{"alpha beta"});
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var seg = try Segment.init(allocator, bytes);
+    defer seg.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Two-word query with infix = .always must match "nova light" inside "supernova starlight".
+    const inf = try seg.search(arena.allocator(), "nova light", .{ .infix = .always, .prefix = false, .typos = 0 });
+    try std.testing.expectEqualSlices(u32, &.{0}, inf.docs);
+
+    // Equal-score docs with newest_first = true must return highest doc IDs first.
+    const nf = try seg.search(arena.allocator(), "alpha", .{ .prefix = false, .typos = 0, .limit = 2, .newest_first = true });
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, nf.docs);
 }

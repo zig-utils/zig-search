@@ -697,6 +697,7 @@ pub const Filter = struct {
                     .typos = 0,
                     .drop_words = false,
                     .split_join = false,
+                    .parse_phrases = false,
                     .limit = std.math.maxInt(usize),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -754,6 +755,7 @@ pub const Filter = struct {
                     .typos = 0,
                     .drop_words = false,
                     .split_join = false,
+                    .parse_phrases = false,
                     .limit = std.math.maxInt(usize),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,

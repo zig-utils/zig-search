@@ -451,7 +451,9 @@ pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: O
                     scores = result.scores;
                     known = matched_count;
                 }
-            } else if (search.stage != null and search.stage.?.part == .all and search.stage.?.ways[0] == .as_typed) {
+            } else if (search.stage != null and search.stage.?.part == .all and search.stage.?.ways[0] == .as_typed and
+                (!search.parse_phrases or std.mem.indexOfScalar(u8, text, '"') == null))
+            {
                 docs = &.{};
                 scores = &.{};
                 exact = true;
@@ -1384,13 +1386,13 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
         .column => |it| {
             if (!column.?.has(doc)) return missing;
             const key = column.?.sortKey(doc);
-            return if (it.descending) ~key else key;
+            return if (it.descending) columns.invertSortKey(column.?.kind, key) else key;
         },
         .distance => |it| {
             const point = column.?.geo(doc) orelse return missing;
             const lat1 = it.from[0] * std.math.rad_per_deg;
             const key = columns.floatKey(columns.metresFrom(lat1, @cos(lat1), it.from[1], point));
-            return if (it.descending) ~key else key;
+            return if (it.descending) columns.invertSortKey(.float, key) else key;
         },
     }
 }
@@ -1454,12 +1456,12 @@ const SortPrep = struct {
                 const col = self.column.?;
                 if (!col.has(doc)) break :blk missing;
                 const k = col.sortKey(doc);
-                break :blk if (self.descending) ~k else k;
+                break :blk if (self.descending) columns.invertSortKey(col.kind, k) else k;
             },
             .distance => blk: {
                 const point = self.column.?.geo(doc) orelse break :blk missing;
                 const k = columns.floatKey(columns.metresFrom(self.lat1_rad, self.cos_lat1, self.lng1_deg, point));
-                break :blk if (self.descending) ~k else k;
+                break :blk if (self.descending) columns.invertSortKey(.float, k) else k;
             },
             .relevance => unreachable,
         };
@@ -1526,12 +1528,12 @@ const TopKVisitor = struct {
                 const col = self.prep.column.?;
                 if (!col.has(doc)) break :blk .{ .key = 0, .missing = true, .doc = doc };
                 const raw = col.sortKey(doc);
-                break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
+                break :blk .{ .key = if (self.prep.descending) columns.invertSortKey(col.kind, raw) else raw, .missing = false, .doc = doc };
             },
             .distance => blk: {
                 const point = self.prep.column.?.geo(doc) orelse break :blk .{ .key = 0, .missing = true, .doc = doc };
                 const raw = columns.floatKey(columns.metresFrom(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_deg, point));
-                break :blk .{ .key = if (self.prep.descending) ~raw else raw, .missing = false, .doc = doc };
+                break :blk .{ .key = if (self.prep.descending) columns.invertSortKey(.float, raw) else raw, .missing = false, .doc = doc };
             },
             .relevance => unreachable,
         };
@@ -1654,7 +1656,7 @@ inline fn addDenseKeyword(col: *const columns.Column, counts: []u32, doc: u32) v
 fn finishKeywordFacet(arena: Allocator, column: *const columns.Column, request: FacetRequest, counts: []const u32) !Facet {
     var values: std.ArrayList(FacetValue) = .empty;
     for (counts, 0..) |count, number| {
-        if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });
+        if (count > 0) try values.append(arena, .{ .value = .{ .keyword = try arena.dupe(u8, column.text(@intCast(number))) }, .count = count });
     }
     const distinct = values.items.len;
     const take = @min(request.limit, distinct);
@@ -1685,7 +1687,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
                 }
                 try values.ensureTotalCapacity(arena, counts.count());
                 for (counts.keys(), counts.values()) |number, count| {
-                    values.appendAssumeCapacity(.{ .value = .{ .keyword = column.text(number) }, .count = count });
+                    values.appendAssumeCapacity(.{ .value = .{ .keyword = try arena.dupe(u8, column.text(number)) }, .count = count });
                 }
             } else {
                 const counts = try arena.alloc(u32, column.count);
@@ -1712,7 +1714,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
                     }
                 }
                 for (counts, 0..) |count, number| {
-                    if (count > 0) try values.append(arena, .{ .value = .{ .keyword = column.text(@intCast(number)) }, .count = count });
+                    if (count > 0) try values.append(arena, .{ .value = .{ .keyword = try arena.dupe(u8, column.text(@intCast(number))) }, .count = count });
                 }
             }
         },
@@ -1723,6 +1725,7 @@ fn facet(arena: Allocator, column: *const columns.Column, request: FacetRequest,
             for (docs) |doc| {
                 if (stop) |s| if (s.now()) break;
                 const number = column.number(doc) orelse continue;
+                if (column.kind == .float and std.math.isNan(number)) continue;
                 const canon_num: f64 = if (number == 0) 0.0 else number;
                 const bits: u64 = if (column.kind == .int) @bitCast(column.int(doc).?) else @bitCast(canon_num);
                 const entry = try counts.getOrPut(arena, bits);

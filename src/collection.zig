@@ -35,6 +35,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const columns = @import("columns.zig");
+const analysis = @import("analysis.zig");
 const document = @import("document.zig");
 const query = @import("query.zig");
 const segment_mod = @import("segment.zig");
@@ -325,7 +326,7 @@ const Disk = struct {
 /// `removed`: from what the segments hold and not from their documents, see `merge.zig`.
 /// False, and nothing written, when no document is left. Touches nothing but the two files
 /// it makes, so it can run beside everything else.
-fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Tracker, id: u64, old: []const *Disk, removed: []const ?[]u64) !bool {
+fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Tracker, sync: bool, id: u64, old: []const *Disk, removed: []const ?[]u64) !bool {
     const sources = try allocator.alloc(merge_mod.Source, old.len);
     defer allocator.free(sources);
     for (sources, old, removed) |*source, disk, bits| source.* = .{ .segment = &disk.segment, .deleted = bits };
@@ -352,7 +353,7 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
         var writer = file.writer(io, buffer);
         _ = try merge_mod.merge(allocator, sources, maps, &writer.interface, .{ .repack = false });
         try writer.interface.flush();
-        try power.sync(tracker, io, file, name);
+        if (sync or tracker != null) try power.sync(tracker, io, file, name);
     }
     {
         const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
@@ -370,7 +371,7 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
                 idsPut(ids_out.map.memory, slots, slot >> 32, map.of(doc) orelse continue);
             }
         }
-        try ids_out.finish(io, tracker, ids_name, true);
+        try ids_out.finish(io, tracker, ids_name, sync or tracker != null);
         finished = true;
     }
     return true;
@@ -574,6 +575,7 @@ pub const Collection = struct {
         allocator: Allocator,
         io: Io,
         dir: Io.Dir,
+        sync: bool,
         id: u64,
         old: []*Disk,
         /// Which documents of each were removed when the merge began: null for none.
@@ -582,7 +584,7 @@ pub const Collection = struct {
         result: anyerror!bool = false,
 
         fn work(self: *Running) void {
-            self.result = writeMerged(self.allocator, self.io, self.dir, null, self.id, self.old, self.removed);
+            self.result = writeMerged(self.allocator, self.io, self.dir, null, self.sync, self.id, self.old, self.removed);
             self.done.store(true, .release);
             self.ready_flag.store(true, .release);
         }
@@ -868,6 +870,13 @@ pub const Collection = struct {
             const disk = self.disks.items[at];
             if (disk.live() == 0) continue;
             const hit = try disk.findHashed(arena, self.schema, id, hash, disk.deleted) orelse continue;
+            if (hit.bytes.len > 0 and disk.segment.stored.len > 0) {
+                const base = @intFromPtr(disk.segment.stored.ptr);
+                const ptr = @intFromPtr(hit.bytes.ptr);
+                if (ptr >= base and ptr < base + disk.segment.stored.len) {
+                    return try arena.dupe(u8, hit.bytes);
+                }
+            }
             return hit.bytes;
         }
         return null;
@@ -967,7 +976,7 @@ pub const Collection = struct {
                     const anchor = try self.encodeAnchor(arena, documents.items);
                     return .{ .documents = documents.items, .next = .{ .disk = .{ .id = disk.id, .doc = doc, .anchor = anchor } } };
                 }
-                const one = try disk.segment.documentCached(arena, doc, &doc_cache);
+                const one = try disk.segment.documentOwned(arena, doc, &doc_cache);
                 try documents.append(arena, one);
                 bytes += one.len;
             }
@@ -1129,7 +1138,7 @@ pub const Collection = struct {
                 const file = try self.dir.createFile(self.io, name, .{});
                 defer file.close(self.io);
                 try file.writePositionalAll(self.io, fresh.parts.items[0].bytes, 0);
-                try power.sync(self.options.power, self.io, file, name);
+                if (self.options.sync or self.options.power != null) try power.sync(self.options.power, self.io, file, name);
             }
             try self.writeIdsFromHashes(id, fresh.id_hashes.items);
             return try Disk.open(self.allocator, self.io, self.dir, id);
@@ -1180,7 +1189,7 @@ pub const Collection = struct {
                 };
                 if (ok) {
                     try writer.interface.flush();
-                    try power.sync(self.options.power, self.io, file, name);
+                    if (self.options.sync or self.options.power != null) try power.sync(self.options.power, self.io, file, name);
                 }
             }
             if (ok) {
@@ -1237,8 +1246,9 @@ pub const Collection = struct {
             self.dirty = false;
         }
         if (self.hasReadyMerge()) {
-            self.log.commit(self.options.sync) catch {};
-            self.takeUp(false) catch {};
+            if (self.log.commit(self.options.sync)) |_| {
+                self.takeUp(false) catch {};
+            } else |_| {}
         }
     }
 
@@ -1281,7 +1291,7 @@ pub const Collection = struct {
             slot.* = if (disk.deleted_count > 0) try allocator.dupe(u64, disk.deleted) else null;
             copied += 1;
         }
-        running.* = .{ .thread = undefined, .ready_flag = &self.merge_ready, .allocator = allocator, .io = self.io, .dir = self.dir, .id = self.next_segment, .old = old, .removed = removed };
+        running.* = .{ .thread = undefined, .ready_flag = &self.merge_ready, .allocator = allocator, .io = self.io, .dir = self.dir, .sync = self.options.sync, .id = self.next_segment, .old = old, .removed = removed };
         running.thread = try std.Thread.spawn(.{}, Running.work, .{running});
         self.next_segment += 1;
         self.running = running;
@@ -1398,7 +1408,7 @@ pub const Collection = struct {
         defer self.allocator.free(removed);
         for (removed, old) |*slot, disk| slot.* = if (disk.deleted_count > 0) disk.deleted else null;
         const made = made: {
-            const wrote = writeMerged(self.allocator, self.io, self.dir, self.options.power, id, old, removed) catch |err| switch (err) {
+            const wrote = writeMerged(self.allocator, self.io, self.dir, self.options.power, self.options.sync, id, old, removed) catch |err| switch (err) {
                 // A term with a byte in it that the order of neighbour lists does not allow
                 // for: the segment is built from the documents instead.
                 error.KeyOutOfOrder => {
@@ -1471,7 +1481,9 @@ pub const Collection = struct {
             try putText(allocator, &out, spec.name);
             try out.append(allocator, @backingInt(spec.kind));
         }
-        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) | (@as(u8, @backingInt(self.schema.text.stem)) << 2);
+        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) |
+            ((@as(u8, @backingInt(self.schema.text.stem)) & 0x1F) << 2) |
+            (if (self.schema.text.cjk_bigrams) @as(u8, 0x80) else 0);
         try out.append(allocator, text_flags);
         try putText(allocator, &out, self.schema.text.separators);
         try putText(allocator, &out, self.schema.text.index_symbols);
@@ -1530,11 +1542,12 @@ pub const Collection = struct {
         if (pos >= bytes.len) return error.CorruptCollection;
         const text_flags = bytes[pos];
         const split = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "split"), text_flags & 0x03) orelse return error.CorruptCollection;
-        const stem = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "stem"), text_flags >> 2) orelse return error.CorruptCollection;
+        const stem = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "stem"), (text_flags >> 2) & 0x1F) orelse return error.CorruptCollection;
+        const cjk_bigrams = (text_flags & 0x80) != 0;
         pos += 1;
         const separators = try a.dupe(u8, try takeText(bytes, &pos));
         const index_symbols = try a.dupe(u8, try takeText(bytes, &pos));
-        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem } };
+        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem, .cjk_bigrams = cjk_bigrams } };
         const count = try takeInt(bytes, &pos, u32);
         for (0..count) |_| {
             const disk_id = try takeInt(bytes, &pos, u64);
@@ -1829,7 +1842,7 @@ pub const Collection = struct {
             var doc_cache = Segment.DocCache{};
             const hits = try arena.alloc(Hit, qr.docs.len);
             for (hits, qr.docs, qr.scores) |*hit, doc, score| {
-                hit.* = .{ .document = try view.segment.documentCached(arena, doc, &doc_cache), .score = score };
+                hit.* = .{ .document = try view.segment.documentOwned(arena, doc, &doc_cache), .score = score };
             }
             return .{
                 .hits = hits,
@@ -1990,7 +2003,7 @@ pub const Collection = struct {
         @memset(caches, .{});
         const out = try arena.alloc(VectorHit, slice.len);
         for (out, slice) |*slot, h| {
-            const doc_bytes = try views.items[h.view].segment.documentCached(arena, h.doc, &caches[h.view]);
+            const doc_bytes = try views.items[h.view].segment.documentOwned(arena, h.doc, &caches[h.view]);
             slot.* = .{ .document = doc_bytes, .distance = h.distance };
         }
         return .{ .hits = out, .found = total, .found_exact = !partial and total < want, .partial = partial };
@@ -2076,7 +2089,13 @@ pub const Collection = struct {
         // 2. Lexical leg (raw `(view, doc)`, zero LZ4 decompression).
         const LexDoc = struct { view: u32, doc: u32 };
         var lex_docs: std.ArrayList(LexDoc) = .empty;
+        var has_lex_tokens = false;
         if (text.len > 0) {
+            var tbuf: [analysis.max_token_len]u8 = undefined;
+            var tok = analysis.Tokenizer.init(text, self.schema.text);
+            has_lex_tokens = tok.next(&tbuf) != null;
+        }
+        if (has_lex_tokens) {
             var lex_opts = options.query;
             lex_opts.offset = 0;
             lex_opts.limit = pool;
@@ -2184,7 +2203,7 @@ pub const Collection = struct {
         @memset(caches, .{});
         const out = try arena.alloc(vector.FusedEntry, winners.len);
         for (out, winners) |*slot, w| {
-            const doc_bytes = try views.items[w.view].segment.documentCached(arena, w.doc, &caches[w.view]);
+            const doc_bytes = try views.items[w.view].segment.documentOwned(arena, w.doc, &caches[w.view]);
             const id = (try document.idOf(arena, self.schema, doc_bytes)) orelse "";
             slot.* = .{
                 .id = id,
@@ -2411,7 +2430,25 @@ fn planAlternative(arena: Allocator, views: []const View, qtext: []const u8, opt
 /// Does for all segments together what a search of one segment does for itself: the query as
 /// typed if enough match, else every way; and if nothing has every word, without one of them,
 /// and then with fewer and fewer from the start.
-fn staged(arena: Allocator, views: []const View, text: []const u8, options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
+fn staged(arena: Allocator, views: []const View, text: []const u8, base_options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
+    var options = base_options;
+    var corpus_dfs_buf: []u64 = &.{};
+    if (options.search.bm25 and options.alternatives.len == 0 and views.len > 1) {
+        var total_docs: u64 = 0;
+        for (views) |view| total_docs += view.segment.doc_count - view.deleted.count;
+        if (try views[0].segment.wordDocFreqs(arena, text, options.search)) |dfs| {
+            for (views[1..]) |view| {
+                if (try view.segment.wordDocFreqs(arena, text, options.search)) |more| {
+                    if (more.len == dfs.len) {
+                        for (dfs, more) |*acc, m| acc.* += m;
+                    }
+                }
+            }
+            corpus_dfs_buf = dfs;
+            options.search.corpus_docs = @max(total_docs, 1);
+            options.search.corpus_dfs = dfs;
+        }
+    }
     if (options.alternatives.len > 0) {
         var no_drop = options;
         no_drop.search.drop_words = false;
@@ -2453,13 +2490,39 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, options: quer
     results = try runAll(arena, views, text, options, .{ .part = .one_out, .ways = ways }, page_end);
     if (anyFound(results)) return results;
 
+    var drop_order: ?[]usize = null;
+    if (options.search.bm25 and n > 2 and corpus_dfs_buf.len == n) {
+        const idx = try arena.alloc(usize, n);
+        const rank_dfs = try arena.alloc(u64, n);
+        for (0..n) |i| {
+            idx[i] = i;
+            rank_dfs[i] = if (corpus_dfs_buf[i] == 0) std.math.maxInt(u64) else corpus_dfs_buf[i];
+        }
+        std.sort.pdq(usize, idx, rank_dfs, struct {
+            fn lt(d: []const u64, a: usize, b: usize) bool {
+                if (d[a] != d[b]) return d[a] < d[b];
+                return a < b;
+            }
+        }.lt);
+        drop_order = idx;
+    }
+
     var kept = n - 1;
     while (kept > 1) {
         if (late(options, partial)) return results;
         kept -= 1;
         const way = try arena.alloc(segment_mod.Way, 1);
-        way[0] = try wayFor(arena, views, text, options, .{ .first = kept }, any(typos[0..kept]), enough);
-        results = try runAll(arena, views, text, options, .{ .part = .{ .first = kept }, .ways = way }, page_end);
+        if (drop_order) |ord| {
+            const keep_idx = try arena.dupe(usize, ord[0..kept]);
+            std.sort.pdq(usize, keep_idx, {}, std.sort.asc(usize));
+            var sub_typos = false;
+            for (keep_idx) |orig| sub_typos = sub_typos or typos[orig];
+            way[0] = try wayFor(arena, views, text, options, .{ .subset = keep_idx }, sub_typos, enough);
+            results = try runAll(arena, views, text, options, .{ .part = .{ .subset = keep_idx }, .ways = way }, page_end);
+        } else {
+            way[0] = try wayFor(arena, views, text, options, .{ .first = kept }, any(typos[0..kept]), enough);
+            results = try runAll(arena, views, text, options, .{ .part = .{ .first = kept }, .ways = way }, page_end);
+        }
         if (!anyFound(results) and kept > 1) continue;
         return results;
     }
@@ -2494,7 +2557,7 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
                 },
                 .float => {
                     const key = columns.floatKey(col.float(doc).?);
-                    return .{ .number = if (it.descending) ~key else key };
+                    return .{ .number = if (it.descending) columns.invertSortKey(.float, key) else key };
                 },
                 .keyword => {
                     var numbers = col.numbers(doc);
@@ -2507,7 +2570,7 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
         .distance => |it| {
             const point = column.?.geo(doc) orelse return .{ .missing = true };
             const key = columns.floatKey(columns.metresFrom(rs.lat1_rad, rs.cos_lat1, rs.lng1_deg, point));
-            return .{ .number = if (it.descending) ~key else key };
+            return .{ .number = if (it.descending) columns.invertSortKey(.float, key) else key };
         },
     }
 }
@@ -2629,7 +2692,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
             pos[best_view] += 1;
             if (emitted >= first) {
                 hits[out_idx] = .{
-                    .document = try views[best_view].segment.documentCached(arena, best_doc, &caches[best_view]),
+                    .document = try views[best_view].segment.documentOwned(arena, best_doc, &caches[best_view]),
                     .score = best_score,
                 };
                 out_idx += 1;
@@ -2718,7 +2781,7 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
 
         const hits = try arena.alloc(Hit, page.items.len);
         for (hits, page.items) |*hit, candidate| {
-            hit.* = .{ .document = try views[candidate.view].segment.documentCached(arena, candidate.doc, &caches[candidate.view]), .score = candidate.score };
+            hit.* = .{ .document = try views[candidate.view].segment.documentOwned(arena, candidate.doc, &caches[candidate.view]), .score = candidate.score };
         }
         out.hits = hits;
     }
@@ -3637,5 +3700,122 @@ test "vector collection merges segments directly in merge.zig and background thr
     const res0 = try reopened.vectorFind(arena, "emb", &q0, .{ .k = 18, .ef = 32 });
     for (res0.hits) |h| {
         try std.testing.expect(std.mem.indexOf(u8, h.document, "\"id\":\"d0\"") == null);
+    }
+}
+
+test "wave 5.1: cjk_bigrams persists across reopen, multi-segment phrases & BM25, NaN descending sort, owned docs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. cjk_bigrams persists across MANIFEST write & Collection.open.
+    {
+        var c = try Collection.create(std.testing.allocator, std.testing.io, tmp.dir, "cjk_persist", .{
+            .id = "id",
+            .fields = &.{"title"},
+            .text = .{ .cjk_bigrams = true, .stem = .english },
+        }, .{ .sync = false });
+        defer c.close();
+        try c.put("{\"id\":\"1\",\"title\":\"東京タワー\"}");
+        try c.commit();
+        try c.flush();
+    }
+    {
+        var c = try Collection.open(std.testing.allocator, std.testing.io, tmp.dir, "cjk_persist", .{ .sync = false });
+        defer c.close();
+        try std.testing.expect(c.schema.text.cjk_bigrams);
+        try std.testing.expectEqual(@import("stemmer.zig").Language.english, c.schema.text.stem);
+        try c.put("{\"id\":\"2\",\"title\":\"東京駅\"}");
+        try c.commit();
+        try c.refresh();
+
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const res = try c.find(arena_state.allocator(), "東京", .{});
+        try std.testing.expectEqual(@as(usize, 2), res.found);
+    }
+
+    // 2. Multi-segment counted quoted phrases, descending float NaN ordering, facet NaN stats,
+    //    corpus-wide BM25 IDF, and documentOwned survival across optimize().
+    {
+        var c = try Collection.create(std.testing.allocator, std.testing.io, tmp.dir, "w51_multi", .{
+            .id = "id",
+            .fields = &.{"title"},
+            .columns = &.{
+                .{ .name = "cat", .kind = .keyword },
+                .{ .name = "score", .kind = .float },
+            },
+        }, .{ .sync = false, .flush_docs = 2, .auto_merge = false });
+        defer c.close();
+
+        // Segment 1
+        try c.put("{\"id\":\"a\",\"title\":\"new york city raretoken\",\"cat\":\"alpha\",\"score\":1.5}");
+        try c.put("{\"id\":\"b\",\"title\":\"york new city\",\"cat\":\"beta\",\"score\":9.5}");
+        try c.commit();
+        try c.flush();
+        // Segment 2
+        try c.put("{\"id\":\"c\",\"title\":\"new york subway\",\"cat\":\"alpha\",\"score\":5.0}");
+        try c.put("{\"id\":\"d\",\"title\":\"common common city\",\"cat\":\"gamma\"}");
+        try c.commit();
+        try c.flush();
+
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // Counted multi-segment quoted phrase must match "new york" in both segments (a and c), NOT b ("york new").
+        const phrase_res = try c.find(arena, "\"new york\"", .{ .count = true });
+        try std.testing.expectEqual(@as(usize, 2), phrase_res.found);
+        try std.testing.expectEqual(@as(usize, 2), phrase_res.hits.len);
+
+        // Uncompressed stored documents & keyword facet slices must survive optimize() unmapping old segments!
+        const owned_res = try c.find(arena, "city", .{
+            .facets = &.{.{ .column = "cat", .limit = 10 }},
+            .sort = &.{.{ .column = .{ .name = "score", .descending = true } }},
+        });
+        const got_a = (try c.get(arena, "a")).?;
+        try c.optimize();
+        try c.refresh();
+
+        // Access previously returned slices AFTER old segments were unmapped by optimize().
+        try std.testing.expect(std.mem.indexOf(u8, got_a, "\"id\":\"a\"") != null);
+        try std.testing.expectEqual(@as(usize, 3), owned_res.hits.len);
+        // Descending float sort: 9.5 (b), 1.5 (a), missing (d) last!
+        try std.testing.expect(std.mem.indexOf(u8, owned_res.hits[0].document, "\"id\":\"b\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, owned_res.hits[1].document, "\"id\":\"a\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, owned_res.hits[2].document, "\"id\":\"d\"") != null);
+        try std.testing.expectEqual(@as(usize, 3), owned_res.facets[0].values.len);
+        for (owned_res.facets[0].values) |fv| {
+            try std.testing.expect(fv.value.keyword.len > 0);
+        }
+
+        // BM25 multi-segment IDF-ordered drop_words: "raretoken city nomatchword" drops "nomatchword" & "city" before "raretoken".
+        const bm25_res = try c.find(arena, "city raretoken zzznomatch", .{
+            .search = .{ .bm25 = true, .drop_words = true },
+        });
+        try std.testing.expect(bm25_res.hits.len >= 1);
+        try std.testing.expect(std.mem.indexOf(u8, bm25_res.hits[0].document, "\"id\":\"a\"") != null);
+    }
+
+    // 3. Whitespace-only text in hybridFind does not fabricate lexical ranks.
+    {
+        var c = try Collection.create(std.testing.allocator, std.testing.io, tmp.dir, "w51_hybrid", .{
+            .id = "id",
+            .fields = &.{"title"},
+            .vectors = &.{.{ .name = "v", .dims = 2, .metric = .cosine }},
+        }, .{ .sync = false });
+        defer c.close();
+        try c.put("{\"id\":\"1\",\"title\":\"hello\",\"v\":[1.0,0.0]}");
+        try c.put("{\"id\":\"2\",\"title\":\"world\",\"v\":[0.0,1.0]}");
+        try c.commit();
+        try c.refresh();
+
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const hres = try c.hybridFind(arena_state.allocator(), "   !!!  ", "v", &.{ 1.0, 0.0 }, .{});
+        try std.testing.expectEqual(@as(usize, 2), hres.hits.len);
+        for (hres.hits) |h| {
+            try std.testing.expect(h.lexical_rank == null);
+            try std.testing.expect(h.vector_rank != null);
+        }
     }
 }

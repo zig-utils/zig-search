@@ -183,14 +183,10 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
                 if (std.mem.eql(u8, w, "geese")) return replaceSuffix(buf, len, len, "goos");
             },
             'g' => {
-                if (std.mem.eql(u8, w, "inning") or std.mem.eql(u8, w, "outing") or std.mem.eql(u8, w, "canning") or std.mem.eql(u8, w, "herring") or std.mem.eql(u8, w, "earring")) return len;
                 if (std.mem.eql(u8, w, "dying")) return replaceSuffix(buf, len, len, "die");
                 if (std.mem.eql(u8, w, "lying")) return replaceSuffix(buf, len, len, "lie");
                 if (std.mem.eql(u8, w, "tying")) return replaceSuffix(buf, len, len, "tie");
                 if (std.mem.eql(u8, w, "running")) return replaceSuffix(buf, len, len, "run");
-            },
-            'd' => {
-                if (std.mem.eql(u8, w, "proceed") or std.mem.eql(u8, w, "exceed") or std.mem.eql(u8, w, "succeed")) return len;
             },
             'n' => {
                 if (std.mem.eql(u8, w, "ran")) return replaceSuffix(buf, len, len, "run");
@@ -226,6 +222,27 @@ fn stemEnglish(buf: []u8, init_len: usize) usize {
         // Delete 's' if the preceding word part contains a vowel not immediately before the 's'.
         if (containsVowel(buf[0 .. len - 2])) {
             len -= 1;
+        }
+    }
+
+    // Porter2 post-Step-1a invariants (exception2): protects both singular and plural forms
+    // (e.g. "proceed"/"proceeds", "inning"/"innings", "earring"/"earrings").
+    if (len >= 6 and len <= 7) {
+        const w = buf[0..len];
+        switch (w[len - 1]) {
+            'g' => if (std.mem.eql(u8, w, "inning") or std.mem.eql(u8, w, "outing") or std.mem.eql(u8, w, "canning") or std.mem.eql(u8, w, "herring") or std.mem.eql(u8, w, "earring")) {
+                for (buf[0..len]) |*c| if (c.* == 'Y') {
+                    c.* = 'y';
+                };
+                return len;
+            },
+            'd' => if (std.mem.eql(u8, w, "proceed") or std.mem.eql(u8, w, "exceed") or std.mem.eql(u8, w, "succeed")) {
+                for (buf[0..len]) |*c| if (c.* == 'Y') {
+                    c.* = 'y';
+                };
+                return len;
+            },
+            else => {},
         }
     }
 
@@ -548,6 +565,12 @@ test "english Porter2 stemming collapses inflections and derivations" {
     try std.testing.expectEqualStrings("news", stemAlloc(.english, "news", &buf));
     // Numbers / SKU tokens pass through unchanged.
     try std.testing.expectEqualStrings("sku42", stemAlloc(.english, "sku42", &buf));
+    // Porter2 exception2 words must stay invariant after Step 1a plural stripping.
+    try std.testing.expectEqualStrings("proceed", stemAlloc(.english, "proceeds", &buf));
+    try std.testing.expectEqualStrings("exceed", stemAlloc(.english, "exceeds", &buf));
+    try std.testing.expectEqualStrings("succeed", stemAlloc(.english, "succeeds", &buf));
+    try std.testing.expectEqualStrings("inning", stemAlloc(.english, "innings", &buf));
+    try std.testing.expectEqualStrings("earring", stemAlloc(.english, "earrings", &buf));
 }
 
 test "european languages stem common inflections and parse ISO codes" {

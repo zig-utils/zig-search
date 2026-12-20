@@ -174,8 +174,8 @@ pub const Tokenizer = struct {
                             return tok;
                         }
                         off += 1;
-                        end = off;
                         if (m >= 0x20) {
+                            end = off;
                             if (!full and len < buf.len) {
                                 buf[len] = m;
                                 len += 1;
@@ -213,7 +213,7 @@ pub const Tokenizer = struct {
                 if (m == 0) {
                     if (started) break;
                 } else if (m == 1) {
-                    if (started) end = self.offset;
+                    // Ignored punctuation does not extend trailing token highlight span.
                 } else {
                     if (!started) {
                         started = true;
@@ -238,7 +238,6 @@ pub const Tokenizer = struct {
                 },
                 .ignored => {
                     self.offset += decoded.len;
-                    if (started) end = self.offset;
                 },
                 .ideograph => {
                     // Each ideograph ends the word before it.
@@ -538,6 +537,8 @@ pub fn fold(cp: u21) Folded {
                 else => Folded.two('o', 'e'), // U+0152, U+0153
             };
         },
+        0x01A0, 0x01A1 => return Folded.one('o'), // Vietnamese O-horn
+        0x01AF, 0x01B0 => return Folded.one('u'), // Vietnamese U-horn
         0x01CD...0x01DC => return Folded.one(latin_b_carons[cp - 0x1CD]),
         0x01DE...0x01EF => {
             const base = latin_b_1de[(cp - 0x1DE) / 2];
@@ -750,4 +751,19 @@ test "foldInto folds without splitting" {
     var out: [64]u8 = undefined;
     try std.testing.expectEqualStrings("new york, ny", foldInto("New York, NY", &out));
     try std.testing.expectEqualStrings("strasse", foldInto("STRAßE", &out));
+    // Vietnamese O-horn and U-horn fold cleanly to ASCII o/u.
+    try std.testing.expectEqualStrings("pho", foldInto("Phở", &out));
+    try std.testing.expectEqualStrings("o u o u", foldInto("Ơ Ư ơ ư", &out));
+}
+
+test "whitespace split token end excludes trailing ignored punctuation" {
+    const input = "hello, world!";
+    var tokenizer = Tokenizer.init(input, .{ .split = .whitespace });
+    var buf: [max_token_len]u8 = undefined;
+    const first = tokenizer.next(&buf).?;
+    try std.testing.expectEqualStrings("hello", first.text);
+    try std.testing.expectEqualStrings("hello", input[first.start..first.end]);
+    const second = tokenizer.next(&buf).?;
+    try std.testing.expectEqualStrings("world", second.text);
+    try std.testing.expectEqualStrings("world", input[second.start..second.end]);
 }
