@@ -48,6 +48,8 @@ pub const Peer = struct {
     next_index: u64 = 1,
     match_index: u64 = 0,
     vote_granted: bool = false,
+    is_learner: bool = false,
+    last_ack_ns: u64 = 0,
 };
 
 pub const Config = struct {
@@ -91,6 +93,23 @@ pub const AppendEntriesReply = struct {
     success: bool,
     match_index: u64,
     conflict_index: u64,
+    /// True only when durable Raft state (term, voted_for, commit_index, or log entries) changed.
+    /// Empty heartbeats leave this false so followers skip unnecessary `raft.bin` rewrites/fsyncs.
+    state_changed: bool = false,
+};
+
+pub const InstallSnapshotArgs = struct {
+    term: u64,
+    leader_id: u64,
+    last_included_index: u64,
+    last_included_term: u64,
+};
+
+pub const InstallSnapshotReply = struct {
+    term: u64,
+    success: bool,
+    match_index: u64,
+    state_changed: bool = false,
 };
 
 pub const Status = struct {
@@ -193,7 +212,7 @@ pub const Node = struct {
     pub fn remotePeerCount(self: *const Node) usize {
         var count: usize = 0;
         for (self.peers.items) |p| {
-            if (p.id != self.node_id) count += 1;
+            if (p.id != self.node_id and !p.is_learner) count += 1;
         }
         return count;
     }
@@ -284,9 +303,157 @@ pub const Node = struct {
     fn votesReceived(self: *const Node) usize {
         var votes: usize = 1; // self vote
         for (self.peers.items) |p| {
-            if (p.id != self.node_id and p.vote_granted) votes += 1;
+            if (p.id != self.node_id and !p.is_learner and p.vote_granted) votes += 1;
         }
         return votes;
+    }
+
+    /// Dynamic membership: adds a new peer (voter or non-voting learner) or updates its URL.
+    pub fn addPeer(self: *Node, id: u64, url: []const u8, is_learner: bool) !void {
+        if (id == 0 or url.len == 0) return error.InvalidArguments;
+        for (self.peers.items) |*p| {
+            if (p.id == id) {
+                const new_url = try self.allocator.dupe(u8, url);
+                self.allocator.free(p.url);
+                p.url = new_url;
+                p.is_learner = is_learner;
+                return;
+            }
+        }
+        try self.peers.append(self.allocator, .{
+            .id = id,
+            .url = try self.allocator.dupe(u8, url),
+            .next_index = self.lastLogIndex() + 1,
+            .match_index = 0,
+            .is_learner = is_learner,
+        });
+    }
+
+    /// Promotes a non-voting learner peer to a full voting member.
+    pub fn promotePeer(self: *Node, id: u64) bool {
+        for (self.peers.items) |*p| {
+            if (p.id == id) {
+                p.is_learner = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Removes a peer from the cluster configuration.
+    pub fn removePeer(self: *Node, id: u64) bool {
+        if (id == self.node_id) return false;
+        for (self.peers.items, 0..) |p, i| {
+            if (p.id == id) {
+                self.allocator.free(p.url);
+                _ = self.peers.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Steps down to follower so another peer can assume leadership (graceful leader transfer).
+    pub fn stepDownForTransfer(self: *Node) void {
+        if (self.role == .leader) {
+            self.role = .follower;
+            self.leader_id = null;
+        }
+    }
+
+    /// Records a successful RPC acknowledgement timestamp for `peer_id` (used by `checkQuorum`).
+    pub fn recordPeerAck(self: *Node, peer_id: u64, now_ns: u64) void {
+        for (self.peers.items) |*p| {
+            if (p.id == peer_id) {
+                p.last_ack_ns = now_ns;
+                return;
+            }
+        }
+    }
+
+    /// Raft CheckQuorum (§6.2): returns true if this leader still has recent contact with a
+    /// quorum of voting peers; otherwise steps down to `.follower` and returns false.
+    pub fn checkQuorum(self: *Node, now_ns: u64, lease_ns: u64) bool {
+        if (self.role != .leader) return false;
+        const quorum = self.quorumSize();
+        if (quorum <= 1) return true;
+        var active: usize = 1; // leader itself
+        for (self.peers.items) |p| {
+            if (p.id == self.node_id or p.is_learner) continue;
+            if (p.last_ack_ns != 0 and (now_ns -| p.last_ack_ns) <= lease_ns) active += 1;
+        }
+        if (active >= quorum) return true;
+        self.role = .follower;
+        self.leader_id = null;
+        return false;
+    }
+
+    /// True when `peer_id` has fallen behind the leader's compaction floor (`base_index`) and
+    /// must receive an `InstallSnapshot` RPC instead of `AppendEntries`.
+    pub fn needsSnapshot(self: *const Node, peer_id: u64) bool {
+        if (self.role != .leader or self.base_index == 0) return false;
+        for (self.peers.items) |p| {
+            if (p.id == peer_id) return p.next_index <= self.base_index;
+        }
+        return false;
+    }
+
+    /// Installs a snapshot boundary from the leader, discarding any superseded log prefix and
+    /// advancing `base_index`/`base_term`/`commit_index`/`last_applied`.
+    pub fn handleInstallSnapshot(self: *Node, args: InstallSnapshotArgs) InstallSnapshotReply {
+        if (args.term < self.current_term) {
+            return .{ .term = self.current_term, .success = false, .match_index = self.lastLogIndex() };
+        }
+        var changed = false;
+        if (args.term > self.current_term) {
+            self.stepDown(args.term);
+            changed = true;
+        } else if (self.role != .follower) {
+            self.role = .follower;
+        }
+        self.leader_id = args.leader_id;
+
+        if (args.last_included_index <= self.base_index) {
+            return .{ .term = self.current_term, .success = true, .match_index = self.lastLogIndex(), .state_changed = changed };
+        }
+
+        // Discard entire local log if snapshot overtakes it; otherwise keep suffix after last_included_index.
+        if (args.last_included_index >= self.lastLogIndex()) {
+            for (self.log.items) |e| self.freeEntry(e);
+            self.log.clearRetainingCapacity();
+        } else {
+            const drop_count: usize = @intCast(args.last_included_index - self.base_index);
+            const matches_term = (self.log.items[drop_count - 1].term == args.last_included_term);
+            if (matches_term) {
+                for (self.log.items[0..drop_count]) |e| self.freeEntry(e);
+                const rem = self.log.items.len - drop_count;
+                std.mem.copyForwards(LogEntry, self.log.items[0..rem], self.log.items[drop_count..]);
+                self.log.items.len = rem;
+            } else {
+                for (self.log.items) |e| self.freeEntry(e);
+                self.log.clearRetainingCapacity();
+            }
+        }
+        self.base_index = args.last_included_index;
+        self.base_term = args.last_included_term;
+        if (self.commit_index < args.last_included_index) self.commit_index = args.last_included_index;
+        if (self.last_applied < args.last_included_index) self.last_applied = args.last_included_index;
+        return .{ .term = self.current_term, .success = true, .match_index = self.lastLogIndex(), .state_changed = true };
+    }
+
+    /// Processes an `InstallSnapshotReply` on the leader, advancing the peer's `match_index`/`next_index`.
+    pub fn handleSnapshotReply(self: *Node, peer_id: u64, reply: InstallSnapshotReply) void {
+        if (reply.term > self.current_term) {
+            self.stepDown(reply.term);
+            return;
+        }
+        if (self.role != .leader or reply.term != self.current_term or !reply.success) return;
+        for (self.peers.items) |*p| {
+            if (p.id != peer_id) continue;
+            if (reply.match_index > p.match_index) p.match_index = reply.match_index;
+            p.next_index = @max(p.match_index + 1, self.base_index + 1);
+            break;
+        }
     }
 
     fn becomeLeader(self: *Node) void {
@@ -309,6 +476,13 @@ pub const Node = struct {
 
     /// Handles an incoming `RequestVote` (or `pre_vote`) RPC from a peer candidate.
     pub fn handleRequestVote(self: *Node, args: RequestVoteArgs) RequestVoteReply {
+        return self.handleRequestVoteWithLease(args, false);
+    }
+
+    /// Like `handleRequestVote`, also enforcing the Pre-Vote leader-lease check: when
+    /// `leader_active` is true (this node recently heard from a live leader), Pre-Vote probes
+    /// are rejected so partitioned nodes cannot disrupt a healthy cluster.
+    pub fn handleRequestVoteWithLease(self: *Node, args: RequestVoteArgs, leader_active: bool) RequestVoteReply {
         const my_last_term = self.lastLogTerm();
         const my_last_index = self.lastLogIndex();
         // Raft Section 5.4.1 Election Restriction: candidate log must be at least as up-to-date.
@@ -316,6 +490,7 @@ pub const Node = struct {
             (args.last_log_term == my_last_term and args.last_log_index >= my_last_index);
 
         if (args.pre_vote) {
+            if (leader_active) return .{ .term = self.current_term, .vote_granted = false };
             // Pre-Vote never mutates term, role, or voted_for so partitioned nodes cannot disrupt the cluster.
             const ok = args.term >= self.current_term and up_to_date;
             return .{ .term = self.current_term, .vote_granted = ok };
@@ -420,11 +595,14 @@ pub const Node = struct {
                 .success = false,
                 .match_index = self.lastLogIndex(),
                 .conflict_index = self.lastLogIndex() + 1,
+                .state_changed = false,
             };
         }
+        var state_changed = false;
         if (args.term > self.current_term or self.role != .follower) {
             if (args.term > self.current_term) {
                 self.stepDown(args.term);
+                state_changed = true;
             } else {
                 self.role = .follower;
             }
@@ -434,17 +612,30 @@ pub const Node = struct {
         // Consistency check: log must contain entry at prev_log_index with prev_log_term.
         if (args.prev_log_index > 0) {
             if (args.prev_log_index < self.base_index) {
-                // Prefix already compacted & committed; reject if entries don't reach base_index.
+                // Prefix already compacted & committed; verify base_term when entries cross base_index.
                 const end_idx = args.prev_log_index + @as(u64, @intCast(args.entries.len));
                 if (end_idx <= self.base_index) {
+                    const prev_commit = self.commit_index;
                     if (args.leader_commit > self.commit_index) {
                         self.commit_index = @min(args.leader_commit, self.base_index);
                     }
+                    if (self.commit_index != prev_commit) state_changed = true;
                     return .{
                         .term = self.current_term,
                         .success = true,
                         .match_index = self.base_index,
                         .conflict_index = 0,
+                        .state_changed = state_changed,
+                    };
+                }
+                const base_off: usize = @intCast(self.base_index - args.prev_log_index - 1);
+                if (args.entries[base_off].index != self.base_index or args.entries[base_off].term != self.base_term) {
+                    return .{
+                        .term = self.current_term,
+                        .success = false,
+                        .match_index = self.base_index,
+                        .conflict_index = self.base_index + 1,
+                        .state_changed = state_changed,
                     };
                 }
             } else {
@@ -455,6 +646,7 @@ pub const Node = struct {
                         .success = false,
                         .match_index = self.lastLogIndex(),
                         .conflict_index = self.lastLogIndex() + 1,
+                        .state_changed = state_changed,
                     };
                 }
                 if (local_term.? != args.prev_log_term) {
@@ -471,6 +663,7 @@ pub const Node = struct {
                         .success = false,
                         .match_index = conflict - 1,
                         .conflict_index = conflict,
+                        .state_changed = state_changed,
                     };
                 }
             }
@@ -485,6 +678,7 @@ pub const Node = struct {
                     .success = false,
                     .match_index = self.lastLogIndex(),
                     .conflict_index = self.lastLogIndex() + 1,
+                    .state_changed = state_changed,
                 };
             }
             if (incoming.index <= self.base_index) continue;
@@ -496,6 +690,7 @@ pub const Node = struct {
                 while (self.log.items.len > slot) {
                     self.freeEntry(self.log.pop().?);
                 }
+                state_changed = true;
             }
             const ns_copy = try self.allocator.dupe(u8, incoming.namespace);
             errdefer self.allocator.free(ns_copy);
@@ -511,20 +706,24 @@ pub const Node = struct {
                 .collection = col_copy,
                 .payload = pay_copy,
             });
+            state_changed = true;
         }
 
         // Raft Figure 2 Receiver Implementation Step 5:
         // commitIndex = min(leaderCommit, index of last new entry), NOT lastLogIndex().
         const last_new_index = args.prev_log_index + @as(u64, @intCast(args.entries.len));
+        const prev_commit = self.commit_index;
         if (args.leader_commit > self.commit_index) {
             self.commit_index = @min(args.leader_commit, last_new_index);
         }
+        if (self.commit_index != prev_commit) state_changed = true;
 
         return .{
             .term = self.current_term,
             .success = true,
             .match_index = last_new_index,
             .conflict_index = 0,
+            .state_changed = state_changed,
         };
     }
 
@@ -556,7 +755,7 @@ pub const Node = struct {
             if ((self.termAt(candidate) orelse 0) != self.current_term) continue;
             var replicated: usize = 1; // leader itself
             for (self.peers.items) |p| {
-                if (p.id != self.node_id and p.match_index >= candidate) replicated += 1;
+                if (p.id != self.node_id and !p.is_learner and p.match_index >= candidate) replicated += 1;
             }
             if (replicated >= quorum) {
                 self.commit_index = candidate;
@@ -632,7 +831,7 @@ pub const Node = struct {
 
     /// Restores `current_term`, `voted_for`, compaction base, and the Raft log from `raft.bin` if present.
     pub fn load(self: *Node, io: Io, dir: Io.Dir) !void {
-        const bytes = dir.readFileAlloc(io, state_name, self.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        const bytes = dir.readFileAlloc(io, state_name, self.allocator, .limited(1024 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -654,9 +853,10 @@ pub const Node = struct {
         for (self.log.items) |entry| self.freeEntry(entry);
         self.log.clearRetainingCapacity();
 
-        for (0..count) |_| {
+        for (0..count) |i| {
             const term = try takeInt(bytes, &pos, u64);
             const index = try takeInt(bytes, &pos, u64);
+            if (index != self.base_index + @as(u64, @intCast(i)) + 1) return error.CorruptRaftState;
             if (pos >= bytes.len) return error.CorruptRaftState;
             const kind = std.enums.fromInt(CommandKind, bytes[pos]) orelse return error.CorruptRaftState;
             pos += 1;
@@ -675,6 +875,7 @@ pub const Node = struct {
                 .payload = pay,
             });
         }
+        if (pos != bytes.len) return error.CorruptRaftState;
         if (self.commit_index < self.base_index) self.commit_index = self.base_index;
         if (self.commit_index > self.lastLogIndex()) self.commit_index = self.lastLogIndex();
         self.last_applied = self.base_index;
@@ -880,4 +1081,65 @@ test "Raft log compaction bounds memory/disk and Pre-Vote does not disrupt clust
     try std.testing.expect(!pv_reply.vote_granted);
     try std.testing.expectEqual(@as(u64, 1), n1.current_term);
     try std.testing.expectEqual(Role.leader, n1.role);
+}
+
+test "wave 7: InstallSnapshot catch-up, CheckQuorum step-down, Pre-Vote leader lease, empty heartbeat state_changed=false, dynamic membership" {
+    const allocator = std.testing.allocator;
+    const specs = [_]PeerSpec{
+        .{ .id = 1, .url = "http://127.0.0.1:9201" },
+        .{ .id = 2, .url = "http://127.0.0.1:9202" },
+        .{ .id = 3, .url = "http://127.0.0.1:9203" },
+    };
+    var n1 = try Node.init(allocator, .{ .node_id = 1, .peers = &specs });
+    defer n1.deinit();
+    var n2 = try Node.init(allocator, .{ .node_id = 2, .peers = &specs });
+    defer n2.deinit();
+    var n3 = try Node.init(allocator, .{ .node_id = 3, .peers = &specs });
+    defer n3.deinit();
+
+    // Elect n1, replicate 4 entries to n2, compact n1 up to 4.
+    const rv = n1.startElection();
+    try std.testing.expect(n1.handleVoteReply(2, n2.handleRequestVote(rv)));
+    for (0..4) |_| _ = try n1.propose(.upsert_doc, "default", "items", "{\"id\":\"a\"}");
+    const ae2 = try n1.buildAppendEntries(2);
+    const rep2 = try n2.handleAppendEntries(ae2);
+    try std.testing.expect(rep2.success and rep2.state_changed);
+    n1.handleAppendReply(2, rep2);
+    _ = n1.takeCommitted();
+    n1.compact(4);
+
+    // Empty heartbeat with unchanged commit_index sets state_changed = false (zero disk writes).
+    const hb2_a = try n1.buildAppendEntries(2);
+    _ = try n2.handleAppendEntries(hb2_a); // advances n2 commit_index to 4
+    const hb2_b = try n1.buildAppendEntries(2);
+    const rep_noop = try n2.handleAppendEntries(hb2_b);
+    try std.testing.expect(rep_noop.success and !rep_noop.state_changed);
+
+    // Node 3 is still at index 0 < n1.base_index (4): leader detects needsSnapshot(3) == true!
+    n1.handleAppendReply(3, .{ .term = 1, .success = false, .match_index = 0, .conflict_index = 1 });
+    try std.testing.expect(n1.needsSnapshot(3));
+    const snap_rep = n3.handleInstallSnapshot(.{ .term = n1.current_term, .leader_id = 1, .last_included_index = n1.base_index, .last_included_term = n1.base_term });
+    try std.testing.expect(snap_rep.success and snap_rep.state_changed);
+    n1.handleSnapshotReply(3, snap_rep);
+    try std.testing.expect(!n1.needsSnapshot(3));
+    try std.testing.expectEqual(@as(u64, 4), n3.base_index);
+
+    // Pre-Vote leader lease rejects probe when leader_active == true.
+    const pv = n3.startPreVote();
+    const pv_denied = n2.handleRequestVoteWithLease(pv, true);
+    try std.testing.expect(!pv_denied.vote_granted);
+
+    // CheckQuorum keeps leader while peers ack recently, steps down when lease expires.
+    n1.recordPeerAck(2, 1_000_000);
+    try std.testing.expect(n1.checkQuorum(1_200_000, 600_000));
+    try std.testing.expect(!n1.checkQuorum(2_500_000, 600_000));
+    try std.testing.expectEqual(Role.follower, n1.role);
+
+    // Dynamic learner add -> promote -> remove.
+    try n1.addPeer(4, "http://127.0.0.1:9204", true);
+    try std.testing.expectEqual(@as(usize, 3), n1.clusterSize()); // learner doesn't inflate quorum
+    try std.testing.expect(n1.promotePeer(4));
+    try std.testing.expectEqual(@as(usize, 4), n1.clusterSize());
+    try std.testing.expect(n1.removePeer(4));
+    try std.testing.expectEqual(@as(usize, 3), n1.clusterSize());
 }
