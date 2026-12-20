@@ -809,7 +809,7 @@ const Writers = struct {
         self.queued += 1;
         self.queued_gauge.store(self.queued, .monotonic);
         self.mutex.unlock();
-        self.ready.broadcast();
+        self.ready.inner.signal(std.Io.Threaded.global_single_threaded.io());
         return true;
     }
 
@@ -843,7 +843,7 @@ const Writers = struct {
         self.mutex.lock();
         self.active_lanes[slot] = 0;
         self.mutex.unlock();
-        self.ready.broadcast();
+        self.ready.inner.signal(std.Io.Threaded.global_single_threaded.io());
     }
 };
 
@@ -858,7 +858,9 @@ pub const Node = struct {
     lock: Io.RwLock = .init,
     namespaces: std.StringHashMapUnmanaged(*Namespace) = .empty,
     keys: std.AutoHashMapUnmanaged([32]u8, *Key) = .empty,
+    keys_by_id: std.StringHashMapUnmanaged(*Key) = .empty,
     cache_used: Counter = .init(0),
+    analytics_pending: Counter = .init(0),
     metrics: Metrics = .{},
     started_ns: u64,
     writers: Writers = .{},
@@ -992,6 +994,7 @@ pub const Node = struct {
         var namespaces = self.namespaces.valueIterator();
         while (namespaces.next()) |slot| self.freeNamespace(slot.*, false);
         self.namespaces.deinit(gpa);
+        self.keys_by_id.deinit(gpa);
         var keys = self.keys.valueIterator();
         while (keys.next()) |slot| freeKey(gpa, slot.*);
         self.keys.deinit(gpa);
@@ -1119,9 +1122,17 @@ pub const Node = struct {
         namespace.aliases.putAssumeCapacity(try gpa.dupe(u8, alias), target);
     }
 
+    pub fn removeKey(self: *Node, hash: [32]u8) void {
+        if (self.keys.fetchRemove(hash)) |pair| {
+            _ = self.keys_by_id.remove(pair.value.id);
+            freeKey(self.gpa, pair.value);
+        }
+    }
+
     pub fn addKey(self: *Node, id: []const u8, hash: [32]u8, namespace: []const u8, role: Role, collections: []const u8, per_second: u32, description: []const u8) !*Key {
         const gpa = self.gpa;
         try self.keys.ensureUnusedCapacity(gpa, 1);
+        try self.keys_by_id.ensureUnusedCapacity(gpa, 1);
         const key = try gpa.create(Key);
         errdefer gpa.destroy(key);
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1139,6 +1150,7 @@ pub const Node = struct {
         };
         key.arena = arena;
         self.keys.putAssumeCapacity(hash, key);
+        self.keys_by_id.putAssumeCapacity(key.id, key);
         return key;
     }
 
@@ -2023,10 +2035,7 @@ pub const Call = struct {
         if (parts.next() != null or mac_hex.len != 64) return error.Unauthorized;
         var given: [32]u8 = undefined;
         _ = std.fmt.hexToBytes(&given, mac_hex) catch return error.Unauthorized;
-        var every = self.node.keys.valueIterator();
-        const key = while (every.next()) |slot| {
-            if (std.mem.eql(u8, slot.*.id, id)) break slot.*;
-        } else return error.Unauthorized;
+        const key = self.node.keys_by_id.get(id) orelse return error.Unauthorized;
         const now = Io.Timestamp.now(self.node.io, .real).toSeconds();
         if (key.expires != 0 and now >= key.expires) return error.Unauthorized;
         var mac: [32]u8 = undefined;
@@ -3357,7 +3366,7 @@ pub const Call = struct {
         while (all.next()) |slot| {
             if (std.mem.eql(u8, slot.*.namespace, name)) try gone.append(self.arena, slot.*.hash);
         }
-        for (gone.items) |hash| Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        for (gone.items) |hash| node.removeKey(hash);
         node.freeNamespace(removed.value, true);
         node.dir.deleteDir(node.io, name) catch {};
         try node.save();
@@ -3421,7 +3430,7 @@ pub const Call = struct {
             if (!node.namespaces.contains(new.namespace)) return error.NotFound;
             const key = try node.addKey(&id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
             node.save() catch |err| {
-                Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+                node.removeKey(hash);
                 return err;
             };
             res.status = 201;
@@ -3434,13 +3443,8 @@ pub const Call = struct {
             node.lock.lockUncancelable(node.io);
             defer node.lock.unlock(node.io);
             try self.rootOnly();
-            var found: ?[32]u8 = null;
-            var all = node.keys.valueIterator();
-            while (all.next()) |slot| {
-                if (std.mem.eql(u8, slot.*.id, rest[0])) found = slot.*.hash;
-            }
-            const hash = found orelse return error.NotFound;
-            Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+            const found = node.keys_by_id.get(rest[0]) orelse return error.NotFound;
+            node.removeKey(found.hash);
             try node.save();
             return text(res, "{\"dropped\":true}\n");
         }

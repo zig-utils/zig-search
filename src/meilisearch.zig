@@ -216,9 +216,52 @@ pub const Extras = struct {
     next_uid: u64 = 0,
     tasks: std.ArrayList(Task) = .empty,
     namespace: []u8 = &.{},
+    wal_entries: usize = 0,
 
     const max_tasks = 4096;
     const tasks_file = ".meili-tasks.json";
+    const tasks_wal = ".meili-tasks.wal";
+    const wal_compact_every = 256;
+
+    const SavedTask = struct {
+        uid: u64,
+        index_uid: ?[]const u8 = null,
+        status: []const u8 = "succeeded",
+        kind: []const u8 = "documentAdditionOrUpdate",
+        details_json: []const u8 = "{}",
+        error_code: ?[]const u8 = null,
+        error_message: ?[]const u8 = null,
+        error_type: ?[]const u8 = null,
+        enqueued_at: i64 = 0,
+        started_at: i64 = 0,
+        finished_at: i64 = 0,
+        duration_ns: u64 = 0,
+    };
+
+    fn appendSavedTask(self: *Extras, gpa: Allocator, st: SavedTask) !void {
+        if (self.tasks.items.len >= max_tasks) {
+            var old = self.tasks.orderedRemove(0);
+            old.deinit(gpa);
+        }
+        const status_lit: []const u8 = if (eql(u8, st.status, "failed")) "failed" else if (eql(u8, st.status, "canceled")) "canceled" else if (eql(u8, st.status, "enqueued")) "enqueued" else "succeeded";
+        const kind_lit: []const u8 = staticTaskKind(st.kind);
+        const t = Task{
+            .uid = st.uid,
+            .index_uid = if (st.index_uid) |s| try gpa.dupe(u8, s) else null,
+            .status = status_lit,
+            .kind = kind_lit,
+            .details_json = try gpa.dupe(u8, st.details_json),
+            .error_code = if (st.error_code) |s| try gpa.dupe(u8, s) else null,
+            .error_message = if (st.error_message) |s| try gpa.dupe(u8, s) else null,
+            .error_type = if (st.error_type) |s| try gpa.dupe(u8, s) else null,
+            .enqueued_at = st.enqueued_at,
+            .started_at = st.started_at,
+            .finished_at = st.finished_at,
+            .duration_ns = st.duration_ns,
+        };
+        try self.tasks.append(gpa, t);
+        if (st.uid >= self.next_uid) self.next_uid = st.uid + 1;
+    }
 
     pub fn create(gpa: Allocator) !*Extras {
         const self = try gpa.create(Extras);
@@ -231,55 +274,79 @@ pub const Extras = struct {
         errdefer self.destroy(node.gpa);
         self.namespace = try node.gpa.dupe(u8, namespace_name);
 
-        var path_buf: [256]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ namespace_name, tasks_file }) catch return self;
-        const bytes = node.dir.readFileAlloc(node.io, path, node.gpa, .unlimited) catch return self;
-        defer node.gpa.free(bytes);
-
         var scratch = std.heap.ArenaAllocator.init(node.gpa);
         defer scratch.deinit();
-        const SavedTask = struct {
-            uid: u64,
-            index_uid: ?[]const u8 = null,
-            status: []const u8 = "succeeded",
-            kind: []const u8 = "documentAdditionOrUpdate",
-            details_json: []const u8 = "{}",
-            error_code: ?[]const u8 = null,
-            error_message: ?[]const u8 = null,
-            error_type: ?[]const u8 = null,
-            enqueued_at: i64 = 0,
-            started_at: i64 = 0,
-            finished_at: i64 = 0,
-            duration_ns: u64 = 0,
-        };
-        const SavedTasks = struct {
-            next_uid: u64 = 0,
-            tasks: []const SavedTask = &.{},
-        };
-        const parsed = std.json.parseFromSliceLeaky(SavedTasks, scratch.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return self;
-        self.next_uid = parsed.next_uid;
-        for (parsed.tasks) |st| {
-            if (self.tasks.items.len >= max_tasks) break;
-            const status_lit: []const u8 = if (eql(u8, st.status, "failed")) "failed" else if (eql(u8, st.status, "canceled")) "canceled" else if (eql(u8, st.status, "enqueued")) "enqueued" else "succeeded";
-            const kind_lit: []const u8 = staticTaskKind(st.kind);
-            const t = Task{
-                .uid = st.uid,
-                .index_uid = if (st.index_uid) |s| try node.gpa.dupe(u8, s) else null,
-                .status = status_lit,
-                .kind = kind_lit,
-                .details_json = try node.gpa.dupe(u8, st.details_json),
-                .error_code = if (st.error_code) |s| try node.gpa.dupe(u8, s) else null,
-                .error_message = if (st.error_message) |s| try node.gpa.dupe(u8, s) else null,
-                .error_type = if (st.error_type) |s| try node.gpa.dupe(u8, s) else null,
-                .enqueued_at = st.enqueued_at,
-                .started_at = st.started_at,
-                .finished_at = st.finished_at,
-                .duration_ns = st.duration_ns,
-            };
-            try self.tasks.append(node.gpa, t);
-            if (st.uid >= self.next_uid) self.next_uid = st.uid + 1;
-        }
+        var path_buf: [256]u8 = undefined;
+
+        // 1. Load compacted snapshot if present.
+        if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ namespace_name, tasks_file })) |path| {
+            if (node.dir.readFileAlloc(node.io, path, node.gpa, .unlimited)) |bytes| {
+                defer node.gpa.free(bytes);
+                const SavedTasks = struct {
+                    next_uid: u64 = 0,
+                    tasks: []const SavedTask = &.{},
+                };
+                if (std.json.parseFromSliceLeaky(SavedTasks, scratch.allocator(), bytes, .{ .ignore_unknown_fields = true })) |parsed| {
+                    self.next_uid = parsed.next_uid;
+                    for (parsed.tasks) |st| try self.appendSavedTask(node.gpa, st);
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+
+        // 2. Replay append-only JSONL task WAL records written since last compaction.
+        if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ namespace_name, tasks_wal })) |wal_path| {
+            if (node.dir.readFileAlloc(node.io, wal_path, node.gpa, .unlimited)) |wal_bytes| {
+                defer node.gpa.free(wal_bytes);
+                var lines = std.mem.splitScalar(u8, wal_bytes, '\n');
+                while (lines.next()) |raw_line| {
+                    const line = std.mem.trim(u8, raw_line, " \t\r");
+                    if (line.len == 0) continue;
+                    const st = std.json.parseFromSliceLeaky(SavedTask, scratch.allocator(), line, .{ .ignore_unknown_fields = true }) catch continue;
+                    try self.appendSavedTask(node.gpa, st);
+                    self.wal_entries += 1;
+                }
+            } else |_| {}
+        } else |_| {}
         return self;
+    }
+
+    fn serializeTaskJson(a: Allocator, buf: *std.ArrayList(u8), t: *const Task) !void {
+        try buf.print(a, "{{\"uid\":{d},\"index_uid\":", .{t.uid});
+        if (t.index_uid) |u| try server.appendJsonString(a, buf, u) else try buf.appendSlice(a, "null");
+        try buf.print(a, ",\"status\":\"{s}\",\"kind\":\"{s}\",\"details_json\":", .{ t.status, t.kind });
+        try server.appendJsonString(a, buf, t.details_json);
+        if (t.error_code) |ec| {
+            try buf.appendSlice(a, ",\"error_code\":");
+            try server.appendJsonString(a, buf, ec);
+        }
+        if (t.error_message) |em| {
+            try buf.appendSlice(a, ",\"error_message\":");
+            try server.appendJsonString(a, buf, em);
+        }
+        if (t.error_type) |et| {
+            try buf.appendSlice(a, ",\"error_type\":");
+            try server.appendJsonString(a, buf, et);
+        }
+        try buf.print(a, ",\"enqueued_at\":{d},\"started_at\":{d},\"finished_at\":{d},\"duration_ns\":{d}}}", .{
+            t.enqueued_at, t.started_at, t.finished_at, t.duration_ns,
+        });
+    }
+
+    fn appendWalLocked(self: *Extras, node: *Node, t: *const Task) void {
+        if (self.namespace.len == 0) return;
+        var path_buf: [256]u8 = undefined;
+        const wal_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.namespace, tasks_wal }) catch return;
+        var scratch = std.heap.ArenaAllocator.init(node.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var buf: std.ArrayList(u8) = .empty;
+        serializeTaskJson(a, &buf, t) catch return;
+        buf.append(a, '\n') catch return;
+        const file = node.dir.createFile(node.io, wal_path, .{ .truncate = false }) catch return;
+        defer file.close(node.io);
+        const end_pos = file.length(node.io) catch return;
+        file.writePositionalAll(node.io, buf.items, end_pos) catch return;
+        self.wal_entries += 1;
     }
 
     fn staticTaskKind(k: []const u8) []const u8 {
@@ -303,28 +370,15 @@ pub const Extras = struct {
         buf.print(a, "{{\"next_uid\":{d},\"tasks\":[", .{self.next_uid}) catch return;
         for (self.tasks.items, 0..) |*t, i| {
             if (i > 0) buf.append(a, ',') catch return;
-            buf.print(a, "{{\"uid\":{d},\"index_uid\":", .{t.uid}) catch return;
-            if (t.index_uid) |u| server.appendJsonString(a, &buf, u) catch return else buf.appendSlice(a, "null") catch return;
-            buf.print(a, ",\"status\":\"{s}\",\"kind\":\"{s}\",\"details_json\":", .{ t.status, t.kind }) catch return;
-            server.appendJsonString(a, &buf, t.details_json) catch return;
-            if (t.error_code) |ec| {
-                buf.appendSlice(a, ",\"error_code\":") catch return;
-                server.appendJsonString(a, &buf, ec) catch return;
-            }
-            if (t.error_message) |em| {
-                buf.appendSlice(a, ",\"error_message\":") catch return;
-                server.appendJsonString(a, &buf, em) catch return;
-            }
-            if (t.error_type) |et| {
-                buf.appendSlice(a, ",\"error_type\":") catch return;
-                server.appendJsonString(a, &buf, et) catch return;
-            }
-            buf.print(a, ",\"enqueued_at\":{d},\"started_at\":{d},\"finished_at\":{d},\"duration_ns\":{d}}}", .{
-                t.enqueued_at, t.started_at, t.finished_at, t.duration_ns,
-            }) catch return;
+            serializeTaskJson(a, &buf, t) catch return;
         }
         buf.appendSlice(a, "]}") catch return;
-        writeFile(node, path, buf.items) catch {};
+        writeFile(node, path, buf.items) catch return;
+        // Truncate/remove WAL now that all tasks are durably compacted into `.meili-tasks.json`.
+        if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.namespace, tasks_wal })) |wal_path| {
+            node.dir.deleteFile(node.io, wal_path) catch {};
+        } else |_| {}
+        self.wal_entries = 0;
     }
 
     pub fn destroy(self: *Extras, gpa: Allocator) void {
@@ -374,7 +428,11 @@ pub const Extras = struct {
             .duration_ns = dur_ns,
         };
         try self.tasks.append(gpa, task);
-        self.saveLocked(node);
+        if (self.wal_entries + 1 >= wal_compact_every) {
+            self.saveLocked(node);
+        } else {
+            self.appendWalLocked(node, &self.tasks.items[self.tasks.items.len - 1]);
+        }
         return uid;
     }
 };
@@ -4385,7 +4443,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
 
         const key = try node.addKey(uid, hash, access.namespace, role, reach.items, 0, desc);
-        errdefer server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        errdefer node.removeKey(hash);
         try key.also(expires, secret, try std.json.Stringify.valueAlloc(call.arena, actions, .{}));
         try key.alsoMeili(name, now_s, now_s);
         try node.save();
@@ -4438,7 +4496,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
             }
         }
         const hash = found orelse return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
-        server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        node.removeKey(hash);
         try node.save();
         call.res.status = 204;
         return;
@@ -4485,13 +4543,13 @@ pub fn tenantToken(call: *Call, given: []const u8, key_out: ?*?*server.Key) !ser
     var given_sig: [32]u8 = undefined;
     b64.Decoder.decode(&given_sig, sig_b64) catch return error.Unauthorized;
 
-    // Find parent key by `uid`.
+    // Find parent key by `uid` in O(1).
     const node = call.node;
-    var it = node.keys.valueIterator();
-    const key: *server.Key = while (it.next()) |slot| {
-        const k = slot.*;
-        if (k.is_meili and k.secret.len > 0 and eql(u8, k.id, uid_val.string)) break k;
-    } else return error.Unauthorized;
+    const key: *server.Key = blk: {
+        const k = node.keys_by_id.get(uid_val.string) orelse return error.Unauthorized;
+        if (!k.is_meili or k.secret.len == 0) return error.Unauthorized;
+        break :blk k;
+    };
 
     const now_s = nowSeconds(node);
     if (key.expires != 0 and now_s >= key.expires) return error.Unauthorized;

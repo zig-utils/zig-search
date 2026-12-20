@@ -311,6 +311,8 @@ pub fn flushNamespaceAnalytics(node: *Node, namespace_name: []const u8) void {
 }
 
 fn flushDestAnalytics(node: *Node, namespace_name: []const u8, dest_name: []const u8) void {
+    // O(1) lock-free fast path: skip `node.lock` completely when no analytics events are pending.
+    if (node.analytics_pending.load(.monotonic) == 0) return;
     var owned_keys: std.ArrayList([]u8) = .empty;
     defer {
         for (owned_keys.items) |k| node.gpa.free(k);
@@ -337,7 +339,10 @@ fn flushDestAnalytics(node: *Node, namespace_name: []const u8, dest_name: []cons
             }) catch continue;
         }
         for (owned_keys.items) |k| _ = ns.analytics.counts.remove(k);
-        ns.analytics.pending.store(ns.analytics.counts.count(), .monotonic);
+        const before_n = ns.analytics.pending.load(.monotonic);
+        const after_n = ns.analytics.counts.count();
+        ns.analytics.pending.store(after_n, .monotonic);
+        if (before_n > after_n) _ = node.analytics_pending.fetchSub(@min(before_n - after_n, node.analytics_pending.load(.monotonic)), .monotonic);
     }
     if (hits.items.len > 0) flushBufferedHits(node, namespace_name, hits.items);
 }
@@ -365,8 +370,11 @@ fn enqueueAnalytics(node: *Node, namespace_name: []const u8, dest_name: []const 
         node.lock.lockSharedUncancelable(node.io);
         defer node.lock.unlockShared(node.io);
         const ns = node.namespaces.get(namespace_name) orelse return;
+        const before_n = ns.analytics.pending.load(.monotonic);
         ns.analytics.record(node.gpa, dest_name, raw_q, delta);
-        should_flush = ns.analytics.pending.load(.monotonic) >= 512;
+        const after_n = ns.analytics.pending.load(.monotonic);
+        if (after_n > before_n) _ = node.analytics_pending.fetchAdd(after_n - before_n, .monotonic);
+        should_flush = after_n >= 512;
     }
     if (should_flush) flushNamespaceAnalytics(node, namespace_name);
 }
@@ -1925,7 +1933,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         if (node.keys.contains(hash)) return refuse(call, error.Exists, "A key with that value already exists.", .{});
         const key = try node.addKey(&id, hash, access.namespace, role, reach.items, 0, new.description);
-        errdefer server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        errdefer node.removeKey(hash);
         try key.also(new.expires_at, secret, try std.json.Stringify.valueAlloc(call.arena, new.actions, .{}));
         try node.save();
         call.res.status = 201;
@@ -1942,7 +1950,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
             if (!slot.*.is_meili and eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace)) found = slot.*.hash;
         }
         const hash = found orelse return refuse(call, error.NotFound, "Not Found", .{});
-        server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
+        node.removeKey(hash);
         try node.save();
         try server.text(call.res, "{\"id\":");
         try server.string(call.res, rest[0]);
