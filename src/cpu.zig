@@ -10,6 +10,8 @@ pub const Variant = enum {
     x86_64_v2,
     x86_64_v3,
     x86_64_v3_sha,
+    x86_64_v4_vnni,
+    aarch64_dotprod,
     aarch64_crypto,
     aarch64_crypto_dotprod,
 };
@@ -18,7 +20,14 @@ pub const Variant = enum {
 pub fn detect() Variant {
     return switch (builtin.cpu.arch) {
         .x86_64 => detectX86(),
-        .aarch64 => if (aarch64HasSha2()) (if (aarch64HasDotProd()) .aarch64_crypto_dotprod else .aarch64_crypto) else .baseline,
+        .aarch64 => blk: {
+            const has_sha = aarch64HasSha2();
+            const has_dp = aarch64HasDotProd();
+            if (has_sha and has_dp) break :blk .aarch64_crypto_dotprod;
+            if (has_sha) break :blk .aarch64_crypto;
+            if (has_dp) break :blk .aarch64_dotprod;
+            break :blk .baseline;
+        },
         else => .baseline,
     };
 }
@@ -28,11 +37,28 @@ pub fn hasArmDotProd() bool {
     return aarch64HasDotProd();
 }
 
-/// True when the running x86_64 CPU supports AVX2 + FMA.
+/// True when the running x86_64 CPU supports OS-enabled AVX2 + FMA + F16C.
 pub fn hasX86Avx2() bool {
     if (builtin.cpu.arch != .x86_64) return false;
     const v = detectX86();
-    return v == .x86_64_v3 or v == .x86_64_v3_sha;
+    return v == .x86_64_v3 or v == .x86_64_v3_sha or v == .x86_64_v4_vnni;
+}
+
+/// True when the running x86_64 CPU supports OS-enabled AVX-512F + BW + VL + VNNI.
+pub fn hasX86Avx512Vnni() bool {
+    if (builtin.cpu.arch != .x86_64) return false;
+    return detectX86() == .x86_64_v4_vnni;
+}
+
+fn xgetbv(index: u32) u64 {
+    var eax: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("xgetbv"
+        : [eax] "={eax}" (eax),
+          [edx] "={edx}" (edx),
+        : [idx] "{ecx}" (index),
+    );
+    return (@as(u64, edx) << 32) | eax;
 }
 
 fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
@@ -53,6 +79,8 @@ fn cpuid(leaf: u32, subleaf: u32) [4]u32 {
 
 fn detectX86() Variant {
     if (builtin.cpu.arch != .x86_64) return .baseline;
+    const max_leaf = cpuid(0, 0)[0];
+    if (max_leaf < 1) return .baseline;
     const leaf1 = cpuid(1, 0);
     const ecx1 = leaf1[2];
     const has_v2 = (ecx1 >> 0) & 1 == 1 and // sse3
@@ -60,12 +88,31 @@ fn detectX86() Variant {
         (ecx1 >> 19) & 1 == 1 and // sse4.1
         (ecx1 >> 20) & 1 == 1 and // sse4.2
         (ecx1 >> 23) & 1 == 1; // popcnt
-    if (!has_v2) return .baseline;
+    if (!has_v2 or max_leaf < 7) return if (has_v2) .x86_64_v2 else .baseline;
+    // Check OSXSAVE and XCR0 YMM state (bits 1 and 2) before advertising AVX/AVX2/FMA/AVX-512.
+    const has_osxsave = (ecx1 >> 27) & 1 == 1;
+    const has_avx = (ecx1 >> 28) & 1 == 1;
+    const has_fma = (ecx1 >> 12) & 1 == 1;
+    const has_f16c = (ecx1 >> 29) & 1 == 1;
+    if (!has_osxsave or !has_avx or !has_fma or !has_f16c) return .x86_64_v2;
+    const xcr0 = xgetbv(0);
+    if ((xcr0 & 0x6) != 0x6) return .x86_64_v2;
     const leaf7 = cpuid(7, 0);
     const ebx7 = leaf7[1];
-    const has_avx = (ecx1 >> 28) & 1 == 1;
-    const has_v3 = has_avx and (ebx7 >> 5) & 1 == 1 and (ebx7 >> 3) & 1 == 1 and (ebx7 >> 8) & 1 == 1; // avx2, bmi1, bmi2
+    const ecx7 = leaf7[2];
+    const has_v3 = (ebx7 >> 5) & 1 == 1 and // avx2
+        (ebx7 >> 3) & 1 == 1 and // bmi1
+        (ebx7 >> 8) & 1 == 1; // bmi2
     if (!has_v3) return .x86_64_v2;
+    // Check OS ZMM state (bits 5,6,7 + XMM/YMM = 0xE6) and AVX-512F + BW + VL + VNNI.
+    if ((xcr0 & 0xE6) == 0xE6 and
+        (ebx7 >> 16) & 1 == 1 and // avx512f
+        (ebx7 >> 30) & 1 == 1 and // avx512bw
+        (ebx7 >> 31) & 1 == 1 and // avx512vl
+        (ecx7 >> 11) & 1 == 1) // avx512vnni
+    {
+        return .x86_64_v4_vnni;
+    }
     const has_sha = (ebx7 >> 29) & 1 == 1;
     return if (has_sha) .x86_64_v3_sha else .x86_64_v3;
 }

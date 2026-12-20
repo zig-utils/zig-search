@@ -601,6 +601,7 @@ pub const Collection = struct {
     /// Makes a new collection in `path` under `parent`, which must not hold one already.
     pub fn create(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, schema: Schema, options: Options) !Collection {
         if (schema.fields.len == 0) return error.NoFields;
+        for (schema.vectors) |v| try v.validate();
         var dir = try parent.createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
         errdefer dir.close(io);
         if (dir.access(io, manifest_name, .{})) |_| return error.CollectionExists else |_| {}

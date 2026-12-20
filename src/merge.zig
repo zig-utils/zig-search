@@ -873,13 +873,14 @@ const Merger = struct {
             try putInt(allocator, &footer, u32, @intCast(model.vectors.len));
             for (model.vectors, 0..) |named_vec, v_idx| {
                 const tmpl = &named_vec.index;
+                if (tmpl.m < vector.min_hnsw_m or tmpl.m > vector.max_hnsw_m) return error.InvalidVectorIndex;
                 var vb = vector.Builder.init(allocator, .{
                     .name = named_vec.name,
                     .dims = tmpl.dims,
                     .metric = tmpl.metric,
                     .quantization = tmpl.quantization,
                     .m = tmpl.m,
-                    .ef_construction = 128,
+                    .ef_construction = tmpl.ef_construction,
                 });
                 defer vb.deinit();
                 for (self.sources, self.maps) |source, map| {

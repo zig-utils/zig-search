@@ -34,6 +34,12 @@ inline fn sdot16(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @
 }
 
 pub const magic = "ZVEC0001";
+pub const magic_v2 = "ZVEC0002";
+
+pub const min_hnsw_m: u16 = 4;
+pub const max_hnsw_m: u16 = 128;
+pub const max_ef_construction: u16 = 2048;
+pub const max_dims: u16 = 16384;
 
 pub const Metric = enum(u8) {
     cosine = 0,
@@ -55,6 +61,12 @@ pub const Spec = struct {
     quantization: Quantization = .int8,
     m: u16 = 16,
     ef_construction: u16 = 128,
+
+    pub fn validate(self: Spec) Error!void {
+        if (self.name.len == 0 or self.dims == 0 or self.dims > max_dims) return error.InvalidVectorSpec;
+        if (self.m < min_hnsw_m or self.m > max_hnsw_m) return error.InvalidVectorSpec;
+        if (self.ef_construction < self.m or self.ef_construction > max_ef_construction) return error.InvalidVectorSpec;
+    }
 };
 
 /// Same allow predicate contract as `segment.Allow` (decoupled to avoid circular imports).
@@ -107,6 +119,7 @@ pub const SearchOptions = struct {
 
 pub const Error = error{
     InvalidVectorIndex,
+    InvalidVectorSpec,
     DimensionMismatch,
 };
 
@@ -484,42 +497,161 @@ inline fn dotF32F32Bytes(a: []const u8, b: []const u8, dims: u16) f32 {
     return sum;
 }
 
+/// Direct SIMD L2 squared `sum((q[i] - doc[i])^2)` avoiding `||q||^2 + ||d||^2 - 2*q·d` catastrophic cancellation.
+inline fn l2F32Bytes(q: []const f32, doc_f32: []const u8) f32 {
+    const len = q.len;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var acc1: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 16 <= len) : (i += 16) {
+            const vq0: @Vector(8, f32) = q[i..][0..8].*;
+            const vd0: @Vector(8, f32) = @bitCast(doc_f32[i * 4 ..][0..32].*);
+            const diff0 = vq0 - vd0;
+            acc0 = @mulAdd(@Vector(8, f32), diff0, diff0, acc0);
+
+            const vq1: @Vector(8, f32) = q[i + 8 ..][0..8].*;
+            const vd1: @Vector(8, f32) = @bitCast(doc_f32[(i + 8) * 4 ..][0..32].*);
+            const diff1 = vq1 - vd1;
+            acc1 = @mulAdd(@Vector(8, f32), diff1, diff1, acc1);
+        }
+        while (i + 8 <= len) : (i += 8) {
+            const vq: @Vector(8, f32) = q[i..][0..8].*;
+            const vd: @Vector(8, f32) = @bitCast(doc_f32[i * 4 ..][0..32].*);
+            const diff = vq - vd;
+            acc0 = @mulAdd(@Vector(8, f32), diff, diff, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
+    while (i < len) : (i += 1) {
+        const d: f32 = @bitCast(std.mem.readInt(u32, doc_f32[i * 4 ..][0..4], .little));
+        const diff = q[i] - d;
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+inline fn l2F32F32Bytes(a: []const u8, b: []const u8, dims: u16) f32 {
+    const len: usize = dims;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const va: @Vector(8, f32) = @bitCast(a[i * 4 ..][0..32].*);
+            const vb: @Vector(8, f32) = @bitCast(b[i * 4 ..][0..32].*);
+            const diff = va - vb;
+            acc0 = @mulAdd(@Vector(8, f32), diff, diff, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const va: f32 = @bitCast(std.mem.readInt(u32, a[i * 4 ..][0..4], .little));
+        const vb: f32 = @bitCast(std.mem.readInt(u32, b[i * 4 ..][0..4], .little));
+        const diff = va - vb;
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+inline fn l2F32F16(q: []const f32, doc_f16: []const u8) f32 {
+    const len = q.len;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const raw_u16: @Vector(8, u16) = @bitCast(doc_f16[i * 2 ..][0..16].*);
+            const vf16: @Vector(8, f16) = @bitCast(raw_u16);
+            const vq: @Vector(8, f32) = q[i..][0..8].*;
+            const diff = vq - @as(@Vector(8, f32), @floatCast(vf16));
+            acc0 = @mulAdd(@Vector(8, f32), diff, diff, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const h: f16 = @bitCast(std.mem.readInt(u16, doc_f16[i * 2 ..][0..2], .little));
+        const diff = q[i] - @as(f32, @floatCast(h));
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+inline fn l2F16F16(a: []const u8, b: []const u8, dims: u16) f32 {
+    const len: usize = dims;
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        while (i + 8 <= len) : (i += 8) {
+            const ra: @Vector(8, u16) = @bitCast(a[i * 2 ..][0..16].*);
+            const rb: @Vector(8, u16) = @bitCast(b[i * 2 ..][0..16].*);
+            const va: @Vector(8, f16) = @bitCast(ra);
+            const vb: @Vector(8, f16) = @bitCast(rb);
+            const diff = @as(@Vector(8, f32), @floatCast(va)) - @as(@Vector(8, f32), @floatCast(vb));
+            acc0 = @mulAdd(@Vector(8, f32), diff, diff, acc0);
+        }
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const ha: f16 = @bitCast(std.mem.readInt(u16, a[i * 2 ..][0..2], .little));
+        const hb: f16 = @bitCast(std.mem.readInt(u16, b[i * 2 ..][0..2], .little));
+        const diff = @as(f32, @floatCast(ha)) - @as(f32, @floatCast(hb));
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+inline fn l2F32Int8(q: []const f32, doc_q: []const u8, sb: f32) f32 {
+    const len = q.len;
+    const vsb: @Vector(8, f32) = @splat(sb);
+    var acc0: @Vector(8, f32) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= len) : (i += 8) {
+        const raw: @Vector(8, i8) = @bitCast(doc_q[i..][0..8].*);
+        const vq: @Vector(8, f32) = q[i..][0..8].*;
+        const diff = vq - (@as(@Vector(8, f32), @floatFromInt(raw)) * vsb);
+        acc0 = @mulAdd(@Vector(8, f32), diff, diff, acc0);
+    }
+    var sum: f32 = @reduce(.Add, acc0);
+    while (i < len) : (i += 1) {
+        const di: i8 = @bitCast(doc_q[i]);
+        const diff = q[i] - (@as(f32, @floatFromInt(di)) * sb);
+        sum += diff * diff;
+    }
+    return sum;
+}
+
 inline fn asymmetricDistanceF16(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    _ = q_norm_sq;
+    if (metric == .l2) return l2F32F16(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 2]);
     const dot = dotF32F16(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 2]);
     return switch (metric) {
         .cosine => 1.0 - dot,
         .dot => -dot,
-        .l2 => blk: {
-            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
-            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
-        },
+        .l2 => unreachable,
     };
 }
 
 inline fn asymmetricDistanceF32(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    _ = q_norm_sq;
+    if (metric == .l2) return l2F32Bytes(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 4]);
     const dot = dotF32Bytes(q_norm, doc_bytes[4..][0 .. @as(usize, dims) * 4]);
     return switch (metric) {
         .cosine => 1.0 - dot,
         .dot => -dot,
-        .l2 => blk: {
-            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
-            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
-        },
+        .l2 => unreachable,
     };
 }
 
 /// Asymmetric distance from a prepared f32 query (`q_norm` normalized for cosine, `q_norm_sq` raw norm^2)
 /// to a quantized stored vector `doc_bytes`.
 inline fn asymmetricDistanceInt8(q_norm: []const f32, q_norm_sq: f32, doc_bytes: []const u8, dims: u16, metric: Metric) f32 {
+    _ = q_norm_sq;
     const sb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[0..4], .little));
+    if (metric == .l2) return l2F32Int8(q_norm, doc_bytes[8..][0..dims], sb);
     const dot = dotF32Int8(q_norm, doc_bytes[8..][0..dims]) * sb;
     return switch (metric) {
         .cosine => 1.0 - dot,
         .dot => -dot,
-        .l2 => blk: {
-            const nb: f32 = @bitCast(std.mem.readInt(u32, doc_bytes[4..8], .little));
-            break :blk @max(0.0, q_norm_sq + nb - 2.0 * dot);
-        },
+        .l2 => unreachable,
     };
 }
 
@@ -544,27 +676,21 @@ pub inline fn quantizedDistance(a: []const u8, b: []const u8, dims: u16, metric:
             return @floatFromInt(hammingBytes(a, b));
         },
         .f16 => {
+            if (metric == .l2) return l2F16F16(a[4..], b[4..], dims);
             const dot = dotF16F16(a[4..], b[4..], dims);
             return switch (metric) {
                 .cosine => 1.0 - dot,
                 .dot => -dot,
-                .l2 => blk: {
-                    const na: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
-                    const nb: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
-                    break :blk @max(0.0, na + nb - 2.0 * dot);
-                },
+                .l2 => unreachable,
             };
         },
         .f32 => {
+            if (metric == .l2) return l2F32F32Bytes(a[4..], b[4..], dims);
             const dot = dotF32F32Bytes(a[4..], b[4..], dims);
             return switch (metric) {
                 .cosine => 1.0 - dot,
                 .dot => -dot,
-                .l2 => blk: {
-                    const na: f32 = @bitCast(std.mem.readInt(u32, a[0..4], .little));
-                    const nb: f32 = @bitCast(std.mem.readInt(u32, b[0..4], .little));
-                    break :blk @max(0.0, na + nb - 2.0 * dot);
-                },
+                .l2 => unreachable,
             };
         },
     }
@@ -755,7 +881,7 @@ pub const Builder = struct {
     res_q: std.ArrayList(Candidate) = .empty,
 
     pub fn init(allocator: Allocator, spec: Spec) Builder {
-        const m: u16 = @max(4, spec.m);
+        const m: u16 = std.math.clamp(spec.m, min_hnsw_m, max_hnsw_m);
         const m0: u16 = m * 2;
         const l0_cap: u16 = m0 + 16;
         return .{
@@ -767,7 +893,7 @@ pub const Builder = struct {
             .m0 = m0,
             .l0_cap = l0_cap,
             .l0_stride = @as(usize, l0_cap) + 1,
-            .ef_construction = @max(m0, spec.ef_construction),
+            .ef_construction = std.math.clamp(@max(m0, spec.ef_construction), m0, max_ef_construction),
             .stride = vectorStride(spec.dims, spec.quantization),
             .prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15),
             .ml = 1.0 / @log(@as(f64, @floatFromInt(m))),
@@ -1329,7 +1455,7 @@ pub const Builder = struct {
             }
         }
 
-        const header_len: usize = 24;
+        const header_len: usize = 32;
         const node_to_doc_len = n * 4;
         const vectors_len = n * self.stride;
         const levels_len = std.mem.alignForward(usize, n, 4);
@@ -1341,8 +1467,8 @@ pub const Builder = struct {
         const buf = try allocator.alloc(u8, total);
         var pos: usize = 0;
 
-        // Header (24 bytes)
-        @memcpy(buf[0..8], magic);
+        // Header (32 bytes, ZVEC0002: adds ef_construction + reserved + body CRC32)
+        @memcpy(buf[0..8], magic_v2);
         std.mem.writeInt(u16, buf[8..10], self.dims, .little);
         buf[10] = @backingInt(self.metric);
         buf[11] = @backingInt(self.quantization);
@@ -1350,6 +1476,9 @@ pub const Builder = struct {
         std.mem.writeInt(u16, buf[14..16], self.max_level, .little);
         std.mem.writeInt(u32, buf[16..20], self.entry_point, .little);
         std.mem.writeInt(u32, buf[20..24], @intCast(n), .little);
+        std.mem.writeInt(u16, buf[24..26], self.ef_construction, .little);
+        std.mem.writeInt(u16, buf[26..28], 0, .little);
+        std.mem.writeInt(u32, buf[28..32], 0, .little);
         pos = header_len;
 
         // node_to_doc
@@ -1433,6 +1562,7 @@ pub const Builder = struct {
             }
         }
         std.debug.assert(pos == total);
+        std.mem.writeInt(u32, buf[28..32], std.hash.Crc32.hash(buf[32..]), .little);
         return buf;
     }
 };
@@ -1445,6 +1575,7 @@ pub const Index = struct {
     metric: Metric,
     quantization: Quantization,
     m: u16,
+    ef_construction: u16 = 128,
     max_level: u16,
     entry_point: u32,
     count: u32,
@@ -1459,7 +1590,13 @@ pub const Index = struct {
     total_edges: u32,
 
     pub fn open(data: []const u8) Error!Index {
-        if (data.len < 24 or !std.mem.eql(u8, data[0..8], magic)) return error.InvalidVectorIndex;
+        if (data.len < 24) return error.InvalidVectorIndex;
+        const is_v2 = std.mem.eql(u8, data[0..8], magic_v2);
+        const is_v1 = !is_v2 and std.mem.eql(u8, data[0..8], magic);
+        if (!is_v1 and !is_v2) return error.InvalidVectorIndex;
+        const header_len: usize = if (is_v2) 32 else 24;
+        if (data.len < header_len) return error.InvalidVectorIndex;
+
         const dims = std.mem.readInt(u16, data[8..10], .little);
         const metric = std.enums.fromInt(Metric, data[10]) orelse return error.InvalidVectorIndex;
         const quant = std.enums.fromInt(Quantization, data[11]) orelse return error.InvalidVectorIndex;
@@ -1467,12 +1604,17 @@ pub const Index = struct {
         const max_level = std.mem.readInt(u16, data[14..16], .little);
         const entry_point = std.mem.readInt(u32, data[16..20], .little);
         const n = std.mem.readInt(u32, data[20..24], .little);
-        if (dims == 0 or max_level > 32) return error.InvalidVectorIndex;
+        const ef_construction: u16 = if (is_v2) std.mem.readInt(u16, data[24..26], .little) else 128;
+        if (is_v2) {
+            const expected_crc = std.mem.readInt(u32, data[28..32], .little);
+            if (std.hash.Crc32.hash(data[32..]) != expected_crc) return error.InvalidVectorIndex;
+        }
+        if (dims == 0 or dims > max_dims or m < min_hnsw_m or m > max_hnsw_m or max_level > 32) return error.InvalidVectorIndex;
         if (n > 0 and entry_point >= n) return error.InvalidVectorIndex;
 
         const stride = vectorStride(dims, quant);
         const n_usize: usize = @intCast(n);
-        const off_node_to_doc: usize = 24;
+        const off_node_to_doc: usize = header_len;
         const off_vectors = std.math.add(usize, off_node_to_doc, std.math.mul(usize, n_usize, 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         const off_levels = std.math.add(usize, off_vectors, std.math.mul(usize, n_usize, stride) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         const aligned_n = std.mem.alignForward(usize, n_usize, 4);
@@ -1520,6 +1662,7 @@ pub const Index = struct {
             .metric = metric,
             .quantization = quant,
             .m = m,
+            .ef_construction = if (ef_construction >= m) ef_construction else @max(m * 2, 128),
             .max_level = max_level,
             .entry_point = entry_point,
             .count = n,
@@ -1559,25 +1702,49 @@ pub const Index = struct {
             quantize(query, self.metric, .binary, q_buf);
             return .{ .f32_vec = query, .norm_sq = 0, .bin_bytes = q_buf };
         }
-        var v_norm: @Vector(8, f32) = @splat(0.0);
-        var i: usize = 0;
-        while (i + 8 <= query.len) : (i += 8) {
-            const v: @Vector(8, f32) = query[i..][0..8].*;
-            v_norm = @mulAdd(@Vector(8, f32), v, v, v_norm);
-        }
-        var norm_sq: f32 = @reduce(.Add, v_norm);
-        while (i < query.len) : (i += 1) norm_sq += query[i] * query[i];
-        if (self.metric == .cosine and norm_sq > 0) {
-            const inv_norm = 1.0 / @sqrt(norm_sq);
-            const v_inv: @Vector(8, f32) = @splat(inv_norm);
-            const normed = if (query.len <= stack_f32.len) stack_f32[0..query.len] else try arena.alloc(f32, query.len);
-            var j: usize = 0;
-            while (j + 8 <= query.len) : (j += 8) {
-                const v: @Vector(8, f32) = query[j..][0..8].*;
-                normed[j..][0..8].* = v * v_inv;
+        // Sanitize NaN/±Inf and compute norm in f64 with max_abs scaling so extreme floats
+        // never overflow to Inf or underflow to 0 and poison heap ordering.
+        var max_abs: f32 = 0.0;
+        var has_non_finite = false;
+        for (query) |v| {
+            if (!std.math.isFinite(v)) {
+                has_non_finite = true;
+                continue;
             }
-            while (j < query.len) : (j += 1) normed[j] = query[j] * inv_norm;
+            const a = @abs(v);
+            if (a > max_abs) max_abs = a;
+        }
+        if (max_abs == 0.0) {
+            if (has_non_finite) {
+                const zeroed = if (query.len <= stack_f32.len) stack_f32[0..query.len] else try arena.alloc(f32, query.len);
+                @memset(zeroed, 0.0);
+                return .{ .f32_vec = zeroed, .norm_sq = 0.0, .bin_bytes = &.{} };
+            }
+            return .{ .f32_vec = query, .norm_sq = 0.0, .bin_bytes = &.{} };
+        }
+        const inv_max: f64 = 1.0 / @as(f64, max_abs);
+        var scaled_norm_sq: f64 = 0.0;
+        for (query) |v| {
+            if (!std.math.isFinite(v)) continue;
+            const sv = @as(f64, v) * inv_max;
+            scaled_norm_sq += sv * sv;
+        }
+        const norm_f64 = @sqrt(scaled_norm_sq) * @as(f64, max_abs);
+        const norm_sq_f64 = norm_f64 * norm_f64;
+        const norm_sq: f32 = if (norm_sq_f64 > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(norm_sq_f64);
+
+        if (self.metric == .cosine and norm_f64 > 0.0) {
+            const inv_norm: f64 = 1.0 / norm_f64;
+            const normed = if (query.len <= stack_f32.len) stack_f32[0..query.len] else try arena.alloc(f32, query.len);
+            for (query, normed) |v, *dst| {
+                dst.* = if (std.math.isFinite(v)) @floatCast(@as(f64, v) * inv_norm) else 0.0;
+            }
             return .{ .f32_vec = normed, .norm_sq = 1.0, .bin_bytes = &.{} };
+        }
+        if (has_non_finite) {
+            const clean = if (query.len <= stack_f32.len) stack_f32[0..query.len] else try arena.alloc(f32, query.len);
+            for (query, clean) |v, *dst| dst.* = if (std.math.isFinite(v)) v else 0.0;
+            return .{ .f32_vec = clean, .norm_sq = norm_sq, .bin_bytes = &.{} };
         }
         return .{ .f32_vec = query, .norm_sq = norm_sq, .bin_bytes = &.{} };
     }
@@ -2026,9 +2193,6 @@ pub const Index = struct {
                     }
                 }
                 const stopped = if (options.stop) |s| s.hit else false;
-                if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
-                    return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
-                }
                 for (allowed_hits.items) |*item| {
                     item.dist = asymmetricDistanceInt8(pq.f32_vec, pq.norm_sq, data[off_vecs + @as(usize, item.node) * stride ..][0..stride], dims, metric);
                 }
@@ -2038,6 +2202,9 @@ pub const Index = struct {
                     var keep: usize = 0;
                     while (keep < take and allowed_hits.items[keep].dist <= md) : (keep += 1) {}
                     take = keep;
+                }
+                if (!stopped and options.fallback_scan and take < k) {
+                    return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
                 }
                 const out = try arena.alloc(Hit, take);
                 for (allowed_hits.items[0..take], out) |item, *slot| {
@@ -2121,12 +2288,11 @@ pub const Index = struct {
         }
 
         const stopped = if (options.stop) |s| s.hit else false;
-        if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
-            return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
-        }
-
         if (options.max_distance) |md| {
             while (allowed_hits.items.len > 0 and allowed_hits.items[0].dist > md) _ = maxHeapPop(&allowed_hits);
+        }
+        if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
+            return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
         }
         const out = try arena.alloc(Hit, allowed_hits.items.len);
         var i = out.len;
@@ -2564,4 +2730,48 @@ test "vector f16 and f32 quantization, max_distance cutoff, and Stop deadline" {
         _ = try idx.search(arena, &target, 5, .{ .ef = 48, .stop = &stop });
         try testing.expect(stop.hit);
     }
+}
+
+test "wave 5.2b: spec bounds, NaN/Inf/huge query sanitization, direct L2 accuracy, ef_construction persistence" {
+    const gpa = testing.allocator;
+
+    // 1. Spec validation rejects invalid dims/m/ef_construction.
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 0 }).validate());
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 16385 }).validate());
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 8, .m = 2 }).validate());
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 8, .m = 200 }).validate());
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 8, .m = 16, .ef_construction = 8 }).validate());
+    try testing.expectError(error.InvalidVectorSpec, (Spec{ .name = "v", .dims = 8, .m = 16, .ef_construction = 4096 }).validate());
+    try (Spec{ .name = "v", .dims = 8, .m = 16, .ef_construction = 200 }).validate();
+
+    // 2. Direct L2 avoids catastrophic cancellation on large near-identical vectors, and ZVEC0002 persists ef_construction.
+    var b = Builder.init(gpa, .{ .name = "v", .dims = 8, .metric = .l2, .quantization = .f32, .m = 8, .ef_construction = 177 });
+    defer b.deinit();
+    const base_v = [_]f32{ 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0 };
+    const close_v = [_]f32{ 10000.01, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0 };
+    const far_v = [_]f32{ 10001.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0, 10000.0 };
+    try b.add(1, &close_v);
+    try b.add(2, &far_v);
+    const bytes = try b.finish(gpa);
+    defer gpa.free(bytes);
+
+    const idx = try Index.open(bytes);
+    try testing.expectEqual(@as(u16, 177), idx.ef_construction);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const hits = try idx.search(arena, &base_v, 2, .{ .ef = 32 });
+    try testing.expectEqual(@as(usize, 2), hits.len);
+    try testing.expectEqual(@as(u32, 1), hits[0].doc);
+    // Exact squared diff is 0.01^2 = 0.0001; na + nb - 2*dot would suffer ~64.0 cancellation error!
+    try testing.expect(hits[0].distance < 0.01);
+    try testing.expect(hits[1].distance > 0.9 and hits[1].distance < 1.1);
+
+    // 3. NaN/Inf/huge queries never crash or return NaN distances.
+    const nan_q = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1.0, 0.0, 0.0, 0.0, 0.0 };
+    const nan_hits = try idx.search(arena, &nan_q, 2, .{ .ef = 16 });
+    try testing.expectEqual(@as(usize, 2), nan_hits.len);
+    for (nan_hits) |h| try testing.expect(!std.math.isNan(h.distance));
 }
