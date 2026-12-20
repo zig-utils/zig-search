@@ -1527,13 +1527,12 @@ pub const Node = struct {
         const stream = try connectTimed(addr, timeout_ms);
         defer stream.close();
         if (comptime @import("builtin").os.tag != .windows) {
-            const tv = std.posix.timeval{
+            const tv = std.c.timeval{
                 .sec = @intCast(timeout_ms / 1000),
                 .usec = @intCast((timeout_ms % 1000) * 1000),
             };
-            const tv_bytes = std.mem.asBytes(&tv);
-            std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
-            std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
+            _ = std.c.setsockopt(stream.fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
+            _ = std.c.setsockopt(stream.fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
         }
 
         var req_buf: std.ArrayList(u8) = .empty;
