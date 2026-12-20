@@ -416,9 +416,10 @@ async function loadDataset(args: Args): Promise<DatasetCorpus> {
       const j = next() % stats.documents
       if (j < sampleSize) sample[j] = doc
     }
-    const folded = foldName(String(rec.name ?? name))
+    // MapsHQ's `name` is the abbreviated search form ("hopeman ave"); match the display name and the expansions.
+    const names = [name, ...(Array.isArray(rec.name_alt) ? rec.name_alt : [])].map(n => foldName(String(n)))
     for (const [queryId, target] of Object.entries(DATASET_TARGETS)) {
-      if (doc.country === target.country && folded === target.name && (!best[queryId] || doc.importance > best[queryId]!.importance))
+      if (doc.country === target.country && names.includes(target.name) && (!best[queryId] || doc.importance > best[queryId]!.importance))
         best[queryId] = { id, importance: doc.importance }
     }
     return !(args.datasetLimit && stats.documents >= args.datasetLimit)
