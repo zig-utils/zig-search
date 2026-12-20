@@ -45,6 +45,19 @@ bun run bench/head-to-head.ts --docs 100000 --iters 40 --threads 4 \
 | `--estimated-count` | off | Use `count: false` on `zig-search` native search (off by default so `zig-search` computes exact counts like Typesense) |
 | `--out <path>` | none | Write full machine/config/percentile JSON report to file |
 | `--markdown` | off | Print GitHub-Flavored Markdown tables to stdout |
+| `--dataset <jsonl,...>` | none | Index a real street dataset instead of the synthetic corpus: MapsHQ release `streets-*.jsonl` files (decompressed), comma-separated. Streamed from disk; `--docs` caps the count, otherwise every document is used |
+| `--dataset-name <name>` | `dataset` | Label recorded in the JSON report (for example the MapsHQ release id) |
+
+### Real datasets (MapsHQ releases)
+
+```sh
+# Decompress a release's street files, then index all of them (15M+ documents)
+zstd -d streets-*.jsonl.zst
+bun run bench/head-to-head.ts --dataset streets-eu-central.jsonl,streets-eu-west.jsonl,... \
+  --dataset-name mapshq-2026-12-13.2 --engines zig-search,typesense --threads 4 --out mapshq.json --markdown
+```
+
+Each street maps to the benchmark schema as `name` = `d_street`, `city` = `d_locality`, `country`, `importance` and `location`. The converted corpus is written once to a temporary NDJSON file and streamed to each engine, so the client never holds the corpus in memory. Duplicate ids and rows without a name or location are dropped and counted in the report. Targeted queries keep their shapes; expected hits are resolved from the dataset (for example the highest-importance "Hopeman Close" in GB), importance ranges are rescaled to the dataset's distribution, and a query the dataset cannot answer is reported as unverified instead of aborting the run.
 
 ### Fairness & Verification Guarantees
 
