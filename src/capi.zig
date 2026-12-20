@@ -13,7 +13,7 @@ const Collection = search.collection.Collection;
 const Value = std.json.Value;
 const gpa = std.heap.smp_allocator;
 
-pub const Status = enum(c_int) {
+pub const Status = enum(i32) {
     ok = 0,
     invalid_argument = 1,
     not_found = 2,
@@ -41,13 +41,16 @@ fn setError(msg: []const u8) void {
     last_error_buf[n] = 0;
 }
 
-fn statusFromErr(err: anyerror) Status {
-    setError(@errorName(err));
+fn statusCodeFromErr(err: anyerror) Status {
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.FileNotFound, error.NoCollection => .not_found,
         error.CollectionExists => .exists,
         error.InvalidFilter,
+        error.InvalidRules,
+        error.TooManyFields,
+        error.InvalidVectorSpec,
+        error.InvalidVectorIndex,
         error.UnknownColumn,
         error.WrongType,
         error.NoFields,
@@ -69,6 +72,11 @@ fn statusFromErr(err: anyerror) Status {
         => .invalid_argument,
         else => .io_error,
     };
+}
+
+fn statusFromErr(err: anyerror) Status {
+    if (last_error_buf[0] == 0) setError(@errorName(err));
+    return statusCodeFromErr(err);
 }
 
 export fn zig_search_version_v1() u32 {
@@ -99,6 +107,7 @@ const SchemaTextJson = struct {
     separators: []const u8 = "",
     symbols: []const u8 = "",
     stem: []const u8 = "none",
+    cjk_bigrams: bool = false,
 };
 const SchemaJson = struct {
     id: []const u8 = "id",
@@ -152,6 +161,7 @@ fn openImpl(path: []const u8, schema_c: ?[*:0]const u8) !*Handle {
                     .m = v.m,
                     .ef_construction = v.ef_construction,
                 };
+                try dst.validate();
             }
             const split = std.meta.stringToEnum(search.analysis.Split, parsed.text.split) orelse {
                 setError("unknown split mode");
@@ -171,6 +181,7 @@ fn openImpl(path: []const u8, schema_c: ?[*:0]const u8) !*Handle {
                     .separators = parsed.text.separators,
                     .index_symbols = parsed.text.symbols,
                     .stem = stem,
+                    .cjk_bigrams = parsed.text.cjk_bigrams,
                 },
             };
         }
@@ -196,7 +207,7 @@ export fn zig_search_open_v1(
     path_c: ?[*:0]const u8,
     schema_c: ?[*:0]const u8,
     out_handle: ?*?*Handle,
-) c_int {
+) i32 {
     clearError();
     const path_ptr = path_c orelse {
         setError("path is NULL");
@@ -215,13 +226,7 @@ export fn zig_search_open_v1(
     }
 
     const handle = openImpl(path, schema_c) catch |err| {
-        if (last_error_buf[0] == 0) return @backingInt(statusFromErr(err));
-        return @backingInt(switch (err) {
-            error.OutOfMemory => Status.out_of_memory,
-            error.FileNotFound, error.NoCollection => Status.not_found,
-            error.CollectionExists => Status.exists,
-            else => Status.invalid_argument,
-        });
+        return @backingInt(statusFromErr(err));
     };
     out.* = handle;
     return @backingInt(Status.ok);
@@ -235,7 +240,7 @@ export fn zig_search_close_v1(handle: ?*Handle) void {
     gpa.destroy(h);
 }
 
-export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: usize) c_int {
+export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: usize) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -245,22 +250,55 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
         setError("json_ptr is NULL");
         return @backingInt(Status.invalid_argument);
     };
-    const data = ptr[0..json_len];
+    const data = std.mem.trim(u8, ptr[0..json_len], " \t\r\n");
+    if (data.len == 0) return @backingInt(Status.ok);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Parse into individual JSON document slices: supports NDJSON and pretty-printed single JSON objects.
+    // Pre-validates every document before mutating the collection so bad batches never leave partial writes.
+    var docs: std.ArrayList([]const u8) = .empty;
+    var single_pretty = false;
+    if (std.mem.indexOfScalar(u8, data, '\n') != null) {
+        // Check if the first non-empty line is itself a complete JSON object; if not, treat the payload as one pretty-printed object.
+        var it = std.mem.tokenizeScalar(u8, data, '\n');
+        const first = std.mem.trim(u8, it.next().?, " \t\r");
+        if (first.len > 0 and first[0] == '{' and first[first.len - 1] != '}') {
+            single_pretty = true;
+        }
+    }
+    if (single_pretty or std.mem.indexOfScalar(u8, data, '\n') == null) {
+        _ = (search.document.idOf(a, h.collection.schema, data) catch |err| return @backingInt(statusFromErr(err))) orelse {
+            setError("document missing id");
+            return @backingInt(Status.invalid_argument);
+        };
+        docs.append(a, data) catch return @backingInt(Status.out_of_memory);
+    } else {
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            _ = (search.document.idOf(a, h.collection.schema, line) catch |err| return @backingInt(statusFromErr(err))) orelse {
+                setError("document missing id");
+                return @backingInt(Status.invalid_argument);
+            };
+            docs.append(a, line) catch return @backingInt(Status.out_of_memory);
+        }
+    }
 
     h.writer_lock.lockUncancelable(h.threaded.io());
     defer h.writer_lock.unlock(h.threaded.io());
     var batch = h.collection.beginBatch();
     defer batch.end();
-    var lines = std.mem.tokenizeScalar(u8, data, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        batch.put(line) catch |err| return @backingInt(statusFromErr(err));
+    for (docs.items) |doc| {
+        batch.put(doc) catch |err| return @backingInt(statusFromErr(err));
     }
     return @backingInt(Status.ok);
 }
 
-export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: usize) c_int {
+export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: usize) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -270,13 +308,17 @@ export fn zig_search_delete_v1(handle: ?*Handle, id_ptr: ?[*]const u8, id_len: u
         setError("id_ptr is NULL");
         return @backingInt(Status.invalid_argument);
     };
+    if (id_len == 0) {
+        setError("id is empty");
+        return @backingInt(Status.invalid_argument);
+    }
     h.writer_lock.lockUncancelable(h.threaded.io());
     defer h.writer_lock.unlock(h.threaded.io());
     _ = h.collection.delete(ptr[0..id_len]) catch |err| return @backingInt(statusFromErr(err));
     return @backingInt(Status.ok);
 }
 
-export fn zig_search_commit_v1(handle: ?*Handle) c_int {
+export fn zig_search_commit_v1(handle: ?*Handle) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -289,7 +331,7 @@ export fn zig_search_commit_v1(handle: ?*Handle) c_int {
     return @backingInt(Status.ok);
 }
 
-export fn zig_search_optimize_v1(handle: ?*Handle) c_int {
+export fn zig_search_optimize_v1(handle: ?*Handle) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -308,7 +350,7 @@ export fn zig_search_get_v1(
     id_len: usize,
     out_json: ?*?[*]u8,
     out_len: ?*usize,
-) c_int {
+) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -318,6 +360,10 @@ export fn zig_search_get_v1(
         setError("id_ptr is NULL");
         return @backingInt(Status.invalid_argument);
     };
+    if (id_len == 0) {
+        setError("id is empty");
+        return @backingInt(Status.invalid_argument);
+    }
     const oj = out_json orelse {
         setError("out_json is NULL");
         return @backingInt(Status.invalid_argument);
@@ -372,24 +418,50 @@ const QueryJson = struct {
 };
 
 fn parseSortSpec(s: []const u8) !search.query.SortBy {
+    if (s.len == 0) return error.InvalidFilter;
     if (std.mem.eql(u8, s, "relevance")) return .relevance;
     if (std.mem.indexOfScalar(u8, s, '@')) |at| {
-        const desc = s.len > 0 and s[0] == '-';
+        const desc = s[0] == '-';
         const col = if (desc) s[1..at] else s[0..at];
+        if (col.len == 0) return error.InvalidFilter;
         const coords = s[at + 1 ..];
         const colon = std.mem.indexOfScalar(u8, coords, ':') orelse return error.InvalidFilter;
         const lat = std.fmt.parseFloat(f64, coords[0..colon]) catch return error.InvalidFilter;
         const lng = std.fmt.parseFloat(f64, coords[colon + 1 ..]) catch return error.InvalidFilter;
+        if (!std.math.isFinite(lat) or !std.math.isFinite(lng) or lat < -90.0 or lat > 90.0 or lng < -180.0 or lng > 180.0) {
+            return error.InvalidFilter;
+        }
         return .{ .distance = .{ .column = col, .from = .{ lat, lng }, .descending = desc } };
     }
     if (std.mem.lastIndexOfScalar(u8, s, ':')) |colon| {
         const col = s[0..colon];
         const dir = s[colon + 1 ..];
+        if (col.len == 0) return error.InvalidFilter;
         if (std.mem.eql(u8, dir, "desc")) return .{ .column = .{ .name = col, .descending = true } };
         if (std.mem.eql(u8, dir, "asc")) return .{ .column = .{ .name = col, .descending = false } };
+        return error.InvalidFilter;
     }
-    if (s.len > 1 and s[0] == '-') return .{ .column = .{ .name = s[1..], .descending = true } };
+    if (s[0] == '-') {
+        if (s.len == 1) return error.InvalidFilter;
+        return .{ .column = .{ .name = s[1..], .descending = true } };
+    }
     return .{ .column = .{ .name = s, .descending = false } };
+}
+
+fn appendJsonFloat(a: std.mem.Allocator, out: *std.ArrayList(u8), v: f64) !void {
+    if (std.math.isFinite(v)) {
+        try out.print(a, "{d}", .{v});
+    } else {
+        try out.appendSlice(a, "null");
+    }
+}
+
+fn appendJsonFloat6(a: std.mem.Allocator, out: *std.ArrayList(u8), v: f32) !void {
+    if (std.math.isFinite(v)) {
+        try out.print(a, "{d:.6}", .{v});
+    } else {
+        try out.appendSlice(a, "null");
+    }
 }
 
 fn appendU64(a: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
@@ -434,10 +506,13 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
     if (i >= raw.len or raw[i] != '{') return null;
     i += 1;
     var q = QueryJson{};
+    var seen_mask: u32 = 0;
+    var expect_field = false;
     while (true) {
         while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
         if (i >= raw.len) return null;
         if (raw[i] == '}') {
+            if (expect_field) return null; // Reject trailing comma
             i += 1;
             while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
             return if (i == raw.len) q else null;
@@ -445,8 +520,8 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
         if (raw[i] != '"') return null;
         i += 1;
         const ks = i;
-        while (i < raw.len and raw[i] != '"' and raw[i] != '\\') : (i += 1) {}
-        if (i >= raw.len or raw[i] == '\\') return null;
+        while (i < raw.len and raw[i] != '"' and raw[i] != '\\' and raw[i] >= 0x20) : (i += 1) {}
+        if (i >= raw.len or raw[i] != '"') return null;
         const key = raw[ks..i];
         i += 1;
         while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
@@ -455,6 +530,7 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
         while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
         if (i >= raw.len) return null;
 
+        var bit: u32 = 0;
         if (raw[i] == '"') {
             i += 1;
             const vs = i;
@@ -463,19 +539,24 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
             const sv = raw[vs..i];
             i += 1;
             if (std.mem.eql(u8, key, "q")) {
+                bit = 1 << 0;
                 q.q = sv;
             } else if (std.mem.eql(u8, key, "filter")) {
+                bit = 1 << 1;
                 q.filter = sv;
             } else if (std.mem.eql(u8, key, "group_by")) {
+                bit = 1 << 2;
                 q.group_by = sv;
             } else return null;
         } else if (raw[i] == '[') {
             i += 1;
             var list: std.ArrayList([]const u8) = .empty;
+            var expect_elem = false;
             while (true) {
                 while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
                 if (i >= raw.len) return null;
                 if (raw[i] == ']') {
+                    if (expect_elem) return null; // Reject trailing comma
                     i += 1;
                     break;
                 }
@@ -490,6 +571,7 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
                 if (i >= raw.len) return null;
                 if (raw[i] == ',') {
                     i += 1;
+                    expect_elem = true;
                     continue;
                 }
                 if (raw[i] == ']') {
@@ -499,46 +581,64 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
                 return null;
             }
             if (std.mem.eql(u8, key, "fields")) {
+                bit = 1 << 3;
                 q.fields = list.items;
             } else if (std.mem.eql(u8, key, "sort")) {
+                bit = 1 << 4;
                 q.sort = list.items;
             } else if (std.mem.eql(u8, key, "facets")) {
+                bit = 1 << 5;
                 q.facets = list.items;
             } else return null;
         } else if (raw[i] >= '0' and raw[i] <= '9') {
             const ns = i;
             while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {}
+            // Reject leading zeros (RFC 8259) or floats/exponents (defer to std.json).
+            if (raw[ns] == '0' and i - ns > 1) return null;
+            if (i < raw.len and (raw[i] == '.' or raw[i] == 'e' or raw[i] == 'E')) return null;
             const num = std.fmt.parseInt(usize, raw[ns..i], 10) catch return null;
             if (std.mem.eql(u8, key, "limit")) {
+                bit = 1 << 6;
                 q.limit = num;
             } else if (std.mem.eql(u8, key, "offset")) {
+                bit = 1 << 7;
                 q.offset = num;
             } else if (std.mem.eql(u8, key, "typos")) {
                 if (num > 255) return null;
+                bit = 1 << 8;
                 q.typos = @intCast(num);
             } else if (std.mem.eql(u8, key, "group_limit")) {
+                bit = 1 << 9;
                 q.group_limit = num;
             } else return null;
         } else if (std.mem.startsWith(u8, raw[i..], "true")) {
             i += 4;
             if (std.mem.eql(u8, key, "prefix")) {
+                bit = 1 << 10;
                 q.prefix = true;
             } else if (std.mem.eql(u8, key, "count")) {
+                bit = 1 << 11;
                 q.count = true;
             } else return null;
         } else if (std.mem.startsWith(u8, raw[i..], "false")) {
             i += 5;
             if (std.mem.eql(u8, key, "prefix")) {
+                bit = 1 << 10;
                 q.prefix = false;
             } else if (std.mem.eql(u8, key, "count")) {
+                bit = 1 << 11;
                 q.count = false;
             } else return null;
         } else return null;
+
+        if ((seen_mask & bit) != 0) return null; // Reject duplicate keys (defer to std.json)
+        seen_mask |= bit;
 
         while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
         if (i >= raw.len) return null;
         if (raw[i] == ',') {
             i += 1;
+            expect_field = true;
             continue;
         }
         if (raw[i] == '}') {
@@ -600,8 +700,12 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
                 if (i > 0) try out.append(a, ',');
                 try out.appendSlice(a, "{\"document\":");
                 try out.appendSlice(a, hit.document);
-                try out.print(a, ",\"hybrid_score\":{d:.6}", .{hit.score});
-                if (hit.vector_distance) |d| try out.print(a, ",\"vector_distance\":{d:.6}", .{d});
+                try out.appendSlice(a, ",\"hybrid_score\":");
+                try appendJsonFloat6(a, &out, hit.score);
+                if (hit.vector_distance) |d| {
+                    try out.appendSlice(a, ",\"vector_distance\":");
+                    try appendJsonFloat6(a, &out, d);
+                }
                 try out.append(a, '}');
             }
             try out.appendSlice(a, "]}");
@@ -619,7 +723,9 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             if (i > 0) try out.append(a, ',');
             try out.appendSlice(a, "{\"document\":");
             try out.appendSlice(a, hit.document);
-            try out.print(a, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
+            try out.appendSlice(a, ",\"vector_distance\":");
+            try appendJsonFloat6(a, &out, hit.distance);
+            try out.append(a, '}');
         }
         try out.appendSlice(a, "]}");
         return gpa.dupe(u8, out.items);
@@ -691,9 +797,17 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             }
             try out.append(a, ']');
             if (facet.stats) |st| if (st.count > 0) {
-                try out.print(a, ",\"stats\":{{\"min\":{d},\"max\":{d},\"sum\":{d},\"avg\":{d},\"count\":{d}}}", .{
-                    st.min, st.max, st.sum, st.sum / @as(f64, @floatFromInt(st.count)), st.count,
-                });
+                try out.appendSlice(a, ",\"stats\":{\"min\":");
+                try appendJsonFloat(a, &out, st.min);
+                try out.appendSlice(a, ",\"max\":");
+                try appendJsonFloat(a, &out, st.max);
+                try out.appendSlice(a, ",\"sum\":");
+                try appendJsonFloat(a, &out, st.sum);
+                try out.appendSlice(a, ",\"avg\":");
+                try appendJsonFloat(a, &out, st.sum / @as(f64, @floatFromInt(st.count)));
+                try out.appendSlice(a, ",\"count\":");
+                try appendU64(a, &out, st.count);
+                try out.append(a, '}');
             };
             try out.append(a, '}');
         }
@@ -709,7 +823,7 @@ export fn zig_search_search_v1(
     query_len: usize,
     out_json: ?*?[*]u8,
     out_len: ?*usize,
-) c_int {
+) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -737,7 +851,7 @@ export fn zig_search_stats_v1(
     handle: ?*Handle,
     out_json: ?*?[*]u8,
     out_len: ?*usize,
-) c_int {
+) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");
@@ -763,7 +877,7 @@ export fn zig_search_stats_v1(
     return @backingInt(Status.ok);
 }
 
-export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) c_int {
+export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) i32 {
     clearError();
     const h = handle orelse {
         setError("handle is NULL");

@@ -3,8 +3,35 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <process.h>
+#define getpid_compat() ((unsigned long)_getpid())
+#else
+#include <dirent.h>
+#include <unistd.h>
+#define getpid_compat() ((unsigned long)getpid())
+#endif
 
 #include "zig_search.h"
+
+static void remove_dir_simple(const char *dir) {
+#if !defined(_WIN32)
+  DIR *d = opendir(dir);
+  if (d) {
+    struct dirent *ent;
+    char child[512];
+    while ((ent = readdir(d)) != NULL) {
+      if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+      snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
+      unlink(child);
+    }
+    closedir(d);
+    rmdir(dir);
+  }
+#else
+  (void)dir;
+#endif
+}
 
 /* Bounded substring search for non-NUL-terminated buffers returned by the C ABI. */
 static int contains_bytes(const uint8_t *haystack, size_t hay_len, const char *needle) {
@@ -20,11 +47,14 @@ static int contains_bytes(const uint8_t *haystack, size_t hay_len, const char *n
 int main(void) {
   if (zig_search_version_v1() > 999999u) return 1;
 
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
   unsigned long tag = (unsigned long)time(NULL);
-  char path[256];
-  snprintf(path, sizeof(path), "/tmp/zig_search_c_smoke_%lu", tag);
-  char snap[256];
-  snprintf(snap, sizeof(snap), "/tmp/zig_search_c_smoke_snap_%lu", tag);
+  unsigned long pid = getpid_compat();
+  char path[384];
+  snprintf(path, sizeof(path), "%s/zig_search_c_smoke_%lu_%lu", tmp, tag, pid);
+  char snap[384];
+  snprintf(snap, sizeof(snap), "%s/zig_search_c_smoke_snap_%lu_%lu", tmp, tag, pid);
 
   const char *schema =
       "{\"fields\":[\"title\"],\"columns\":[{\"name\":\"year\",\"type\":\"int\"}],"
@@ -71,5 +101,7 @@ int main(void) {
   if (zig_search_optimize_v1(col) != ZIG_SEARCH_OK) return 16;
 
   zig_search_close_v1(col);
+  remove_dir_simple(snap);
+  remove_dir_simple(path);
   return 0;
 }

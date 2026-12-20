@@ -15,7 +15,9 @@
 extern "C" {
 #endif
 
-typedef enum zig_search_status {
+typedef int32_t zig_search_status;
+
+enum {
   ZIG_SEARCH_OK = 0,
   ZIG_SEARCH_INVALID_ARGUMENT = 1,
   ZIG_SEARCH_NOT_FOUND = 2,
@@ -23,7 +25,7 @@ typedef enum zig_search_status {
   ZIG_SEARCH_IO_ERROR = 4,
   ZIG_SEARCH_OUT_OF_MEMORY = 5,
   ZIG_SEARCH_INTERNAL = 6
-} zig_search_status;
+};
 
 typedef struct zig_search_collection zig_search_collection;
 

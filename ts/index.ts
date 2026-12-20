@@ -21,6 +21,7 @@ export function platformSlug(): string | null {
     'linux-arm64': 'linux-arm64',
     'linux-x64': 'linux-x64',
     'win32-x64': 'windows-x64',
+    'win32-arm64': 'windows-arm64',
     'freebsd-x64': 'freebsd-x64',
   }
   return slugs[key] ?? null
@@ -144,7 +145,7 @@ export interface VectorSchema {
   name: string
   dims: number
   metric?: 'cosine' | 'dot' | 'l2'
-  quantization?: 'int8' | 'binary'
+  quantization?: 'int8' | 'binary' | 'f16' | 'f32'
   m?: number
   ef_construction?: number
 }
@@ -154,7 +155,7 @@ export interface CollectionSchema {
   fields: string[]
   columns?: ColumnSchema[]
   vectors?: VectorSchema[]
-  text?: { split?: 'punctuation' | 'whitespace', separators?: string, symbols?: string, stem?: string }
+  text?: { split?: 'punctuation' | 'whitespace', separators?: string, symbols?: string, stem?: string, cjk_bigrams?: boolean }
   sync?: boolean
 }
 
@@ -171,7 +172,7 @@ export interface SearchQuery {
   group_by?: string
   group_limit?: number
   count?: boolean
-  vector?: { field: string, values: number[], k?: number, ef?: number }
+  vector?: { field: string, values: number[], k?: number, ef?: number, max_distance?: number }
   hybrid?: { alpha?: number, rrf_k?: number, candidates?: number }
 }
 
@@ -197,8 +198,8 @@ export interface EmbeddedSearchResult<T = Record<string, unknown>> {
   facets?: Array<{
     column: string
     distinct: number
-    values: Array<{ value: string | number, count: number }>
-    stats?: { min: number, max: number, sum: number, avg: number, count: number }
+    values: Array<{ value: string | number | null, count: number }>
+    stats?: { min: number | null, max: number | null, sum: number | null, avg: number | null, count: number }
   }>
 }
 
@@ -224,6 +225,10 @@ export class EmbeddedCollection {
     )
     check(status)
     return new EmbeddedCollection(outHandle[0]!, path)
+  }
+
+  get isClosed(): boolean {
+    return this.closed
   }
 
   private ensureOpen(): bigint {
@@ -334,8 +339,9 @@ export class EmbeddedEngine {
     const real = this.resolveName(name)
     assertValidName(real)
     let col = this.collections.get(real)
-    if (!col) {
-      col = EmbeddedCollection.open(join(this.dataDir, real), schema ? { sync: this.sync, ...schema } : undefined)
+    if (!col || col.isClosed) {
+      const resolvedSchema = schema ? { ...schema, sync: schema.sync ?? this.sync } : undefined
+      col = EmbeddedCollection.open(join(this.dataDir, real), resolvedSchema)
       this.collections.set(real, col)
     }
     return col
@@ -360,22 +366,24 @@ export class EmbeddedEngine {
   }
 
   dropCollection(name: string): void {
-    const real = this.resolveName(name)
-    assertValidName(real)
-    const col = this.collections.get(real)
+    assertValidName(name)
+    if (this.aliases.has(name) && !existsSync(join(this.dataDir, name, 'MANIFEST'))) {
+      throw new Error(`zig-search: "${name}" is an alias; call deleteAlias("${name}") instead of dropCollection`)
+    }
+    const col = this.collections.get(name)
     if (col) {
       col.close()
-      this.collections.delete(real)
+      this.collections.delete(name)
     }
     let changed = false
     for (const [alias, target] of [...this.aliases.entries()]) {
-      if (target === real) {
+      if (target === name) {
         this.aliases.delete(alias)
         changed = true
       }
     }
     if (changed) this.saveAliases()
-    rmSync(join(this.dataDir, real), { recursive: true, force: true })
+    rmSync(join(this.dataDir, name), { recursive: true, force: true })
   }
 
   upsertAlias(alias: string, target: string): { alias: string, index: string } {

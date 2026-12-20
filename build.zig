@@ -71,7 +71,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (lto) load_exe.lto = .full;
-    b.installArtifact(load_exe);
     const run_load = b.addRunArtifact(load_exe);
     run_load.addPassthruArgs();
     b.step("load", "Ask a running server so many searches a second").dependOn(&run_load.step);
@@ -123,13 +122,23 @@ pub fn build(b: *std.Build) void {
 
     // Deterministic fuzzing: `zig build fuzz -Dfuzz-iterations=100000 -Dfuzz-seed=1`.
     // The same target also runs under Zig's coverage-guided fuzzer: `zig build test --fuzz`.
+    const fuzz_optimize: std.lang.Optimize = if (optimize == .debug) .safe else optimize;
+    const fuzz_lib_mod = if (fuzz_optimize == optimize) lib_mod else blk: {
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = fuzz_optimize,
+        });
+        m.addOptions("build_options", options);
+        break :blk m;
+    };
     const fuzz_exe = b.addExecutable(.{
         .name = "fuzz",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/fuzz.zig"),
             .target = target,
-            .optimize = if (optimize == .debug) .safe else optimize,
-            .imports = &.{.{ .name = "search", .module = lib_mod }},
+            .optimize = fuzz_optimize,
+            .imports = &.{.{ .name = "search", .module = fuzz_lib_mod }},
         }),
     });
     const run_fuzz = b.addRunArtifact(fuzz_exe);
@@ -142,6 +151,19 @@ pub fn build(b: *std.Build) void {
     // so it is only fetched when this step runs.
     const bench_step = b.step("bench", "Run benchmarks and write a JSON result file");
     if (b.lazyDependency("bench", .{ .target = target, .optimize = .fast })) |bench_dep| {
+        const bench_lib_mod = if (optimize == .fast) lib_mod else blk: {
+            const m = b.createModule(.{
+                .root_source_file = b.path("src/lib.zig"),
+                .target = target,
+                .optimize = .fast,
+                .strip = true,
+                .unwind_tables = .none,
+                .error_tracing = false,
+                .omit_frame_pointer = true,
+            });
+            m.addOptions("build_options", options);
+            break :blk m;
+        };
         const bench_exe = b.addExecutable(.{
             .name = "bench",
             .root_module = b.createModule(.{
@@ -149,7 +171,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = .fast,
                 .imports = &.{
-                    .{ .name = "search", .module = lib_mod },
+                    .{ .name = "search", .module = bench_lib_mod },
                     .{ .name = "bench", .module = bench_dep.module("bench") },
                 },
             }),
