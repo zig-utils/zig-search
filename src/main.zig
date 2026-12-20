@@ -350,7 +350,9 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{ .sync = args.sync });
         defer collection.close();
         const info = try search.snapshot.create(init.arena.allocator(), init.io, &collection, std.Io.Dir.cwd(), args.plain[1]);
-        try out.print("snapshot written to {s} ({d} files, {d} bytes)\n", .{ args.plain[1], info.files, info.bytes });
+        var total_bytes: u64 = 0;
+        for (info.files) |f| total_bytes += f.size;
+        try out.print("snapshot written to {s} ({d} files, {d} bytes)\n", .{ args.plain[1], info.files.len, total_bytes });
     } else if (std.mem.eql(u8, command, "restore") and args.count == 2) {
         try search.snapshot.restore(init.io, std.Io.Dir.cwd(), args.plain[0], std.Io.Dir.cwd(), args.plain[1]);
         try out.print("restored {s} -> {s}\n", .{ args.plain[0], args.plain[1] });
