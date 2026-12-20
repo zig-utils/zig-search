@@ -416,6 +416,17 @@ function processRssBytes(pid: number): number {
   return Number.isFinite(kb) ? kb * 1024 : 0
 }
 
+/** Peak resident set (VmHWM) on Linux; 0 where /proc is unavailable. */
+function processPeakRssBytes(pid: number): number {
+  try {
+    const m = /^VmHWM:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))
+    return m ? Number(m[1]) * 1024 : 0
+  }
+  catch {
+    return 0
+  }
+}
+
 function percentile(sorted: number[], p: number): number {
   if (!sorted.length) return 0
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
@@ -506,6 +517,7 @@ interface EngineResult {
   importDocsPerSec: number
   rssAfterImportBytes: number
   rssAfterQueriesBytes: number
+  peakRssBytes: number
   diskBytes: number
   queries: Record<string, QueryMetrics>
   mixed: QueryMetrics
@@ -791,6 +803,8 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
+    const peakRssBytes = processPeakRssBytes(proc.pid!)
+
     return {
       engine: 'zig-search',
       version,
@@ -802,6 +816,7 @@ async function benchZigSearch(args: Args, ndjson: string[], mixedQueries: QueryS
       importDocsPerSec,
       rssAfterImportBytes,
       rssAfterQueriesBytes,
+      peakRssBytes,
       diskBytes,
       queries,
       mixed,
@@ -952,6 +967,8 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
 
     const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
 
+    const peakRssBytes = proc?.pid ? processPeakRssBytes(proc.pid) : 0
+
     if (external) {
       await fetch(`${url}/collections/${colName}`, { method: 'DELETE', headers }).catch(() => {})
     }
@@ -967,6 +984,7 @@ async function benchTypesense(args: Args, ndjson: string[], mixedQueries: QueryS
       importDocsPerSec,
       rssAfterImportBytes,
       rssAfterQueriesBytes,
+      peakRssBytes,
       diskBytes,
       queries,
       mixed,
@@ -1138,6 +1156,8 @@ async function benchMeilisearch(args: Args, meiliNdjson: string[], mixedQueries:
 
     const rssAfterQueriesBytes = proc?.pid ? processRssBytes(proc.pid) : 0
 
+    const peakRssBytes = proc?.pid ? processPeakRssBytes(proc.pid) : 0
+
     if (external) {
       await fetch(`${url}/indexes/${indexUid}`, { method: 'DELETE', headers }).catch(() => {})
     }
@@ -1153,6 +1173,7 @@ async function benchMeilisearch(args: Args, meiliNdjson: string[], mixedQueries:
       importDocsPerSec,
       rssAfterImportBytes,
       rssAfterQueriesBytes,
+      peakRssBytes,
       diskBytes,
       queries,
       mixed,
@@ -1302,6 +1323,8 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
+    const peakRssBytes = processPeakRssBytes(proc.pid!)
+
     return {
       engine: 'zig-search (Typesense API)',
       version,
@@ -1313,6 +1336,7 @@ async function benchZigSearchTypesenseApi(args: Args, ndjson: string[], mixedQue
       importDocsPerSec,
       rssAfterImportBytes,
       rssAfterQueriesBytes,
+      peakRssBytes,
       diskBytes,
       queries,
       mixed,
@@ -1471,6 +1495,8 @@ async function benchZigSearchMeilisearchApi(args: Args, meiliNdjson: string[], m
 
     const rssAfterQueriesBytes = processRssBytes(proc.pid!)
 
+    const peakRssBytes = processPeakRssBytes(proc.pid!)
+
     return {
       engine: 'zig-search (Meilisearch API)',
       version,
@@ -1482,6 +1508,7 @@ async function benchZigSearchMeilisearchApi(args: Args, meiliNdjson: string[], m
       importDocsPerSec,
       rssAfterImportBytes,
       rssAfterQueriesBytes,
+      peakRssBytes,
       diskBytes,
       queries,
       mixed,
@@ -1519,6 +1546,8 @@ function renderMarkdown(engines: EngineResult[], args: Args): string {
   lines.push(`| Bulk index (${args.docs.toLocaleString()} docs) | ${engines.map(e => `${(e.importTimeMs / 1000).toFixed(2)} s (${e.importDocsPerSec.toLocaleString()} docs/s)`).join(' | ')} |`)
   lines.push(`| RAM (RSS after indexing) | ${engines.map(e => fmtMb(e.rssAfterImportBytes)).join(' | ')} |`)
   lines.push(`| RAM (RSS after queries) | ${engines.map(e => fmtMb(e.rssAfterQueriesBytes)).join(' | ')} |`)
+  if (engines.some(e => e.peakRssBytes > 0))
+    lines.push(`| RAM (peak RSS, import + queries) | ${engines.map(e => fmtMb(e.peakRssBytes)).join(' | ')} |`)
   lines.push(`| Index size on disk | ${engines.map(e => fmtMb(e.diskBytes)).join(' | ')} |`)
   if (engines.some(e => e.liveUpsert)) {
     lines.push(`| Live 1-doc upsert (p50 / p95) | ${engines.map(e => e.liveUpsert ? `${fmtMs(e.liveUpsert.p50Ms)} / ${fmtMs(e.liveUpsert.p95Ms)}` : 'n/a').join(' | ')} |`)
