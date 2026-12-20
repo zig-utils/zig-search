@@ -2045,6 +2045,10 @@ pub const Call = struct {
         }
         const what = path[1];
         const rest = path[2..];
+        if (std.mem.eql(u8, what, "openapi.json") and rest.len == 0) {
+            if (req.method != .GET) return error.MethodNotAllowed;
+            return text(self.res, openapi_spec);
+        }
         if (std.mem.eql(u8, what, "namespaces")) return self.namespaces(rest);
         if (std.mem.eql(u8, what, "keys")) return self.keys(rest);
         if (std.mem.eql(u8, what, "aliases")) return self.aliases(rest);
@@ -3067,6 +3071,7 @@ pub const Call = struct {
         alpha: f32 = 0.5,
         rrf_k: f32 = 60.0,
         candidates: usize = 64,
+        method: ?[]const u8 = null,
     };
 
     const Asked = struct {
@@ -3080,6 +3085,12 @@ pub const Call = struct {
         group_by: ?[]const u8 = null,
         group_limit: usize = 1,
         count: bool = false,
+        bm25: bool = false,
+        infix: ?[]const u8 = null,
+        drop_words: ?bool = null,
+        split_join: ?bool = null,
+        explain: bool = false,
+        field_weights: []const f32 = &.{},
         timeout_ms: ?u64 = null,
         vector: ?AskedVector = null,
         hybrid: ?AskedHybrid = null,
@@ -3221,6 +3232,16 @@ pub const Call = struct {
                 out.group_limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidParameter;
             } else if (std.mem.eql(u8, param.key, "count")) {
                 out.count = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "bm25")) {
+                out.bm25 = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "explain")) {
+                out.explain = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "infix")) {
+                out.infix = value;
+            } else if (std.mem.eql(u8, param.key, "drop_words")) {
+                out.drop_words = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "split_join")) {
+                out.split_join = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "timeout_ms")) {
                 out.timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidParameter;
             }
@@ -3234,8 +3255,21 @@ pub const Call = struct {
             self.detail = "limit, offset or typos is larger than this node allows.";
             return error.InvalidParameter;
         }
+        const infix_mode: search.segment.Infix = if (from.infix) |m| blk: {
+            if (std.ascii.eqlIgnoreCase(m, "always")) break :blk .always;
+            if (std.ascii.eqlIgnoreCase(m, "fallback")) break :blk .fallback;
+            if (std.ascii.eqlIgnoreCase(m, "off")) break :blk .off;
+            return error.InvalidParameter;
+        } else .off;
         var options = search.query.Options{
-            .search = .{ .typos = from.typos },
+            .search = .{
+                .typos = from.typos,
+                .bm25 = from.bm25,
+                .infix = infix_mode,
+                .drop_words = from.drop_words orelse true,
+                .split_join = from.split_join orelse true,
+                .field_weights = from.field_weights,
+            },
             .limit = from.limit,
             .offset = from.offset,
             .group_by = if (from.group_by) |column| (if (column.len == 0) null else column) else null,
@@ -3342,12 +3376,17 @@ pub const Call = struct {
         if (from.vector) |vec| {
             if (from.q.len > 0 or from.hybrid != null) {
                 const hyb = from.hybrid orelse AskedHybrid{};
+                const fusion_method: search.vector.FusionMethod = if (hyb.method) |m| blk: {
+                    if (std.ascii.eqlIgnoreCase(m, "linear_minmax") or std.ascii.eqlIgnoreCase(m, "minmax")) break :blk .linear_minmax;
+                    if (std.ascii.eqlIgnoreCase(m, "dbsf")) break :blk .dbsf;
+                    break :blk .rrf;
+                } else .rrf;
                 const hres = try entry.collection.hybridFind(self.arena, from.q, vec.field, vec.values, .{
                     .query = options,
                     .ef = vec.ef,
                     .max_distance = vec.max_distance,
                     .candidates = hyb.candidates,
-                    .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
+                    .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k, .method = fusion_method },
                 });
                 if (hres.partial) add(&node.metrics.partial, 1);
                 try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ hres.found, hres.found_exact, hres.partial });
@@ -3409,7 +3448,26 @@ pub const Call = struct {
             try appendU64(res.gpa, &res.body, hit.score.attribute);
             try text(res, ",\"inexact\":");
             try appendU64(res.gpa, &res.body, hit.score.inexact);
-            try text(res, "}}");
+            try text(res, "}");
+            if (from.explain) {
+                if (try search.document.idOf(self.arena, entry.collection.schema, hit.document)) |doc_id| {
+                    if (try entry.collection.explain(self.arena, from.q, doc_id, options.search)) |exp| {
+                        try print(res, ",\"_explain\":{{\"score_key\":{d},\"bm25_total\":{d:.6},\"words\":[", .{ exp.score_key, exp.bm25_total });
+                        for (exp.words, 0..) |w, wi| {
+                            if (wi > 0) try text(res, ",");
+                            try text(res, "{\"word\":");
+                            try string(res, w.word);
+                            try text(res, ",\"field\":");
+                            try string(res, w.field);
+                            try print(res, ",\"df\":{d},\"idf\":{d:.6},\"tf\":{d},\"typos\":{d},\"exact\":{},\"bm25\":{d:.6}}}", .{
+                                w.df, w.idf, w.tf, w.typos, w.exact, w.bm25,
+                            });
+                        }
+                        try text(res, "]}");
+                    }
+                }
+            }
+            try text(res, "}");
         }
         try text(res, "]");
         if (options.group_by != null) {
@@ -3713,6 +3771,40 @@ pub const Call = struct {
     fn processRssBytes() u64 {
         const builtin = @import("builtin");
         if (comptime builtin.os.tag == .windows) return 0;
+        if (comptime builtin.os.tag == .linux) {
+            // Read live resident set size in pages from `/proc/self/statm` (2nd field).
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var buf: [128]u8 = undefined;
+            if (std.Io.Dir.cwd().readFile(io, "/proc/self/statm", &buf)) |data| {
+                var it = std.mem.tokenizeScalar(u8, std.mem.trim(u8, data, " \t\r\n"), ' ');
+                _ = it.next();
+                if (it.next()) |rss_pages_str| {
+                    if (std.fmt.parseInt(u64, rss_pages_str, 10)) |pages| {
+                        return pages * std.heap.pageSize();
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else if (comptime builtin.os.tag.isDarwin()) {
+            // Live resident_size via mach_task_basic_info (flavor 20).
+            const MachTaskBasicInfo = extern struct {
+                virtual_size: u64,
+                resident_size: u64,
+                resident_size_max: u64,
+                user_time: [2]i32,
+                system_time: [2]i32,
+                policy: i32,
+                suspend_count: i32,
+            };
+            const mach = struct {
+                extern "c" fn mach_task_self() u32;
+                extern "c" fn task_info(target_task: u32, flavor: i32, info: *anyopaque, count: *u32) i32;
+            };
+            var info: MachTaskBasicInfo = std.mem.zeroes(MachTaskBasicInfo);
+            var count: u32 = @sizeOf(MachTaskBasicInfo) / @sizeOf(u32);
+            if (mach.task_info(mach.mach_task_self(), 20, &info, &count) == 0 and info.resident_size > 0) {
+                return info.resident_size;
+            }
+        }
         const raw = std.posix.getrusage(0).maxrss;
         if (raw <= 0) return 0;
         const mult: u64 = if (comptime builtin.os.tag == .macos) 1 else 1024;
@@ -4926,6 +5018,36 @@ test "raft live 3-node loopback HTTP cluster elects leader, forwards follower wr
     try testing.expectEqual(@as(u16, 200), alias_put.status);
 }
 
+const openapi_spec =
+    \\{"openapi":"3.1.0","info":{"title":"zig-search API","version":"0.1.0","description":"Single-binary embedded & distributed search engine with native, Typesense 30.x, and Meilisearch 1.12+ APIs."},"paths":{
+    \\"/health":{"get":{"summary":"Liveness check","responses":{"200":{"description":"OK"}}}},
+    \\"/ready":{"get":{"summary":"Readiness and Raft leader check","responses":{"200":{"description":"Ready"},"503":{"description":"Draining or no Raft leader"}}}},
+    \\"/metrics":{"get":{"summary":"Prometheus metrics","responses":{"200":{"description":"Prometheus exposition format"}}}},
+    \\"/v1/openapi.json":{"get":{"summary":"OpenAPI 3.1 specification","responses":{"200":{"description":"OpenAPI JSON"}}}},
+    \\"/v1/collections":{"get":{"summary":"List collections"},"post":{"summary":"Create collection"}},
+    \\"/v1/collections/{name}":{"get":{"summary":"Describe collection"},"put":{"summary":"Create collection"},"delete":{"summary":"Drop collection"}},
+    \\"/v1/collections/{name}/documents":{"post":{"summary":"Index NDJSON documents"},"get":{"summary":"Paginate documents"}},
+    \\"/v1/collections/{name}/documents/{id}":{"get":{"summary":"Get document"},"put":{"summary":"Put document"},"delete":{"summary":"Delete document"}},
+    \\"/v1/collections/{name}/search":{"get":{"summary":"Search collection (supports bm25, explain, infix, consistency=linearizable)"},"post":{"summary":"Search, vector kNN, or hybrid (RRF, linear_minmax, dbsf)"}},
+    \\"/v1/collections/{name}/snapshot":{"post":{"summary":"Create consistent snapshot"}},
+    \\"/v1/collections/{name}/restore":{"post":{"summary":"Restore snapshot"}},
+    \\"/v1/aliases/{name}":{"put":{"summary":"Set collection alias"},"delete":{"summary":"Delete collection alias"}},
+    \\"/v1/keys":{"get":{"summary":"List API keys"},"post":{"summary":"Create API key"}},
+    \\"/v1/raft/status":{"get":{"summary":"Inspect Raft cluster status"}},
+    \\"/v1/raft/add-peer":{"post":{"summary":"Add Raft learner or voter peer"}},
+    \\"/v1/raft/promote-peer":{"post":{"summary":"Promote Raft learner to voter"}},
+    \\"/v1/raft/remove-peer":{"post":{"summary":"Remove Raft peer"}},
+    \\"/v1/raft/transfer-leader":{"post":{"summary":"Transfer Raft leadership"}},
+    \\"/collections":{"get":{"summary":"Typesense list collections"},"post":{"summary":"Typesense create collection"}},
+    \\"/indexes":{"get":{"summary":"Meilisearch list indexes"},"post":{"summary":"Meilisearch create index"}},
+    \\"/indexes/{uid}/similar":{"post":{"summary":"Meilisearch similar documents vector search"}},
+    \\"/dumps":{"post":{"summary":"Meilisearch create dump"}},
+    \\"/snapshots":{"post":{"summary":"Meilisearch create snapshot"}},
+    \\"/batches":{"get":{"summary":"Meilisearch list task batches"}}
+    \\}}
+    \\
+;
+
 test "wave 5.2a: scoped key isolation, crash-recovery drop safety, admin/auth gates, draining /ready, vectors describe, cache eviction" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4995,4 +5117,70 @@ test "wave 5.2a: scoped key isolation, crash-recovery drop safety, admin/auth ga
         try expectStatus(404, try t.call(.GET, "/v1/collections/deletedcol", "root-secret", ""), &t);
         try expectStatus(200, try t.call(.GET, "/v1/collections/docs", "root-secret", ""), &t);
     }
+}
+
+test "wave 8.2: OpenAPI, native explain/bm25/dbsf, Typesense auto/return_id/weights, Meilisearch similar/CONTAINS/STARTS WITH/dumps/batches/PK immutability" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "w82node", .{
+        .admin_key = "root-secret",
+        .sync = false,
+    });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+
+    // 1. OpenAPI 3.1 endpoint.
+    try expectStatus(200, try t.call(.GET, "/v1/openapi.json", "", ""), &t);
+    try testing.expect(t.has("\"openapi\":\"3.1.0\""));
+
+    // 2. Native search with bm25 + explain + DBSF hybrid fusion.
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/articles", "root-secret", "{\"fields\":[\"title\",\"body\"],\"vectors\":[{\"name\":\"emb\",\"dims\":2,\"metric\":\"cosine\"}]}"), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/articles/documents", "root-secret", "{\"id\":\"1\",\"title\":\"Zig Engine\",\"body\":\"fast search\",\"emb\":[1.0,0.0]}\n{\"id\":\"2\",\"title\":\"Other\",\"body\":\"zig engine\",\"emb\":[0.0,1.0]}\n"), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/articles/search?q=zig&bm25=true&explain=true", "root-secret", ""), &t);
+    try testing.expect(t.has("\"_explain\""));
+    try testing.expect(t.has("\"bm25_total\""));
+    try expectStatus(200, try t.call(.POST, "/v1/collections/articles/search", "root-secret", "{\"q\":\"zig\",\"vector\":{\"field\":\"emb\",\"values\":[1.0,0.0]},\"hybrid\":{\"alpha\":0.5,\"method\":\"dbsf\"}}"), &t);
+    try testing.expect(t.has("\"hybrid_score\""));
+
+    // 3. Typesense: auto-schema (`.*`), import `return_id=true&return_doc=true`, and `query_by_weights`.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-secret", "{\"name\":\"dyn\",\"fields\":[{\"name\":\".*\",\"type\":\"auto\"}]}"), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/dyn/documents/import?action=upsert&return_id=true&return_doc=true", "root-secret", "{\"id\":\"a\",\"title\":\"Alpha\",\"tag\":\"news\"}\n{\"id\":\"b\",\"title\":\"Beta\",\"tag\":\"blog\"}\n"), &t);
+    try testing.expect(t.has("\"id\":\"a\""));
+    try testing.expect(t.has("\"document\":{"));
+    try expectStatus(200, try t.call(.GET, "/collections/dyn/documents/search?q=Alpha&query_by=title,tag&query_by_weights=5,1", "root-secret", ""), &t);
+    try testing.expect(t.has("\"id\":\"a\""));
+
+    // 4. Meilisearch: CONTAINS, STARTS WITH, matchingStrategy frequency, dumps/snapshots/batches, PK immutability, similar.
+    try expectStatus(202, try t.call(.POST, "/indexes", "root-secret", "{\"uid\":\"items\",\"primaryKey\":\"id\"}"), &t);
+    try expectStatus(202, try t.call(.PUT, "/indexes/items/settings/filterable-attributes", "root-secret", "[\"tag\"]"), &t);
+    try expectStatus(202, try t.call(.PATCH, "/indexes/items/settings/embedders", "root-secret", "{\"default\":{\"source\":\"userProvided\",\"dimensions\":2}}"), &t);
+    try expectStatus(202, try t.call(.POST, "/indexes/items/documents", "root-secret", "[{\"id\":\"1\",\"title\":\"hello zig\",\"tag\":\"system_core\",\"_vectors\":{\"default\":[1.0,0.0]}},{\"id\":\"2\",\"title\":\"hello world\",\"tag\":\"system_net\",\"_vectors\":{\"default\":[0.95,0.05]}},{\"id\":\"3\",\"title\":\"other\",\"tag\":\"web_ui\",\"_vectors\":{\"default\":[0.0,1.0]}}]"), &t);
+
+    // Filter with STARTS WITH and CONTAINS.
+    try expectStatus(200, try t.call(.POST, "/indexes/items/search", "root-secret", "{\"q\":\"\",\"filter\":\"tag STARTS WITH system_\"}"), &t);
+    try testing.expect(t.has("\"estimatedTotalHits\":2"));
+    try expectStatus(200, try t.call(.POST, "/indexes/items/search", "root-secret", "{\"q\":\"\",\"filter\":\"tag CONTAINS net\"}"), &t);
+    try testing.expect(t.has("\"estimatedTotalHits\":1"));
+    try expectStatus(200, try t.call(.POST, "/indexes/items/search", "root-secret", "{\"q\":\"hello\",\"matchingStrategy\":\"frequency\"}"), &t);
+    try testing.expect(t.has("\"hits\":["));
+
+    // Similar search excludes self and returns nearest neighbor doc 2 first.
+    try expectStatus(200, try t.call(.POST, "/indexes/items/similar", "root-secret", "{\"id\":\"1\",\"embedder\":\"default\",\"limit\":2}"), &t);
+    try testing.expect(t.has("\"id\":\"1\""));
+    try testing.expect(t.has("\"title\":\"hello world\""));
+
+    // PK immutability on non-empty index records a failed task.
+    try expectStatus(202, try t.call(.PATCH, "/indexes/items", "root-secret", "{\"primaryKey\":\"other_id\"}"), &t);
+    try expectStatus(200, try t.call(.GET, "/tasks?limit=1", "root-secret", ""), &t);
+    try testing.expect(t.has("index_primary_key_already_exists"));
+
+    // Dumps, snapshots, batches.
+    try expectStatus(202, try t.call(.POST, "/dumps", "root-secret", ""), &t);
+    try testing.expect(t.has("\"type\":\"dumpCreation\""));
+    try expectStatus(202, try t.call(.POST, "/snapshots", "root-secret", ""), &t);
+    try testing.expect(t.has("\"type\":\"snapshotCreation\""));
+    try expectStatus(200, try t.call(.GET, "/batches", "root-secret", ""), &t);
+    try testing.expect(t.has("\"results\":["));
 }

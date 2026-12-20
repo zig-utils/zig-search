@@ -1143,7 +1143,15 @@ fn article(field_type: []const u8) []const u8 {
     return "of its type";
 }
 
+fn hasAutoField(declared: Declared) bool {
+    for (declared.fields) |field| {
+        if (eql(u8, field.name, ".*") or eql(u8, field.type, "auto")) return true;
+    }
+    return false;
+}
+
 fn hasObjectField(declared: Declared) bool {
+    if (hasAutoField(declared)) return true;
     if (!declared.enable_nested_fields) return false;
     for (declared.fields) |field| {
         if (eql(u8, field.type, "object") or eql(u8, field.type, "object[]")) return true;
@@ -1251,6 +1259,17 @@ fn maybeExpandNestedFields(call: *Call, entry: *Entry, declared_in: Declared, do
         const parsed = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch continue;
         if (parsed != .object) continue;
         for (declared_in.fields) |parent| {
+            if (eql(u8, parent.name, ".*")) {
+                var it = parsed.object.iterator();
+                while (it.next()) |kv| {
+                    const k = kv.key_ptr.*;
+                    if (eql(u8, k, "id")) continue;
+                    if (inferLeafType(kv.value_ptr.*, false)) |t| {
+                        try addDiscoveredField(arena, &fields, parent, k, t);
+                    }
+                }
+                continue;
+            }
             const is_obj = eql(u8, parent.type, "object");
             const is_obj_arr = eql(u8, parent.type, "object[]");
             if (!is_obj and !is_obj_arr) continue;
@@ -1445,8 +1464,10 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         var batch = entry.collection.beginBatch();
         defer batch.end();
         const use_batch = action == .upsert;
-        const fast_create = action == .create;
+        const fast_create = action == .create and !hasObjectField(declared);
         const scan_nested = hasObjectField(declared);
+        const return_id = if (param(call, "return_id")) |v| eql(u8, v, "true") else false;
+        const return_doc = if (param(call, "return_doc")) |v| eql(u8, v, "true") else false;
         var nested_samples: std.ArrayList([]const u8) = .empty;
         var lines = std.mem.splitScalar(u8, call.req.body, '\n');
         var first = true;
@@ -1462,7 +1483,20 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                     if (batch.putIfAbsent(doc.id, doc.json)) |inserted| {
                         if (inserted) {
                             put += 1;
-                            try server.text(res, "{\"success\":true}");
+                            if (!return_id and !return_doc) {
+                                try server.text(res, "{\"success\":true}");
+                            } else {
+                                try server.text(res, "{\"success\":true");
+                                if (return_id) {
+                                    try server.text(res, ",\"id\":");
+                                    try server.string(res, doc.id);
+                                }
+                                if (return_doc) {
+                                    try server.text(res, ",\"document\":");
+                                    try server.text(res, doc.json);
+                                }
+                                try server.text(res, "}");
+                            }
                         } else {
                             try out(call, "{{\"code\":409,\"document\":", .{});
                             try server.string(res, line);
@@ -1492,7 +1526,20 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                     if (put_res) {
                         put += 1;
                         if (scan_nested) try nested_samples.append(call.arena, try call.arena.dupe(u8, doc.json));
-                        try server.text(res, "{\"success\":true}");
+                        if (!return_id and !return_doc) {
+                            try server.text(res, "{\"success\":true}");
+                        } else {
+                            try server.text(res, "{\"success\":true");
+                            if (return_id) {
+                                try server.text(res, ",\"id\":");
+                                try server.string(res, doc.id);
+                            }
+                            if (return_doc) {
+                                try server.text(res, ",\"document\":");
+                                try server.text(res, doc.json);
+                            }
+                            try server.text(res, "}");
+                        }
                         continue;
                     } else |err| {
                         if (err == error.OutOfMemory) return err;
@@ -3903,7 +3950,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             var weight_parts = std.mem.tokenizeAny(u8, weights_text, ", ");
             while (weight_parts.next()) |one| try weights.append(arena, std.fmt.parseInt(i64, one, 10) catch 0);
             if (weights.items.len != fields.items.len) return problem(trouble, arena, 400, "Number of weights in `query_by_weights` does not match number of `query_by` fields.", .{});
-            // A stable sort, heaviest first.
+            // A stable sort, heaviest first, plus numeric `field_weights` for BM25F scoring.
             for (1..fields.items.len) |i| {
                 var j = i;
                 while (j > 0 and weights.items[j - 1] < weights.items[j]) : (j -= 1) {
@@ -3912,6 +3959,11 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                     std.mem.swap(search.segment.Infix, &infix_modes.items[j - 1], &infix_modes.items[j]);
                 }
             }
+            const fweights = try arena.alloc(f32, weights.items.len);
+            for (weights.items, fweights) |w, *slot| {
+                slot.* = @floatFromInt(@max(w, 1));
+            }
+            options.search.field_weights = fweights;
         }
     }
     if (q.len > 0 and fields.items.len == 0) return problem(trouble, arena, 400, "No search fields specified for the query.", .{});
