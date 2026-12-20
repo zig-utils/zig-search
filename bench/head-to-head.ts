@@ -671,7 +671,9 @@ function percentile(sorted: number[], p: number): number {
 function spawnDetached(cmd: string, argv: string[], env?: Record<string, string | undefined>): ChildProcess {
   const proc = spawn(cmd, argv, {
     detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    // Nothing reads the engines' output: a pipe would fill (Typesense logs every import batch)
+    // and block the engine's logging thread, which stalls its HTTP responses mid-run.
+    stdio: 'ignore',
     env: env ?? process.env,
   })
   if (proc.pid) activeChildren.add(proc.pid)
