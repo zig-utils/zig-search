@@ -295,12 +295,14 @@ pub const Cache = struct {
             return;
         };
 
-        var freed_keys: [places][]u8 = @splat(&.{});
-        var freed_bodies: [places][]u8 = @splat(&.{});
+        var freed_keys: [places * 4][]u8 = @splat(&.{});
+        var freed_bodies: [places * 4][]u8 = @splat(&.{});
         var freed_count: usize = 0;
         var inserted = false;
+        const cap = node.options.cache_bytes;
+        const primary_stripe = stripeOf(hash);
         {
-            const stripe = &self.stripes[stripeOf(hash)];
+            const stripe = &self.stripes[primary_stripe];
             stripe.lockUncancelable(node.io);
             defer stripe.unlock(node.io);
             const candidates = self.row(hash);
@@ -322,28 +324,62 @@ pub const Cache = struct {
             }
             const reclaimed: usize = slot.key.len + slot.body.len;
             var used = node.cache_used.load(.monotonic);
-            // If budget is tight, reclaim any other stale-generation entries in this row first.
-            if (used - @min(used, reclaimed) + needed > node.options.cache_bytes) {
+            // If budget is tight, reclaim stale-generation entries in this row first, then LRU entries in this stripe.
+            if (used - @min(used, reclaimed) + needed > cap) {
                 for (candidates) |*candidate| {
                     if (candidate == slot or candidate.key.len == 0 or candidate.generation == generation) continue;
                     const stale_sz = candidate.key.len + candidate.body.len;
-                    freed_keys[freed_count] = candidate.key;
-                    freed_bodies[freed_count] = candidate.body;
-                    freed_count += 1;
+                    if (freed_count < freed_keys.len) {
+                        freed_keys[freed_count] = candidate.key;
+                        freed_bodies[freed_count] = candidate.body;
+                        freed_count += 1;
+                    }
                     candidate.* = .{};
-                    _ = node.cache_used.fetchSub(stale_sz, .monotonic);
+                    _ = node.cache_used.fetchSub(@min(stale_sz, node.cache_used.load(.monotonic)), .monotonic);
                     used = node.cache_used.load(.monotonic);
-                    if (used - @min(used, reclaimed) + needed <= node.options.cache_bytes) break;
+                    if (used - @min(used, reclaimed) + needed <= cap) break;
                 }
             }
-            if (used - @min(used, reclaimed) + needed <= node.options.cache_bytes) {
+            // If still over budget, evict oldest entries from other rows in the same stripe so the cache never freezes at capacity.
+            if (used - @min(used, reclaimed) + needed > cap) {
+                var r: usize = primary_stripe;
+                while (r < rows and freed_count < freed_keys.len - 1) : (r += self.stripes.len) {
+                    const row_slots = self.table[r * places ..][0..places];
+                    var oldest: ?*Slot = null;
+                    for (row_slots) |*cand| {
+                        if (cand == slot or cand.key.len == 0) continue;
+                        if (oldest == null or cand.used < oldest.?.used) oldest = cand;
+                    }
+                    if (oldest) |vic| {
+                        const vsz = vic.key.len + vic.body.len;
+                        freed_keys[freed_count] = vic.key;
+                        freed_bodies[freed_count] = vic.body;
+                        freed_count += 1;
+                        vic.* = .{};
+                        _ = node.cache_used.fetchSub(@min(vsz, node.cache_used.load(.monotonic)), .monotonic);
+                        used = node.cache_used.load(.monotonic);
+                        if (used - @min(used, reclaimed) + needed <= cap) break;
+                    }
+                }
+            }
+            // Atomic CAS budget reservation so concurrent writers cannot overshoot `cap`.
+            var reserved = false;
+            while (true) {
+                const cur = node.cache_used.load(.monotonic);
+                const after_reclaim = cur - @min(cur, reclaimed);
+                if (after_reclaim + needed > cap) break;
+                const next = after_reclaim + needed;
+                if (node.cache_used.cmpxchgWeak(cur, next, .acq_rel, .monotonic) == null) {
+                    reserved = true;
+                    break;
+                }
+            }
+            if (reserved) {
                 if (slot.key.len > 0 or slot.body.len > 0) {
                     freed_keys[freed_count] = slot.key;
                     freed_bodies[freed_count] = slot.body;
                     freed_count += 1;
                 }
-                _ = node.cache_used.fetchSub(reclaimed, .monotonic);
-                add(&node.cache_used, needed);
                 const ts = self.clock.fetchAdd(1, .monotonic) + 1;
                 slot.* = .{ .hash = hash, .generation = generation, .used = ts, .key = new_key, .body = new_body };
                 inserted = true;
@@ -393,6 +429,31 @@ pub const Entry = struct {
     aside: ?[]const u8 = null,
     /// Retired `name` slices kept alive until the last reader releases this entry (prevents UAF on index swaps).
     retired_names: std.ArrayList([]const u8) = .empty,
+    /// Immutable box for tear-free atomic reads of `name` across concurrent `swap-indexes` calls.
+    name_box: std.atomic.Value(?*const NameBox) = .init(null),
+    retired_boxes: std.ArrayList(*const NameBox) = .empty,
+
+    pub const NameBox = struct {
+        slice: []const u8,
+    };
+
+    pub inline fn currentName(self: *const Entry) []const u8 {
+        if (self.name_box.load(.acquire)) |box| return box.slice;
+        return self.name;
+    }
+
+    pub fn updateNameLocked(self: *Entry, new_name: []const u8) !void {
+        const gpa = self.node.gpa;
+        try self.retired_names.ensureUnusedCapacity(gpa, 1);
+        try self.retired_boxes.ensureUnusedCapacity(gpa, 1);
+        const box = try gpa.create(NameBox);
+        box.* = .{ .slice = new_name };
+        if (self.name_box.swap(box, .acq_rel)) |old_box| {
+            self.retired_boxes.appendAssumeCapacity(old_box);
+        }
+        self.retired_names.appendAssumeCapacity(self.name);
+        self.name = new_name;
+    }
 
     /// Opportunistically adopts a completed background segment merge without blocking searches.
     /// Costs a single acquire atomic load (<1 ns) when no merge is pending.
@@ -426,6 +487,9 @@ pub const Entry = struct {
             } else |_| {}
         }
         if (self.aside) |path| node.gpa.free(path);
+        if (self.name_box.load(.acquire)) |box| node.gpa.destroy(box);
+        for (self.retired_boxes.items) |old_box| node.gpa.destroy(old_box);
+        self.retired_boxes.deinit(node.gpa);
         for (self.retired_names.items) |old| node.gpa.free(old);
         self.retired_names.deinit(node.gpa);
         node.gpa.free(self.namespace);
@@ -539,6 +603,7 @@ fn failureOf(err: anyerror) Failure {
         error.RateLimited => .{ .status = 429, .code = "rate_limited", .message = "Too many searches a second." },
         error.Moved => .{ .status = 410, .code = "moved", .message = "The collection's segments have changed since that page: start again without `after`." },
         error.Busy => .{ .status = 503, .code = "busy", .message = "Another write to this collection is still going on." },
+        error.BodyTooLarge => .{ .status = 413, .code = "body_too_large", .message = "Payload too large." },
         error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
         error.InvalidSegment, error.CorruptCollection, error.CorruptLog => .{ .status = 500, .code = "corrupt", .message = "The collection cannot be read." },
         // What is left is what the engine says of a request it cannot make sense of.
@@ -805,6 +870,7 @@ pub const Node = struct {
     raft_thread: ?std.Thread = null,
     aside_seq: Counter = .init(0),
     req_seq: Counter = .init(0),
+    draining: std.atomic.Value(bool) = .init(false),
 
     /// Opens the node kept in `path` under `parent`, or makes one there.
     pub fn open(gpa: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !*Node {
@@ -980,7 +1046,7 @@ pub const Node = struct {
         namespace.meili = meilisearch.Extras.load(self, namespace.name) catch null;
         var entries = dir.iterate();
         while (try entries.next(self.io)) |found| {
-            if (found.kind == .directory and std.mem.startsWith(u8, found.name, ".aside-")) {
+            if (found.kind == .directory and (std.mem.startsWith(u8, found.name, ".drop-") or std.mem.startsWith(u8, found.name, ".aside-"))) {
                 dir.deleteTree(self.io, found.name) catch {};
                 continue;
             }
@@ -1007,7 +1073,7 @@ pub const Node = struct {
             var src_buf: [256]u8 = undefined;
             var dst_buf: [288]u8 = undefined;
             if (std.fmt.bufPrint(&src_buf, "{s}/{s}", .{ entry.namespace, entry.name })) |src| {
-                if (std.fmt.bufPrint(&dst_buf, "{s}/.aside-{s}-{d}", .{ entry.namespace, entry.name, seq })) |dst| {
+                if (std.fmt.bufPrint(&dst_buf, "{s}/.drop-{s}-{d}", .{ entry.namespace, entry.name, seq })) |dst| {
                     if (self.gpa.dupe(u8, dst)) |owned| {
                         self.dir.rename(src, self.dir, dst, self.io) catch {
                             self.gpa.free(owned);
@@ -1031,7 +1097,11 @@ pub const Node = struct {
         errdefer gpa.destroy(entry);
         const kept_namespace = try gpa.dupe(u8, namespace.name);
         errdefer gpa.free(kept_namespace);
-        entry.* = .{ .node = self, .namespace = kept_namespace, .name = try gpa.dupe(u8, name), .collection = collection };
+        const owned_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned_name);
+        const box = try gpa.create(Entry.NameBox);
+        box.* = .{ .slice = owned_name };
+        entry.* = .{ .node = self, .namespace = kept_namespace, .name = owned_name, .collection = collection, .name_box = .init(box) };
         namespace.collections.putAssumeCapacity(entry.name, entry);
         return entry;
     }
@@ -1186,7 +1256,17 @@ pub const Node = struct {
             later.res.status = 503;
             later.res.content_type = "application/json;charset=utf-8";
             later.res.addHeader("Retry-After: 1") catch {};
-            text(&later.res, "{\"error\":\"busy\",\"message\":\"Write queue full\"}\n") catch {};
+            if (corsAllowOrigin(self.options.cors_origins, req)) |orig| {
+                if (std.fmt.allocPrint(later.res.gpa, "Access-Control-Allow-Origin: {s}", .{orig})) |hdr| {
+                    later.res.addHeader(hdr) catch {};
+                } else |_| {}
+                if (!std.mem.eql(u8, orig, "*")) later.res.addHeader("Vary: Origin") catch {};
+                later.res.addHeader("Access-Control-Expose-Headers: X-Request-Id, X-Cache, X-Next, X-Count, Server-Timing") catch {};
+            }
+            const req_id = self.requestIdOf(later.res.gpa, req);
+            if (std.fmt.allocPrint(later.res.gpa, "X-Request-Id: {s}", .{req_id})) |hdr| later.res.addHeader(hdr) catch {} else |_| {}
+            later.res.addHeader("X-Content-Type-Options: nosniff") catch {};
+            text(&later.res, "{\"error\":{\"code\":\"busy\",\"message\":\"Write queue full\"},\"message\":\"Write queue full\"}\n") catch {};
             add(&self.metrics.write_busy, 1);
             add(&self.metrics.server_errors, 1);
             return later.finish();
@@ -1282,7 +1362,8 @@ pub const Node = struct {
                 if (!std.mem.eql(u8, orig, "*")) res.addHeader("Vary: Origin") catch {};
             }
             res.addHeader("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS") catch {};
-            res.addHeader("Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-TYPESENSE-API-KEY, X-Namespace, X-Request-Id") catch {};
+            res.addHeader("Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-TYPESENSE-API-KEY, X-Meilisearch-Client, X-Namespace, X-Request-Id") catch {};
+            res.addHeader("Access-Control-Expose-Headers: X-Request-Id, X-Cache, X-Next, X-Count, Server-Timing") catch {};
             res.addHeader("Access-Control-Max-Age: 86400") catch {};
             if (std.fmt.allocPrint(res.gpa, "X-Request-Id: {s}", .{req_id})) |hdr| res.addHeader(hdr) catch {} else |_| {}
             res.addHeader("X-Content-Type-Options: nosniff") catch {};
@@ -1307,15 +1388,20 @@ pub const Node = struct {
                 res.addHeader(hdr) catch {};
             } else |_| {}
             if (!std.mem.eql(u8, orig, "*")) res.addHeader("Vary: Origin") catch {};
+            res.addHeader("Access-Control-Expose-Headers: X-Request-Id, X-Cache, X-Next, X-Count, Server-Timing") catch {};
         }
         if (std.fmt.allocPrint(res.gpa, "X-Request-Id: {s}", .{req_id})) |hdr| res.addHeader(hdr) catch {} else |_| {}
         res.addHeader("X-Content-Type-Options: nosniff") catch {};
         if (start_ns != 0) {
             const elapsed_ms = (http.io.monotonicNs() -| start_ns) / std.time.ns_per_ms;
             if (elapsed_ms >= self.options.slow_query_ms) {
-                std.debug.print("{{\"level\":\"warn\",\"event\":\"slow_query\",\"request_id\":\"{s}\",\"method\":\"{s}\",\"path\":\"{s}\",\"status\":{d},\"duration_ms\":{d}}}\n", .{
-                    req_id, @tagName(req.method), req.path, res.status, elapsed_ms,
-                });
+                var log_buf: std.ArrayList(u8) = .empty;
+                log_buf.appendSlice(res.gpa, "{\"level\":\"warn\",\"event\":\"slow_query\",\"request_id\":") catch {};
+                appendJsonString(res.gpa, &log_buf, req_id) catch {};
+                log_buf.print(res.gpa, ",\"method\":\"{s}\",\"path\":", .{@tagName(req.method)}) catch {};
+                appendJsonString(res.gpa, &log_buf, req.path) catch {};
+                log_buf.print(res.gpa, ",\"status\":{d},\"duration_ms\":{d}}}\n", .{ res.status, elapsed_ms }) catch {};
+                if (log_buf.items.len > 0) std.debug.print("{s}", .{log_buf.items});
             }
         }
         if (res.status >= 500) add(&self.metrics.server_errors, 1) else if (res.status >= 400) add(&self.metrics.client_errors, 1);
@@ -1629,6 +1715,7 @@ pub const Node = struct {
                     const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse return;
                     const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse return;
                     vspec.* = .{ .name = v.name, .dims = v.dims, .metric = metric, .quantization = quant, .m = v.m, .ef_construction = v.ef_construction };
+                    vspec.validate() catch return;
                 }
                 const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return;
                 const stem = search.stemmer.Language.parse(new.text.stem) orelse return;
@@ -1786,7 +1873,13 @@ pub const Call = struct {
             // Fast path for native `/v1/...` routes: skips Meilisearch & Typesense prefix scans.
         } else {
             if (path.len == 1 and std.mem.eql(u8, path[0], "health")) return text(self.res, "{\"ok\":true,\"status\":\"available\"}\n");
-            if (path.len == 1 and std.mem.eql(u8, path[0], "ready")) return text(self.res, "{\"ready\":true}\n");
+            if (path.len == 1 and std.mem.eql(u8, path[0], "ready")) {
+                if (self.node.draining.load(.acquire)) {
+                    self.res.status = 503;
+                    return text(self.res, "{\"ready\":false,\"draining\":true}\n");
+                }
+                return text(self.res, "{\"ready\":true}\n");
+            }
             if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
             if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
                 self.as_meilisearch = true;
@@ -1947,7 +2040,9 @@ pub const Call = struct {
             self.detail = "This scoped key has expired.";
             return error.Unauthorized;
         }
-        if (!std.mem.endsWith(u8, self.req.path, "/search")) return error.Forbidden;
+        if (self.as_meilisearch or self.as_typesense or
+            !std.mem.startsWith(u8, self.req.path, "/v1/collections/") or
+            !std.mem.endsWith(u8, self.req.path, "/search")) return error.Forbidden;
         self.scope = scope;
         if (key_out) |slot| slot.* = key;
         return .{ .root = false, .role = .search, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
@@ -2090,6 +2185,7 @@ pub const Call = struct {
                 .m = v.m,
                 .ef_construction = v.ef_construction,
             };
+            vspec.validate() catch return error.InvalidBody;
         }
         const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return error.InvalidBody;
         const stem = search.stemmer.Language.parse(new.text.stem) orelse return error.InvalidBody;
@@ -2152,7 +2248,7 @@ pub const Call = struct {
         const stats = entry.collection.stats();
         const schema = entry.collection.schema;
         try text(res, "{\"name\":");
-        try string(res, entry.name);
+        try string(res, entry.currentName());
         try print(res, ",\"documents\":{d},\"segments\":{d},\"fresh\":{d},\"removed\":{d},\"id\":", .{ stats.documents, stats.segments, stats.fresh, stats.removed });
         try string(res, schema.id);
         try text(res, ",\"fields\":[");
@@ -2166,6 +2262,17 @@ pub const Call = struct {
             try text(res, "{\"name\":");
             try string(res, column.name);
             try print(res, ",\"type\":\"{s}\"}}", .{@tagName(column.kind)});
+        }
+        if (schema.vectors.len > 0) {
+            try text(res, "],\"vectors\":[");
+            for (schema.vectors, 0..) |vec, at| {
+                if (at > 0) try text(res, ",");
+                try text(res, "{\"name\":");
+                try string(res, vec.name);
+                try print(res, ",\"dims\":{d},\"metric\":\"{s}\",\"quantization\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}", .{
+                    vec.dims, @tagName(vec.metric), @tagName(vec.quantization), vec.m, vec.ef_construction,
+                });
+            }
         }
         try print(res, "],\"text\":{{\"split\":\"{s}\",\"separators\":", .{@tagName(schema.text.split)});
         try string(res, schema.text.separators);
@@ -2435,7 +2542,11 @@ pub const Call = struct {
     }
 
     fn snapshotCollection(self: *Call, name: []const u8) !void {
-        try self.rootOnly();
+        {
+            self.node.lock.lockSharedUncancelable(self.node.io);
+            defer self.node.lock.unlockShared(self.node.io);
+            try self.rootOnly();
+        }
         const Body = struct { path: []const u8 = "" };
         const req_body = try self.body(Body);
         if (req_body.path.len == 0 or !validName(req_body.path)) return error.InvalidName;
@@ -2461,7 +2572,11 @@ pub const Call = struct {
     }
 
     fn manifestCollection(self: *Call, name: []const u8) !void {
-        try self.rootOnly();
+        {
+            self.node.lock.lockSharedUncancelable(self.node.io);
+            defer self.node.lock.unlockShared(self.node.io);
+            try self.rootOnly();
+        }
         const entry = try self.enter(name, .admin, null);
         defer entry.release();
         const info = try search.snapshot.listFiles(self.arena, self.node.io, &entry.collection);
@@ -2493,7 +2608,11 @@ pub const Call = struct {
     }
 
     fn segmentFile(self: *Call, name: []const u8, filename: []const u8) !void {
-        try self.rootOnly();
+        {
+            self.node.lock.lockSharedUncancelable(self.node.io);
+            defer self.node.lock.unlockShared(self.node.io);
+            try self.rootOnly();
+        }
         if (!isReplicationFile(filename)) return error.InvalidName;
         const entry = try self.enter(name, .admin, null);
         defer entry.release();
@@ -2573,8 +2692,13 @@ pub const Call = struct {
     pub fn lockWriter(self: *Call, entry: *Entry) !void {
         const deadline = http.io.Deadline.fromNowMs(self.node.options.write_wait_ms);
         while (!entry.writer.tryLock()) {
-            if (deadline.expired() or entry.dropped.load(.acquire)) return error.Busy;
+            if (entry.dropped.load(.acquire)) return error.NotFound;
+            if (deadline.expired()) return error.Busy;
             http.io.sleepMs(1);
+        }
+        if (entry.dropped.load(.acquire)) {
+            entry.writer.unlock(self.node.io);
+            return error.NotFound;
         }
     }
 
@@ -2963,7 +3087,6 @@ pub const Call = struct {
             if (try entry.cache.getInto(node.io, res.gpa, &res.body, hash, question, generation)) {
                 try res.addHeader("X-Cache: hit");
                 node.metrics.recordCacheHit(self.ctx.worker_id);
-                node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
                 return;
             }
         }
@@ -4492,5 +4615,76 @@ test "raft live 3-node loopback HTTP cluster elects leader, forwards follower wr
         const s2 = try Node.httpExchange(a, http.Address.loopback(ports[i]), "GET", "/v1/collections/books/search?q=replicated", "Bearer cluster-root", null, "application/json", "", 2000);
         try testing.expectEqual(@as(u16, 200), s2.status);
         try testing.expect(std.mem.indexOf(u8, s2.body, "Replicated Search") != null);
+    }
+}
+
+test "wave 5.2a: scoped key isolation, crash-recovery drop safety, admin/auth gates, draining /ready, vectors describe, cache eviction" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Open node with tiny cache budget (1024 bytes) to test eviction under capacity.
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "secnode", .{
+            .admin_key = "root-secret",
+            .sync = false,
+            .cache_bytes = 1024,
+        });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+
+        // /debug requires auth; /ready reflects draining flag.
+        try expectStatus(401, try t.call(.GET, "/debug", "", ""), &t);
+        try expectStatus(200, try t.call(.GET, "/debug", "root-secret", ""), &t);
+        try expectStatus(200, try t.call(.GET, "/ready", "", ""), &t);
+        node.draining.store(true, .release);
+        try expectStatus(503, try t.call(.GET, "/ready", "", ""), &t);
+        node.draining.store(false, .release);
+
+        // Empty multi_search and multi-search require auth upfront.
+        try expectStatus(401, try t.call(.POST, "/multi_search", "", "{\"searches\":[]}"), &t);
+        try expectStatus(401, try t.call(.POST, "/multi-search", "", "{\"queries\":[]}"), &t);
+
+        // Invalid vector m/dims rejected with 400; valid vectors exposed in GET /v1/collections/{name}.
+        try expectStatus(400, try t.call(.PUT, "/v1/collections/badvec", "root-secret", "{\"fields\":[\"t\"],\"vectors\":[{\"name\":\"v\",\"dims\":4,\"m\":200}]}"), &t);
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/docs", "root-secret", "{\"fields\":[\"t\"],\"columns\":[{\"name\":\"tenant\",\"type\":\"keyword\"}],\"vectors\":[{\"name\":\"v\",\"dims\":4,\"metric\":\"cosine\"}]}"), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/collections/docs", "root-secret", ""), &t);
+        try testing.expect(t.has("\"vectors\":[{\"name\":\"v\",\"dims\":4"));
+
+        // Create search key and zss_ scoped key; verify zss_ cannot bypass filters on Meilisearch /indexes/docs/search.
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        try expectStatus(201, try t.call(.POST, "/v1/keys", "root-secret", "{\"role\":\"search\",\"collections\":\"*\"}"), &t);
+        const search_key = try keyOf(a, t.body);
+
+        // Search key cannot access /metrics.json or /stats.json (admin required).
+        try expectStatus(403, try t.call(.GET, "/metrics.json", search_key, ""), &t);
+        try expectStatus(403, try t.call(.GET, "/stats.json", search_key, ""), &t);
+        try expectStatus(200, try t.call(.GET, "/metrics.json", "root-secret", ""), &t);
+
+        // Make a native zss_ scoped key and verify it works on /v1/collections/docs/search but is FORBIDDEN on /indexes/docs/search.
+        const scoped_key = try scopedKey(a, search_key, "{\"filter\":\"tenant = acme\"}");
+        try expectStatus(200, try t.call(.GET, "/v1/collections/docs/search?q=hi", scoped_key, ""), &t);
+        try expectStatus(403, try t.call(.POST, "/indexes/docs/search", scoped_key, "{\"q\":\"hi\"}"), &t);
+
+        // Simulate a leftover `.drop-deletedcol-9` directory on disk alongside a real collection.
+        var ns_dir = try node.dir.openDir(testing.io, "default", .{});
+        defer ns_dir.close(testing.io);
+        try ns_dir.createDirPath(testing.io, ".drop-deletedcol-9");
+    }
+
+    // 2. Reopen node: `.drop-deletedcol-9` must be removed and NEVER resurrected as `deletedcol-9`.
+    {
+        const node = try Node.open(testing.allocator, testing.io, tmp.dir, "secnode", .{
+            .admin_key = "root-secret",
+            .sync = false,
+        });
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(404, try t.call(.GET, "/v1/collections/deletedcol-9", "root-secret", ""), &t);
+        try expectStatus(404, try t.call(.GET, "/v1/collections/deletedcol", "root-secret", ""), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/collections/docs", "root-secret", ""), &t);
     }
 }

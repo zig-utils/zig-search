@@ -397,9 +397,11 @@ fn writeFile(node: *Node, path: []const u8, bytes: []const u8) !void {
 }
 
 const rebuild_prefix = ".rebuild-";
-const aside_prefix = ".aside-";
+const aside_prefix = ".swap-aside-";
 
 /// Clears away what a change of schema left behind if the node stopped in the middle of it.
+/// Only recovers `.swap-aside-{seq}-{name}` directories created by schema rebuilds; dropped
+/// collections use `.drop-{name}-{seq}` and are always deleted by `Node.openCollections`.
 pub fn tidy(node: *Node, dir: Io.Dir) !void {
     var names: std.ArrayList([]u8) = .empty;
     defer {
@@ -415,11 +417,15 @@ pub fn tidy(node: *Node, dir: Io.Dir) !void {
     }
     for (names.items) |name| {
         if (std.mem.startsWith(u8, name, aside_prefix)) {
-            // Put aside, and nothing took its place: it is still the collection.
-            const was = name[aside_prefix.len..];
-            if (dir.access(node.io, was, .{})) |_| {} else |_| {
-                dir.rename(name, dir, was, node.io) catch {};
-                continue;
+            // Put aside during a schema swap (`.swap-aside-{seq}-{name}`), and nothing took its place.
+            const after = name[aside_prefix.len..];
+            const sep = std.mem.indexOfScalar(u8, after, '-');
+            const was = if (sep) |idx| after[idx + 1 ..] else after;
+            if (was.len > 0 and server.validName(was)) {
+                if (dir.access(node.io, was, .{})) |_| {} else |_| {
+                    dir.rename(name, dir, was, node.io) catch {};
+                    continue;
+                }
             }
         }
         dir.deleteTree(node.io, name) catch {};
@@ -446,7 +452,15 @@ pub fn route(call: *Call, path: []const []const u8) !void {
     const method = call.req.method;
     const what = path[0];
     // The version is that of the Typesense API spoken here, which is what clients ask it for.
-    if (eql(u8, what, "debug") and path.len == 1) return out(call, "{{\"state\":1,\"version\":\"{s}\",\"zig_search\":\"{f}\"}}", .{ speaks, search.version });
+    if (eql(u8, what, "debug") and path.len == 1) {
+        if (method != .GET) return error.MethodNotAllowed;
+        {
+            call.node.lock.lockSharedUncancelable(call.node.io);
+            defer call.node.lock.unlockShared(call.node.io);
+            _ = try call.accessLocked(null);
+        }
+        return out(call, "{{\"state\":1,\"version\":\"{s}\",\"zig_search\":\"{f}\"}}", .{ speaks, search.version });
+    }
     if (eql(u8, what, "keys")) return keys(call, path[1..]);
     if (eql(u8, what, "presets")) return shelf(call, .presets, path[1..]);
     if (eql(u8, what, "synonym_sets")) return shelf(call, .synonym_sets, path[1..]);
@@ -1734,8 +1748,9 @@ fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
     errdefer if (!meta_given) meta.destroy(node.gpa);
     var ns_dir = try node.dir.openDir(io, entry.namespace, .{});
     defer ns_dir.close(io);
-    var buf: [160]u8 = undefined;
-    const beside = try std.fmt.bufPrint(&buf, "{s}{s}", .{ rebuild_prefix, entry.name });
+    const rebuild_seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
+    var buf: [200]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&buf, "{s}{d}-{s}", .{ rebuild_prefix, rebuild_seq, entry.name });
     ns_dir.deleteTree(io, beside) catch {};
     var made = try Collection.create(node.gpa, io, ns_dir, beside, schema, .{ .sync = node.options.sync });
     var made_given = false;
@@ -1766,8 +1781,9 @@ fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
     defer node.lock.unlock(io);
     const namespace = node.namespaces.get(entry.namespace) orelse return error.NotFound;
     if (namespace.collections.get(entry.name) != entry) return noCollection(call, entry.name, error.NotFound);
-    var aside_buf: [160]u8 = undefined;
-    const aside = try std.fmt.bufPrint(&aside_buf, "{s}{s}", .{ aside_prefix, entry.name });
+    const swap_seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
+    var aside_buf: [200]u8 = undefined;
+    const aside = try std.fmt.bufPrint(&aside_buf, "{s}{d}-{s}", .{ aside_prefix, swap_seq, entry.name });
     const aside_path = try std.fmt.allocPrint(node.gpa, "{s}/{s}", .{ entry.namespace, aside });
     errdefer node.gpa.free(aside_path);
     ns_dir.deleteTree(io, aside) catch {};
@@ -1865,7 +1881,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         var all = node.keys.valueIterator();
         while (all.next()) |slot| {
             const key = slot.*;
-            if (key.secret.len == 0 or !eql(u8, key.namespace, access.namespace)) continue;
+            if (key.is_meili or key.secret.len == 0 or !eql(u8, key.namespace, access.namespace)) continue;
             if (rest.len == 1) {
                 if (eql(u8, key.id, rest[0])) return describeKey(call, key, false);
                 continue;
@@ -1923,7 +1939,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         var found: ?[32]u8 = null;
         var all = node.keys.valueIterator();
         while (all.next()) |slot| {
-            if (eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace)) found = slot.*.hash;
+            if (!slot.*.is_meili and eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace)) found = slot.*.hash;
         }
         const hash = found orelse return refuse(call, error.NotFound, "Not Found", .{});
         server.Node.freeKey(node.gpa, node.keys.fetchRemove(hash).?.value);
@@ -1951,7 +1967,7 @@ pub fn scoped(call: *Call, given: []const u8, key_out: ?*?*server.Key) !server.A
     var every = node.keys.valueIterator();
     const key: *server.Key = while (every.next()) |slot| {
         const one = slot.*;
-        if (one.secret.len < 4 or !eql(u8, one.secret[0..4], prefix)) continue;
+        if (one.is_meili or one.secret.len < 4 or !eql(u8, one.secret[0..4], prefix)) continue;
         var mac: [32]u8 = undefined;
         std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, params, one.secret);
         var expected: [44]u8 = undefined;
@@ -4668,7 +4684,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     try buf.appendSlice(arena, if (result.partial) "},\"search_cutoff\":true,\"search_time_ms\":" else "},\"search_cutoff\":false,\"search_time_ms\":");
     try server.appendU64(arena, buf, took / std.time.ns_per_ms);
     try buf.append(arena, '}');
-    return lasting;
+    return lasting and !result.partial;
 }
 
 /// A facet whose values are searched is asked for this many of them, the most frequent.
@@ -4773,6 +4789,11 @@ fn searchOne(call: *Call, name: []const u8) !void {
 }
 
 fn multiSearch(call: *Call) !void {
+    {
+        call.node.lock.lockSharedUncancelable(call.node.io);
+        defer call.node.lock.unlockShared(call.node.io);
+        _ = try call.accessLocked(null);
+    }
     const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(call, error.InvalidBody, "Bad JSON.", .{}),
@@ -5436,7 +5457,8 @@ fn numbers(call: *Call, stats: bool) !void {
     {
         node.lock.lockSharedUncancelable(node.io);
         defer node.lock.unlockShared(node.io);
-        _ = try call.accessLocked(null);
+        const access = try call.accessLocked(null);
+        if (access.role != .admin) return error.Forbidden;
     }
     const m = &node.metrics;
     if (stats) {
@@ -5625,8 +5647,8 @@ test "a change of fields makes the collection again and keeps its documents" {
     {
         var dir = try tmp.dir.openDir(testing.io, "node/default", .{});
         defer dir.close(testing.io);
-        try dir.rename("films", dir, ".aside-films", testing.io);
-        try dir.createDirPath(testing.io, ".rebuild-films/x");
+        try dir.rename("films", dir, ".swap-aside-1-films", testing.io);
+        try dir.createDirPath(testing.io, ".rebuild-1-films/x");
         try dir.createDirPath(testing.io, ".rebuild-other");
     }
     const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });

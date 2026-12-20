@@ -333,7 +333,8 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         threads = std.fmt.parseInt(usize, v, 10) catch return usageExit(out);
     }
     if (init.environ_map.get("ZIG_SEARCH_CACHE_MB")) |v| {
-        options.cache_bytes = (std.fmt.parseInt(usize, v, 10) catch return usageExit(out)) * 1024 * 1024;
+        const mb = std.fmt.parseInt(usize, v, 10) catch return usageExit(out);
+        options.cache_bytes = std.math.mul(usize, mb, 1024 * 1024) catch return usageExit(out);
     }
     if (init.environ_map.get("ZIG_SEARCH_TIMEOUT_MS")) |v| {
         options.search_timeout_ms = std.fmt.parseInt(u64, v, 10) catch return usageExit(out);
@@ -377,7 +378,8 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         } else if (std.mem.eql(u8, arg, "--threads")) {
             threads = std.fmt.parseInt(usize, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--cache-mb")) {
-            options.cache_bytes = (std.fmt.parseInt(usize, value, 10) catch return usageExit(out)) * 1024 * 1024;
+            const mb = std.fmt.parseInt(usize, value, 10) catch return usageExit(out);
+            options.cache_bytes = std.math.mul(usize, mb, 1024 * 1024) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--timeout-ms")) {
             options.search_timeout_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--cors-origins")) {
@@ -400,7 +402,7 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         .address = .{ .ip = ip, .port = port },
         .threads = threads,
         .max_body_bytes = 32 * 1024 * 1024,
-        .request_timeout_ms = null,
+        .request_timeout_ms = 30_000,
     }, node.handler());
     try listening.start();
     defer listening.stop();
@@ -408,6 +410,7 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     try out.print("zig-search {f} on {d}.{d}.{d}.{d}:{d}\n", .{ search.version, ip[0], ip[1], ip[2], ip[3], listening.port });
     try out.flush();
     while (!http.io.termination_requested.load(.acquire)) http.io.sleepMs(50);
+    node.draining.store(true, .release);
 }
 
 fn isDirectory(io: std.Io, path: []const u8) bool {

@@ -10,8 +10,15 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const collection_mod = @import("collection.zig");
+const power = @import("power.zig");
 const Collection = collection_mod.Collection;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+
+fn syncDir(io: Io, dir: Io.Dir) void {
+    const file = dir.openFile(io, ".", .{}) catch return;
+    defer file.close(io);
+    power.syncFile(io, file) catch {};
+}
 
 pub const FileEntry = struct {
     name: []const u8,
@@ -25,7 +32,7 @@ pub const Info = struct {
     files: []const FileEntry,
 };
 
-fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8) !u64 {
+fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !u64 {
     const src = try src_dir.openFile(io, src_name, .{});
     defer src.close(io);
     const dst = try dst_dir.createFile(io, dst_name, .{});
@@ -38,21 +45,22 @@ fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_
         try dst.writePositionalAll(io, buf[0..n], offset);
         offset += n;
     }
+    if (sync) try power.syncFile(io, dst);
     return offset;
 }
 
-fn linkOrCopy(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8) !void {
+fn linkOrCopy(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !void {
     src_dir.hardLink(src_name, dst_dir, dst_name, io, .{}) catch |err| switch (err) {
         error.CrossDevice, error.OperationUnsupported => {
-            _ = try copyFile(io, src_dir, src_name, dst_dir, dst_name);
+            _ = try copyFile(io, src_dir, src_name, dst_dir, dst_name, sync);
         },
         else => return err,
     };
 }
 
-fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !struct { size: u64, sha256: [32]u8 } {
-    const file = try dir.openFile(io, name, .{});
-    defer file.close(io);
+const FileHash = struct { size: u64, sha256: [32]u8 };
+
+fn hashOpenFile(io: Io, file: Io.File) !FileHash {
     var hasher = Sha256.init(.{});
     var buf: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
@@ -65,6 +73,12 @@ fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !struct { size: u64, sha256: 
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return .{ .size = offset, .sha256 = out };
+}
+
+fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !FileHash {
+    const file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    return hashOpenFile(io, file);
 }
 
 /// Creates a crash-consistent point-in-time snapshot of `col` in `dest_path` under `dest_parent`.
@@ -81,35 +95,38 @@ pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, d
     var name_buf: [64]u8 = undefined;
 
     // 1. Hard-link all live immutable segments (.zseg and .ids).
+    const sync = col.options.sync;
     for (col.disks.items) |disk| {
         const seg_name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{disk.id});
-        try linkOrCopy(io, col.dir, seg_name, dst, seg_name);
+        try linkOrCopy(io, col.dir, seg_name, dst, seg_name, sync);
         const seg_h = try hashFile(io, dst, seg_name);
         try files.append(arena, .{ .name = try arena.dupe(u8, seg_name), .size = seg_h.size, .sha256 = seg_h.sha256 });
 
         const ids_name = try std.fmt.bufPrint(&name_buf, "{d}.ids", .{disk.id});
-        try linkOrCopy(io, col.dir, ids_name, dst, ids_name);
+        try linkOrCopy(io, col.dir, ids_name, dst, ids_name, sync);
         const ids_h = try hashFile(io, dst, ids_name);
         try files.append(arena, .{ .name = try arena.dupe(u8, ids_name), .size = ids_h.size, .sha256 = ids_h.sha256 });
     }
 
     // 2. Copy the empty WAL for the manifest's wal_id.
     const wal_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{col.wal_id});
-    _ = try copyFile(io, col.dir, wal_name, dst, wal_name);
+    _ = try copyFile(io, col.dir, wal_name, dst, wal_name, sync);
     const wal_h = try hashFile(io, dst, wal_name);
     try files.append(arena, .{ .name = try arena.dupe(u8, wal_name), .size = wal_h.size, .sha256 = wal_h.sha256 });
 
     // 3. Copy optional API sidecars if present.
     for ([_][]const u8{ "typesense.json", "meilisearch.json" }) |sidecar| {
         if (col.dir.access(io, sidecar, .{})) |_| {
-            _ = try copyFile(io, col.dir, sidecar, dst, sidecar);
+            _ = try copyFile(io, col.dir, sidecar, dst, sidecar, sync);
             const sh = try hashFile(io, dst, sidecar);
             try files.append(arena, .{ .name = sidecar, .size = sh.size, .sha256 = sh.sha256 });
         } else |_| {}
     }
 
-    // 4. Copy MANIFEST last so the directory is valid only once complete.
-    _ = try copyFile(io, col.dir, "MANIFEST", dst, "MANIFEST");
+    // 4. Write MANIFEST atomically last so the directory is valid only once complete.
+    _ = try copyFile(io, col.dir, "MANIFEST", dst, "MANIFEST.tmp", sync);
+    try dst.rename("MANIFEST.tmp", dst, "MANIFEST", io);
+    if (sync) syncDir(io, dst);
     const man_h = try hashFile(io, dst, "MANIFEST");
     try files.append(arena, .{ .name = "MANIFEST", .size = man_h.size, .sha256 = man_h.sha256 });
 
@@ -121,30 +138,42 @@ pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, d
 }
 
 /// Lists the live files (segments, WAL, MANIFEST) of a flushed collection for S3 upload
-/// or read-replica segment shipping.
+/// or read-replica segment shipping. Acquires `col.guard` shared while opening handles so
+/// concurrent merges cannot invalidate `col.disks.items` or unlink files mid-hash.
 pub fn listFiles(arena: Allocator, io: Io, col: *Collection) !Info {
-    var files: std.ArrayList(FileEntry) = .empty;
-    var name_buf: [64]u8 = undefined;
+    const OpenItem = struct { name: []const u8, file: Io.File };
+    var opened: std.ArrayList(OpenItem) = .empty;
+    defer for (opened.items) |it| it.file.close(io);
 
-    for (col.disks.items) |disk| {
-        const seg_name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{disk.id});
-        const sh = try hashFile(io, col.dir, seg_name);
-        try files.append(arena, .{ .name = try arena.dupe(u8, seg_name), .size = sh.size, .sha256 = sh.sha256 });
-
-        const ids_name = try std.fmt.bufPrint(&name_buf, "{d}.ids", .{disk.id});
-        const ih = try hashFile(io, col.dir, ids_name);
-        try files.append(arena, .{ .name = try arena.dupe(u8, ids_name), .size = ih.size, .sha256 = ih.sha256 });
+    var wal_id: u64 = 0;
+    var next_segment: u64 = 0;
+    {
+        col.guard.lockSharedUncancelable(io);
+        defer col.guard.unlockShared(io);
+        wal_id = col.wal_id;
+        next_segment = col.next_segment;
+        var name_buf: [64]u8 = undefined;
+        for (col.disks.items) |disk| {
+            const seg_name = try arena.dupe(u8, try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{disk.id}));
+            try opened.append(arena, .{ .name = seg_name, .file = try col.dir.openFile(io, seg_name, .{}) });
+            const ids_name = try arena.dupe(u8, try std.fmt.bufPrint(&name_buf, "{d}.ids", .{disk.id}));
+            try opened.append(arena, .{ .name = ids_name, .file = try col.dir.openFile(io, ids_name, .{}) });
+        }
+        const wal_name = try arena.dupe(u8, try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{wal_id}));
+        try opened.append(arena, .{ .name = wal_name, .file = try col.dir.openFile(io, wal_name, .{}) });
+        try opened.append(arena, .{ .name = "MANIFEST", .file = try col.dir.openFile(io, "MANIFEST", .{}) });
     }
-    const wal_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{col.wal_id});
-    const wh = try hashFile(io, col.dir, wal_name);
-    try files.append(arena, .{ .name = try arena.dupe(u8, wal_name), .size = wh.size, .sha256 = wh.sha256 });
 
-    const mh = try hashFile(io, col.dir, "MANIFEST");
-    try files.append(arena, .{ .name = "MANIFEST", .size = mh.size, .sha256 = mh.sha256 });
+    var files: std.ArrayList(FileEntry) = .empty;
+    try files.ensureTotalCapacity(arena, opened.items.len);
+    for (opened.items) |it| {
+        const h = try hashOpenFile(io, it.file);
+        files.appendAssumeCapacity(.{ .name = it.name, .size = h.size, .sha256 = h.sha256 });
+    }
 
     return .{
-        .wal_id = col.wal_id,
-        .next_segment = col.next_segment,
+        .wal_id = wal_id,
+        .next_segment = next_segment,
         .files = files.items,
     };
 }
@@ -167,22 +196,33 @@ pub fn replicateLocal(io: Io, primary: *Collection, replica_parent: Io.Dir, repl
     var stats = SyncStats{};
     var name_buf: [64]u8 = undefined;
 
+    const sync = primary.options.sync;
     for (primary.disks.items) |disk| {
         const seg_name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{disk.id});
-        if (dst.access(io, seg_name, .{})) |_| {
+        var ids_buf: [64]u8 = undefined;
+        const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{disk.id});
+        const has_seg = if (dst.access(io, seg_name, .{})) |_| true else |_| false;
+        const has_ids = if (dst.access(io, ids_name, .{})) |_| true else |_| false;
+        if (has_seg and has_ids) {
             stats.segments_reused += 1;
-        } else |_| {
-            stats.bytes_transferred += try copyFile(io, primary.dir, seg_name, dst, seg_name);
-            const ids_name = try std.fmt.bufPrint(&name_buf, "{d}.ids", .{disk.id});
-            stats.bytes_transferred += try copyFile(io, primary.dir, ids_name, dst, ids_name);
+        } else {
+            if (!has_seg) stats.bytes_transferred += try copyFile(io, primary.dir, seg_name, dst, seg_name, sync);
+            if (!has_ids) stats.bytes_transferred += try copyFile(io, primary.dir, ids_name, dst, ids_name, sync);
             stats.segments_shipped += 1;
         }
     }
 
+    for ([_][]const u8{ "typesense.json", "meilisearch.json" }) |sidecar| {
+        if (primary.dir.access(io, sidecar, .{})) |_| {
+            stats.bytes_transferred += try copyFile(io, primary.dir, sidecar, dst, sidecar, sync);
+        } else |_| {}
+    }
+
     const wal_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{primary.wal_id});
-    stats.bytes_transferred += try copyFile(io, primary.dir, wal_name, dst, wal_name);
-    stats.bytes_transferred += try copyFile(io, primary.dir, "MANIFEST", dst, "MANIFEST.tmp");
+    stats.bytes_transferred += try copyFile(io, primary.dir, wal_name, dst, wal_name, sync);
+    stats.bytes_transferred += try copyFile(io, primary.dir, "MANIFEST", dst, "MANIFEST.tmp", sync);
     try dst.rename("MANIFEST.tmp", dst, "MANIFEST", io);
+    if (sync) syncDir(io, dst);
 
     return stats;
 }
@@ -198,10 +238,11 @@ pub fn restore(io: Io, src_parent: Io.Dir, src_path: []const u8, dest_parent: Io
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (std.mem.eql(u8, entry.name, "MANIFEST")) continue;
-        _ = try copyFile(io, src, entry.name, dst, entry.name);
+        _ = try copyFile(io, src, entry.name, dst, entry.name, true);
     }
-    _ = try copyFile(io, src, "MANIFEST", dst, "MANIFEST.tmp");
+    _ = try copyFile(io, src, "MANIFEST", dst, "MANIFEST.tmp", true);
     try dst.rename("MANIFEST.tmp", dst, "MANIFEST", io);
+    syncDir(io, dst);
 }
 
 // ---- Unit Tests ----

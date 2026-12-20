@@ -47,7 +47,7 @@ pub const sidecar = "meilisearch.json";
 pub const speaks = "1.12.0";
 
 const rebuild_prefix = ".rebuild-";
-const aside_prefix = ".aside-";
+const aside_prefix = ".swap-aside-";
 
 // ---- Field discovery & Index Settings ----
 
@@ -801,8 +801,9 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
     errdefer if (!meta_given) meta.destroy(node.gpa);
     var ns_dir = try node.dir.openDir(io, entry.namespace, .{});
     defer ns_dir.close(io);
-    var buf: [160]u8 = undefined;
-    const beside = try std.fmt.bufPrint(&buf, "{s}{s}", .{ rebuild_prefix, entry.name });
+    const rebuild_seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
+    var buf: [200]u8 = undefined;
+    const beside = try std.fmt.bufPrint(&buf, "{s}{d}-{s}", .{ rebuild_prefix, rebuild_seq, entry.name });
     ns_dir.deleteTree(io, beside) catch {};
     var made = try Collection.create(node.gpa, io, ns_dir, beside, schema, .{ .sync = node.options.sync });
     var made_given = false;
@@ -832,8 +833,9 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
     defer node.lock.unlock(io);
     const namespace = node.namespaces.get(entry.namespace) orelse return error.NotFound;
     if (namespace.collections.get(entry.name) != entry) return error.NotFound;
-    var aside_buf: [160]u8 = undefined;
-    const aside = try std.fmt.bufPrint(&aside_buf, "{s}{s}", .{ aside_prefix, entry.name });
+    const swap_seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
+    var aside_buf: [200]u8 = undefined;
+    const aside = try std.fmt.bufPrint(&aside_buf, "{s}{d}-{s}", .{ aside_prefix, swap_seq, entry.name });
     const aside_path = try std.fmt.allocPrint(node.gpa, "{s}/{s}", .{ entry.namespace, aside });
     errdefer node.gpa.free(aside_path);
     ns_dir.deleteTree(io, aside) catch {};
@@ -1150,15 +1152,15 @@ fn swapIndexes(call: *Call) !void {
             errdefer node.gpa.free(new_b);
             try a_entry.?.retired_names.ensureUnusedCapacity(node.gpa, 1);
             try b_entry.?.retired_names.ensureUnusedCapacity(node.gpa, 1);
+            try a_entry.?.retired_boxes.ensureUnusedCapacity(node.gpa, 1);
+            try b_entry.?.retired_boxes.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(a_name, ns_dir, tmp_name, io);
             try ns_dir.rename(b_name, ns_dir, a_name, io);
             try ns_dir.rename(tmp_name, ns_dir, b_name, io);
             _ = namespace.collections.remove(a_name);
             _ = namespace.collections.remove(b_name);
-            a_entry.?.retired_names.appendAssumeCapacity(a_entry.?.name);
-            b_entry.?.retired_names.appendAssumeCapacity(b_entry.?.name);
-            a_entry.?.name = new_a;
-            b_entry.?.name = new_b;
+            try a_entry.?.updateNameLocked(new_a);
+            try b_entry.?.updateNameLocked(new_b);
             try namespace.collections.put(node.gpa, a_entry.?.name, a_entry.?);
             try namespace.collections.put(node.gpa, b_entry.?.name, b_entry.?);
             server.add(&a_entry.?.generation, 1);
@@ -1167,20 +1169,20 @@ fn swapIndexes(call: *Call) !void {
             const new_name = try node.gpa.dupe(u8, b_name);
             errdefer node.gpa.free(new_name);
             try ae.retired_names.ensureUnusedCapacity(node.gpa, 1);
+            try ae.retired_boxes.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(a_name, ns_dir, b_name, io);
             _ = namespace.collections.remove(a_name);
-            ae.retired_names.appendAssumeCapacity(ae.name);
-            ae.name = new_name;
+            try ae.updateNameLocked(new_name);
             try namespace.collections.put(node.gpa, ae.name, ae);
             server.add(&ae.generation, 1);
         } else if (b_entry) |be| {
             const new_name = try node.gpa.dupe(u8, a_name);
             errdefer node.gpa.free(new_name);
             try be.retired_names.ensureUnusedCapacity(node.gpa, 1);
+            try be.retired_boxes.ensureUnusedCapacity(node.gpa, 1);
             try ns_dir.rename(b_name, ns_dir, a_name, io);
             _ = namespace.collections.remove(b_name);
-            be.retired_names.appendAssumeCapacity(be.name);
-            be.name = new_name;
+            try be.updateNameLocked(new_name);
             try namespace.collections.put(node.gpa, be.name, be);
             server.add(&be.generation, 1);
         }
@@ -1208,11 +1210,20 @@ fn recordNsTask(
     err_info: ?TaskError,
 ) !u64 {
     const node = call.node;
-    node.lock.lockSharedUncancelable(node.io);
-    defer node.lock.unlockShared(node.io);
+    {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const access = try call.accessLocked(null);
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        if (namespace.meili) |extras| {
+            return extras.record(node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+        }
+    }
+    node.lock.lockUncancelable(node.io);
+    defer node.lock.unlock(node.io);
     const access = try call.accessLocked(null);
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
-    const extras = namespace.meili orelse return 0;
+    const extras = try getExtras(node, namespace);
     return extras.record(node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
 }
 
@@ -1348,6 +1359,9 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
             while (idx > 0) {
                 idx -= 1;
                 const t = &ex.tasks.items[idx];
+                if (t.index_uid) |tuid| {
+                    if (!server.allows(access.collections, tuid)) continue;
+                } else if (access.role != .admin and !server.allows(access.collections, "*")) continue;
                 if (from_uid) |f| if (t.uid > f) continue;
                 if (filter_uids) |list| if (!csvContainsU64(list, t.uid)) continue;
                 if (filter_statuses) |list| if (!csvContains(list, t.status)) continue;
@@ -1377,7 +1391,12 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
             ex.mutex.lockUncancelable(node.io);
             defer ex.mutex.unlock(node.io);
             for (ex.tasks.items) |*t| {
-                if (t.uid == want) return writeTask(call.res, t);
+                if (t.uid == want) {
+                    if (t.index_uid) |tuid| {
+                        if (!server.allows(access.collections, tuid)) return error.Forbidden;
+                    } else if (access.role != .admin and !server.allows(access.collections, "*")) return error.Forbidden;
+                    return writeTask(call.res, t);
+                }
             }
         }
         return refuse(call, error.NotFound, "task_not_found", "Task `{d}` not found.", .{want});
@@ -2043,7 +2062,10 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
         }
     }
 
-    var indexed: u64 = 0;
+    // Pre-validate every document in the batch before mutating the collection (atomic batch semantics).
+    var valid_ids: std.ArrayList([]const u8) = .empty;
+    try valid_ids.ensureTotalCapacity(call.arena, docs_slice.len);
+    var doc_count: u64 = 0;
     for (docs_slice) |doc| {
         if (doc != .object) continue;
         const id = (try docIdString(call.arena, doc.object, pk)) orelse {
@@ -2055,7 +2077,19 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
             });
             return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
         };
-        if (indexed >= room) return error.QuotaExceeded;
+        if (doc_count >= room) return error.QuotaExceeded;
+        valid_ids.appendAssumeCapacity(id);
+        doc_count += 1;
+    }
+
+    var indexed: u64 = 0;
+    var id_idx: usize = 0;
+    var batch = entry.collection.beginBatch();
+    defer batch.end();
+    for (docs_slice) |doc| {
+        if (doc != .object) continue;
+        const id = valid_ids.items[id_idx];
+        id_idx += 1;
 
         var final_json: []const u8 = undefined;
         if (partial_merge) {
@@ -2076,9 +2110,10 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
         } else {
             final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
         }
-        try entry.collection.put(final_json);
+        try batch.put(final_json);
         indexed += 1;
     }
+    batch.end();
     if (indexed > 0) {
         try entry.collection.commit();
         try entry.collection.refresh();
@@ -3368,8 +3403,9 @@ fn stripStopWords(arena: Allocator, text: []const u8, stop_words: []const []cons
     return out.items;
 }
 
-/// Checks tenant token `searchRules` for `uid`, returning any mandatory tenant filter.
-fn tenantRuleFor(call: *Call, uid: []const u8) !?Value {
+/// Checks tenant token `searchRules` for `uid` and resolved `canonical_uid` (so aliases
+/// cannot bypass per-index tenant filters), returning any mandatory tenant filter.
+fn tenantRuleFor(call: *Call, uid: []const u8, canonical_uid: []const u8) !?Value {
     const scope = call.scope orelse return null;
     if (scope.embedded.len == 0) return null;
     const payload = std.json.parseFromSliceLeaky(Value, call.arena, scope.embedded, .{}) catch return error.Forbidden;
@@ -3378,12 +3414,12 @@ fn tenantRuleFor(call: *Call, uid: []const u8) !?Value {
     switch (rules) {
         .array => |arr| {
             for (arr.items) |item| {
-                if (item == .string and (eql(u8, item.string, "*") or eql(u8, item.string, uid))) return null;
+                if (item == .string and (eql(u8, item.string, "*") or eql(u8, item.string, canonical_uid) or eql(u8, item.string, uid))) return null;
             }
             return refuse(call, error.Forbidden, "invalid_api_key", "Tenant token does not allow searching index `{s}`.", .{uid});
         },
         .object => |obj| {
-            const rule = obj.get(uid) orelse obj.get("*") orelse {
+            const rule = obj.get(canonical_uid) orelse obj.get(uid) orelse obj.get("*") orelse {
                 return refuse(call, error.Forbidden, "invalid_api_key", "Tenant token does not allow searching index `{s}`.", .{uid});
             };
             if (rule == .null) return null;
@@ -3425,7 +3461,7 @@ fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?
 
 fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
     const started_ns = http.io.monotonicNs();
-    const tenant_filter = try tenantRuleFor(call, uid);
+    const tenant_filter = try tenantRuleFor(call, uid, entry.currentName());
 
     const dec = try declaredOf(call.arena, entry);
 
@@ -3948,7 +3984,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
     if (req.vector) |qvec| {
         const started_ns = http.io.monotonicNs();
         const dec = try declaredOf(call.arena, entry);
-        const tenant_filter = try tenantRuleFor(call, uid);
+        const tenant_filter = try tenantRuleFor(call, uid, entry.currentName());
         var filter_buf: std.ArrayList(u8) = .empty;
         if (req.filter) |fv| try buildFilterExpr(call, &filter_buf, fv, dec);
         if (tenant_filter) |tf| {
@@ -4047,7 +4083,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
     for (exec.result.hits) |hit| body_est += hit.document.len + 32;
     try call.res.body.ensureUnusedCapacity(call.res.gpa, body_est);
     try writeSearchResponse(call, &call.res.body, null, req, exec);
-    if (use_cache) entry.cache.put(node, hash, question, generation, call.res.body.items);
+    if (use_cache and !exec.result.partial) entry.cache.put(node, hash, question, generation, call.res.body.items);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -4100,6 +4136,11 @@ fn facetSearch(call: *Call, uid: []const u8) !void {
 
 fn multiSearch(call: *Call) !void {
     const started_ns = http.io.monotonicNs();
+    {
+        call.node.lock.lockSharedUncancelable(call.node.io);
+        defer call.node.lock.unlockShared(call.node.io);
+        _ = try call.accessLocked(null);
+    }
     const parsed = std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
         return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
     };
@@ -4449,7 +4490,7 @@ pub fn tenantToken(call: *Call, given: []const u8, key_out: ?*?*server.Key) !ser
     var it = node.keys.valueIterator();
     const key: *server.Key = while (it.next()) |slot| {
         const k = slot.*;
-        if (k.secret.len > 0 and eql(u8, k.id, uid_val.string)) break k;
+        if (k.is_meili and k.secret.len > 0 and eql(u8, k.id, uid_val.string)) break k;
     } else return error.Unauthorized;
 
     const now_s = nowSeconds(node);
