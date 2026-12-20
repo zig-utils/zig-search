@@ -2700,13 +2700,21 @@ pub const Index = struct {
     }
 };
 
-// ---- Hybrid Search (Reciprocal Rank Fusion) ----
+// ---- Hybrid Search (RRF, Linear Min-Max, DBSF) ----
+
+pub const FusionMethod = enum {
+    rrf,
+    linear_minmax,
+    dbsf,
+};
 
 pub const FusionOptions = struct {
     /// Weight given to vector/semantic ranking in `[0.0, 1.0]`. Lexical weight is `1.0 - alpha`.
     alpha: f32 = 0.5,
     /// RRF smoothing constant (standard default: 60).
     rrf_k: f32 = 60.0,
+    /// Score combination method: Reciprocal Rank Fusion (default), Min-Max linear, or DBSF.
+    method: FusionMethod = .rrf,
 };
 
 pub const FusedEntry = struct {
@@ -2724,8 +2732,58 @@ pub const RankedDoc = struct {
     distance: ?f32 = null,
 };
 
-/// Combines a lexical ranking and a vector kNN ranking via Reciprocal Rank Fusion (RRF):
-/// `score(d) = (1 - alpha) / (rrf_k + rank_lex) + alpha / (rrf_k + rank_vec)`
+/// Normalizes a slice of raw scores (higher = better) into `[0.0, 1.0]` using either
+/// min-max scaling or Distribution-Based Score Fusion (3-sigma clamping around the mean).
+pub fn normalizeScores(arena: Allocator, raw: []const f32, method: FusionMethod) ![]f32 {
+    const out = try arena.alloc(f32, raw.len);
+    if (raw.len == 0) return out;
+    if (raw.len == 1) {
+        out[0] = 1.0;
+        return out;
+    }
+    switch (method) {
+        .rrf => {
+            for (raw, out) |v, *slot| slot.* = v;
+        },
+        .linear_minmax => {
+            var lo = raw[0];
+            var hi = raw[0];
+            for (raw[1..]) |v| {
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            const span = hi - lo;
+            if (span <= 1e-12) {
+                @memset(out, 1.0);
+            } else {
+                for (raw, out) |v, *slot| slot.* = std.math.clamp((v - lo) / span, 0.0, 1.0);
+            }
+        },
+        .dbsf => {
+            var sum: f64 = 0;
+            for (raw) |v| sum += v;
+            const mean = sum / @as(f64, @floatFromInt(raw.len));
+            var var_sum: f64 = 0;
+            for (raw) |v| {
+                const d = @as(f64, v) - mean;
+                var_sum += d * d;
+            }
+            const std_dev = @sqrt(var_sum / @as(f64, @floatFromInt(raw.len)));
+            if (std_dev <= 1e-12) {
+                @memset(out, 0.5);
+            } else {
+                const lo = mean - 3.0 * std_dev;
+                const inv_span = 1.0 / (6.0 * std_dev);
+                for (raw, out) |v, *slot| {
+                    slot.* = @floatCast(std.math.clamp((@as(f64, v) - lo) * inv_span, 0.0, 1.0));
+                }
+            }
+        },
+    }
+    return out;
+}
+
+/// Combines a lexical ranking and a vector kNN ranking via RRF, min-max linear fusion, or DBSF.
 pub fn hybridFuse(
     arena: Allocator,
     lexical: []const RankedDoc,
@@ -2739,6 +2797,22 @@ pub fn hybridFuse(
     const vec_w = alpha;
     const rrf_k = @max(1.0, options.rrf_k);
 
+    var lex_norm: []f32 = &.{};
+    var vec_norm: []f32 = &.{};
+    if (options.method != .rrf) {
+        const lex_raw = try arena.alloc(f32, lexical.len);
+        for (lex_raw, 0..) |*slot, rank| {
+            slot.* = 1.0 / @as(f32, @floatFromInt(rank + 1));
+        }
+        lex_norm = try normalizeScores(arena, lex_raw, options.method);
+
+        const vec_raw = try arena.alloc(f32, semantic.len);
+        for (semantic, vec_raw, 0..) |doc, *slot, rank| {
+            slot.* = if (doc.distance) |d| -d else 1.0 / @as(f32, @floatFromInt(rank + 1));
+        }
+        vec_norm = try normalizeScores(arena, vec_raw, options.method);
+    }
+
     var by_id: std.StringHashMapUnmanaged(usize) = .empty;
     var entries: std.ArrayList(FusedEntry) = .empty;
     const est_cap = lexical.len + semantic.len;
@@ -2746,7 +2820,10 @@ pub fn hybridFuse(
     try entries.ensureTotalCapacity(arena, est_cap);
 
     for (lexical, 0..) |doc, rank| {
-        const contrib = lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+        const contrib = if (options.method == .rrf)
+            lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)))
+        else
+            lex_w * lex_norm[rank];
         const gop = by_id.getOrPutAssumeCapacity(doc.id);
         if (gop.found_existing) {
             const idx = gop.value_ptr.*;
@@ -2765,7 +2842,10 @@ pub fn hybridFuse(
     }
 
     for (semantic, 0..) |doc, rank| {
-        const contrib = vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+        const contrib = if (options.method == .rrf)
+            vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)))
+        else
+            vec_w * vec_norm[rank];
         const gop = by_id.getOrPutAssumeCapacity(doc.id);
         if (gop.found_existing) {
             const idx = gop.value_ptr.*;

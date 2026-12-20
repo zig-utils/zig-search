@@ -67,6 +67,11 @@ pub const Node = union(enum) {
     /// Centre as latitude and longitude in degrees.
     geo_radius: struct { column: []const u8, centre: [2]f64, metres: f64 },
     geo_box: struct { column: []const u8, from: [2]f64, to: [2]f64 },
+    geo_polygon: struct { column: []const u8, vertices: []const [2]f64 },
+    /// A keyword column having at least one value starting with `prefix`.
+    starts_with: struct { column: []const u8, prefix: []const u8 },
+    /// A keyword column having at least one value containing `needle`.
+    contains: struct { column: []const u8, needle: []const u8 },
 };
 
 /// A filter that is not yet tied to a segment. `root` is an index into `nodes`, as are the
@@ -229,11 +234,29 @@ const Parser = struct {
 
         if (self.token == .open) {
             const radius = std.ascii.eqlIgnoreCase(name, "geo_radius");
-            if (!radius and !std.ascii.eqlIgnoreCase(name, "geo_box")) return error.InvalidFilter;
+            const box = std.ascii.eqlIgnoreCase(name, "geo_box");
+            const polygon = std.ascii.eqlIgnoreCase(name, "geo_polygon");
+            if (!radius and !box and !polygon) return error.InvalidFilter;
             try self.advance();
             if (self.token != .word) return error.InvalidFilter;
             const column = self.token.word;
             try self.advance();
+            if (polygon) {
+                var coords: std.ArrayList(f64) = .empty;
+                while (self.token == .comma) {
+                    try self.advance();
+                    if (self.token != .word) return error.InvalidFilter;
+                    const v = std.fmt.parseFloat(f64, self.token.word) catch return error.InvalidFilter;
+                    if (!std.math.isFinite(v)) return error.InvalidFilter;
+                    try coords.append(self.arena, v);
+                    try self.advance();
+                }
+                try self.expect(.close);
+                if (coords.items.len < 6 or (coords.items.len % 2) != 0) return error.InvalidFilter;
+                const verts = try self.arena.alloc([2]f64, coords.items.len / 2);
+                for (verts, 0..) |*slot, vi| slot.* = .{ coords.items[vi * 2], coords.items[vi * 2 + 1] };
+                return self.add(.{ .geo_polygon = .{ .column = column, .vertices = verts } });
+            }
             var numbers: [4]f64 = undefined;
             const wanted: usize = if (radius) 3 else 4;
             for (numbers[0..wanted]) |*slot| {
@@ -250,6 +273,18 @@ const Parser = struct {
         if (self.isWord("exists")) {
             try self.advance();
             return self.add(.{ .exists = name });
+        }
+        if (self.isWord("starts")) {
+            try self.advance();
+            if (!self.isWord("with")) return error.InvalidFilter;
+            try self.advance();
+            const lit = try self.literal();
+            return self.add(.{ .starts_with = .{ .column = name, .prefix = lit.text } });
+        }
+        if (self.isWord("contains")) {
+            try self.advance();
+            const lit = try self.literal();
+            return self.add(.{ .contains = .{ .column = name, .needle = lit.text } });
         }
         if (self.isWord("has")) {
             try self.advance();
@@ -391,6 +426,7 @@ pub const Filter = struct {
             a_max: f64,
         },
         geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
+        geo_polygon: struct { column: *const columns.Column, vertices: []const [2]f64, box: [2][2]f64 },
         /// The documents that pass, smallest first: read once from the words' own lists.
         /// `groups` are those lists, one group for each word: a document that passes is in a
         /// list of every group.
@@ -560,7 +596,7 @@ pub const Filter = struct {
             .int_range => return bucketLists(arena, tests[at], most),
             .int_set => return bucketLists(arena, tests[at], most),
             .number => |it| return if (it.op == .ne) null else bucketLists(arena, tests[at], most),
-            .geo_radius, .geo_box => return bucketLists(arena, tests[at], most),
+            .geo_radius, .geo_box, .geo_polygon => return bucketLists(arena, tests[at], most),
             else => return null,
         }
     }
@@ -570,12 +606,13 @@ pub const Filter = struct {
     /// even that is more than is worth reading.
     fn bucketLists(arena: Allocator, made: Test, most: usize) Allocator.Error!?[]const []const []const u8 {
         const column = switch (made) {
-            inline .int, .int_range, .int_set, .number, .geo_radius, .geo_box => |it| it.column,
+            inline .int, .int_range, .int_set, .number, .geo_radius, .geo_box, .geo_polygon => |it| it.column,
             else => unreachable,
         };
         const area: [2][2]f64 = switch (made) {
             .geo_radius => |it| it.box,
             .geo_box => |it| .{ .{ @min(it.from[0], it.to[0]), it.from[1] }, .{ @max(it.from[0], it.to[0]), it.to[1] } },
+            .geo_polygon => |it| it.box,
             else => undefined,
         };
         var can: std.ArrayList(u32) = .empty;
@@ -599,7 +636,7 @@ pub const Filter = struct {
                     break :blk hit;
                 },
                 .number => |it| reaches(f64, column.bucketNumbers(bucket), it.op, it.value),
-                .geo_radius, .geo_box => columns.boxesMeet(column.bucketBox(bucket), area),
+                .geo_radius, .geo_box, .geo_polygon => columns.boxesMeet(column.bucketBox(bucket), area),
                 else => unreachable,
             };
             if (may) try can.append(arena, bucket);
@@ -865,6 +902,50 @@ pub const Filter = struct {
                 if (column.kind != .geo) return error.WrongType;
                 return put(arena, tests, .{ .geo_box = .{ .column = column, .from = geo.from, .to = geo.to } });
             },
+            .geo_polygon => |geo| {
+                const column = try find(index, geo.column);
+                if (column.kind != .geo) return error.WrongType;
+                if (geo.vertices.len < 3) return error.InvalidFilter;
+                var min_lat = geo.vertices[0][0];
+                var max_lat = geo.vertices[0][0];
+                var min_lng = geo.vertices[0][1];
+                var max_lng = geo.vertices[0][1];
+                for (geo.vertices[1..]) |v| {
+                    min_lat = @min(min_lat, v[0]);
+                    max_lat = @max(max_lat, v[0]);
+                    min_lng = @min(min_lng, v[1]);
+                    max_lng = @max(max_lng, v[1]);
+                }
+                return put(arena, tests, .{ .geo_polygon = .{
+                    .column = column,
+                    .vertices = geo.vertices,
+                    .box = .{ .{ min_lat, min_lng }, .{ max_lat, max_lng } },
+                } });
+            },
+            .starts_with => |sw| {
+                const column = try find(index, sw.column);
+                if (column.kind != .keyword) return error.WrongType;
+                const low = column.lowerBound(sw.prefix);
+                var high = low;
+                while (high < column.count and std.mem.startsWith(u8, column.text(high), sw.prefix)) : (high += 1) {}
+                if (low >= high) return put(arena, tests, .none);
+                return put(arena, tests, .{ .keyword = .{ .column = column, .low = low, .high = high } });
+            },
+            .contains => |ct| {
+                const column = try find(index, ct.column);
+                if (column.kind != .keyword) return error.WrongType;
+                if (ct.needle.len == 0) return put(arena, tests, .{ .exists = column });
+                var nums: std.ArrayList(u32) = .empty;
+                for (0..column.count) |i| {
+                    const id: u32 = @intCast(i);
+                    if (std.mem.indexOf(u8, column.text(id), ct.needle) != null) {
+                        try nums.append(arena, id);
+                    }
+                }
+                if (nums.items.len == 0) return put(arena, tests, .none);
+                if (nums.items.len == 1) return put(arena, tests, .{ .keyword = .{ .column = column, .low = nums.items[0], .high = nums.items[0] + 1 } });
+                return put(arena, tests, .{ .keyword_set = .{ .column = column, .values = nums.items } });
+            },
         }
     }
 
@@ -1034,6 +1115,11 @@ pub const Filter = struct {
                 const point = it.column.geo(doc) orelse return false;
                 return inBox(point, it.from, it.to);
             },
+            .geo_polygon => |it| {
+                const point = it.column.geo(doc) orelse return false;
+                if (!inBox(point, it.box[0], it.box[1])) return false;
+                return pointInPolygon(point, it.vertices);
+            },
         }
     }
 
@@ -1059,6 +1145,26 @@ fn clampGeoI32(scaled: f64, lo: i32, hi: i32) i32 {
     if (std.math.isNan(scaled) or scaled <= @as(f64, @floatFromInt(lo))) return lo;
     if (scaled >= @as(f64, @floatFromInt(hi))) return hi;
     return @intFromFloat(scaled);
+}
+
+/// Ray-casting point-in-polygon test in `(lat, lng)` degrees (including boundary tolerance).
+fn pointInPolygon(point: [2]f64, vertices: []const [2]f64) bool {
+    const py = point[0];
+    const px = point[1];
+    var inside = false;
+    var j = vertices.len - 1;
+    for (vertices, 0..) |vi, i| {
+        const vj = vertices[j];
+        const yi = vi[0];
+        const xi = vi[1];
+        const yj = vj[0];
+        const xj = vj[1];
+        const intersects = ((yi > py) != (yj > py)) and
+            (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if (intersects) inside = !inside;
+        j = i;
+    }
+    return inside;
 }
 
 /// Whether a value from `bounds[0]` to `bounds[1]` can pass the comparison.
@@ -1365,4 +1471,29 @@ test "a filter narrows a search" {
     try std.testing.expectEqual(@as(usize, 0), none.docs.len);
     const one = try index.index.search(arena.allocator(), "a", .{ .allow = made.allow() });
     try std.testing.expectEqualSlices(u32, &.{0}, one.docs);
+}
+
+test "wave 8.1: STARTS WITH, CONTAINS, and geo_polygon filters" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // TestIndex tags: doc 0 has ["capital","port"], doc 1 has ["port"], doc 2 has ["capital"]
+    const sw = try Filter.init(a, try parse(a, "tags STARTS WITH cap", null), &index.index);
+    try std.testing.expect(sw.passes(0));
+    try std.testing.expect(!sw.passes(1));
+    try std.testing.expect(sw.passes(2));
+
+    const ct = try Filter.init(a, try parse(a, "tags CONTAINS ort", null), &index.index);
+    try std.testing.expect(ct.passes(0));
+    try std.testing.expect(ct.passes(1));
+    try std.testing.expect(!ct.passes(2));
+
+    // TestIndex geo `at`: doc 0 = (55.6761, 12.5683) Copenhagen, doc 1 = (59.9139, 10.7522) Oslo.
+    const poly = try Filter.init(a, try parse(a, "geo_polygon(at, 55.0, 11.5, 55.0, 13.5, 56.5, 13.5, 56.5, 11.5)", null), &index.index);
+    try std.testing.expect(poly.passes(0));
+    try std.testing.expect(!poly.passes(1));
+    try std.testing.expect(!poly.passes(2));
 }

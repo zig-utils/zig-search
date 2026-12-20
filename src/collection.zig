@@ -1758,6 +1758,58 @@ pub const Collection = struct {
         return self.find(arena, text, options);
     }
 
+    /// Explains how the live document with `id` matches `text` across segments (or null if
+    /// missing or unmatched). Uses corpus-wide DF/N when BM25 is enabled.
+    pub fn explain(self: *Collection, arena: Allocator, text: []const u8, id: []const u8, options: segment_mod.SearchOptions) !?segment_mod.DocExplain {
+        self.guard.lockSharedUncancelable(self.io);
+        defer self.guard.unlockShared(self.io);
+        const views = try self.collectViews(arena);
+        var opts = options;
+        if (views.items.len > 1 and opts.bm25 and opts.corpus_docs == 0) {
+            var total_live: u64 = 0;
+            for (views.items) |v| total_live += v.segment.doc_count - v.deleted.count;
+            opts.corpus_docs = total_live;
+            var corpus_dfs: ?[]u64 = null;
+            for (views.items) |v| {
+                const seg_dfs = (try v.segment.wordDocFreqs(arena, text, opts)) orelse continue;
+                if (corpus_dfs == null) {
+                    corpus_dfs = try arena.alloc(u64, seg_dfs.len);
+                    @memset(corpus_dfs.?, 0);
+                }
+                for (corpus_dfs.?, seg_dfs) |*acc, d| acc.* += d;
+            }
+            if (corpus_dfs) |dfs| opts.corpus_dfs = dfs;
+        }
+        // Check newest views first so replaced documents resolve to their latest live version.
+        var vi = views.items.len;
+        while (vi > 0) {
+            vi -= 1;
+            const view = views.items[vi];
+            const doc = (try self.docIn(arena, view, id)) orelse continue;
+            if (view.deleted.has(doc)) continue;
+            return view.segment.explain(arena, text, doc, opts);
+        }
+        return null;
+    }
+
+    /// Deletes every live document matching `expr` in a single batch and returns the count removed.
+    pub fn deleteByFilter(self: *Collection, arena: Allocator, expr: filter_mod.Expr) !usize {
+        try self.refresh();
+        const res = try self.find(arena, "", .{
+            .filter = expr,
+            .limit = std.math.maxInt(usize),
+            .count = true,
+        });
+        if (res.hits.len == 0) return 0;
+        var removed: usize = 0;
+        for (res.hits) |hit| {
+            const id = (try document.idOf(arena, self.schema, hit.document)) orelse continue;
+            if (try self.delete(id)) removed += 1;
+        }
+        try self.commit();
+        return removed;
+    }
+
     /// Searches the collection as `refresh` last showed it. Any number of threads may call
     /// this at once, and while another writes. What is returned is in `arena`.
     /// The number in `view`'s segment of the document with this id, when it has one.
@@ -1798,7 +1850,18 @@ pub const Collection = struct {
         return null;
     }
 
-    pub fn find(self: *Collection, arena: Allocator, text: []const u8, options: query.Options) !Result {
+    pub fn find(self: *Collection, arena: Allocator, raw_text: []const u8, raw_options: query.Options) !Result {
+        var text = raw_text;
+        var options = raw_options;
+        if (options.search.parse_syntax and options.search.parse_phrases and options.alternatives.len == 0) {
+            if (std.mem.indexOf(u8, text, " OR ") != null or std.mem.indexOf(u8, text, "\tOR ") != null) {
+                const clauses = try segment_mod.splitOrClauses(arena, text);
+                if (clauses.len > 1) {
+                    text = clauses[0];
+                    options.alternatives = clauses[1..];
+                }
+            }
+        }
         self.guard.lockSharedUncancelable(self.io);
         defer self.guard.unlockShared(self.io);
         var views: std.ArrayList(View) = .empty;
@@ -2160,11 +2223,25 @@ pub const Collection = struct {
             }
         }
 
-        // 3. Reciprocal Rank Fusion keyed by unique live `(view, doc)` u64 pair.
+        // 3. Score fusion (RRF, linear_minmax, or DBSF) keyed by unique live `(view, doc)` u64 pair.
         const alpha = std.math.clamp(options.fusion.alpha, 0.0, 1.0);
         const lex_w = 1.0 - alpha;
         const vec_w = alpha;
         const rrf_k = @max(1.0, options.fusion.rrf_k);
+
+        var lex_norm: []f32 = &.{};
+        var vec_norm: []f32 = &.{};
+        if (options.fusion.method != .rrf) {
+            const lex_raw = try arena.alloc(f32, lex_docs.items.len);
+            for (lex_raw, 0..) |*slot, rank| {
+                slot.* = 1.0 / @as(f32, @floatFromInt(rank + 1));
+            }
+            lex_norm = try vector.normalizeScores(arena, lex_raw, options.fusion.method);
+
+            const vec_scores = try arena.alloc(f32, vec_slice.len);
+            for (vec_slice, vec_scores) |d, *slot| slot.* = -d.distance;
+            vec_norm = try vector.normalizeScores(arena, vec_scores, options.fusion.method);
+        }
 
         const RawFused = struct {
             view: u32,
@@ -2182,7 +2259,10 @@ pub const Collection = struct {
 
         for (lex_docs.items, 0..) |d, rank| {
             const key: u64 = (@as(u64, d.view) << 32) | d.doc;
-            const contrib = lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+            const contrib = if (options.fusion.method == .rrf)
+                lex_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)))
+            else
+                lex_w * lex_norm[rank];
             const gop = by_key.getOrPutAssumeCapacity(key);
             if (gop.found_existing) {
                 const idx = gop.value_ptr.*;
@@ -2201,7 +2281,10 @@ pub const Collection = struct {
 
         for (vec_slice, 0..) |d, rank| {
             const key: u64 = (@as(u64, d.view) << 32) | d.doc;
-            const contrib = vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)));
+            const contrib = if (options.fusion.method == .rrf)
+                vec_w / (rrf_k + @as(f32, @floatFromInt(rank + 1)))
+            else
+                vec_w * vec_norm[rank];
             const gop = by_key.getOrPutAssumeCapacity(key);
             if (gop.found_existing) {
                 const idx = gop.value_ptr.*;
@@ -3853,4 +3936,77 @@ test "wave 5.1: cjk_bigrams persists across reopen, multi-segment phrases & BM25
             try std.testing.expect(h.vector_rank != null);
         }
     }
+}
+
+test "wave 8.1: boolean OR/-negation/field:term, wildcards, phrase slop, BM25F weights, explain, DBSF/minmax fusion, deleteByFilter" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var c = try Collection.create(allocator, io, tmp.dir, "w81", .{
+        .id = "id",
+        .fields = &.{ "title", "body" },
+        .columns = &.{.{ .name = "cat", .kind = .keyword }},
+        .vectors = &.{.{ .name = "v", .dims = 2, .metric = .cosine }},
+    }, .{ .sync = false });
+    defer c.close();
+
+    try c.put("{\"id\":\"1\",\"title\":\"New York Times\",\"body\":\"apple pie recipe\",\"cat\":\"news\",\"v\":[1.0,0.0]}");
+    try c.put("{\"id\":\"2\",\"title\":\"New big York\",\"body\":\"apple cider drink\",\"cat\":\"food\",\"v\":[0.9,0.1]}");
+    try c.put("{\"id\":\"3\",\"title\":\"Zig Language\",\"body\":\"systems programming database\",\"cat\":\"tech\",\"v\":[0.0,1.0]}");
+    try c.put("{\"id\":\"4\",\"title\":\"Rust Book\",\"body\":\"new york guide systems\",\"cat\":\"tech\",\"v\":[0.1,0.9]}");
+    try c.commit();
+    try c.refresh();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Boolean -negation: `apple -pie` excludes doc 1 and matches doc 2.
+    const neg = try c.find(a, "apple -pie", .{});
+    try std.testing.expectEqual(@as(usize, 1), neg.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, neg.hits[0].document, "\"id\":\"2\"") != null);
+
+    // 2. Boolean OR: `zig OR rust` matches both doc 3 and doc 4.
+    const or_res = try c.find(a, "zig OR rust", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 2), or_res.found);
+
+    // 3. field:term scoping: `title:systems` matches 0, `body:systems` matches 2 (docs 3 and 4).
+    const f_none = try c.find(a, "title:systems", .{});
+    try std.testing.expectEqual(@as(usize, 0), f_none.hits.len);
+    const f_body = try c.find(a, "body:systems", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 2), f_body.found);
+
+    // 4. Wildcard query: `da*se` matches doc 3 ("database").
+    const wc_res = try c.find(a, "da*se", .{});
+    try std.testing.expectEqual(@as(usize, 1), wc_res.hits.len);
+    try std.testing.expect(std.mem.indexOf(u8, wc_res.hits[0].document, "\"id\":\"3\"") != null);
+
+    // 5. Phrase slop: `"new york"` matches docs 1 & 4; `"new york"~1` also matches doc 2 ("New big York")!
+    const p0 = try c.find(a, "\"new york\"", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 2), p0.found);
+    const p1 = try c.find(a, "\"new york\"~1", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 3), p1.found);
+
+    // 6. BM25F field weights + explain diagnostics.
+    const exp = (try c.explain(a, "systems", "3", .{ .bm25 = true, .field_weights = &.{ 5.0, 2.0 } })).?;
+    try std.testing.expectEqual(@as(usize, 1), exp.words.len);
+    try std.testing.expectEqualStrings("body", exp.words[0].field);
+    try std.testing.expect(exp.bm25_total > 0);
+    try std.testing.expectEqual(@as(usize, 1), exp.words[0].tf);
+
+    // 7. Score-normalized hybrid fusion (linear_minmax & dbsf).
+    const hm = try c.hybridFind(a, "systems", "v", &.{ 0.0, 1.0 }, .{ .fusion = .{ .alpha = 0.5, .method = .linear_minmax } });
+    try std.testing.expect(hm.hits.len >= 2);
+    try std.testing.expectEqualStrings("3", hm.hits[0].id);
+    const hd = try c.hybridFind(a, "systems", "v", &.{ 0.0, 1.0 }, .{ .fusion = .{ .alpha = 0.5, .method = .dbsf } });
+    try std.testing.expect(hd.hits.len >= 2);
+    try std.testing.expectEqualStrings("3", hd.hits[0].id);
+
+    // 8. deleteByFilter removes all tech docs atomically.
+    const removed = try c.deleteByFilter(a, try filter_mod.parse(a, "cat = tech", null));
+    try std.testing.expectEqual(@as(usize, 2), removed);
+    const rem = try c.search(a, "", .{ .count = true });
+    try std.testing.expectEqual(@as(usize, 2), rem.found);
 }

@@ -375,6 +375,76 @@ pub const Substring = struct {
     }
 };
 
+/// Accepts every key matching a glob pattern (`*` matches 0+ bytes, `?` matches any 1 byte).
+/// Uses a bit-parallel 64-state NFA with collapsed consecutive `*` so epsilon closure is 1 op.
+pub const Wildcard = struct {
+    pattern: [max_pattern_len]u8 = undefined,
+    len: u6 = 0,
+    star_mask: u64 = 0,
+    qmark_mask: u64 = 0,
+    char_masks: [256]u64 = @splat(0),
+    accept_bit: u64 = 1,
+    trailing_star_bit: u64 = 0,
+
+    pub const max_pattern_len = 63;
+    pub const State = u64;
+
+    pub fn init(raw: []const u8) ?Wildcard {
+        var self = Wildcard{};
+        var len: usize = 0;
+        for (raw) |b| {
+            if (b == '*' and len > 0 and self.pattern[len - 1] == '*') continue;
+            if (len >= max_pattern_len) return null;
+            self.pattern[len] = b;
+            const bit: u64 = @as(u64, 1) << @intCast(len);
+            if (b == '*') {
+                self.star_mask |= bit;
+            } else if (b == '?') {
+                self.qmark_mask |= bit;
+            } else {
+                self.char_masks[b] |= bit;
+            }
+            len += 1;
+        }
+        self.len = @intCast(len);
+        self.accept_bit = @as(u64, 1) << self.len;
+        if (len > 0 and self.pattern[len - 1] == '*') {
+            self.trailing_star_bit = @as(u64, 1) << @intCast(len - 1);
+        }
+        return self;
+    }
+
+    pub fn start(self: *const Wildcard) State {
+        var s: u64 = 1;
+        s |= (s & self.star_mask) << 1;
+        return s;
+    }
+
+    pub inline fn accept(self: *const Wildcard, state: State, byte: u8) State {
+        var next = (state & self.star_mask) | ((state & (self.qmark_mask | self.char_masks[byte])) << 1);
+        next |= (next & self.star_mask) << 1;
+        return next;
+    }
+
+    pub inline fn isMatch(self: *const Wildcard, state: State) bool {
+        return (state & self.accept_bit) != 0;
+    }
+
+    pub inline fn canMatch(_: *const Wildcard, state: State) bool {
+        return state != 0;
+    }
+
+    pub inline fn matchesAll(self: *const Wildcard, state: State) bool {
+        return self.trailing_star_bit != 0 and (state & self.trailing_star_bit) != 0;
+    }
+
+    pub inline fn requiredByte(self: *const Wildcard, state: State) ?u8 {
+        if (state == 0 or (state & (state - 1)) != 0) return null;
+        if ((state & (self.star_mask | self.qmark_mask | self.accept_bit)) != 0) return null;
+        return self.pattern[@ctz(state)];
+    }
+};
+
 pub const Entry = struct {
     /// The key: valid until the next call to `next`.
     key: []const u8,
@@ -960,4 +1030,47 @@ test "a node with 256 transitions" {
 test "rejects bytes that are not a transducer" {
     try std.testing.expectError(error.InvalidFst, Fst.init("short"));
     try std.testing.expectError(error.InvalidFst, Fst.init("this is not a transducer at all, sorry"));
+}
+
+test "wildcard automaton matches * and ? patterns over FST" {
+    const allocator = std.testing.allocator;
+    const keys = [_][]const u8{ "bat", "car", "cat", "coat", "cot", "cut", "database", "date", "dog" };
+    const values = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const bytes = try buildFrom(allocator, &keys, &values);
+    defer allocator.free(bytes);
+    const fst = try Fst.init(bytes);
+
+    // `c?t` -> cat, cot, cut
+    const q1 = Wildcard.init("c?t").?;
+    var s1 = fst.search(&q1);
+    try std.testing.expectEqualStrings("cat", s1.next().?.key);
+    try std.testing.expectEqualStrings("cot", s1.next().?.key);
+    try std.testing.expectEqualStrings("cut", s1.next().?.key);
+    try std.testing.expect(s1.next() == null);
+
+    // `c*t` -> cat, coat, cot, cut
+    const q2 = Wildcard.init("c*t").?;
+    var s2 = fst.search(&q2);
+    try std.testing.expectEqualStrings("cat", s2.next().?.key);
+    try std.testing.expectEqualStrings("coat", s2.next().?.key);
+    try std.testing.expectEqualStrings("cot", s2.next().?.key);
+    try std.testing.expectEqualStrings("cut", s2.next().?.key);
+    try std.testing.expect(s2.next() == null);
+
+    // `*at*` -> bat, cat, coat, database, date
+    const q3 = Wildcard.init("*at*").?;
+    var s3 = fst.search(&q3);
+    try std.testing.expectEqualStrings("bat", s3.next().?.key);
+    try std.testing.expectEqualStrings("cat", s3.next().?.key);
+    try std.testing.expectEqualStrings("coat", s3.next().?.key);
+    try std.testing.expectEqualStrings("database", s3.next().?.key);
+    try std.testing.expectEqualStrings("date", s3.next().?.key);
+    try std.testing.expect(s3.next() == null);
+
+    // Collapsed `**` behaves identically to `*`
+    const q4 = Wildcard.init("da**e").?;
+    var s4 = fst.search(&q4);
+    try std.testing.expectEqualStrings("database", s4.next().?.key);
+    try std.testing.expectEqualStrings("date", s4.next().?.key);
+    try std.testing.expect(s4.next() == null);
 }

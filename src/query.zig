@@ -193,7 +193,18 @@ pub const Result = struct {
 
 pub const Error = filter_mod.Error || error{ InvalidRules, TooManyFields };
 
-pub fn run(arena: Allocator, index: *const Segment, text: []const u8, options: Options) !Result {
+pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_options: Options) !Result {
+    var text = raw_text;
+    var options = raw_options;
+    if (options.search.parse_syntax and options.search.parse_phrases and options.alternatives.len == 0) {
+        if (std.mem.indexOf(u8, text, " OR ") != null or std.mem.indexOf(u8, text, "\tOR ") != null) {
+            const clauses = try segment.splitOrClauses(arena, text);
+            if (clauses.len > 1) {
+                text = clauses[0];
+                options.alternatives = clauses[1..];
+            }
+        }
+    }
     var compiled: ?filter_mod.Filter = null;
     if (options.filter) |expr| {
         // A filter that passes everything is no filter.
