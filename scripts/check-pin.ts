@@ -15,3 +15,12 @@ if (versions.size !== 1 || versions.has(undefined)) {
   process.exit(1)
 }
 console.log(`Zig pin ${[...versions][0]} agrees across ${Object.keys(found).length} files`)
+
+// Also verify package version matches between build.zig.zon and package.json.
+const zonVer = read('build.zig.zon').match(/\.version = "([^"]+)"/)?.[1]
+const pkgVer = (JSON.parse(read('package.json')) as { version?: string }).version
+if (!zonVer || !pkgVer || zonVer !== pkgVer) {
+  console.error(`Package version mismatch: build.zig.zon=${zonVer ?? 'missing'} package.json=${pkgVer ?? 'missing'}`)
+  process.exit(1)
+}
+console.log(`Package version ${zonVer} agrees across build.zig.zon and package.json`)

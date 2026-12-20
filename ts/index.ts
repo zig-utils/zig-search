@@ -48,6 +48,9 @@ const symbols = {
   zig_search_search_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.usize, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   zig_search_stats_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   zig_search_snapshot_v1: { args: [FFIType.ptr, FFIType.cstring], returns: FFIType.i32 },
+  zig_search_restore_v1: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.i32 },
+  zig_search_schema_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  zig_search_page_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.usize, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 } as const
 
 let _lib: ReturnType<typeof dlopen<typeof symbols>> | null = null
@@ -165,7 +168,16 @@ export interface SearchQuery {
   offset?: number
   typos?: number
   prefix?: boolean
+  bm25?: boolean
+  infix?: 'off' | 'always' | 'fallback'
+  drop_words?: boolean
+  split_join?: boolean
+  explain?: boolean
+  timeout_ms?: number
   fields?: string[]
+  field_weights?: number[]
+  without?: string[]
+  only?: string[]
   filter?: string
   sort?: string[]
   facets?: string[]
@@ -173,7 +185,7 @@ export interface SearchQuery {
   group_limit?: number
   count?: boolean
   vector?: { field: string, values: number[], k?: number, ef?: number, max_distance?: number }
-  hybrid?: { alpha?: number, rrf_k?: number, candidates?: number }
+  hybrid?: { alpha?: number, rrf_k?: number, candidates?: number, method?: 'rrf' | 'linear_minmax' | 'dbsf' }
 }
 
 export interface CollectionStats {
@@ -194,6 +206,11 @@ export interface EmbeddedSearchResult<T = Record<string, unknown>> {
     score?: { missing: number, typos: number, proximity: number, attribute: number, inexact: number }
     vector_distance?: number
     hybrid_score?: number
+    _explain?: {
+      score_key: number
+      bm25_total: number
+      words: Array<{ word: string, field: string, df: number, idf: number, tf: number, typos: number, exact: boolean, bm25: number }>
+    }
   }>
   facets?: Array<{
     column: string
@@ -292,6 +309,29 @@ export class EmbeddedCollection {
     const h = this.ensureOpen()
     const buf = toCStr(destPath)
     check(getLib().symbols.zig_search_snapshot_v1(h as any, buf))
+  }
+
+  static restore(snapshotPath: string, destPath: string): void {
+    const snapBuf = toCStr(snapshotPath)
+    const destBuf = toCStr(destPath)
+    check(getLib().symbols.zig_search_restore_v1(snapBuf, destBuf))
+  }
+
+  schema(): CollectionSchema {
+    const h = this.ensureOpen()
+    const ptrOut = new BigUint64Array(1)
+    const lenOut = new BigUint64Array(1)
+    check(getLib().symbols.zig_search_schema_v1(h as any, ptr(ptrOut), ptr(lenOut)))
+    return JSON.parse(readAndFree(ptrOut, lenOut)) as CollectionSchema
+  }
+
+  page<T = Record<string, unknown>>(cursor?: string | null, limit = 100): { documents: T[], next: string | null } {
+    const h = this.ensureOpen()
+    const curBuf = cursor ? toCStr(cursor) : null
+    const ptrOut = new BigUint64Array(1)
+    const lenOut = new BigUint64Array(1)
+    check(getLib().symbols.zig_search_page_v1(h as any, curBuf ? ptr(curBuf) : null, limit, ptr(ptrOut), ptr(lenOut)))
+    return JSON.parse(readAndFree(ptrOut, lenOut)) as { documents: T[], next: string | null }
   }
 
   close(): void {

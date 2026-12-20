@@ -49,12 +49,12 @@ fn docFastParse1000() void {
 fn lz4Compress8k() void {
     var fba = std.heap.FixedBufferAllocator.init(&lz4_comp_buf);
     var out: std.ArrayList(u8) = .empty;
-    search.lz4.compress(fba.allocator(), &lz4_raw, &out) catch return;
+    search.lz4.compress(fba.allocator(), &lz4_raw, &out) catch |err| @panic(@errorName(err));
     sink +%= out.items.len;
 }
 
 fn lz4Decompress8k() void {
-    search.lz4.decompress(lz4_packed, &lz4_out) catch return;
+    search.lz4.decompress(lz4_packed, &lz4_out) catch |err| @panic(@errorName(err));
     sink +%= lz4_out[0];
 }
 

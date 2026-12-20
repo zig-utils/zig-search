@@ -103,6 +103,28 @@ zig_search_status zig_search_snapshot_v1(
     zig_search_collection *handle,
     const char *dest_path);
 
+/* Restores a snapshot from `snapshot_path` into `dest_path`. */
+zig_search_status zig_search_restore_v1(
+    const char *snapshot_path,
+    const char *dest_path);
+
+/* Returns the collection schema as JSON. Caller frees `*out_json` via zig_search_free_v1. */
+zig_search_status zig_search_schema_v1(
+    zig_search_collection *handle,
+    uint8_t **out_json,
+    size_t *out_len);
+
+/*
+ * Paginates live documents using an optional opaque cursor string (NULL or "" for first page).
+ * Returns JSON `{"documents":[...],"next":"..."|null}`. Caller frees `*out_json` via zig_search_free_v1.
+ */
+zig_search_status zig_search_page_v1(
+    zig_search_collection *handle,
+    const char *cursor,
+    size_t limit,
+    uint8_t **out_json,
+    size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -398,6 +398,7 @@ const QueryHybridJson = struct {
     alpha: f32 = 0.5,
     rrf_k: f32 = 60.0,
     candidates: usize = 64,
+    method: ?[]const u8 = null,
 };
 
 const QueryJson = struct {
@@ -406,7 +407,16 @@ const QueryJson = struct {
     offset: usize = 0,
     typos: u8 = 2,
     prefix: bool = true,
+    bm25: bool = false,
+    infix: ?[]const u8 = null,
+    drop_words: bool = true,
+    split_join: bool = true,
+    explain: bool = false,
+    timeout_ms: ?u64 = null,
     fields: []const []const u8 = &.{},
+    field_weights: []const f32 = &.{},
+    without: []const []const u8 = &.{},
+    only: ?[]const []const u8 = null,
     filter: ?[]const u8 = null,
     sort: []const []const u8 = &.{},
     facets: []const []const u8 = &.{},
@@ -657,18 +667,54 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
 
     const parsed = if (query_bytes.len == 0) QueryJson{} else (try parseQueryFast(a, query_bytes)) orelse try std.json.parseFromSliceLeaky(QueryJson, a, query_bytes, .{ .ignore_unknown_fields = true });
 
+    const infix_mode: search.segment.Infix = if (parsed.infix) |m| blk: {
+        if (std.ascii.eqlIgnoreCase(m, "always")) break :blk .always;
+        if (std.ascii.eqlIgnoreCase(m, "fallback")) break :blk .fallback;
+        if (std.ascii.eqlIgnoreCase(m, "off")) break :blk .off;
+        setError("unknown infix mode");
+        return error.InvalidArgument;
+    } else .off;
+
     var opts = search.query.Options{
         .search = .{
             .fields = parsed.fields,
+            .field_weights = parsed.field_weights,
             .prefix = parsed.prefix,
             .typos = parsed.typos,
+            .bm25 = parsed.bm25,
+            .infix = infix_mode,
+            .drop_words = parsed.drop_words,
+            .split_join = parsed.split_join,
         },
         .limit = parsed.limit,
         .offset = parsed.offset,
         .group_by = parsed.group_by,
         .group_limit = @max(parsed.group_limit, 1),
         .count = parsed.count,
+        .without = parsed.without,
+        .only = parsed.only,
     };
+    const DeadlineCtx = struct {
+        io: std.Io,
+        start: std.Io.Timestamp,
+        limit_ns: i96,
+
+        fn expired(ctx: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.start.untilNow(self.io, .awake).toNanoseconds() >= self.limit_ns;
+        }
+    };
+    var deadline_ctx: DeadlineCtx = undefined;
+    if (parsed.timeout_ms) |ms| {
+        if (ms > 0) {
+            deadline_ctx = .{
+                .io = h.threaded.io(),
+                .start = std.Io.Timestamp.now(h.threaded.io(), .awake),
+                .limit_ns = @as(i96, ms) * std.time.ns_per_ms,
+            };
+            opts.deadline = .{ .context = &deadline_ctx, .expired = DeadlineCtx.expired };
+        }
+    }
     if (parsed.filter) |flt| if (flt.len > 0) {
         opts.filter = try search.filter.parse(a, flt, null);
     };
@@ -688,12 +734,17 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
     if (parsed.vector) |vec| {
         if (parsed.q.len > 0 or parsed.hybrid != null) {
             const hyb = parsed.hybrid orelse QueryHybridJson{};
+            const method: search.vector.FusionMethod = if (hyb.method) |m| blk: {
+                if (std.ascii.eqlIgnoreCase(m, "linear_minmax") or std.ascii.eqlIgnoreCase(m, "minmax")) break :blk .linear_minmax;
+                if (std.ascii.eqlIgnoreCase(m, "dbsf")) break :blk .dbsf;
+                break :blk .rrf;
+            } else .rrf;
             const hres = try h.collection.hybridFind(a, parsed.q, vec.field, vec.values, .{
                 .query = opts,
                 .ef = vec.ef,
                 .max_distance = vec.max_distance,
                 .candidates = hyb.candidates,
-                .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k },
+                .fusion = .{ .alpha = hyb.alpha, .rrf_k = hyb.rrf_k, .method = method },
             });
             try out.print(a, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ hres.found, hres.found_exact });
             for (hres.hits, 0..) |hit, i| {
@@ -752,7 +803,26 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
         try appendU64(a, &out, hit.score.attribute);
         try out.appendSlice(a, ",\"inexact\":");
         try appendU64(a, &out, hit.score.inexact);
-        try out.appendSlice(a, "}}");
+        try out.append(a, '}');
+        if (parsed.explain) {
+            if (try search.document.idOf(a, h.collection.schema, hit.document)) |doc_id| {
+                if (try h.collection.explain(a, parsed.q, doc_id, opts.search)) |exp| {
+                    try out.print(a, ",\"_explain\":{{\"score_key\":{d},\"bm25_total\":{d:.6},\"words\":[", .{ exp.score_key, exp.bm25_total });
+                    for (exp.words, 0..) |w, wi| {
+                        if (wi > 0) try out.append(a, ',');
+                        try out.appendSlice(a, "{\"word\":");
+                        try appendJsonStr(a, &out, w.word);
+                        try out.appendSlice(a, ",\"field\":");
+                        try appendJsonStr(a, &out, w.field);
+                        try out.print(a, ",\"df\":{d},\"idf\":{d:.6},\"tf\":{d},\"typos\":{d},\"exact\":{},\"bm25\":{d:.6}}}", .{
+                            w.df, w.idf, w.tf, w.typos, w.exact, w.bm25,
+                        });
+                    }
+                    try out.appendSlice(a, "]}");
+                }
+            }
+        }
+        try out.append(a, '}');
     }
     try out.append(a, ']');
     if (res.partial) {
@@ -900,6 +970,148 @@ export fn zig_search_snapshot_v1(handle: ?*Handle, dest_c: ?[*:0]const u8) i32 {
     _ = search.snapshot.create(arena.allocator(), h.threaded.io(), &h.collection, std.Io.Dir.cwd(), dest) catch |err| {
         return @backingInt(statusFromErr(err));
     };
+    return @backingInt(Status.ok);
+}
+
+export fn zig_search_restore_v1(snapshot_c: ?[*:0]const u8, dest_c: ?[*:0]const u8) i32 {
+    clearError();
+    const snap_ptr = snapshot_c orelse {
+        setError("snapshot_path is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const dest_ptr = dest_c orelse {
+        setError("dest_path is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const snap = std.mem.span(snap_ptr);
+    const dest = std.mem.span(dest_ptr);
+    if (snap.len == 0 or dest.len == 0) {
+        setError("snapshot_path or dest_path is empty");
+        return @backingInt(Status.invalid_argument);
+    }
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = .empty });
+    defer threaded.deinit();
+    search.snapshot.restore(threaded.io(), std.Io.Dir.cwd(), snap, std.Io.Dir.cwd(), dest) catch |err| {
+        return @backingInt(statusFromErr(err));
+    };
+    return @backingInt(Status.ok);
+}
+
+export fn zig_search_schema_v1(
+    handle: ?*Handle,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) i32 {
+    clearError();
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const oj = out_json orelse {
+        setError("out_json is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const ol = out_len orelse {
+        setError("out_len is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    oj.* = null;
+    ol.* = 0;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = h.collection.schema;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, "{\"id\":") catch return @backingInt(Status.out_of_memory);
+    appendJsonStr(a, &out, s.id) catch return @backingInt(Status.out_of_memory);
+    out.appendSlice(a, ",\"fields\":[") catch return @backingInt(Status.out_of_memory);
+    for (s.fields, 0..) |f, i| {
+        if (i > 0) out.append(a, ',') catch return @backingInt(Status.out_of_memory);
+        appendJsonStr(a, &out, f) catch return @backingInt(Status.out_of_memory);
+    }
+    out.appendSlice(a, "],\"columns\":[") catch return @backingInt(Status.out_of_memory);
+    for (s.columns, 0..) |c, i| {
+        if (i > 0) out.append(a, ',') catch return @backingInt(Status.out_of_memory);
+        out.appendSlice(a, "{\"name\":") catch return @backingInt(Status.out_of_memory);
+        appendJsonStr(a, &out, c.name) catch return @backingInt(Status.out_of_memory);
+        out.print(a, ",\"type\":\"{s}\"}}", .{@tagName(c.kind)}) catch return @backingInt(Status.out_of_memory);
+    }
+    out.appendSlice(a, "],\"vectors\":[") catch return @backingInt(Status.out_of_memory);
+    for (s.vectors, 0..) |v, i| {
+        if (i > 0) out.append(a, ',') catch return @backingInt(Status.out_of_memory);
+        out.appendSlice(a, "{\"name\":") catch return @backingInt(Status.out_of_memory);
+        appendJsonStr(a, &out, v.name) catch return @backingInt(Status.out_of_memory);
+        out.print(a, ",\"dims\":{d},\"metric\":\"{s}\",\"quantization\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}", .{
+            v.dims, @tagName(v.metric), @tagName(v.quantization), v.m, v.ef_construction,
+        }) catch return @backingInt(Status.out_of_memory);
+    }
+    out.print(a, "],\"text\":{{\"split\":\"{s}\",\"stem\":\"{s}\",\"cjk_bigrams\":{}}}}}", .{
+        @tagName(s.text.split), @tagName(s.text.stem), s.text.cjk_bigrams,
+    }) catch return @backingInt(Status.out_of_memory);
+
+    const copy = gpa.dupe(u8, out.items) catch return @backingInt(Status.out_of_memory);
+    oj.* = copy.ptr;
+    ol.* = copy.len;
+    return @backingInt(Status.ok);
+}
+
+export fn zig_search_page_v1(
+    handle: ?*Handle,
+    cursor_c: ?[*:0]const u8,
+    limit: usize,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) i32 {
+    clearError();
+    const h = handle orelse {
+        setError("handle is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const oj = out_json orelse {
+        setError("out_json is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    const ol = out_len orelse {
+        setError("out_len is NULL");
+        return @backingInt(Status.invalid_argument);
+    };
+    oj.* = null;
+    ol.* = 0;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from: ?search.collection.Cursor = if (cursor_c) |cp| blk: {
+        const s = std.mem.span(cp);
+        if (s.len == 0) break :blk null;
+        break :blk search.collection.Cursor.parse(s) orelse {
+            setError("invalid cursor");
+            return @backingInt(Status.invalid_argument);
+        };
+    } else null;
+    const eff_limit = if (limit == 0) 100 else limit;
+    const pg = h.collection.page(a, from, eff_limit, 16 * 1024 * 1024) catch |err| {
+        return @backingInt(statusFromErr(err));
+    };
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, "{\"documents\":[") catch return @backingInt(Status.out_of_memory);
+    for (pg.documents, 0..) |doc, i| {
+        if (i > 0) out.append(a, ',') catch return @backingInt(Status.out_of_memory);
+        out.appendSlice(a, doc) catch return @backingInt(Status.out_of_memory);
+    }
+    out.appendSlice(a, "],\"next\":") catch return @backingInt(Status.out_of_memory);
+    if (pg.next) |next_cur| {
+        const formatted = std.fmt.allocPrint(a, "{f}", .{next_cur}) catch return @backingInt(Status.out_of_memory);
+        appendJsonStr(a, &out, formatted) catch return @backingInt(Status.out_of_memory);
+    } else {
+        out.appendSlice(a, "null") catch return @backingInt(Status.out_of_memory);
+    }
+    out.append(a, '}') catch return @backingInt(Status.out_of_memory);
+
+    const copy = gpa.dupe(u8, out.items) catch return @backingInt(Status.out_of_memory);
+    oj.* = copy.ptr;
+    ol.* = copy.len;
     return @backingInt(Status.ok);
 }
 

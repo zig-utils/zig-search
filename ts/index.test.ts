@@ -66,24 +66,33 @@ describe('zig-search Bun FFI binding', () => {
     })
     expect(vec.hits[0]?.document.id).toBe('2')
 
-    // Hybrid RRF
+    // Hybrid RRF + DBSF
     const hyb = col.search<{ id: string }>({
       q: 'rings',
       vector: { field: 'emb', values: [1, 0, 0, 0] },
-      hybrid: { alpha: 0.5 },
+      hybrid: { alpha: 0.5, method: 'dbsf' },
       limit: 3,
     })
     expect(hyb.hits[0]?.document.id).toBe('3')
     expect(hyb.hits[0]?.hybrid_score).toBeGreaterThan(0)
 
-    // Snapshot isolation
+    // BM25 + explain + schema + page
+    const exp = col.search<{ id: string }>({ q: 'hobbit', bm25: true, explain: true })
+    expect(exp.hits[0]?._explain?.bm25_total).toBeGreaterThan(0)
+    expect(col.schema().fields).toEqual(['title', 'author'])
+    const pg = col.page<{ id: string }>(null, 2)
+    expect(pg.documents.length).toBe(2)
+
+    // Snapshot isolation + static restore
     col.snapshot(snapPath)
+    const restPath = join(dir, 'books-restored')
+    EmbeddedCollection.restore(snapPath, restPath)
     col.delete('1')
     col.commit()
     expect(col.stats().documents).toBe(2)
     col.close()
 
-    const restored = EmbeddedCollection.open(snapPath)
+    const restored = EmbeddedCollection.open(restPath)
     expect(restored.stats().documents).toBe(3)
     expect(restored.get('1')).not.toBeNull()
     restored.close()

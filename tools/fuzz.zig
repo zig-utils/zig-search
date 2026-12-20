@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     try fuzzPower(init.gpa, init.io, random, iterations / 100 + 1);
     try fuzzVector(init.gpa, random, iterations / 200 + 1);
     try fuzzRaft(init.gpa, init.io, random, iterations / 500 + 1);
+    try fuzzQuerySyntaxAndBm25(init.gpa, random, iterations / 100 + 1);
 
     std.debug.print("fuzz: {d} cases, seed {d}, ok\n", .{ iterations, seed });
 }
@@ -80,6 +81,7 @@ fn fuzzTokenizer(random: std.Random, iterations: usize) !void {
     // Bytes that make interesting UTF-8: ASCII, lead bytes, continuation bytes and invalid ones.
     const alphabet = "aZ09 -'.,\t\n\xC3\xA9\xC5\x81\xE6\x9D\xB1\xF0\x9F\x98\x80\xCC\x81\xFF\xC0\xED\xA0\x80\xEF\xBC\xA1";
 
+    const stems = [_]search.stemmer.Language{ .none, .english, .french, .german, .spanish, .italian, .portuguese, .dutch };
     for (0..iterations) |_| {
         const len = random.uintLessThan(usize, input.len + 1);
         if (random.boolean()) {
@@ -91,16 +93,18 @@ fn fuzzTokenizer(random: std.Random, iterations: usize) !void {
             .split = if (random.boolean()) .punctuation else .whitespace,
             .separators = if (random.boolean()) "-." else "",
             .index_symbols = if (random.boolean()) "'" else "",
+            .stem = stems[random.uintLessThan(usize, stems.len)],
+            .cjk_bigrams = random.boolean(),
         };
         var tokenizer = analysis.Tokenizer.init(input[0..len], config);
         var position: u32 = 0;
-        var last_end: u32 = 0;
+        var last_start: u32 = 0;
         while (tokenizer.next(&buf)) |token| : (position += 1) {
             if (token.text.len == 0 or token.text.len > analysis.max_token_len) return error.FuzzTokenLength;
             if (!std.unicode.utf8ValidateSlice(token.text)) return error.FuzzTokenNotUtf8;
             if (token.position != position) return error.FuzzTokenPosition;
-            if (token.start < last_end or token.end <= token.start or token.end > len) return error.FuzzTokenRange;
-            last_end = token.end;
+            if (token.start < last_start or token.end <= token.start or token.end > len) return error.FuzzTokenRange;
+            last_start = token.start;
         }
     }
 }
@@ -2061,10 +2065,11 @@ fn fuzzVector(allocator: std.mem.Allocator, random: std.Random, iterations: usiz
             1 => .dot,
             else => .l2,
         };
-        const quant: vector.Quantization = switch (random.uintLessThan(u8, 4)) {
+        const quant: vector.Quantization = switch (random.uintLessThan(u8, 5)) {
             0 => .int8,
             1 => .binary,
             2 => .f16,
+            3 => .sq4,
             else => .f32,
         };
         // Exercise HNSW graph traversal (> 64 vectors) on every iteration!
@@ -2323,6 +2328,71 @@ fn fuzzRaft(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterat
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Fuzzes Wave 8.1 boolean syntax (`OR`, `-negation`, `field:term`, `*`/`?` wildcards, `"phrase"~N`),
+/// BM25F weighted scoring, and `Segment.explain` over random segments and query strings.
+fn fuzzQuerySyntaxAndBm25(allocator: std.mem.Allocator, random: std.Random, iterations: usize) !void {
+    const seg_mod = search.segment;
+    const query_mod = search.query;
+    const vocab = [_][]const u8{ "apple", "banana", "carrot", "delta", "echo", "fox", "grape", "hotel" };
+    const syntax_pieces = [_][]const u8{
+        "apple",           "banana",     "carrot", "delta",  "-apple", "-delta",           "OR",
+        "title:apple",     "body:delta", "ap*",    "c?rrot", "*an*",   "\"apple banana\"", "\"apple carrot\"~2",
+        "\"delta fox\"~0",
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    for (0..iterations) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var builder = try seg_mod.Builder.init(allocator, &.{ "title", "body" }, .{});
+        defer builder.deinit();
+        const docs_n = 5 + random.uintLessThan(usize, 25);
+        for (0..docs_n) |d| {
+            var t_buf: std.ArrayList(u8) = .empty;
+            var b_buf: std.ArrayList(u8) = .empty;
+            const tw = 1 + random.uintLessThan(usize, 5);
+            const bw = 1 + random.uintLessThan(usize, 6);
+            for (0..tw) |i| {
+                if (i > 0) try t_buf.append(arena, ' ');
+                try t_buf.appendSlice(arena, vocab[random.uintLessThan(usize, vocab.len)]);
+            }
+            for (0..bw) |i| {
+                if (i > 0) try b_buf.append(arena, ' ');
+                try b_buf.appendSlice(arena, vocab[random.uintLessThan(usize, vocab.len)]);
+            }
+            const json = try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\"}}", .{d});
+            _ = try builder.add(json, &.{ &.{t_buf.items}, &.{b_buf.items} });
+        }
+        const bytes = try builder.finish();
+        defer allocator.free(bytes);
+        var seg = try seg_mod.Segment.init(allocator, bytes);
+        defer seg.deinit(allocator);
+
+        var q_buf: std.ArrayList(u8) = .empty;
+        for (0..8) |_| {
+            q_buf.clearRetainingCapacity();
+            const parts = 1 + random.uintLessThan(usize, 4);
+            for (0..parts) |pi| {
+                if (pi > 0) try q_buf.append(arena, ' ');
+                try q_buf.appendSlice(arena, syntax_pieces[random.uintLessThan(usize, syntax_pieces.len)]);
+            }
+            const res = try query_mod.run(arena, &seg, q_buf.items, .{
+                .search = .{
+                    .bm25 = random.boolean(),
+                    .field_weights = if (random.boolean()) &.{ 3.0, 1.0 } else &.{},
+                },
+                .limit = 10,
+                .count = true,
+            });
+            if (res.docs.len > 0) {
+                _ = try seg.explain(arena, q_buf.items, res.docs[0], .{ .bm25 = true, .field_weights = &.{ 3.0, 1.0 } });
             }
         }
     }

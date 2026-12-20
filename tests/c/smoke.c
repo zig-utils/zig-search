@@ -95,12 +95,24 @@ int main(void) {
   if (!contains_bytes(res, res_len, "\"documents\":2")) return 12;
   zig_search_free_v1(res, res_len);
 
+  if (zig_search_schema_v1(col, &res, &res_len) != ZIG_SEARCH_OK) return 17;
+  if (!contains_bytes(res, res_len, "\"title\"")) return 18;
+  zig_search_free_v1(res, res_len);
+
+  if (zig_search_page_v1(col, NULL, 10, &res, &res_len) != ZIG_SEARCH_OK) return 19;
+  if (!contains_bytes(res, res_len, "\"documents\":[")) return 20;
+  zig_search_free_v1(res, res_len);
+
   if (zig_search_snapshot_v1(col, snap) != ZIG_SEARCH_OK) return 13;
+  char restored[384];
+  snprintf(restored, sizeof(restored), "%s/zig_search_c_smoke_rest_%lu_%lu", tmp, tag, pid);
+  if (zig_search_restore_v1(snap, restored) != ZIG_SEARCH_OK) return 21;
   if (zig_search_delete_v1(col, "1", 1) != ZIG_SEARCH_OK) return 14;
   if (zig_search_commit_v1(col) != ZIG_SEARCH_OK) return 15;
   if (zig_search_optimize_v1(col) != ZIG_SEARCH_OK) return 16;
 
   zig_search_close_v1(col);
+  remove_dir_simple(restored);
   remove_dir_simple(snap);
   remove_dir_simple(path);
   return 0;
