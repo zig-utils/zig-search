@@ -2271,7 +2271,18 @@ pub const Segment = struct {
             var bits0: [1024]u64 = undefined;
             var bits1: [1024]u64 = undefined;
             var base: u32 = 0;
-            outer: while (base < self.doc_count) : (base += 65536) {
+            outer: while (base < self.doc_count) {
+                // Skip empty 65,536-doc windows by jumping straight to the earliest remaining doc in `word_iters[0]`.
+                var min_doc: u32 = postings.no_more;
+                for (word_iters[0]) |*it| {
+                    const d = it.peekDoc();
+                    if (d < min_doc) min_doc = d;
+                }
+                if (min_doc == postings.no_more or min_doc >= self.doc_count) break :outer;
+                const aligned_base = min_doc & ~@as(u32, 65535);
+                if (aligned_base > base) base = aligned_base;
+                defer base +|= 65536;
+
                 if (base > 0) {
                     if (options.stop) |stop| {
                         if (stop.look()) break :outer;
@@ -2322,10 +2333,17 @@ pub const Segment = struct {
                     }
                     @memset(bits1[0..win_words], 0);
                     for (iters) |*it| it.orWindow(base, end, &bits1);
-                    var any: u64 = 0;
-                    for (0..win_words) |i| {
-                        bits0[i] &= bits1[i];
-                        any |= bits0[i];
+                    var any_v: @Vector(4, u64) = @splat(0);
+                    var wi: usize = 0;
+                    while (wi + 4 <= win_words) : (wi += 4) {
+                        const v = @as(@Vector(4, u64), bits0[wi..][0..4].*) & @as(@Vector(4, u64), bits1[wi..][0..4].*);
+                        bits0[wi..][0..4].* = v;
+                        any_v |= v;
+                    }
+                    var any: u64 = @reduce(.Or, any_v);
+                    while (wi < win_words) : (wi += 1) {
+                        bits0[wi] &= bits1[wi];
+                        any |= bits0[wi];
                     }
                     if (any == 0) continue :outer;
                 }
@@ -2333,10 +2351,17 @@ pub const Segment = struct {
                 for (req_iters_buf[0..req_groups_len]) |iters| {
                     @memset(bits1[0..win_words], 0);
                     for (iters) |*it| it.orWindow(base, end, &bits1);
-                    var any: u64 = 0;
-                    for (0..win_words) |i| {
-                        bits0[i] &= bits1[i];
-                        any |= bits0[i];
+                    var any_v: @Vector(4, u64) = @splat(0);
+                    var wi: usize = 0;
+                    while (wi + 4 <= win_words) : (wi += 4) {
+                        const v = @as(@Vector(4, u64), bits0[wi..][0..4].*) & @as(@Vector(4, u64), bits1[wi..][0..4].*);
+                        bits0[wi..][0..4].* = v;
+                        any_v |= v;
+                    }
+                    var any: u64 = @reduce(.Or, any_v);
+                    while (wi < win_words) : (wi += 1) {
+                        bits0[wi] &= bits1[wi];
+                        any |= bits0[wi];
                     }
                     if (any == 0) continue :outer;
                 }
@@ -3256,10 +3281,7 @@ const Searcher = struct {
                 var stream = candidate.dictionary.search(&automaton);
                 while (stream.next()) |entry| {
                     if (self.stop) |stop| if (stop.now()) break;
-                    const typos = if (!word.as_prefix)
-                        automaton.distance(stream.currentState())
-                    else
-                        automaton.distanceOf(entry.key);
+                    const typos = automaton.distance(stream.currentState());
                     if (typos == 0) continue;
                     try self.addEntry(&found, candidate, entry.value, .{ .list = undefined, .rank = rank, .typos = typos, .exact = false });
                 }
@@ -4681,6 +4703,9 @@ const Scorer = struct {
     idf: []const f32 = &.{},
     here: std.ArrayList(u32) = .empty,
     there: std.ArrayList(u32) = .empty,
+    /// Reusable flat buffer for phrase position verification (zero per-candidate allocations).
+    phrase_buf: std.ArrayList(u32) = .empty,
+    phrase_spans: [max_query_words][2]usize = undefined,
 
     fn init(arena: Allocator, unions: []Union, repeats: []const u8) !Scorer {
         const matches = try arena.alloc(std.ArrayList(u32), unions.len);
@@ -4755,10 +4780,9 @@ const Scorer = struct {
             var bm25_total: f64 = 0;
             for (0..self.unions.len) |w| {
                 var tf: usize = 0;
-                var fields_bits = self.in_fields[w];
-                while (fields_bits != 0) : (fields_bits &= fields_bits - 1) {
-                    try self.positionsOf(w, @intCast(@ctz(fields_bits)), &self.here);
-                    tf += self.here.items.len;
+                const word_union = &self.unions[w];
+                for (self.matches[w].items) |idx| {
+                    tf += word_union.lists[idx].freq();
                 }
                 const tf_f: f64 = @floatFromInt(@max(tf, 1));
                 bm25_total += @as(f64, self.idf[w]) * (tf_f * 2.2) / (tf_f + 1.2);
@@ -4789,19 +4813,22 @@ const Scorer = struct {
                 var matched_field = false;
                 while (shared != 0) : (shared &= shared - 1) {
                     const rank: u6 = @intCast(@ctz(shared));
-                    // Gather positions for each word in the phrase in this field.
-                    const lists = try self.arena.alloc([]const u32, span);
+                    // Gather positions into reusable flat buffer (zero per-doc heap allocations).
+                    self.phrase_buf.clearRetainingCapacity();
                     for (0..span) |k| {
-                        var tmp: std.ArrayList(u32) = .empty;
-                        try self.positionsOf(i + k, rank, &tmp);
-                        lists[k] = tmp.items;
+                        try self.positionsOf(i + k, rank, &self.here);
+                        const s = self.phrase_buf.items.len;
+                        try self.phrase_buf.appendSlice(self.arena, self.here.items);
+                        self.phrase_spans[k] = .{ s, self.phrase_buf.items.len };
                     }
+                    const first_list = self.phrase_buf.items[self.phrase_spans[0][0]..self.phrase_spans[0][1]];
                     // Check if any starting position p0 has p0+1, p0+2, ..., p0+span-1.
-                    for (lists[0]) |p0| {
+                    for (first_list) |p0| {
                         var ok = true;
                         for (1..span) |k| {
                             const target = p0 + @as(u32, @intCast(k));
-                            if (std.sort.binarySearch(u32, lists[k], target, struct {
+                            const list_k = self.phrase_buf.items[self.phrase_spans[k][0]..self.phrase_spans[k][1]];
+                            if (std.sort.binarySearch(u32, list_k, target, struct {
                                 fn cmp(ctx: u32, item: u32) std.math.Order {
                                     return std.math.order(ctx, item);
                                 }

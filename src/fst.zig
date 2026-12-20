@@ -368,6 +368,11 @@ pub const Substring = struct {
     pub fn canMatch(_: *const Substring, _: State) bool {
         return true;
     }
+
+    /// Once the substring has matched, every continuation in the FST subtree matches.
+    pub inline fn matchesAll(self: *const Substring, state: State) bool {
+        return state >= self.needle.len;
+    }
 };
 
 pub const Entry = struct {

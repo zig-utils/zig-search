@@ -233,6 +233,10 @@ const Disk = struct {
     /// changed was last shown, see `Collection.refresh`.
     seen: []u64,
     seen_count: u32 = 0,
+    /// Compact 2-hash in-RAM Bloom filter over `tag` (10 bits/doc, <1% false positive rate)
+    /// so `Collection.put()` misses skip cold `.ids` mmap pages completely.
+    bloom: []u64,
+    bloom_mask: u64,
 
     fn open(allocator: Allocator, io: Io, dir: Io.Dir, id: u64) !*Disk {
         var name_buf: [32]u8 = undefined;
@@ -263,12 +267,33 @@ const Disk = struct {
         const seen = try allocator.alloc(u64, deleted.len);
         errdefer allocator.free(seen);
         @memset(seen, 0);
+        // Build compact 2-hash Bloom filter in RAM over all 32-bit id tags in `.ids`.
+        const bloom_bits = std.math.ceilPowerOfTwoAssert(u64, @max(@as(u64, segment.doc_count) * 10, 64));
+        const bloom_words: usize = @intCast(bloom_bits / 64);
+        const bloom = try allocator.alloc(u64, bloom_words);
+        errdefer allocator.free(bloom);
+        @memset(bloom, 0);
+        const bloom_mask = bloom_bits - 1;
+        {
+            var off: usize = ids_head;
+            while (off < ids.len) : (off += 8) {
+                const slot = std.mem.readInt(u64, ids[off..][0..8], .little);
+                if (slot == 0) continue;
+                const tag: u64 = slot >> 32;
+                const h1 = (tag *% 0x9e3779b97f4a7c15) >> 32;
+                const b0 = tag & bloom_mask;
+                const b1 = h1 & bloom_mask;
+                bloom[@intCast(b0 >> 6)] |= @as(u64, 1) << @truncate(b0);
+                bloom[@intCast(b1 >> 6)] |= @as(u64, 1) << @truncate(b1);
+            }
+        }
         const self = try allocator.create(Disk);
-        self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted, .seen = seen };
+        self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted, .seen = seen, .bloom = bloom, .bloom_mask = bloom_mask };
         return self;
     }
 
     fn close(self: *Disk, allocator: Allocator, io: Io) void {
+        allocator.free(self.bloom);
         allocator.free(self.deleted);
         allocator.free(self.seen);
         self.segment.deinit(allocator);
@@ -295,9 +320,18 @@ const Disk = struct {
     /// Returns both the doc id and its already-decompressed bytes so `Collection.get`
     /// never decompresses the same LZ4 block twice.
     fn findHashed(self: *const Disk, scratch: Allocator, schema: Schema, id: []const u8, hash: u64, skip_deleted: ?[]const u64) !?FoundDoc {
+        const tag: u64 = hash & 0xffff_ffff;
+        // Fast Bloom check in RAM: skip cold `.ids` mmap pages on definite misses.
+        const h1 = (tag *% 0x9e3779b97f4a7c15) >> 32;
+        const b0 = tag & self.bloom_mask;
+        const b1 = h1 & self.bloom_mask;
+        if ((self.bloom[@intCast(b0 >> 6)] & (@as(u64, 1) << @truncate(b0))) == 0 or
+            (self.bloom[@intCast(b1 >> 6)] & (@as(u64, 1) << @truncate(b1))) == 0)
+        {
+            return null;
+        }
         const ids = self.ids_map.memory;
         const mask = std.mem.readInt(u64, ids[8..16], .little) - 1;
-        const tag: u64 = hash & 0xffff_ffff;
         var at = tag & mask;
         while (true) : (at = (at + 1) & mask) {
             const slot = std.mem.readInt(u64, ids[ids_head + at * 8 ..][0..8], .little);
@@ -1145,9 +1179,9 @@ pub const Collection = struct {
             return try Disk.open(self.allocator, self.io, self.dir, id);
         }
 
-        // Fast Path B: non-vector clean fresh docs where at least half are already indexed in
-        // `fresh.parts`. Build only the new delta and merge without re-parsing/re-tokenizing/re-LZ4.
-        if (self.schema.vectors.len == 0 and fresh.deleted_count == 0 and fresh.parts.items.len > 0 and fresh.parts_docs * 2 >= count) {
+        // Fast Path B: clean fresh docs where at least half are already indexed in `fresh.parts`.
+        // Build only the new delta and merge without re-parsing/re-tokenizing/re-LZ4 (supports vector segments too).
+        if (fresh.deleted_count == 0 and fresh.parts.items.len > 0 and fresh.parts_docs * 2 >= count) {
             const allocator = self.allocator;
             var delta_bytes: ?[]u8 = null;
             var delta_seg: ?Segment = null;

@@ -80,10 +80,10 @@ pub const Automaton = struct {
         };
     }
 
-    /// True in prefix mode once every continuation in the FST subtree is guaranteed to match.
-    /// Must require `read > 0` (or empty word) so the first-character mismatch penalty is already settled.
+    /// True in prefix mode once every continuation in the FST subtree is guaranteed to match
+    /// with distance 0 (so `stream.currentState()` remains exact for all fuzzy distances >= 1).
     pub inline fn matchesAll(self: *const Automaton, state: State) bool {
-        return self.prefix and !state.dead and state.need == 0 and (state.read > 0 or self.len == 0) and state.best + state.penalty <= self.max;
+        return self.prefix and !state.dead and state.need == 0 and (state.read > 0 or self.len == 0) and state.best == 0 and state.penalty == 0;
     }
 
     pub fn accept(self: *const Automaton, state: State, byte: u8) State {

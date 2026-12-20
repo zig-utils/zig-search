@@ -192,16 +192,25 @@ fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[bloc
     }
     if (b == 16) {
         var i: usize = 0;
-        while (i < block_len) : (i += 4) {
-            const v: @Vector(4, u32) = .{
-                std.mem.readInt(u16, in[i * 2 ..][0..2], .little),
-                std.mem.readInt(u16, in[i * 2 + 2 ..][0..2], .little),
-                std.mem.readInt(u16, in[i * 2 + 4 ..][0..2], .little),
-                std.mem.readInt(u16, in[i * 2 + 6 ..][0..2], .little),
-            };
-            const res = prefixSum4(v, prev);
-            out[i..][0..4].* = res;
-            prev = res[3];
+        if (comptime @import("builtin").cpu.arch.endian() == .little) {
+            while (i < block_len) : (i += 4) {
+                const raw16: @Vector(4, u16) = @bitCast(in[i * 2 ..][0..8].*);
+                const res = prefixSum4(raw16, prev);
+                out[i..][0..4].* = res;
+                prev = res[3];
+            }
+        } else {
+            while (i < block_len) : (i += 4) {
+                const v: @Vector(4, u32) = .{
+                    std.mem.readInt(u16, in[i * 2 ..][0..2], .little),
+                    std.mem.readInt(u16, in[i * 2 + 2 ..][0..2], .little),
+                    std.mem.readInt(u16, in[i * 2 + 4 ..][0..2], .little),
+                    std.mem.readInt(u16, in[i * 2 + 6 ..][0..2], .little),
+                };
+                const res = prefixSum4(v, prev);
+                out[i..][0..4].* = res;
+                prev = res[3];
+            }
         }
         return;
     }
@@ -473,6 +482,51 @@ pub const Iterator = struct {
         }
         self.cursor_index = self.index + 1;
         self.cursor_pos = pos;
+    }
+
+    /// Returns the number of term occurrences (TF) in the current document without allocating
+    /// or decoding position deltas. Leaves the position cursor at `self.index` so a subsequent
+    /// `positions()` call on the same document still works in O(1).
+    pub fn freq(self: *Iterator) u32 {
+        std.debug.assert(self.has_positions and self.started and self.doc != no_more);
+        const in_tail = self.block == self.full_blocks;
+        if (self.cursor_block != self.block or self.cursor_index > self.index) {
+            self.cursor_block = self.block;
+            self.cursor_index = 0;
+            self.cursor_pos = if (in_tail)
+                self.tail_end
+            else if (self.block == 0)
+                0
+            else
+                std.mem.readInt(u32, self.positions_ends[(self.block - 1) * 4 ..][0..4], .little);
+        }
+        const data = if (in_tail) self.payload else self.positions_data;
+        var pos = self.cursor_pos;
+        while (self.cursor_index < self.index) : (self.cursor_index += 1) {
+            var skip = readVarint(data, &pos);
+            while (skip > 0) {
+                if (data[pos] < 0x80) skip -= 1;
+                pos += 1;
+            }
+        }
+        self.cursor_pos = pos;
+        var peek = pos;
+        return @intCast(readVarint(data, &peek));
+    }
+
+    /// Returns the next document ID the iterator will yield without advancing past it, or `no_more`.
+    pub inline fn peekDoc(self: *Iterator) u32 {
+        if (!self.started) {
+            if (self.count == 0) {
+                self.started = true;
+                return self.finish();
+            }
+            self.started = true;
+            self.load(0);
+            if (self.buf_len == 0) return self.finish();
+            self.doc = self.buf[0];
+        }
+        return self.doc;
     }
 
     /// How many documents the list holds.

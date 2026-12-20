@@ -252,8 +252,8 @@ fn quickMembers(
     quick.space();
     if (!quick.take('{')) return false;
     // Every name so far: one that comes twice makes the document no good.
-    var names: [48][]const u8 = undefined;
-    var marks: [48]u32 = undefined;
+    var names: [128][]const u8 = undefined;
+    var marks: [128]u32 = undefined;
     var count: usize = 0;
     // A mark of each name the schema has, to tell most names apart without reading them.
     var wanted_marks: [64]u32 = undefined;

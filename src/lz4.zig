@@ -23,7 +23,9 @@ pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)
     std.debug.assert(input.len <= std.math.maxInt(u32));
     // Pre-reserve worst-case output capacity with geometric growth so repeated appends stay O(N).
     try out.ensureUnusedCapacity(allocator, input.len + input.len / 255 + 16);
-    if (input.len <= 8192) {
+    if (input.len <= 2048) {
+        compressTable(u16, 10, input, out);
+    } else if (input.len <= 8192) {
         compressTable(u16, 12, input, out);
     } else if (input.len <= std.math.maxInt(u16)) {
         compressTable(u16, hash_bits, input, out);
