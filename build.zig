@@ -164,15 +164,20 @@ pub fn build(b: *std.Build) void {
             m.addOptions("build_options", options);
             break :blk m;
         };
+        // One setting for all modules of the program: Zig 0.17 crashes on a program in which
+        // some are stripped and others are not.
+        const bench_mod = bench_dep.module("bench");
+        bench_mod.strip = bench_lib_mod.strip;
         const bench_exe = b.addExecutable(.{
             .name = "bench",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("bench/main.zig"),
                 .target = target,
                 .optimize = .fast,
+                .strip = bench_lib_mod.strip,
                 .imports = &.{
                     .{ .name = "search", .module = bench_lib_mod },
-                    .{ .name = "bench", .module = bench_dep.module("bench") },
+                    .{ .name = "bench", .module = bench_mod },
                 },
             }),
         });

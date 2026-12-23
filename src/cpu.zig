@@ -117,6 +117,10 @@ fn detectX86() Variant {
     return if (has_sha) .x86_64_v3_sha else .x86_64_v3;
 }
 
+/// `AT_HWCAP` of the Linux kernel's auxiliary vector: where the standard library has it differs
+/// between Zig releases.
+const at_hwcap = 16;
+
 fn aarch64HasSha2() bool {
     if (builtin.cpu.arch != .aarch64) return false;
     switch (builtin.os.tag) {
@@ -124,7 +128,7 @@ fn aarch64HasSha2() bool {
         .macos, .ios, .tvos, .watchos, .visionos => return true,
         .linux => {
             const HWCAP_SHA2: usize = 1 << 6;
-            return std.os.linux.getauxval(std.elf.AT_HWCAP) & HWCAP_SHA2 != 0;
+            return std.os.linux.getauxval(at_hwcap) & HWCAP_SHA2 != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2),
     }
@@ -137,18 +141,17 @@ fn aarch64HasDotProd() bool {
         .macos, .ios, .tvos, .watchos, .visionos => return true,
         .linux => {
             const HWCAP_ASIMDDP: usize = 1 << 20;
-            return std.os.linux.getauxval(std.elf.AT_HWCAP) & HWCAP_ASIMDDP != 0;
+            return std.os.linux.getauxval(at_hwcap) & HWCAP_ASIMDDP != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod),
     }
 }
 
 test detect {
+    // What this was compiled for, the machine it runs on must have.
     const variant = detect();
-    // A variant must never claim more than the compile-time target guarantees is false; it can
-    // only claim at least the baseline.
-    _ = @tagName(variant);
     if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
-        try std.testing.expect(variant == .x86_64_v3 or variant == .x86_64_v3_sha);
+        try std.testing.expect(hasX86Avx2());
+        try std.testing.expect(variant == .x86_64_v3 or variant == .x86_64_v3_sha or variant == .x86_64_v4_vnni);
     }
 }

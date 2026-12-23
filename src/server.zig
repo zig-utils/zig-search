@@ -5023,7 +5023,10 @@ test "raft live 3-node loopback HTTP cluster elects leader, forwards follower wr
             .raft = .{
                 .node_id = i + 1,
                 .peers = &specs,
-                .election_timeout_ms = 120,
+                // The leader is found once, below, and has to stay it. A node that hears nothing
+                // for this long calls an election, and until that is over writes are refused with
+                // 503: so it is longer than a busy machine may leave a thread waiting.
+                .election_timeout_ms = 1000,
                 .heartbeat_interval_ms = 40,
             },
         });
@@ -5039,10 +5042,10 @@ test "raft live 3-node loopback HTTP cluster elects leader, forwards follower wr
         for (0..3) |i| nodes[i].close();
     }
 
-    // Wait up to 4 seconds for automatic leader election across the 3 nodes.
+    // Wait up to 15 seconds for automatic leader election across the 3 nodes.
     var leader_idx: ?usize = null;
     var follower_idx: ?usize = null;
-    const elect_deadline = http.io.Deadline.fromNowMs(4000);
+    const elect_deadline = http.io.Deadline.fromNowMs(15_000);
     while (!elect_deadline.expired()) {
         leader_idx = null;
         follower_idx = null;

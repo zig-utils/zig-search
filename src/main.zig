@@ -23,13 +23,18 @@
 //! Columns are what filters, sorting, facets and grouping read: each is a key of the documents
 //! and a kind, one of `int`, `float`, `keyword` and `geo` (an array of latitude and longitude).
 const std = @import("std");
+const builtin = @import("builtin");
 const search = @import("search");
 const cpu = search.cpu;
 const http = @import("http");
 const server = @import("server.zig");
 
+/// Whether this system has a `serve`. The HTTP layer waits for sockets with epoll or kqueue as
+/// Linux and macOS have them; on other systems every other command works.
+const can_serve = builtin.os.tag == .linux or builtin.os.tag.isDarwin();
+
 test {
-    _ = server;
+    if (can_serve) _ = server;
 }
 
 const usage =
@@ -66,7 +71,7 @@ const usage =
     \\  --vector <name:dims[:metric[:quant]]>  repeatable (e.g. emb:384:cosine:int8)
     \\  --id <key>            --split punctuation|whitespace  --stem <lang>  --cjk-bigrams
     \\  --memory-mb <n>       index only: what the segment may take in memory before it is built in
-    \\                        parts and merged, 512 by default (not with --vector)
+    \\                        parts and merged, 512 by default
     \\
     \\options for search:
     \\  --filter <filter>     country = dk AND rank >= 3, kind IN [a, b], postcode EXISTS,
@@ -430,6 +435,10 @@ fn scope(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
 }
 
 fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) !void {
+    if (comptime !can_serve) {
+        std.debug.print("zig-search: serve is for Linux and macOS\n", .{});
+        std.process.exit(1);
+    }
     var data: ?[]const u8 = null;
     var port: u16 = 8108;
     var ip: [4]u8 = .{ 127, 0, 0, 1 };
