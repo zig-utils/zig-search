@@ -165,6 +165,7 @@ Sustained load on Linux `aarch64` (kernel 6.8, 4-vCPU / 2 GB VM running both ser
 
 - **Bulk put (synced):** 8.1 s (82,000 docs/s) committing every 1,000 docs; 6.5 s (101,000 docs/s) committing every 8,192 docs; 98 MB heap / 282 MB RSS with mmap.
 - **Optimize (merge to 1 segment):** 0.9 s, 78 MB heap.
+- **One-shot `index` of 4M synthetic streets (494 MB, two text fields, four columns):** 427 MB peak within the default `--memory-mb 512` (12.6 s, 318,000 docs/s), 261 MB with `--memory-mb 256` (13.9 s); 993 MB and 8.3 s in one pass before. The segment is the same, byte for byte.
 - **2.66M documents (4× corpus):** 25 s ingest (107,000 docs/s, unsynced), 14 s `optimize`.
 - **SIGKILL crash testing:** killed 600 times at random moments across 318,000 mutations with background merges active — zero committed updates lost, zero partial records.
 - **Power-cut simulation:** fuzzed against `src/power.zig` across commits, flushes, and merges — every committed change survives and all 7 planted fault modes are caught.
@@ -202,6 +203,7 @@ zig build -Doptimize=fast   # builds zig-out/bin/zig-search (~2.1 MB stripped)
 ```sh
 # Build a one-shot immutable segment from NDJSON and search it
 ./zig-out/bin/zig-search index streets.jsonl streets.zseg name,city country:keyword,population:int,location:geo
+# (stays within --memory-mb, 512 by default, however many documents there are)
 ./zig-out/bin/zig-search search streets.zseg "main st" 5 \
   --filter "country = dk AND population >= 10000" \
   --sort "-population" --facet country
@@ -378,11 +380,8 @@ bun test ts
 
 - **No built-in TLS or clustering yet:** place behind a reverse proxy for TLS; rate limits and namespaces are node-local. Segment-shipping snapshot primitives exist (`src/snapshot.zig`), while automated replica sync loops are still planned.
 - **Large-corpus validation:** tested heavily at 100k–2.66M documents, but not yet benchmarked on the full 15.5M street target in [docs/DESIGN.md](docs/DESIGN.md#targets).
-- **Writer pool contention:** 4 writer threads serve all collections on a node; heavy concurrent writes queued on one collection can occupy writer slots needed by other collections.
-- **Deadline granularity:** `timeout_ms` interrupts posting-list scan loops, not typo automaton walks or final sorting of already-collected matches.
-- **Full-scan edge cases:** `NOT` / `!=` filters evaluate per document; facets, exact counts, and column sorts where top-sorted docs lack the query terms scan all matching documents.
-- **One-shot `index` & `optimize` memory:** building a single segment via `zig-search index` or running `optimize` builds the ID table in memory (~16+ B/doc). Automatic merges cap segment size at 1M docs unless `optimize` is explicitly invoked.
-- **Export cursor invalidation:** `GET /v1/collections/{name}/documents` returns `410` if a flush or merge changes segment layout mid-export.
+- **Full-scan edge cases:** `!=` on a number, and a `NOT` that is not about whole keyword values (`NOT rank > 3`, `NOT (a = x AND b = y)`), evaluate per document; `NOT` / `!=` on keywords, alone or within an `AND`, reads only the excluded lists. Facets, exact counts, and column sorts where top-sorted docs lack the query terms scan all matching documents.
+- **Memory of vectors:** `zig-search index --memory-mb` (512 by default) bounds text and columns, not vectors: an HNSW graph is built with all of its vectors in memory, so a schema with vectors is indexed in one go. Merging needs room for one column and one term's posting list at a time, which still grows with the number of documents.
 - **Power-cut test is a model:** `src/power.zig` verifies write/fsync ordering against a simulated disk rather than hardware power loss.
 
 ## Requirements
