@@ -381,9 +381,10 @@ pub const Filter = struct {
     /// Groups of posting lists: every document that passes is in a list of each group. A
     /// search starts from these instead of trying every document. See `segment.Allow`.
     required: []const []const []const u8 = &.{},
-    /// True when `required` (and optional `excluded`) is necessary and sufficient for the whole filter.
+    /// True when a document passes exactly when it is in a list of every group of `required`
+    /// and in none of `excluded`.
     required_exact: bool = false,
-    /// Posting lists whose union is excluded when `required_exact` is true (e.g., `country != FR`).
+    /// Lists of documents that do not pass, as of `country != FR`. Only with `required_exact`.
     excluded: []const []const u8 = &.{},
     /// Optional direct column check for dense single-column filters (`country = FR`, `country != FR`, `x 500..800`).
     fast_filter: ?segment.FastFilter = null,
@@ -449,9 +450,15 @@ pub const Filter = struct {
     pub fn initWith(arena: Allocator, expr: Expr, index: *const segment.Segment, lists: usize) (Error || Allocator.Error)!Filter {
         var tests: std.ArrayList(Test) = .empty;
         const root = try build(arena, &tests, expr, expr.root, index);
+        const fast_filter = buildFastFilter(tests.items, root);
+
+        // The whole filter as lists, when it can be said with nothing but them.
+        var exact = Exact{ .arena = arena, .tests = tests.items, .most = lists };
+        if (try exact.with(root) and exact.groups.items.len <= most_groups) {
+            return .{ .tests = tests.items, .root = root, .required = exact.groups.items, .required_exact = true, .excluded = exact.excluded.items, .fast_filter = fast_filter };
+        }
+
         var required: []const []const []const u8 = (try requiredOf(arena, tests.items, root, lists)) orelse &.{};
-        var required_exact = false;
-        var excluded: []const []const u8 = &.{};
         if (required.len > most_groups) {
             // Pick the `most_groups` most selective groups (fewest total docs) rather than the first 4.
             const Ranked = struct {
@@ -464,30 +471,15 @@ pub const Filter = struct {
             const ranked = try arena.alloc(Ranked, required.len);
             for (ranked, required) |*slot, group| {
                 var total: u64 = 0;
-                for (group) |list| total += @import("postings.zig").Iterator.init(list).len();
+                for (group) |list| total += postings.Iterator.init(list).len();
                 slot.* = .{ .group = group, .docs = total };
             }
             std.sort.pdq(Ranked, ranked, {}, Ranked.lt);
             const picked = try arena.alloc([]const []const u8, most_groups);
             for (picked, ranked[0..most_groups]) |*slot, item| slot.* = item.group;
             required = picked;
-        } else {
-            if (isExactRequired(tests.items, root, lists)) {
-                required_exact = true;
-            } else if (tests.items[root] == .not) {
-                const inner = tests.items[root].not;
-                if (isExactRequired(tests.items, inner, lists)) {
-                    if (try requiredOf(arena, tests.items, inner, lists)) |inner_groups| {
-                        if (inner_groups.len == 1) {
-                            excluded = inner_groups[0];
-                            required_exact = true;
-                        }
-                    }
-                }
-            }
         }
-        const fast_filter = buildFastFilter(tests.items, root);
-        return .{ .tests = tests.items, .root = root, .required = required, .required_exact = required_exact, .excluded = excluded, .fast_filter = fast_filter };
+        return .{ .tests = tests.items, .root = root, .required = required, .fast_filter = fast_filter };
     }
 
     fn buildFastFilter(tests: []const Test, root: u32) ?segment.FastFilter {
@@ -497,7 +489,9 @@ pub const Filter = struct {
                     return .{ .kw_eq = .{ .col = it.column, .code = it.low + 1 } };
                 }
             },
+            .int => |it| if (it.op == .ne) return intOtherThan(it.column, it.value),
             .not => |inner| {
+                if (tests[inner] == .int and tests[inner].int.op == .eq) return intOtherThan(tests[inner].int.column, tests[inner].int.value);
                 if (tests[inner] == .keyword) {
                     const it = tests[inner].keyword;
                     if (!it.column.several and (it.column.width == 1 or it.column.width == 2) and it.high == it.low + 1) {
@@ -521,37 +515,97 @@ pub const Filter = struct {
         return null;
     }
 
-    /// True when `requiredOf` captures the exact set of passing documents (no extra check needed).
-    fn isExactRequired(tests: []const Test, at: u32, most: usize) bool {
-        return switch (tests[at]) {
-            .keyword => |it| it.high > it.low and it.high - it.low <= most,
-            .keyword_set => |it| it.values.len > 0 and it.values.len <= most,
-            .all_of => |parts| blk: {
-                for (parts) |part| {
-                    if (!isExactRequired(tests, part, most)) break :blk false;
-                }
-                break :blk parts.len > 0;
-            },
-            .any_of => |parts| blk: {
-                var total_lists: usize = 0;
-                for (parts) |part| {
-                    switch (tests[part]) {
-                        .keyword => |it| {
-                            if (it.high <= it.low or it.high - it.low > most) break :blk false;
-                            total_lists += it.high - it.low;
-                        },
-                        .keyword_set => |it| {
-                            if (it.values.len == 0 or it.values.len > most) break :blk false;
-                            total_lists += it.values.len;
-                        },
-                        else => break :blk false,
-                    }
-                }
-                break :blk total_lists > 0 and total_lists <= most;
-            },
-            else => false,
+    /// `column != value`, read straight from the column. Null when some document has no value,
+    /// since what is stored for it says nothing.
+    fn intOtherThan(column: *const columns.Column, value: i64) ?segment.FastFilter {
+        if (column.present.len != 0) return null;
+        return switch (column.width) {
+            1, 2, 4, 8 => .{ .int_ne = .{ .col = column, .off = @as(u64, @bitCast(value)) -% @as(u64, @bitCast(column.least)) } },
+            else => null,
         };
     }
+
+    /// A filter put as posting lists alone: a document passes when it is in a list of every
+    /// group and in none that is excluded. Every part of an `AND` adds to one or the other, so
+    /// `country = DK AND NOT kind = path` needs no document looked at.
+    const Exact = struct {
+        arena: Allocator,
+        tests: []const Test,
+        /// No more lists than this in a group, nor excluded in all.
+        most: usize,
+        groups: std.ArrayList([]const []const u8) = .empty,
+        excluded: std.ArrayList([]const u8) = .empty,
+
+        /// Adds what a document needs to pass the test at `at`. False when lists cannot say it,
+        /// and then what was gathered means nothing.
+        fn with(self: *Exact, at: u32) Allocator.Error!bool {
+            switch (self.tests[at]) {
+                .all => return true,
+                .none => {
+                    try self.groups.append(self.arena, &.{});
+                    return true;
+                },
+                .all_of => |parts| {
+                    for (parts) |part| {
+                        if (!try self.with(part)) return false;
+                    }
+                    return true;
+                },
+                .not => |inner| return self.without(inner),
+                else => {
+                    const group = (try self.listsOf(at)) orelse return false;
+                    try self.groups.append(self.arena, group);
+                    return true;
+                },
+            }
+        }
+
+        /// Adds what a document needs to fail the test at `at`.
+        fn without(self: *Exact, at: u32) Allocator.Error!bool {
+            switch (self.tests[at]) {
+                .all => {
+                    try self.groups.append(self.arena, &.{});
+                    return true;
+                },
+                .none => return true,
+                // Not one or the other is neither.
+                .any_of => |parts| {
+                    for (parts) |part| {
+                        if (!try self.without(part)) return false;
+                    }
+                    return true;
+                },
+                .not => |inner| return self.with(inner),
+                else => {
+                    const group = (try self.listsOf(at)) orelse return false;
+                    if (self.excluded.items.len + group.len > self.most) return false;
+                    try self.excluded.appendSlice(self.arena, group);
+                    return true;
+                },
+            }
+        }
+
+        /// The lists that together hold the documents passing a test and no others, or null.
+        fn listsOf(self: *Exact, at: u32) Allocator.Error!?[]const []const u8 {
+            switch (self.tests[at]) {
+                .none => return &.{},
+                .keyword, .keyword_set => {
+                    const groups = (try requiredOf(self.arena, self.tests, at, self.most)) orelse return null;
+                    return groups[0];
+                },
+                .any_of => |parts| {
+                    var lists: std.ArrayList([]const u8) = .empty;
+                    for (parts) |part| {
+                        const more = (try self.listsOf(part)) orelse return null;
+                        if (lists.items.len + more.len > self.most) return null;
+                        try lists.appendSlice(self.arena, more);
+                    }
+                    return lists.items;
+                },
+                else => return null,
+            }
+        }
+    };
 
     /// The groups of lists that a test needs a document to be in, or null when it is not
     /// known to need any.
@@ -1496,4 +1550,51 @@ test "wave 8.1: STARTS WITH, CONTAINS, and geo_polygon filters" {
     try std.testing.expect(poly.passes(0));
     try std.testing.expect(!poly.passes(1));
     try std.testing.expect(!poly.passes(2));
+}
+
+test "a filter that lists can say whole is said with lists, NOT and all" {
+    var index = try TestIndex.init();
+    defer index.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Case = struct { text: []const u8, groups: usize = 0, excluded: usize = 0, exact: bool = true };
+    for ([_]Case{
+        .{ .text = "country = dk", .groups = 1 },
+        .{ .text = "country != dk", .excluded = 1 },
+        .{ .text = "tags = port AND NOT country = dk", .groups = 1, .excluded = 1 },
+        .{ .text = "tags = port AND country != dk AND NOT tags = capital", .groups = 1, .excluded = 2 },
+        .{ .text = "NOT (country = dk OR country = no)", .excluded = 2 },
+        .{ .text = "NOT (country = dk OR NOT tags = port)", .groups = 1, .excluded = 1 },
+        .{ .text = "NOT NOT tags = port", .groups = 1 },
+        // A value no document has leaves nothing out, or everything.
+        .{ .text = "country != se" },
+        .{ .text = "country = se AND tags != port", .groups = 1, .excluded = 1 },
+        // A bucket of numbers holds others too, and so does what is not in both of two lists.
+        .{ .text = "rank > 0 AND country != dk", .groups = 1, .exact = false },
+        .{ .text = "NOT (country = dk AND tags = port)", .exact = false },
+        .{ .text = "country = dk OR country != no", .exact = false },
+    }) |case| {
+        errdefer std.debug.print("filter: {s}\n", .{case.text});
+        const made = try Filter.init(a, try parse(a, case.text, null), &index.index);
+        try std.testing.expectEqual(case.exact, made.required_exact);
+        try std.testing.expectEqual(case.excluded, made.excluded.len);
+        if (!case.exact) continue;
+        try std.testing.expectEqual(case.groups, made.required.len);
+        for (0..index.index.doc_count) |at| {
+            const doc: u32 = @intCast(at);
+            var in = true;
+            for (made.required) |group| in = in and inOne(group, doc);
+            try std.testing.expectEqual(made.passes(doc), in and !inOne(made.excluded, doc));
+        }
+    }
+}
+
+fn inOne(lists: []const []const u8, doc: u32) bool {
+    for (lists) |list| {
+        var it = postings.Iterator.init(list);
+        if (it.advance(doc) == doc) return true;
+    }
+    return false;
 }

@@ -1426,6 +1426,20 @@ pub const FastFilter = union(enum) {
     kw_ne: struct { col: *const columns.Column, code: u32 },
     /// Dense integer range (`col.present.len == 0`, `width` 1/2/4/8): matches when `(stored -% low_off) <= span`.
     int_range: struct { col: *const columns.Column, low_off: u64, span: u64 },
+    /// Any integer but one, in the same columns: matches when `stored != off`.
+    int_ne: struct { col: *const columns.Column, off: u64 },
+
+    /// What a column of whole numbers holds for `doc`: its value less the column's least.
+    inline fn stored(col: *const columns.Column, doc: u32) u64 {
+        const off = @as(usize, doc) * col.width;
+        return switch (col.width) {
+            1 => col.values[off],
+            2 => std.mem.readInt(u16, col.values[off..][0..2], .little),
+            4 => std.mem.readInt(u32, col.values[off..][0..4], .little),
+            8 => std.mem.readInt(u64, col.values[off..][0..8], .little),
+            else => unreachable,
+        };
+    }
 
     pub inline fn passes(self: FastFilter, doc: u32) bool {
         return switch (self) {
@@ -1439,17 +1453,8 @@ pub const FastFilter = union(enum) {
                 2 => std.mem.readInt(u16, it.col.values[@as(usize, doc) * 2 ..][0..2], .little) != it.code,
                 else => unreachable,
             },
-            .int_range => |it| blk: {
-                const off = @as(usize, doc) * it.col.width;
-                const raw: u64 = switch (it.col.width) {
-                    1 => it.col.values[off],
-                    2 => std.mem.readInt(u16, it.col.values[off..][0..2], .little),
-                    4 => std.mem.readInt(u32, it.col.values[off..][0..4], .little),
-                    8 => std.mem.readInt(u64, it.col.values[off..][0..8], .little),
-                    else => unreachable,
-                };
-                break :blk (raw -% it.low_off) <= it.span;
-            },
+            .int_range => |it| (stored(it.col, doc) -% it.low_off) <= it.span,
+            .int_ne => |it| stored(it.col, doc) != it.off,
         };
     }
 };
@@ -1461,9 +1466,10 @@ pub const Allow = struct {
     /// document that passes is in at least one list of each group. A group with no lists says
     /// that nothing passes.
     required: []const []const []const u8 = &.{},
-    /// True when `required` (and optional `excluded`) is necessary and sufficient for the filter.
+    /// True when a document passes exactly when it is in a list of every group of `required`
+    /// and in none of `excluded` (and is not removed): then it need not be asked about.
     required_exact: bool = false,
-    /// Optional posting lists whose union is excluded when `required_exact` is true.
+    /// Lists of documents that do not pass. Only read with `required_exact`.
     excluded: []const []const u8 = &.{},
     /// Optional direct column check replacing `passes()` on dense single-column filters.
     fast_filter: ?FastFilter = null,
@@ -1474,6 +1480,106 @@ pub const Allow = struct {
     /// True when `passes` checks ONLY `deleted_bits` (no filter predicate).
     only_deleted: bool = false,
 };
+
+/// A bit for each document that passes a filter made of nothing but posting lists: the lists
+/// of each required group put together, the groups crossed, then what is excluded and what is
+/// removed taken away. No document is asked about, so `NOT kind = path` costs what reading the
+/// one list does. `whole` is false when time ran out, and then documents are missing.
+fn exactBits(arena: Allocator, doc_count: u32, allow: Allow, stop: ?*Stop) !struct { bits: []const u64, whole: bool } {
+    std.debug.assert(allow.required_exact);
+    const window = 65536;
+    const words_len = (@as(usize, doc_count) + 63) / 64;
+    // Whole windows, which is what a posting list is read into.
+    const bits = try arena.alloc(u64, std.mem.alignForward(usize, words_len, window / 64));
+    @memset(bits, 0);
+    const groups = try arena.alloc([]postings.Iterator, allow.required.len);
+    for (allow.required, groups) |group, *slot| slot.* = try iteratorsOf(arena, group);
+    const excluded = try iteratorsOf(arena, allow.excluded);
+
+    var other: [window / 64]u64 = undefined;
+    var base: u32 = 0;
+    while (base < doc_count) : (base +|= window) {
+        if (stop) |out_of_time| {
+            if (base > 0 and out_of_time.look()) return .{ .bits = bits[0..words_len], .whole = false };
+        }
+        const end = @min(doc_count, base +| window);
+        const into = bits[base / 64 ..][0 .. window / 64];
+        const used = (@as(usize, end - base) + 63) / 64;
+        if (groups.len == 0) {
+            @memset(into[0..used], std.math.maxInt(u64));
+            if (end % 64 != 0) into[used - 1] = (@as(u64, 1) << @intCast(end % 64)) - 1;
+        } else {
+            for (groups[0]) |*list| list.orWindow(base, end, into);
+            for (groups[1..]) |group| {
+                @memset(other[0..used], 0);
+                for (group) |*list| list.orWindow(base, end, &other);
+                for (into[0..used], other[0..used]) |*word, also| word.* &= also;
+            }
+        }
+        if (excluded.len > 0) {
+            @memset(other[0..used], 0);
+            for (excluded) |*list| list.orWindow(base, end, &other);
+            for (into[0..used], other[0..used]) |*word, not| word.* &= ~not;
+        }
+        if (allow.deleted_count > 0) Segment.maskDeletedWindow(into[0..used], base, allow.deleted_bits, allow.deleted_offset);
+    }
+    return .{ .bits = bits[0..words_len], .whole = true };
+}
+
+fn iteratorsOf(arena: Allocator, lists: []const []const u8) ![]postings.Iterator {
+    const made = try arena.alloc(postings.Iterator, lists.len);
+    for (lists, made) |list, *slot| slot.* = postings.Iterator.init(list);
+    return made;
+}
+
+/// Adds the documents whose bits are set, first to last or last to first, until `limit`.
+fn takeBits(arena: Allocator, bits: []const u64, limit: usize, newest_first: bool, docs: *std.ArrayList(u32)) !void {
+    var left = @min(limit -| docs.items.len, countBits(bits));
+    try docs.ensureUnusedCapacity(arena, left + 64);
+    if (newest_first) {
+        var at = bits.len;
+        while (left > 0) {
+            at -= 1;
+            var word = bits[at];
+            while (word != 0 and left > 0) : (left -= 1) {
+                const bit: u6 = @intCast(63 - @clz(word));
+                docs.appendAssumeCapacity(@intCast(at * 64 + bit));
+                word &= ~(@as(u64, 1) << bit);
+            }
+        }
+        return;
+    }
+    var at: usize = 0;
+    while (left > 0) : (at += 1) {
+        var word = bits[at];
+        const base: u32 = @intCast(at * 64);
+        // Of a filter that leaves little out, a word is a few long runs. Each is written as if
+        // it went on for 64, and the next begins where it really ended.
+        if (left >= 64 and @popCount(word & ~(word << 1)) <= 4) {
+            while (word != 0) {
+                const start: u32 = @ctz(word);
+                const run: u32 = @ctz(~(word >> @intCast(start)));
+                const slots = docs.unusedCapacitySlice()[0..64];
+                for (slots, 0..) |*slot, i| slot.* = base + start + @as(u32, @intCast(i));
+                docs.items.len += run;
+                left -= run;
+                if (start + run == 64) break;
+                word &= ~@as(u64, 0) << @intCast(start + run);
+            }
+            continue;
+        }
+        while (word != 0 and left > 0) : (left -= 1) {
+            docs.appendAssumeCapacity(base + @ctz(word));
+            word &= word - 1;
+        }
+    }
+}
+
+fn countBits(bits: []const u64) usize {
+    var total: usize = 0;
+    for (bits) |word| total += @popCount(word);
+    return total;
+}
 
 /// The documents a search may return, from first to last: all of them, or with `allow` those
 /// it passes. Stops after `limit`; `more` says whether there was another.
@@ -1487,6 +1593,13 @@ pub fn everyDocument(arena: Allocator, doc_count: u32, allow: ?Allow, limit: usi
     }
     if (required.len == 0) {
         if (allow) |it| {
+            // For a page alone, asking each document until it is full is less than reading
+            // the lists.
+            if (it.required_exact and limit >= doc_count) {
+                const passing = try exactBits(arena, doc_count, it, stop);
+                try takeBits(arena, passing.bits, limit, false, &docs);
+                return .{ .docs = docs.items, .more = !passing.whole };
+            }
             if (it.fast_filter != null and it.deleted_count == 0 and stop == null) {
                 const ff = it.fast_filter.?;
                 for (0..doc_count) |doc| {
@@ -1569,6 +1682,11 @@ pub fn everyDocumentCounted(arena: Allocator, doc_count: u32, allow: ?Allow, kee
         required = if (group.docs < doc_count / 4) required[group.at..][0..1] else &.{};
     }
     if (required.len == 0) {
+        if (it.required_exact) {
+            const passing = try exactBits(arena, doc_count, it, stop);
+            try takeBits(arena, passing.bits, keep_limit, newest_first, &docs);
+            return .{ .docs = docs.items, .found = countBits(passing.bits), .exact = passing.whole };
+        }
         var found: usize = 0;
         if (it.fast_filter != null and it.deleted_count == 0) {
             const ff = it.fast_filter.?;
@@ -2379,6 +2497,12 @@ pub const Segment = struct {
                                         }
                                     },
                                     else => unreachable,
+                                }
+                            },
+                            .int_ne => for (block) |d| {
+                                if (fast.passes(d)) {
+                                    try visitor.onDoc(d);
+                                    count += 1;
                                 }
                             },
                         }
@@ -5912,4 +6036,104 @@ test "twoWords honors infix = .always and takeByClass honors newest_first" {
     // Equal-score docs with newest_first = true must return highest doc IDs first.
     const nf = try seg.search(arena.allocator(), "alpha", .{ .prefix = false, .typos = 0, .limit = 2, .newest_first = true });
     try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, nf.docs);
+}
+
+test "a filter of lists alone is read a word of documents at a time" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(0x11575);
+    const random = prng.random();
+
+    // More than two windows, and an end inside a word; then sizes around one window.
+    for ([_]u32{ 150_001, 65_536, 65_537, 64, 1 }) |doc_count| {
+        const removed_from = 37;
+        const Set = struct {
+            has: []bool,
+            list: []const u8,
+
+            fn make(a: Allocator, r: std.Random, docs: u32, one_in: u32) !@This() {
+                const has = try a.alloc(bool, docs);
+                var numbers: std.ArrayList(u32) = .empty;
+                for (has, 0..) |*slot, doc| {
+                    slot.* = r.uintLessThan(u32, one_in) == 0;
+                    if (slot.*) try numbers.append(a, @intCast(doc));
+                }
+                if (numbers.items.len == 0) {
+                    has[0] = true;
+                    try numbers.append(a, 0);
+                }
+                var bytes: std.ArrayList(u8) = .empty;
+                try postings.encode(a, numbers.items, &bytes);
+                return .{ .has = has, .list = bytes.items };
+            }
+        };
+        const a = try Set.make(arena, random, doc_count, 2);
+        const b = try Set.make(arena, random, doc_count, 3);
+        const c = try Set.make(arena, random, doc_count, 2);
+        const x = try Set.make(arena, random, doc_count, 5);
+        const y = try Set.make(arena, random, doc_count, 900);
+        const removed = try arena.alloc(u64, (doc_count + removed_from) / 64 + 1);
+        for (removed) |*word| word.* = random.int(u64) & random.int(u64) & random.int(u64);
+
+        const Never = struct {
+            fn passes(_: *const anyopaque, _: u32) bool {
+                unreachable;
+            }
+        };
+        const either_and_c = [_][]const []const u8{ &.{ a.list, b.list }, &.{c.list} };
+        for ([_]usize{ 0, 1, 2 }) |groups| {
+            for ([_]bool{ false, true }) |removing| {
+                const allow = Allow{
+                    .context = undefined,
+                    .passes = Never.passes,
+                    .required = either_and_c[0..groups],
+                    .required_exact = true,
+                    .excluded = &.{ x.list, y.list },
+                    .deleted_bits = if (removing) removed else &.{},
+                    .deleted_offset = if (removing) removed_from else 0,
+                    .deleted_count = @intFromBool(removing),
+                };
+                var want: std.ArrayList(u32) = .empty;
+                for (0..doc_count) |doc| {
+                    if (groups > 0 and !a.has[doc] and !b.has[doc]) continue;
+                    if (groups > 1 and !c.has[doc]) continue;
+                    if (x.has[doc] or y.has[doc]) continue;
+                    const bit = doc + removed_from;
+                    if (removing and removed[bit / 64] >> @intCast(bit % 64) & 1 != 0) continue;
+                    try want.append(arena, @intCast(doc));
+                }
+                const passing = try exactBits(arena, doc_count, allow, null);
+                try std.testing.expect(passing.whole);
+                try std.testing.expectEqual(want.items.len, countBits(passing.bits));
+                for ([_]usize{ 0, 7, doc_count }) |limit| {
+                    const n = @min(limit, want.items.len);
+                    var first: std.ArrayList(u32) = .empty;
+                    try takeBits(arena, passing.bits, limit, false, &first);
+                    try std.testing.expectEqualSlices(u32, want.items[0..n], first.items);
+                    var last: std.ArrayList(u32) = .empty;
+                    try takeBits(arena, passing.bits, limit, true, &last);
+                    std.mem.reverse(u32, last.items);
+                    try std.testing.expectEqualSlices(u32, want.items[want.items.len - n ..], last.items);
+                }
+            }
+        }
+        // Long runs, with none and with a few left out, from any limit.
+        for ([_][]const []const u8{ &.{}, &.{y.list} }) |few| {
+            const nearly = try exactBits(arena, doc_count, .{ .context = undefined, .passes = Never.passes, .required_exact = true, .excluded = few }, null);
+            var want: std.ArrayList(u32) = .empty;
+            for (0..doc_count) |doc| if (few.len == 0 or !y.has[doc]) try want.append(arena, @intCast(doc));
+            for ([_]usize{ 1, 63, 64, 65, 200, 70_000, doc_count }) |limit| {
+                var got: std.ArrayList(u32) = .empty;
+                try takeBits(arena, nearly.bits, limit, false, &got);
+                try std.testing.expectEqualSlices(u32, want.items[0..@min(limit, want.items.len)], got.items);
+            }
+        }
+        // With no group small enough to start from, no document is asked about.
+        const all = try everyDocument(arena, doc_count, .{ .context = undefined, .passes = Never.passes, .required_exact = true, .excluded = &.{x.list} }, std.math.maxInt(usize), null);
+        const counted = try everyDocumentCounted(arena, doc_count, .{ .context = undefined, .passes = Never.passes, .required_exact = true, .excluded = &.{x.list} }, 3, null, false);
+        try std.testing.expectEqual(all.docs.len, counted.found);
+        try std.testing.expectEqualSlices(u32, all.docs[0..@min(3, all.docs.len)], counted.docs);
+    }
 }

@@ -701,6 +701,13 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
                 docs = all.docs;
                 known = all.found;
                 exact = all.exact;
+            } else if (want_all and compiled != null) {
+                // Every document that passes, from the filter's own lists where it has them.
+                const all = try segment.everyDocument(arena, index.doc_count, allow, std.math.maxInt(usize), search.stop);
+                std.mem.reverse(u32, all.docs);
+                docs = all.docs;
+                exact = !all.more;
+                if (options.count and exact) known = all.docs.len;
             } else {
                 var kept: std.ArrayList(u32) = .empty;
                 var total: usize = 0;
