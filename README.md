@@ -380,8 +380,9 @@ bun test ts
 
 - **No built-in TLS or clustering yet:** place behind a reverse proxy for TLS; rate limits and namespaces are node-local. Segment-shipping snapshot primitives exist (`src/snapshot.zig`), while automated replica sync loops are still planned.
 - **Large-corpus validation:** tested heavily at 100k–2.66M documents, but not yet benchmarked on the full 15.5M street target in [docs/DESIGN.md](docs/DESIGN.md#targets).
-- **Full-scan edge cases:** `!=` on a number, and a `NOT` that is not about whole keyword values (`NOT rank > 3`, `NOT (a = x AND b = y)`), evaluate per document; `NOT` / `!=` on keywords, alone or within an `AND`, reads only the excluded lists. Facets, exact counts, and column sorts where top-sorted docs lack the query terms scan all matching documents.
-- **Memory of vectors:** `zig-search index --memory-mb` (512 by default) bounds text and columns, not vectors: an HNSW graph is built with all of its vectors in memory, so a schema with vectors is indexed in one go. Merging needs room for one column and one term's posting list at a time, which still grows with the number of documents.
+- **What still reads every match:** facets, exact counts, and column sorts where top-sorted docs lack the query terms go through all matching documents. Filters do not: any combination of `AND`, `OR`, `NOT`, `!=`, ranges and areas is put together from posting lists, and only values in the buckets a range or an area cuts through are looked at.
+- **Memory of merges:** `zig-search index --memory-mb` (512 by default) bounds what is held while documents are read. The merge at the end keeps one column, one term's posting list, or one vector field with its HNSW graph in memory at a time, which still grows with the number of documents.
+- **`serve` is for Linux and macOS:** on Windows and FreeBSD the library, the C ABI and every other command work.
 - **Power-cut test is a model:** `src/power.zig` verifies write/fsync ordering against a simulated disk rather than hardware power loss.
 
 ## Requirements

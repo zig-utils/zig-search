@@ -84,6 +84,12 @@ The filter is applied inside the text search: the search goes as if the other do
 
 A filter that lists can say whole needs no document looked at. Each part of an `AND` that is about whole keyword values gives a group of lists a document must be in, or, under a `NOT`, lists it must not be in; `NOT (a OR b)` is `NOT a AND NOT b`. Where such a filter leaves too many documents to start from its shortest group, the lists are put together a window of 65,536 documents at a time, one bit each, and counts and pages are read from the bits.
 
+Any other filter becomes bits too, once most of the documents would have to be asked (`Filter.bits`): when all that pass are wanted, or when the words of the query are in a good part of the index. A value's list gives its documents. A range or an area goes bucket by bucket: one wholly inside is taken without looking at a value, one outside is not opened, and only in those it cuts through is each document asked. When most buckets are inside, the few outside are read and the bits turned over, so `rank != 5` costs one bucket. `AND`, `OR` and `NOT` are then done a word of 64 documents at a time.
+
+## When nothing has every word
+
+A query that no document answers as typed is asked again with typos, with a space moved, and without each of its words: ten walks or so over the same lists. Two long lists that share nothing are the worst case for a walk, because every document of one is looked for in the other. So a walk that has turned down too many documents stops, puts each word's lists together as bits and goes on from where all of them agree (`Intersection.settle`). The bits are kept for the rest of the query, and the next way of asking starts from them.
+
 ## A whole query
 
 1. The filter decides which documents exist for the query.
@@ -123,7 +129,7 @@ What comes back does not depend on how the documents are spread over segments. A
 
 ## Vectors
 
-An HNSW graph per segment with int8 (and optionally binary) quantization, memory-mapped. Filtered nearest-neighbour search uses the same bitmaps as text filters. Hybrid search fuses the text and vector rankings.
+An HNSW graph per segment with int8 (and optionally binary) quantization, memory-mapped. A segment indexed in parts has only the vectors in its parts; the merge makes the graph once, in document order, so it is the graph that indexing in one go makes. Filtered nearest-neighbour search uses the same bitmaps as text filters. Hybrid search fuses the text and vector rankings.
 
 ## Server
 
