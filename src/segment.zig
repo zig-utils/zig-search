@@ -334,6 +334,17 @@ pub const Builder = struct {
         self.vector_builders = builders;
     }
 
+    /// Only keeps the vectors that are added, until `connectVectors` makes their graphs: see
+    /// `vector.Builder.deferred`. Call after `setVectors`, before the first document.
+    pub fn deferVectors(self: *Builder) void {
+        std.debug.assert(self.count() == 0);
+        for (self.vector_builders) |*vb| vb.deferred = true;
+    }
+
+    pub fn connectVectors(self: *Builder) !void {
+        for (self.vector_builders) |*vb| try vb.connect();
+    }
+
     pub fn deinit(self: *Builder) void {
         for (self.vector_builders) |*vb| vb.deinit();
         for (self.column_writers) |*writer| writer.deinit();
@@ -678,13 +689,12 @@ pub const Builder = struct {
         if (self.vector_builders.len > 0) {
             try putInt(self.allocator, &footer, u32, @intCast(self.vector_builders.len));
             for (self.vector_builders, self.vector_names) |*vb, name| {
-                const bytes = try vb.finish(self.allocator);
-                defer self.allocator.free(bytes);
+                const len = try vb.finishLen();
                 try putBytes(self.allocator, &footer, name);
                 try putInt(self.allocator, &footer, u64, pos);
-                try putInt(self.allocator, &footer, u64, bytes.len);
-                try out.writeAll(bytes);
-                pos += bytes.len;
+                try putInt(self.allocator, &footer, u64, len);
+                try vb.finishTo(out);
+                pos += len;
             }
         }
 

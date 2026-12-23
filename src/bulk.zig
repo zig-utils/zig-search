@@ -7,8 +7,9 @@
 //! limit changes how a segment is made and never what is in it.
 //!
 //! What is not bounded: the merge keeps one column, and one word's posting list, in memory at
-//! a time. And vectors: their graph can only be built with all of them in memory, and building
-//! one for each part would be work thrown away, so a schema with vectors is built in one go.
+//! a time. And vectors, one field at a time: their graph can only be built with all of them in
+//! memory. Building one for each part would be work thrown away, so a part has only the vectors
+//! and the merge makes the graph.
 //!
 //! The segment appears under its name only once it is whole. Until then there are only parts,
 //! which are removed when done or on an error.
@@ -80,7 +81,7 @@ pub const Bulk = struct {
     /// Adds a document, as `segment.Builder.addFull`.
     pub fn add(self: *Bulk, stored: []const u8, read: document.Read) !void {
         const part = &self.open.?;
-        if (self.schema.vectors.len == 0 and self.pages.taken >= self.options.memory / 2 and part.builder.count() > 0) {
+        if (self.pages.taken >= self.options.memory / 2 and part.builder.count() > 0) {
             try self.finishPart();
             try self.begin();
         }
@@ -90,6 +91,8 @@ pub const Bulk = struct {
 
     /// Writes the segment under its name and returns its size in bytes.
     pub fn finish(self: *Bulk) !u64 {
+        // The only part is the segment itself.
+        if (self.parts == 0) try self.open.?.builder.connectVectors();
         try self.finishPart();
         var buf: NameBuf = undefined;
         if (self.parts == 1) {
@@ -161,6 +164,7 @@ pub const Bulk = struct {
         part.builder.pair_memory = self.options.memory / 8;
         try part.builder.setColumns(self.schema.columns);
         try part.builder.setVectors(self.schema.vectors);
+        part.builder.deferVectors();
     }
 
     fn finishPart(self: *Bulk) !void {
@@ -340,7 +344,7 @@ fn buildTest(dir: Io.Dir, name: []const u8, schema: document.Schema, docs: u32, 
     var most: u32 = 0;
     for (0..docs) |i| {
         _ = arena.reset(.retain_capacity);
-        const line = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":\"{d}\",\"name\":\"Street {d} north\",\"kind\":\"k{d}\",\"rank\":{d}}}", .{ i, i % 1997, i % 5, i * 7 % 1000 });
+        const line = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":\"{d}\",\"name\":\"Street {d} north\",\"kind\":\"k{d}\",\"rank\":{d},\"near\":[{d},{d},1,{d}]}}", .{ i, i % 1997, i % 5, i * 7 % 1000, i * 31 % 101, i * 17 % 53, i % 7 });
         try bulk.add(line, try document.read(arena.allocator(), schema, line));
         most = @max(most, bulk.parts + 1);
     }
@@ -373,6 +377,9 @@ test "a segment built in parts is the one built in one go" {
     defer arena.deinit();
     const schema = try document.Schema.parse(arena.allocator(), "id", "name", "kind:keyword,rank:int");
 
+    var with_vectors = schema;
+    with_vectors.vectors = &.{ .{ .name = "near", .dims = 4 }, .{ .name = "bits", .dims = 8, .quantization = .binary } };
+
     // Left by a run that was killed: not this one's, and gone afterwards.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "parts.part-0", .data = "x" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "parts.part-1", .data = "x" });
@@ -385,10 +392,25 @@ test "a segment built in parts is the one built in one go" {
     defer allocator.free(parts);
     try testing.expectEqualSlices(u8, one, parts);
 
+    // With vectors too, and it is what a plain builder makes.
+    try testing.expectEqual(@as(u32, 1), try buildTest(tmp.dir, "one-near", with_vectors, 3000, std.math.maxInt(usize)));
+    try testing.expect(try buildTest(tmp.dir, "parts-near", with_vectors, 3000, 1024 * 1024) > 2);
+    const one_near = try tmp.dir.readFileAlloc(testing.io, "one-near", allocator, .unlimited);
+    defer allocator.free(one_near);
+    const parts_near = try tmp.dir.readFileAlloc(testing.io, "parts-near", allocator, .unlimited);
+    defer allocator.free(parts_near);
+    try testing.expectEqualSlices(u8, one_near, parts_near);
+    var index = try segment.Segment.init(allocator, parts_near);
+    defer index.deinit(allocator);
+    try testing.expectEqual(@as(u32, 3000), index.vectorField("near").?.count);
+    try testing.expectEqual(@as(u32, 0), index.vectorField("bits").?.count);
+    const nearest = try index.vectorField("near").?.search(arena.allocator(), &.{ 31, 17, 1, 1 }, 1, .{});
+    try testing.expectEqual(@as(u32, 1), nearest[0].doc);
+
     // No documents, and a limit that every document is over.
     _ = try buildTest(tmp.dir, "none", schema, 0, 0);
     try testing.expectEqual(@as(u32, 5), try buildTest(tmp.dir, "each", schema, 5, 0));
-    try expectOnly(tmp.dir, &.{ "one", "parts", "none", "each" });
+    try expectOnly(tmp.dir, &.{ "one", "parts", "one-near", "parts-near", "none", "each" });
 }
 
 test "a build given up leaves what was there" {

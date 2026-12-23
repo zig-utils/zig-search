@@ -886,6 +886,10 @@ const Merger = struct {
                     .ef_construction = tmpl.ef_construction,
                 });
                 defer vb.deinit();
+                vb.deferred = true;
+                var most: usize = 0;
+                for (self.sources) |source| most += source.segment.vectors[v_idx].index.count;
+                try vb.reserve(most);
                 for (self.sources, self.maps) |source, map| {
                     const src_idx = &source.segment.vectors[v_idx].index;
                     for (0..src_idx.count) |ni| {
@@ -895,12 +899,13 @@ const Merger = struct {
                         try vb.addRawQuantized(new_doc, src_idx.vecAt(node));
                     }
                 }
-                const vbytes = try vb.finish(allocator);
-                defer allocator.free(vbytes);
+                try vb.connect();
+                const len = try vb.finishLen();
                 try putBytes(allocator, &footer, named_vec.name);
                 try putInt(allocator, &footer, u64, self.out.pos);
-                try putInt(allocator, &footer, u64, vbytes.len);
-                try self.out.all(vbytes);
+                try putInt(allocator, &footer, u64, len);
+                try vb.finishTo(self.out.writer);
+                self.out.pos += len;
             }
         }
 

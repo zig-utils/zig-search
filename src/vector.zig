@@ -1144,6 +1144,9 @@ pub const Builder = struct {
     upper: std.AutoHashMapUnmanaged(u32, std.ArrayList(std.ArrayList(u32))) = .empty,
     entry_point: u32 = 0,
     max_level: u8 = 0,
+    /// When set, vectors are only kept as they are added, and `connect` makes the graph of
+    /// them all. It is the same graph. Set before the first vector.
+    deferred: bool = false,
 
     // Reusable visited-stamp table and scratch buffers during construction.
     visited: std.ArrayList(u16) = .empty,
@@ -1273,12 +1276,33 @@ pub const Builder = struct {
         try self.insertAppended(doc_id);
     }
 
+    /// Makes room for this many vectors in all.
+    pub fn reserve(self: *Builder, vectors: usize) !void {
+        try self.vectors.ensureTotalCapacityPrecise(self.allocator, vectors * self.stride);
+        try self.node_to_doc.ensureTotalCapacityPrecise(self.allocator, vectors);
+    }
+
     fn insertAppended(self: *Builder, doc_id: u32) !void {
+        try self.node_to_doc.append(self.allocator, doc_id);
+        if (!self.deferred) try self.insertNext();
+    }
+
+    /// Makes the graph of the vectors that were added with `deferred`.
+    pub fn connect(self: *Builder) !void {
+        const n = self.node_to_doc.items.len;
+        try self.layer0.ensureTotalCapacityPrecise(self.allocator, n * self.l0_stride);
+        try self.layer0_len.ensureTotalCapacityPrecise(self.allocator, n);
+        try self.levels.ensureTotalCapacityPrecise(self.allocator, n);
+        while (self.levels.items.len < n) try self.insertNext();
+        self.deferred = false;
+    }
+
+    /// Puts the first vector that is not in the graph yet in it.
+    fn insertNext(self: *Builder) !void {
         const a = self.allocator;
-        const node_id: u32 = @intCast(self.node_to_doc.items.len);
+        const node_id: u32 = @intCast(self.levels.items.len);
         const level = self.sampleLevel();
 
-        try self.node_to_doc.append(a, doc_id);
         try self.levels.append(a, level);
 
         try self.layer0.resize(a, (@as(usize, node_id) + 1) * self.l0_stride);
@@ -1739,134 +1763,97 @@ pub const Builder = struct {
 
     /// Serializes the HNSW graph into a flat, aligned, memory-mappable byte slice.
     pub fn finish(self: *Builder, allocator: Allocator) ![]u8 {
+        const len = try self.finishLen();
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try out.ensureTotalCapacityPrecise(len);
+        try self.finishTo(&out.writer);
+        std.debug.assert(out.written().len == len);
+        return out.toOwnedSlice();
+    }
+
+    /// How many bytes `finishTo` writes. No vector is added after this. Of vectors that were
+    /// `deferred` and not connected, what is written has them all and no graph: it is for
+    /// `addRawQuantized` to take them from, and not for searching.
+    pub fn finishLen(self: *Builder) !usize {
         const n: usize = self.node_to_doc.items.len;
+        if (self.deferred) {
+            self.levels.clearRetainingCapacity();
+            try self.levels.appendNTimes(self.allocator, 0, n);
+            return header_len + n * 4 + n * self.stride + std.mem.alignForward(usize, n, 4) + (n + 1) * 4 * 2;
+        }
         // Finalize any layer-0 neighbor lists that used slack capacity during construction.
         for (0..n) |i| {
             if (self.layer0_len.items[i] > self.m0) {
                 try self.shrinkLayer0(@intCast(i), self.m0);
             }
         }
-        var total_slots: usize = 0;
-        var total_edges: usize = 0;
+        var slots: usize = 0;
+        var edges: usize = 0;
         for (0..n) |i| {
-            const node: u32 = @intCast(i);
             const lvl = self.levels.items[i];
-            total_slots += @as(usize, lvl) + 1;
-            total_edges += self.layer0_len.items[i];
-            if (lvl > 0) {
-                for (self.upper.get(node).?.items) |list| total_edges += list.items.len;
-            }
+            slots += @as(usize, lvl) + 1;
+            for (0..@as(usize, lvl) + 1) |layer| edges += self.neighbours(@intCast(i), layer).len;
         }
+        return header_len + n * 4 + n * self.stride + std.mem.alignForward(usize, n, 4) + (n + 1) * 4 + (slots + 1) * 4 + edges * 4;
+    }
 
-        const header_len: usize = 32;
-        const node_to_doc_len = n * 4;
-        const vectors_len = n * self.stride;
-        const levels_len = std.mem.alignForward(usize, n, 4);
-        const level_offsets_len = (n + 1) * 4;
-        const adj_offsets_len = (total_slots + 1) * 4;
-        const adj_nodes_len = total_edges * 4;
-        const total = header_len + node_to_doc_len + vectors_len + levels_len + level_offsets_len + adj_offsets_len + adj_nodes_len;
+    const header_len = 32;
 
-        const buf = try allocator.alloc(u8, total);
-        var pos: usize = 0;
+    /// Writes the index. Call `finishLen` first. Beside the graph it needs no memory: what is
+    /// written is gone through twice, the first time for its checksum.
+    pub fn finishTo(self: *const Builder, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        var buf: [4096]u8 = undefined;
+        var hashing = std.Io.Writer.Hashing(std.hash.Crc32).initHasher(.init(), &buf);
+        try self.writeBody(&hashing.writer);
+        try hashing.writer.flush();
 
-        // Header (32 bytes, ZVEC0002: adds ef_construction + reserved + body CRC32)
-        @memcpy(buf[0..8], magic_v2);
-        std.mem.writeInt(u16, buf[8..10], self.dims, .little);
-        buf[10] = @backingInt(self.metric);
-        buf[11] = @backingInt(self.quantization);
-        std.mem.writeInt(u16, buf[12..14], self.m, .little);
-        std.mem.writeInt(u16, buf[14..16], self.max_level, .little);
-        std.mem.writeInt(u32, buf[16..20], self.entry_point, .little);
-        std.mem.writeInt(u32, buf[20..24], @intCast(n), .little);
-        std.mem.writeInt(u16, buf[24..26], self.ef_construction, .little);
-        std.mem.writeInt(u16, buf[26..28], 0, .little);
-        std.mem.writeInt(u32, buf[28..32], 0, .little);
-        pos = header_len;
+        // ZVEC0002: adds ef_construction, two reserved bytes and the CRC32 of the body.
+        var header: [header_len]u8 = @splat(0);
+        header[0..8].* = magic_v2.*;
+        std.mem.writeInt(u16, header[8..10], self.dims, .little);
+        header[10] = @backingInt(self.metric);
+        header[11] = @backingInt(self.quantization);
+        std.mem.writeInt(u16, header[12..14], self.m, .little);
+        std.mem.writeInt(u16, header[14..16], self.max_level, .little);
+        std.mem.writeInt(u32, header[16..20], self.entry_point, .little);
+        std.mem.writeInt(u32, header[20..24], self.count(), .little);
+        std.mem.writeInt(u16, header[24..26], self.ef_construction, .little);
+        std.mem.writeInt(u32, header[28..32], hashing.hasher.final(), .little);
+        try out.writeAll(&header);
+        try self.writeBody(out);
+    }
 
-        // node_to_doc
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            @memcpy(buf[pos..][0..node_to_doc_len], std.mem.sliceAsBytes(self.node_to_doc.items));
-            pos += node_to_doc_len;
-        } else {
-            for (self.node_to_doc.items) |doc| {
-                std.mem.writeInt(u32, buf[pos..][0..4], doc, .little);
-                pos += 4;
-            }
-        }
+    fn neighbours(self: *const Builder, node: u32, layer: usize) []const u32 {
+        if (self.deferred) return &.{};
+        return if (layer == 0) self.layer0Slice(node) else self.upperSlice(node, layer);
+    }
 
-        // vectors
-        @memcpy(buf[pos..][0..vectors_len], self.vectors.items);
-        pos += vectors_len;
-
-        // levels (padded to 4-byte boundary)
-        @memcpy(buf[pos..][0..n], self.levels.items);
-        if (levels_len > n) @memset(buf[pos + n .. pos + levels_len], 0);
-        pos += levels_len;
-
-        // level_offsets
-        var slot_cursor: u32 = 0;
+    fn writeBody(self: *const Builder, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        const n = self.node_to_doc.items.len;
+        try out.writeSliceEndian(u32, self.node_to_doc.items, .little);
+        try out.writeAll(self.vectors.items);
+        try out.writeAll(self.levels.items);
+        try out.splatByteAll(0, std.mem.alignForward(usize, n, 4) - n);
+        // Where the layers of each node start among all layers, then where the neighbours of
+        // each layer start among all neighbours, then those.
+        var slot: u32 = 0;
         for (self.levels.items) |lvl| {
-            std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
-            pos += 4;
-            slot_cursor += @as(u32, lvl) + 1;
+            try out.writeInt(u32, slot, .little);
+            slot += @as(u32, lvl) + 1;
         }
-        std.mem.writeInt(u32, buf[pos..][0..4], slot_cursor, .little);
-        pos += 4;
-
-        // adj_offsets
-        var edge_cursor: u32 = 0;
-        for (0..n) |i| {
-            const node: u32 = @intCast(i);
-            std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
-            pos += 4;
-            edge_cursor += self.layer0_len.items[i];
-            if (self.levels.items[i] > 0) {
-                for (self.upper.get(node).?.items) |list| {
-                    std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
-                    pos += 4;
-                    edge_cursor += @intCast(list.items.len);
-                }
+        try out.writeInt(u32, slot, .little);
+        var edge: u32 = 0;
+        for (self.levels.items, 0..) |lvl, i| {
+            for (0..@as(usize, lvl) + 1) |layer| {
+                try out.writeInt(u32, edge, .little);
+                edge += @intCast(self.neighbours(@intCast(i), layer).len);
             }
         }
-        std.mem.writeInt(u32, buf[pos..][0..4], edge_cursor, .little);
-        pos += 4;
-
-        // adj_nodes
-        if (comptime builtin.cpu.arch.endian() == .little) {
-            for (0..n) |i| {
-                const node: u32 = @intCast(i);
-                const l0_bytes = std.mem.sliceAsBytes(self.layer0Slice(node));
-                @memcpy(buf[pos..][0..l0_bytes.len], l0_bytes);
-                pos += l0_bytes.len;
-                if (self.levels.items[i] > 0) {
-                    for (self.upper.get(node).?.items) |list| {
-                        const ub = std.mem.sliceAsBytes(list.items);
-                        @memcpy(buf[pos..][0..ub.len], ub);
-                        pos += ub.len;
-                    }
-                }
-            }
-        } else {
-            for (0..n) |i| {
-                const node: u32 = @intCast(i);
-                for (self.layer0Slice(node)) |nb| {
-                    std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
-                    pos += 4;
-                }
-                if (self.levels.items[i] > 0) {
-                    for (self.upper.get(node).?.items) |list| {
-                        for (list.items) |nb| {
-                            std.mem.writeInt(u32, buf[pos..][0..4], nb, .little);
-                            pos += 4;
-                        }
-                    }
-                }
-            }
+        try out.writeInt(u32, edge, .little);
+        for (self.levels.items, 0..) |lvl, i| {
+            for (0..@as(usize, lvl) + 1) |layer| try out.writeSliceEndian(u32, self.neighbours(@intCast(i), layer), .little);
         }
-        std.debug.assert(pos == total);
-        std.mem.writeInt(u32, buf[28..32], std.hash.Crc32.hash(buf[32..]), .little);
-        return buf;
     }
 };
 
