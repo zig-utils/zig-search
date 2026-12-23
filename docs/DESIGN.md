@@ -27,7 +27,7 @@ One finite-state transducer (FST) per field per segment maps a term to its posti
 
 ## Postings
 
-Document ids in blocks of 128, bit-packed, with the last id of each block kept apart so a reader can skip whole blocks. Each block also records the best score inside it, which lets a top-k query stop early. Filters, deletes and facets use compressed bitmaps.
+Document ids in blocks of 128, bit-packed, with the last id of each block kept apart so a reader can skip whole blocks: a common word beside a rarer one is unpacked only where the rarer one has documents. Each block also records the best score inside it, which lets a top-k query stop early. Filters, deletes and facets use compressed bitmaps.
 
 Documents are numbered in the order of the collection's default ranking (for example `importance`), so the best documents for a term come first in its postings. One- and two-letter prefixes keep a ready top-k list.
 
@@ -61,9 +61,9 @@ A query that matches nothing as typed is tried again with typos, with a space mo
 
 A column holds one typed value per document, read in constant time: an integer (booleans are 0 and 1), a float, any number of keywords, or a geo point. Integers are stored as the difference from the least value in as few whole bytes as that takes. Keywords are stored once each, sorted, and a document holds their numbers; each keyword also has a posting list of its documents. A document may have no value in any column.
 
-A column of numbers or points also has **buckets**: its documents cut into runs of about equally many by value (points: by place, along a curve that keeps near points together). A bucket knows its least and greatest value, or the box around its points, and has a posting list of its documents; every 64 buckets are a group with one list of them all. There are at most 4,096 buckets, of at least 256 documents.
+A column of numbers or points also has **buckets**: its documents cut into runs of about equally many by value (points: by place, along a curve that keeps near points together). A bucket knows its least and greatest value, or the box around its points, and has a posting list of its documents; every 64 buckets are a group with one list of them all. There are at most 4,096 buckets, of at least 256 documents. A search for all that is within a circle takes a bucket whose box is wholly inside it without reading its points.
 
-Stored documents are gathered into blocks of about 8 KB, and each block is packed with LZ4. Returning a hit unpacks the one block it is in. A block that packing does not make smaller is kept as it is and read in place.
+Stored documents are gathered into blocks of about 8 KB, and each block is packed with LZ4. Returning a hit unpacks the one block it is in, and of that no more than up to the end of the document. A block that packing does not make smaller is kept as it is and read in place.
 
 ## Filters
 
@@ -105,7 +105,7 @@ A segment never changes, so a collection (`src/collection.zig`) is several segme
 - **A cut-off end.** A process killed part-way through a write leaves a record cut short. Reading a log stops at the first record that is not whole and right, and the file is cut there before anything is added.
 - **Fresh documents** are kept in memory. A search builds a segment of them when it needs one, and a second small one for the few that have come since, so that a write followed by a search does not build everything again.
 - **A flush** writes the fresh documents as a segment file, starts a new log, and then replaces the manifest: after 8,192 documents or 16 MB by default.
-- **Finding a document by id.** Beside each segment is a table of 64-bit slots, at most half full: half a hash of the id and the document's number. A put looks its id up in every segment, newest first; the half hash settles nearly every miss without reading a document, and a hit is checked against the stored document.
+- **Finding a document by id.** Beside each segment is a table of 64-bit slots, at most two thirds full: half a hash of the id and the document's number. A put looks its id up in every segment, newest first; the half hash settles nearly every miss without reading a document, and a hit is checked against the stored document.
 - **Removing.** Replacing or removing a document sets a bit for it in its segment. Searches leave those out (`query.Options.deleted`), and a merge drops them.
 - **The manifest** names the segments in order, holds the removed bits of each, the schema with how its text is split into words, and which log goes with them. It is written to a new file and renamed over the old one, so it is always one state or the next. Files that no manifest names are cleared away when the collection is opened.
 - **Opening** reads the manifest and plays the log back. Playing a record twice does no harm: a put first removes whatever has its id, and a delete of something gone does nothing. So the log may be older than the manifest beside it, which is what a merge leaves; and a merge commits the log first, so the removed bits it writes down are never ahead of it.

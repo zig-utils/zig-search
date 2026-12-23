@@ -1555,7 +1555,7 @@ fn iteratorsOf(arena: Allocator, lists: []const []const u8) ![]postings.Iterator
 }
 
 /// Adds the documents whose bits are set, first to last or last to first, until `limit`.
-fn takeBits(arena: Allocator, bits: []const u64, limit: usize, newest_first: bool, docs: *std.ArrayList(u32)) !void {
+pub fn takeBits(arena: Allocator, bits: []const u64, limit: usize, newest_first: bool, docs: *std.ArrayList(u32)) !void {
     var left = @min(limit -| docs.items.len, countBits(bits));
     try docs.ensureUnusedCapacity(arena, left + 64);
     if (newest_first) {
@@ -1597,7 +1597,7 @@ fn takeBits(arena: Allocator, bits: []const u64, limit: usize, newest_first: boo
     }
 }
 
-fn countBits(bits: []const u64) usize {
+pub fn countBits(bits: []const u64) usize {
     var total: usize = 0;
     for (bits) |word| total += @popCount(word);
     return total;
@@ -2049,7 +2049,9 @@ pub const Segment = struct {
     /// Safe to reuse across calls sharing the same `arena` and `Segment`.
     pub const DocCache = struct {
         block_idx: usize = std.math.maxInt(usize),
-        unpacked: []const u8 = &.{},
+        unpacked: []u8 = &.{},
+        /// How many bytes of `unpacked` are there so far.
+        ready: usize = 0,
     };
 
     /// The bytes stored for a document. They are unpacked into memory from `arena`, or, when
@@ -2091,18 +2093,27 @@ pub const Segment = struct {
             if (payload.len != total) return error.InvalidSegment;
             return payload[@intCast(before)..][0..@intCast(len)];
         }
+        // Nothing past the document has to be unpacked. When a second one of the block is asked
+        // for, the rest is likely to be too.
+        const needed: usize = @intCast(before + len);
         if (cache) |c| {
             if (c.block_idx == low and c.unpacked.len == total) {
+                if (c.ready < needed) {
+                    // Documents handed out before point into this memory, and come out the same.
+                    lz4.decompress(payload, c.unpacked) catch return error.InvalidSegment;
+                    c.ready = c.unpacked.len;
+                }
                 return c.unpacked[@intCast(before)..][0..@intCast(len)];
             }
         }
         // A packed block is at most 255 times smaller than what it holds.
         if (total > @as(u64, payload.len) * 255 + 64) return error.InvalidSegment;
         const whole = try arena.alloc(u8, @intCast(total));
-        lz4.decompress(payload, whole) catch return error.InvalidSegment;
+        const ready = lz4.decompressPrefix(payload, whole, needed) catch return error.InvalidSegment;
         if (cache) |c| {
             c.block_idx = low;
             c.unpacked = whole;
+            c.ready = ready;
         }
         return whole[@intCast(before)..][0..@intCast(len)];
     }
@@ -2352,7 +2363,7 @@ pub const Segment = struct {
     }
 
     /// Clears deleted bits in `[base, base + bits.len * 64)` from `bits` in O(words).
-    fn maskDeletedWindow(bits: []u64, base: u32, del_bits: []const u64, del_offset: u32) void {
+    pub fn maskDeletedWindow(bits: []u64, base: u32, del_bits: []const u64, del_offset: u32) void {
         const start_bit: u64 = @as(u64, base) + @as(u64, del_offset);
         const start_word: usize = @intCast(start_bit >> 6);
         const shift: u6 = @truncate(start_bit);
@@ -2661,7 +2672,7 @@ pub const Segment = struct {
                         }
                     }
                     @memset(bits1[0..win_words], 0);
-                    for (iters) |*it| it.orWindow(base, end, &bits1);
+                    for (iters) |*it| it.orWindowMasked(base, end, &bits0, &bits1);
                     var any_v: @Vector(4, u64) = @splat(0);
                     var wi: usize = 0;
                     while (wi + 4 <= win_words) : (wi += 4) {
@@ -2679,7 +2690,7 @@ pub const Segment = struct {
 
                 for (req_iters_buf[0..req_groups_len]) |iters| {
                     @memset(bits1[0..win_words], 0);
-                    for (iters) |*it| it.orWindow(base, end, &bits1);
+                    for (iters) |*it| it.orWindowMasked(base, end, &bits0, &bits1);
                     var any_v: @Vector(4, u64) = @splat(0);
                     var wi: usize = 0;
                     while (wi + 4 <= win_words) : (wi += 4) {
@@ -2763,11 +2774,12 @@ pub const Segment = struct {
                 @memcpy(together[main.unions.len..], narrow);
                 main = try Intersection.of(arena, together);
             }
-            if (main.unions.len == 1 and main.unions[0].heap_len == 1 and options.stop == null) {
+            if (main.unions.len == 1 and main.unions[0].heap_len == 1) {
                 const list = &main.unions[0].lists[main.unions[0].heap[0].idx];
                 var doc = list.doc;
                 if (options.allow) |allow| {
                     while (doc != postings.no_more) : (doc = list.next()) {
+                        if (options.stop) |stop| if (stop.now()) break;
                         if (allow.passes(allow.context, doc)) {
                             try visitor.onDoc(doc);
                             count += 1;
@@ -2775,6 +2787,7 @@ pub const Segment = struct {
                     }
                 } else {
                     while (doc != postings.no_more) : (doc = list.next()) {
+                        if (options.stop) |stop| if (stop.now()) break;
                         try visitor.onDoc(doc);
                         count += 1;
                     }
@@ -3214,13 +3227,13 @@ pub const Segment = struct {
                 return bestOf(arena, found.items, options.limit, complete, options.tie, options.newest_first);
             },
         };
-        const whole = try searchWords(arena, self.doc_count, searched, all, options, memo);
+        const whole = try searchWords(arena, self.doc_count, searched, all, options, memo, .not_tried);
         if (whole.docs.len > 0) return whole;
         if (hasInfix(options, .fallback)) {
             if (options.stop) |stop| if (stop.look()) return whole;
             const promoted = try promoteInfixFallback(arena, options);
             var infix_memo = Memo{};
-            const infix_whole = try searchWords(arena, self.doc_count, searched, all, promoted, &infix_memo);
+            const infix_whole = try searchWords(arena, self.doc_count, searched, all, promoted, &infix_memo, .not_tried);
             if (infix_whole.docs.len > 0) return infix_whole;
         }
         if (all.len == 1 or !options.drop_words or ready.has_phrases) return whole;
@@ -3233,7 +3246,7 @@ pub const Segment = struct {
             const rest = try arena.alloc(Word, all.len - 1);
             @memcpy(rest[0..left_out], all[0..left_out]);
             @memcpy(rest[left_out..], all[left_out + 1 ..]);
-            const result = try searchWords(arena, self.doc_count, searched, rest, options, memo);
+            const result = try searchWords(arena, self.doc_count, searched, rest, options, memo, .not_tried);
             for (result.docs, result.scores) |doc, score| {
                 var charged = score;
                 charged.missing += 1;
@@ -3279,7 +3292,7 @@ pub const Segment = struct {
                 for (keep_idx, 0..) |orig, i| sub[i] = all[orig];
                 break :blk sub;
             } else all[0..kept];
-            const result = try searchWords(arena, self.doc_count, searched, subset, options, memo);
+            const result = try searchWords(arena, self.doc_count, searched, subset, options, memo, .not_tried);
             if (result.docs.len == 0 and kept > 1) continue;
             for (result.scores) |*score| score.missing += @intCast(all.len - kept);
             return result;
@@ -3424,9 +3437,10 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
         .every_way => {
             var forced = options;
             // Whoever chose this way has seen that too few match as typed, in all segments
-            // together: fewer than the limit, so the other ways are looked at here too.
+            // together: fewer than the limit, so the other ways are looked at here too, and
+            // as typed is not tried again by itself.
             forced.typos_below = std.math.maxInt(usize);
-            return searchWords(arena, doc_count, fields, words, forced, memo);
+            return searchWords(arena, doc_count, fields, words, forced, memo, .too_few);
         },
         .as_typed => {
             var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
@@ -3439,7 +3453,7 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
 
 /// The best documents for these words: as typed when enough match that way, and otherwise with
 /// typos, and with a space taken out or put in.
-fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo) !SearchResult {
+fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []const Word, options: SearchOptions, memo: *Memo, as_typed: enum { not_tried, too_few }) !SearchResult {
     const has_phrases = wordsHavePhrases(words);
     var any_typos = false;
     for (words) |word| any_typos = any_typos or word.typos > 0;
@@ -3447,19 +3461,24 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     const more_ways = any_typos or allow_split_join;
 
     var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .has_phrases = has_phrases, .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
-    const typed = try searcher.run(.without_typos);
-    const typed_cut = if (options.stop) |stop| stop.hit else false;
-    if (!more_ways or typed.matched >= @min(options.typos_below, options.limit) or typed_cut) {
-        return .{
-            .docs = typed.docs,
-            .scores = typed.scores,
-            .exhaustive = !typed_cut and typed.finished and typed.matched <= options.limit and (!more_ways or typed.matched >= options.typos_below),
-        };
+    var typed: ?Searcher.Pass = null;
+    // Looking with typos finds what matches as typed as well.
+    if (as_typed == .not_tried or !any_typos) {
+        const pass = try searcher.run(.without_typos);
+        const cut = if (options.stop) |stop| stop.hit else false;
+        if (!more_ways or pass.matched >= @min(options.typos_below, options.limit) or cut) {
+            return .{
+                .docs = pass.docs,
+                .scores = pass.scores,
+                .exhaustive = !cut and pass.finished and pass.matched <= options.limit and (!more_ways or pass.matched >= options.typos_below),
+            };
+        }
+        typed = pass;
     }
 
     var found: std.ArrayList(Found) = .empty;
     var complete = true;
-    const main = if (any_typos) try searcher.run(.all) else typed;
+    const main = if (any_typos) try searcher.run(.all) else typed.?;
     complete = try appendPass(arena, &found, main, 0, options) and complete;
     if (options.stop) |stop| if (stop.hit) return bestOf(arena, found.items, options.limit, false, options.tie, options.newest_first);
 
@@ -4959,18 +4978,20 @@ const Searcher = struct {
             }
         }.lt;
 
+        // Only a document with a smaller key than this is among the best.
+        var worst: u64 = score_cap;
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
             // `main.advance` already enforced `self.allow`.
-            const score = try scorer.score(candidate);
+            const score = if (self.has_phrases) try scorer.score(candidate) else try scorer.scoreBelow(candidate, worst);
             if (self.has_phrases and !try scorer.matchesPhrases(self.words)) {
                 candidate = main.advance(candidate + 1);
                 continue;
             }
             pass.matched += 1;
-            const key = score.keyBy(self.rules);
+            const key = if (score) |it| it.keyBy(self.rules) else std.math.maxInt(u64);
             if (key < score_cap) {
-                const item = Hit{ .key = key, .doc = candidate, .score = score };
+                const item = Hit{ .key = key, .doc = candidate, .score = score.? };
                 if (use_unbounded) {
                     try hits.append(self.arena, item);
                 } else if (use_heap) {
@@ -5015,7 +5036,7 @@ const Searcher = struct {
                 (if (use_heap) hits.items[0].key else hits.items[hits.items.len - 1].key)
             else
                 std.math.maxInt(u64);
-            const worst = @min(score_cap, if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null or self.newest_first) else std.math.maxInt(u64));
+            worst = @min(score_cap, if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null or self.newest_first) else std.math.maxInt(u64));
             if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;
@@ -5234,6 +5255,12 @@ const Scorer = struct {
     }
 
     fn score(self: *Scorer, doc: u32) !Score {
+        return (try self.scoreBelow(doc, std.math.maxInt(u64))).?;
+    }
+
+    /// The score, or null when its key is sure to be `cutoff` or more before a single position
+    /// has been read: reading those is most of the work.
+    fn scoreBelow(self: *Scorer, doc: u32, cutoff: u64) !?Score {
         var result = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
         for (self.unions, self.matches, self.in_fields) |*word_union, *matches, *in_fields| {
             matches.clearRetainingCapacity();
@@ -5262,6 +5289,15 @@ const Scorer = struct {
             result.inexact += placed.inexact;
             result.edges += placed.edges;
             result.attribute += placed.attribute;
+        }
+
+        if (cutoff < std.math.maxInt(u64)) {
+            // At best every two words that share a field are next to each other in it.
+            var best = result;
+            for (1..self.unions.len) |word| {
+                best.proximity += if (self.in_fields[word - 1] & self.in_fields[word] != 0) 1 else max_pair_distance;
+            }
+            if (best.keyBy(self.rules) >= cutoff) return null;
         }
 
         // A repeated word needs a place of its own for each time it is in the query.

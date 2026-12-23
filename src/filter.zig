@@ -1177,6 +1177,44 @@ pub const Filter = struct {
         }
     }
 
+    /// The documents within a circle, as one bit each, when the whole filter is that. The
+    /// documents are in buckets of points close together: a bucket wholly inside is taken
+    /// without looking at a point of it, and one wholly outside is not opened. `whole` is
+    /// false when time ran out first.
+    pub fn nearby(self: *const Filter, arena: Allocator, doc_count: u32, stop: ?*segment.Stop) Allocator.Error!?struct { bits: []u64, whole: bool } {
+        const it = switch (self.tests[self.root]) {
+            .geo_radius => |radius| radius,
+            else => return null,
+        };
+        const bits = try arena.alloc(u64, (@as(usize, doc_count) + 63) / 64);
+        @memset(bits, 0);
+        // On less than half the globe, and off the date line, the point of a box that is
+        // furthest from the centre is one of its corners.
+        const corners_tell = it.a_min > 0 and it.a_max < 0.45 and !it.wraps_dateline;
+        var looked: usize = 0;
+        for (0..it.column.buckets) |at| {
+            const bucket: u32 = @intCast(at);
+            const box = it.column.bucketBox(bucket);
+            if (!columns.boxesMeet(box, it.box)) continue;
+            if (columns.atLeastAFast(it.centre, it.cos_lat1, box) > it.a_max) continue;
+            const inside = corners_tell and inBox(box[0], it.box[0], it.box[1]) and inBox(box[1], it.box[0], it.box[1]) and
+                for ([4][2]f64{ box[0], box[1], .{ box[0][0], box[1][1] }, .{ box[1][0], box[0][1] } }) |corner| {
+                    if (columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_deg, corner) > it.a_min) break false;
+                } else true;
+            var list = postings.Iterator.init(it.column.bucketDocs(bucket));
+            if (stop) |out_of_time| if (looked >= 4096) {
+                if (out_of_time.look()) return .{ .bits = bits, .whole = false };
+                looked = 0;
+            };
+            looked += list.len();
+            var doc = list.next();
+            while (doc != postings.no_more) : (doc = list.next()) {
+                if (inside or self.passes(doc)) bits[doc / 64] |= @as(u64, 1) << @intCast(doc % 64);
+            }
+        }
+        return .{ .bits = bits, .whole = true };
+    }
+
     /// For `SearchOptions.allow`. The filter must outlive the search.
     pub fn allow(self: *const Filter) segment.Allow {
         return .{

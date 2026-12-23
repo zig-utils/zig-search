@@ -171,56 +171,26 @@ fn pack(values: *const [block_len]u32, bits: u6, out: []u8) void {
     if (have > 0) out[pos] = @truncate(acc);
 }
 
-inline fn prefixSum4(v: @Vector(4, u32), prev: u32) @Vector(4, u32) {
-    const zero: @Vector(4, u32) = @splat(0);
-    const s1 = v +% @shuffle(u32, zero, v, @Vector(4, i32){ 0, -1, -2, -3 });
-    const s2 = s1 +% @shuffle(u32, zero, s1, @Vector(4, i32){ 0, 1, -1, -2 });
-    return s2 +% @as(@Vector(4, u32), @splat(prev)) +% @Vector(4, u32){ 1, 2, 3, 4 };
-}
-
 fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[block_len]u32) void {
     var prev: u32 = prev_start;
     if (b == 8) {
-        var i: usize = 0;
-        while (i < block_len) : (i += 4) {
-            const raw: @Vector(4, u8) = in[i..][0..4].*;
-            const res = prefixSum4(raw, prev);
-            out[i..][0..4].* = res;
-            prev = res[3];
+        for (out, 0..) |*slot, i| {
+            prev +%= @as(u32, in[i]) +% 1;
+            slot.* = prev;
         }
         return;
     }
     if (b == 16) {
-        var i: usize = 0;
-        if (comptime @import("builtin").cpu.arch.endian() == .little) {
-            while (i < block_len) : (i += 4) {
-                const raw16: @Vector(4, u16) = @bitCast(in[i * 2 ..][0..8].*);
-                const res = prefixSum4(raw16, prev);
-                out[i..][0..4].* = res;
-                prev = res[3];
-            }
-        } else {
-            while (i < block_len) : (i += 4) {
-                const v: @Vector(4, u32) = .{
-                    std.mem.readInt(u16, in[i * 2 ..][0..2], .little),
-                    std.mem.readInt(u16, in[i * 2 + 2 ..][0..2], .little),
-                    std.mem.readInt(u16, in[i * 2 + 4 ..][0..2], .little),
-                    std.mem.readInt(u16, in[i * 2 + 6 ..][0..2], .little),
-                };
-                const res = prefixSum4(v, prev);
-                out[i..][0..4].* = res;
-                prev = res[3];
-            }
+        for (out, 0..) |*slot, i| {
+            prev +%= @as(u32, std.mem.readInt(u16, in[i * 2 ..][0..2], .little)) +% 1;
+            slot.* = prev;
         }
         return;
     }
     const mask: u64 = (@as(u64, 1) << b) - 1;
 
-    // 8-element SIMD fast path for b in 1..7: 1 u64 load + two 4-wide SIMD prefix sums per 8 docs
-    // (cuts the 128-step serial dependency chain down to 32).
+    // 8-element unrolled fast path for b in 1..7: 8 * b <= 56 bits -> 1 u64 load per 8 docs!
     if (b <= 7 and ((block_len - 8) * @as(usize, b)) / 8 + 8 <= in.len) {
-        const shifts: @Vector(4, u5) = .{ 0, b, 2 * b, 3 * b };
-        const mask_vec: @Vector(4, u32) = @splat(@intCast(mask));
         var i: usize = 0;
         var byte_pos: usize = 0;
         while (i < block_len) : ({
@@ -228,19 +198,16 @@ fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[bloc
             byte_pos += b;
         }) {
             const w = std.mem.readInt(u64, in[byte_pos..][0..8], .little);
-            const lo: @Vector(4, u32) = (@as(@Vector(4, u32), @splat(@truncate(w))) >> shifts) & mask_vec;
-            const r0 = prefixSum4(lo, prev);
-            out[i..][0..4].* = r0;
-            prev = r0[3];
-            const hi: @Vector(4, u32) = (@as(@Vector(4, u32), @splat(@truncate(w >> @intCast(4 * @as(u6, b))))) >> shifts) & mask_vec;
-            const r1 = prefixSum4(hi, prev);
-            out[i + 4 ..][0..4].* = r1;
-            prev = r1[3];
+            inline for (0..8) |k| {
+                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
+                prev +%= v +% 1;
+                out[i + k] = prev;
+            }
         }
         return;
     }
 
-    // 4-element SIMD fast path for b in 9..15: 1 u64 load + 4-wide SIMD prefix sum per 4 docs!
+    // 4-element unrolled fast path for b in 9..15: 4 * b <= 60 bits -> 1 u64 load per 4 docs!
     if (b >= 9 and b <= 15 and (((block_len - 4) * @as(usize, b)) >> 3) + 8 <= in.len) {
         var i: usize = 0;
         var bit: usize = 0;
@@ -249,15 +216,11 @@ fn unpackDeltaFixed(comptime b: u6, in: []const u8, prev_start: u32, out: *[bloc
             bit += 4 * @as(usize, b);
         }) {
             const w = std.mem.readInt(u64, in[bit >> 3 ..][0..8], .little) >> @intCast(bit & 7);
-            const v: @Vector(4, u32) = .{
-                @intCast(w & mask),
-                @intCast((w >> b) & mask),
-                @intCast((w >> (2 * b)) & mask),
-                @intCast((w >> (3 * b)) & mask),
-            };
-            const res = prefixSum4(v, prev);
-            out[i..][0..4].* = res;
-            prev = res[3];
+            inline for (0..4) |k| {
+                const v: u32 = @intCast((w >> @intCast(k * b)) & mask);
+                prev +%= v +% 1;
+                out[i + k] = prev;
+            }
         }
         return;
     }
@@ -597,6 +560,31 @@ pub const Iterator = struct {
     /// leaving the iterator positioned at the first document `>= end` (or `no_more`).
     /// Bypasses per-document iterator/heap dispatch for full blocks inside the window.
     pub fn orWindow(self: *Iterator, base: u32, end: u32, bits: *[1024]u64) void {
+        self.orWindowWhere(base, end, null, bits);
+    }
+
+    /// `orWindow`, for a caller that keeps only what is in `mask` as well: blocks with nothing
+    /// of it between their first and last document are passed over without being unpacked.
+    pub fn orWindowMasked(self: *Iterator, base: u32, end: u32, mask: *const [1024]u64, bits: *[1024]u64) void {
+        self.orWindowWhere(base, end, mask, bits);
+    }
+
+    /// The first block from `from` on that may hold a document of `mask`, or that goes on past
+    /// the window. The last document of `from` is at or after `base`.
+    fn wantedBlock(self: *const Iterator, from: u32, base: u32, end: u32, mask: *const [1024]u64) u32 {
+        var block = from;
+        while (block < self.full_blocks) : (block += 1) {
+            const last = self.lastDocOf(block);
+            if (last >= end) break;
+            const first = if (block == 0) 0 else self.lastDocOf(block - 1) + 1;
+            for (mask[(first -| base) >> 6 .. ((last - base) >> 6) + 1]) |word| {
+                if (word != 0) return block;
+            }
+        }
+        return block;
+    }
+
+    inline fn orWindowWhere(self: *Iterator, base: u32, end: u32, mask: ?*const [1024]u64, bits: *[1024]u64) void {
         if (self.count == 0) return;
         if (!self.started) {
             self.started = true;
@@ -606,6 +594,7 @@ pub const Iterator = struct {
                 const mid = low + (high - low) / 2;
                 if (self.lastDocOf(mid) < base) low = mid + 1 else high = mid;
             }
+            if (mask) |wanted| low = self.wantedBlock(low, base, end, wanted);
             self.load(low);
             if (self.buf_len == 0) {
                 _ = self.finish();
@@ -672,7 +661,8 @@ pub const Iterator = struct {
                     _ = self.finish();
                     return;
                 }
-                self.load(self.block + 1);
+                const after = self.block + 1;
+                self.load(if (mask) |wanted| self.wantedBlock(after, base, end, wanted) else after);
                 if (self.buf_len == 0) {
                     _ = self.finish();
                     return;
@@ -969,6 +959,43 @@ test "positions come back for any document, in any order of asking" {
                 try std.testing.expectEqualSlices(u32, all.items[start..][0..counts.items[i]], got.items);
             }
             i += 1 + random.uintLessThan(usize, 40);
+        }
+    }
+}
+
+test "a masked window has what the whole one has of the mask" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    const gaps = [_]u32{ 1, 3, 40, 900 };
+    for (0..60) |round| {
+        var docs: std.ArrayList(u32) = .empty;
+        defer docs.deinit(allocator);
+        var doc: u32 = random.uintLessThan(u32, 100_000);
+        for (0..random.uintLessThan(usize, 6000)) |_| {
+            try docs.append(allocator, doc);
+            // Now and then a long way on.
+            doc += 1 + random.uintLessThan(u32, if (random.uintLessThan(u16, 700) == 0) 90_000 else gaps[round % gaps.len]);
+        }
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        try encode(allocator, docs.items, &bytes);
+        var whole = Iterator.init(bytes.items);
+        var masked = Iterator.init(bytes.items);
+        var base: u32 = 0;
+        while (base < doc + 1) : (base += 65536) {
+            var mask: [1024]u64 = @splat(0);
+            for (0..random.uintLessThan(usize, 60)) |_| {
+                const start = random.uintLessThan(usize, mask.len);
+                for (mask[start..@min(mask.len, start + random.uintLessThan(usize, 9))]) |*word| word.* = random.int(u64);
+            }
+            var want: [1024]u64 = @splat(0);
+            var got: [1024]u64 = @splat(0);
+            whole.orWindow(base, base + 65536, &want);
+            // A window may be left out altogether, as a search leaves it.
+            if (random.uintLessThan(u8, 5) == 0) continue;
+            masked.orWindowMasked(base, base + 65536, &mask, &got);
+            for (want, got, mask) |a, b, m| try std.testing.expectEqual(a & m, b & m);
         }
     }
 }

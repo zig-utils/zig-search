@@ -655,6 +655,16 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
             } else {
                 exact = in_order.all;
             }
+        } else if (if (compiled != null and everything) try compiled.?.nearby(arena, index.doc_count, search.stop) else null) |near| {
+            if (options.deleted) |deleted| {
+                if (deleted.count > 0) Segment.maskDeletedWindow(near.bits, 0, deleted.bits, deleted.offset);
+            }
+            const want_all = !by_relevance or options.facets.len > 0 or has_group;
+            var kept: std.ArrayList(u32) = .empty;
+            try segment.takeBits(arena, near.bits, if (want_all) std.math.maxInt(usize) else page_end, by_relevance and options.newest_first, &kept);
+            docs = kept.items;
+            known = segment.countBits(near.bits);
+            exact = near.whole;
         } else if (by_relevance and options.newest_first) {
             // Newest-first scan when no sort is requested (Typesense default insertion order).
             const want_all = options.facets.len > 0 or has_group;
@@ -2099,4 +2109,77 @@ test "newest_first fast paths match single-word, prefix, two-word, geo, and colu
     const sorted = try run(arena, &index, "rue", .{ .sort = &by_rank, .limit = 4, .count = true, .newest_first = true });
     try std.testing.expectEqual(@as(usize, 1000), sorted.found);
     try std.testing.expectEqualSlices(u32, &.{ 2995, 2994, 2989, 2988 }, sorted.docs);
+}
+
+test "documents near a point are the same by bucket as one by one" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(23);
+    const random = prng.random();
+    const specs = [_]columns.Spec{.{ .name = "at", .kind = .geo }};
+    var builder = try segment.Builder.init(allocator, &.{"name"}, .{});
+    defer builder.deinit();
+    try builder.setColumns(&specs);
+    builder.bucket_docs = 32;
+    const count = 6000;
+    const points = try allocator.alloc(?[2]f64, count);
+    defer allocator.free(points);
+    for (points) |*point| {
+        point.* = switch (random.uintLessThan(u8, 10)) {
+            0 => null,
+            1 => .{ random.float(f64) * 180 - 90, random.float(f64) * 360 - 180 },
+            2 => .{ random.float(f64) * 4 - 2, if (random.boolean()) 179 + random.float(f64) else -180 + random.float(f64) },
+            3 => .{ 89 + random.float(f64), random.float(f64) * 360 - 180 },
+            else => .{ 55 + random.floatNorm(f64), 12 + random.floatNorm(f64) },
+        };
+        _ = try builder.addWith("{}", &.{"road"}, &.{if (point.*) |p| .{ .geo = p } else .none});
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+
+    const removed = try allocator.alloc(u64, count / 64 + 2);
+    defer allocator.free(removed);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const centres = [_][2]f64{ .{ 55, 12 }, .{ 0, 180 }, .{ 0, -179.5 }, .{ 90, 0 }, .{ 88, 40 }, .{ -30, -60 } };
+    for (0..240) |round| {
+        const centre = centres[round % centres.len];
+        const metres = switch (round / centres.len % 5) {
+            0 => 0,
+            1 => random.float(f64) * 1000,
+            2 => random.float(f64) * 100_000,
+            3 => random.float(f64) * 2_000_000,
+            else => random.float(f64) * 21_000_000,
+        };
+        const offset: u32 = @intCast(round % 3 * 17);
+        @memset(removed, 0);
+        var removed_count: u32 = 0;
+        if (round % 2 == 1) for (0..count) |doc| {
+            if (random.uintLessThan(u8, 4) != 0) continue;
+            removed[(doc + offset) / 64] |= @as(u64, 1) << @intCast((doc + offset) % 64);
+            removed_count += 1;
+        };
+        const deleted = Deleted{ .bits = removed, .count = removed_count, .offset = offset };
+
+        const text = try std.fmt.allocPrint(arena, "geo_radius(at, {d}, {d}, {d})", .{ centre[0], centre[1], metres });
+        const expr = try filter_mod.parse(arena, text, null);
+        const compiled = try filter_mod.Filter.init(arena, expr, &index);
+        var want: std.ArrayList(u32) = .empty;
+        for (0..count) |doc| {
+            if (deleted.has(@intCast(doc)) or !compiled.passes(@intCast(doc))) continue;
+            try want.append(arena, @intCast(doc));
+        }
+        const got = try run(arena, &index, "", .{ .filter = expr, .deleted = deleted, .limit = count, .count = true });
+        try std.testing.expectEqualSlices(u32, want.items, got.docs);
+        const page = try run(arena, &index, "", .{ .filter = expr, .deleted = deleted, .limit = 7, .count = true });
+        try std.testing.expectEqualSlices(u32, want.items[0..@min(7, want.items.len)], page.docs);
+        try std.testing.expectEqual(want.items.len, page.found);
+        try std.testing.expect(page.found_exact);
+        const newest = try run(arena, &index, "", .{ .filter = expr, .deleted = deleted, .limit = 7, .count = true, .newest_first = true });
+        std.mem.reverse(u32, want.items);
+        try std.testing.expectEqualSlices(u32, want.items[0..@min(7, want.items.len)], newest.docs);
+        try std.testing.expectEqual(want.items.len, newest.found);
+    }
 }
