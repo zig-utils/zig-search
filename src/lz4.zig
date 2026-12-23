@@ -22,7 +22,8 @@ const hash_bits = 13;
 pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
     std.debug.assert(input.len <= std.math.maxInt(u32));
     // Pre-reserve worst-case output capacity with geometric growth so repeated appends stay O(N).
-    try out.ensureUnusedCapacity(allocator, input.len + input.len / 255 + 16);
+    // Short literals are copied sixteen bytes at a time, which may run past the last of them.
+    try out.ensureUnusedCapacity(allocator, input.len + input.len / 255 + 16 + 16);
     if (input.len <= 2048) {
         compressTable(u16, 10, input, out);
     } else if (input.len <= 8192) {
@@ -37,6 +38,8 @@ pub fn compress(allocator: Allocator, input: []const u8, out: *std.ArrayList(u8)
 fn compressTable(comptime Entry: type, comptime hbits: comptime_int, input: []const u8, out: *std.ArrayList(u8)) void {
     // Where a run of four bytes with this hash was last seen, plus one: 0 is never.
     var seen: [1 << hbits]Entry = @splat(0);
+    const to = out.unusedCapacitySlice();
+    var written: usize = 0;
     var anchor: usize = 0;
     var at: usize = 0;
     var misses: usize = 0;
@@ -46,7 +49,8 @@ fn compressTable(comptime Entry: type, comptime hbits: comptime_int, input: []co
         const slot = &seen[(four *% 2654435761) >> (32 - hbits)];
         const before: usize = slot.*;
         slot.* = @intCast(at + 1);
-        if (before == 0 or at - (before - 1) > std.math.maxInt(u16) or
+        // A table of 16-bit places is for input too short for a match to be too far back.
+        if (before == 0 or (Entry != u16 and at - (before - 1) > std.math.maxInt(u16)) or
             std.mem.readInt(u32, input[before - 1 ..][0..4], .little) != four)
         {
             misses += 1;
@@ -68,55 +72,80 @@ fn compressTable(comptime Entry: type, comptime hbits: comptime_int, input: []co
         } else {
             while (at + len < match_end and input[from + len] == input[at + len]) len += 1;
         }
-        putSequenceAssume(out, input[anchor..at], @intCast(at - from), len);
+        written += putSequence(to[written..], input, anchor, at, @intCast(at - from), len);
         at += len;
         anchor = at;
     }
-    putSequenceAssume(out, input[anchor..], 0, 0);
+    written += putSequence(to[written..], input, anchor, input.len, 0, 0);
+    out.items.len += written;
 }
 
-/// One sequence: the literals, then a match of `len` bytes `distance` back. A distance of 0 is
-/// the last sequence, which has no match.
-inline fn putSequenceAssume(out: *std.ArrayList(u8), literals: []const u8, distance: u16, len: usize) void {
+/// One sequence: the literals `input[from..until]`, then a match of `len` bytes `distance`
+/// back. A distance of 0 is the last sequence, which has no match. Returns the bytes written.
+inline fn putSequence(to: []u8, input: []const u8, from: usize, until: usize, distance: u16, len: usize) usize {
+    const literals = until - from;
     const match_part: usize = if (distance == 0) 0 else len - min_match;
-    const token: u8 = (@as(u8, @intCast(@min(literals.len, 15))) << 4) | @as(u8, @intCast(@min(match_part, 15)));
-    out.appendAssumeCapacity(token);
-    if (literals.len >= 15) putLengthAssume(out, literals.len - 15);
-    out.appendSliceAssumeCapacity(literals);
-    if (distance == 0) return;
-    out.appendSliceAssumeCapacity(&.{ @truncate(distance), @truncate(distance >> 8) });
-    if (match_part >= 15) putLengthAssume(out, match_part - 15);
+    to[0] = (@as(u8, @intCast(@min(literals, 15))) << 4) | @as(u8, @intCast(@min(match_part, 15)));
+    var at: usize = 1;
+    if (literals >= 15) at += putLength(to[at..], literals - 15);
+    if (literals <= 16 and from + 16 <= input.len) {
+        to[at..][0..16].* = input[from..][0..16].*;
+    } else {
+        @memcpy(to[at..][0..literals], input[from..until]);
+    }
+    at += literals;
+    if (distance == 0) return at;
+    std.mem.writeInt(u16, to[at..][0..2], distance, .little);
+    at += 2;
+    if (match_part >= 15) at += putLength(to[at..], match_part - 15);
+    return at;
 }
 
-inline fn putLengthAssume(out: *std.ArrayList(u8), length: usize) void {
-    var rest = length;
-    while (rest >= 255) : (rest -= 255) out.appendAssumeCapacity(255);
-    out.appendAssumeCapacity(@intCast(rest));
+inline fn putLength(to: []u8, length: usize) usize {
+    const full = length / 255;
+    @memset(to[0..full], 255);
+    to[full] = @intCast(length % 255);
+    return full + 1;
 }
 
 /// Unpacks `input` into `out`, which must be exactly as long as what was packed. Bytes that
 /// are not a block of that length are an error, never a read or a write out of bounds.
 pub fn decompress(input: []const u8, out: []u8) Error!void {
+    if (try unpack(input, out, null) != out.len) return error.InvalidData;
+}
+
+/// Unpacks no more of `input` than it takes for the first `least` bytes of `out` to be there.
+/// `out` is as long as what was packed, and holds nothing of use past the length returned.
+pub fn decompressPrefix(input: []const u8, out: []u8, least: usize) Error!usize {
+    std.debug.assert(least <= out.len);
+    const have = try unpack(input, out, least);
+    if (have < least) return error.InvalidData;
+    return have;
+}
+
+/// Returns how many bytes of `out` were written: all of them, or the first to reach `least`.
+inline fn unpack(input: []const u8, out: []u8, least: ?usize) Error!usize {
     var ip: usize = 0;
     var op: usize = 0;
     while (true) {
+        if (least) |enough| if (op >= enough) return op;
         if (ip >= input.len) return error.InvalidData;
         const token = input[ip];
         ip += 1;
         var literals: usize = token >> 4;
-        if (literals == 15) literals += try takeLength(input, &ip);
-        if (literals > input.len - ip or literals > out.len - op) return error.InvalidData;
-        if (literals <= 16 and ip + 16 <= input.len and op + 16 <= out.len) {
+        if (literals < 15 and ip + 16 <= input.len and op + 16 <= out.len) {
             out[op..][0..16].* = input[ip..][0..16].*;
-        } else if (literals > 0) {
+        } else {
+            if (literals == 15) literals += try takeLength(input, &ip);
+            if (literals > input.len - ip or literals > out.len - op) return error.InvalidData;
             @memcpy(out[op..][0..literals], input[ip..][0..literals]);
         }
         ip += literals;
         op += literals;
-        if (ip == input.len) break;
+        if (ip == input.len) return op;
 
         if (input.len - ip < 2) return error.InvalidData;
-        const distance: usize = @as(usize, input[ip]) | @as(usize, input[ip + 1]) << 8;
+        const distance: usize = std.mem.readInt(u16, input[ip..][0..2], .little);
         ip += 2;
         if (distance == 0 or distance > op) return error.InvalidData;
         var len: usize = token & 15;
@@ -124,8 +153,11 @@ pub fn decompress(input: []const u8, out: []u8) Error!void {
         len += min_match;
         if (len > out.len - op) return error.InvalidData;
         // A match may run into the bytes it is writing, so it is copied in order.
-        if (distance >= 16 and len <= 16 and op + 16 <= out.len) {
-            out[op..][0..16].* = out[op - distance ..][0..16].*;
+        if (distance >= 16 and op + len + 16 <= out.len) {
+            var copied: usize = 0;
+            while (copied < len) : (copied += 16) {
+                out[op + copied ..][0..16].* = out[op - distance + copied ..][0..16].*;
+            }
         } else if (distance >= len) {
             @memcpy(out[op..][0..len], out[op - distance ..][0..len]);
         } else if (distance == 1) {
@@ -143,7 +175,6 @@ pub fn decompress(input: []const u8, out: []u8) Error!void {
         }
         op += len;
     }
-    if (op != out.len) return error.InvalidData;
 }
 
 fn takeLength(input: []const u8, ip: *usize) Error!usize {
@@ -166,6 +197,15 @@ fn expectRoundTrip(input: []const u8) !usize {
     defer allocator.free(back);
     try decompress(packed_bytes.items, back);
     try std.testing.expectEqualSlices(u8, input, back);
+
+    // Any part from the start is the same bytes, whatever was in the memory before.
+    var least: usize = 0;
+    while (least <= input.len) : (least += 1 + least / 3) {
+        @memset(back, 0xAA);
+        const have = try decompressPrefix(packed_bytes.items, back, least);
+        try std.testing.expect(have >= least);
+        try std.testing.expectEqualSlices(u8, input[0..have], back[0..have]);
+    }
     return packed_bytes.items.len;
 }
 

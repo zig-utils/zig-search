@@ -439,30 +439,27 @@ pub const Writer = struct {
 
         var lists: std.ArrayList(u8) = .empty;
         defer lists.deinit(allocator);
-        var docs: std.ArrayList(u32) = .empty;
-        defer docs.deinit(allocator);
+        // The bucket of each document. Dealing the documents out by it, in order, leaves every
+        // bucket and then every group sorted without sorting any of them.
+        const nowhere = std.math.maxInt(u32);
+        const bucket_of = try allocator.alloc(u32, self.docs);
+        defer allocator.free(bucket_of);
+        @memset(bucket_of, nowhere);
+        for (order, 0..) |doc, at| bucket_of[doc] = @intCast(at / size);
+        const nexts = try allocator.alloc(u32, count);
+        defer allocator.free(nexts);
         // A bucket's list, then a group's: `per` buckets each.
-        for ([_]usize{ 1, fan }, [_]usize{ count, groups }, 0..) |per, lists_of, pass_idx| {
+        for ([_]usize{ 1, fan }, [_]usize{ count, groups }) |per, lists_of| {
+            for (nexts[0..lists_of], 0..) |*next, at| next.* = @intCast(at * per * size);
+            for (bucket_of, 0..) |bucket, doc| {
+                if (bucket == nowhere) continue;
+                const next = &nexts[bucket / per];
+                order[next.*] = @intCast(doc);
+                next.* += 1;
+            }
             for (0..lists_of) |at| {
                 try putInt(allocator, out, u64, lists.items.len);
-                docs.clearRetainingCapacity();
-                if (pass_idx == 1 and groups == 1) {
-                    // Single group covers all valid docs: original doc order is already sorted!
-                    try docs.ensureTotalCapacity(allocator, n);
-                    if (all_present) {
-                        for (0..n) |d| docs.appendAssumeCapacity(@intCast(d));
-                    } else {
-                        for (self.present.items, 0..) |here, d| {
-                            if (!here) continue;
-                            if (self.kind == .float and std.math.isNan(self.floats.items[d])) continue;
-                            docs.appendAssumeCapacity(@intCast(d));
-                        }
-                    }
-                } else {
-                    try docs.appendSlice(allocator, order[at * per * size .. @min((at + 1) * per * size, n)]);
-                    std.sort.pdq(u32, docs.items, {}, std.sort.asc(u32));
-                }
-                try postings.encode(allocator, docs.items, &lists);
+                try postings.encode(allocator, order[at * per * size .. @min((at + 1) * per * size, n)], &lists);
             }
         }
         try putInt(allocator, out, u64, lists.items.len);

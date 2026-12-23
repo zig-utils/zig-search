@@ -213,6 +213,12 @@ const WritableIds = struct {
     }
 };
 
+/// Slots for so many documents: at most two thirds of them full, so that a search for an id
+/// that is not there soon ends.
+fn idsSlots(documents: u64) u64 {
+    return std.math.ceilPowerOfTwoAssert(u64, @max(documents + documents / 2, 2));
+}
+
 fn idsPut(table: []u8, slots: u64, tag: u64, doc: u32) void {
     var at = tag & (slots - 1);
     while (std.mem.readInt(u64, table[ids_head + at * 8 ..][0..8], .little) != 0) at = (at + 1) & (slots - 1);
@@ -390,7 +396,7 @@ fn writeMerged(allocator: Allocator, io: Io, dir: Io.Dir, tracker: ?*power.Track
         if (sync or tracker != null) try power.sync(tracker, io, file, name);
     }
     {
-        const slots = std.math.ceilPowerOfTwoAssert(u64, @max(total * 2, 2));
+        const slots = idsSlots(total);
         var ids_out = try WritableIds.open(io, dir, ids_name, slots, tracker);
         var finished = false;
         defer if (!finished) ids_out.abort(io);
@@ -1111,8 +1117,7 @@ pub const Collection = struct {
             if (self.options.sync or self.options.power != null) try power.sync(self.options.power, io, file, name);
         }
         {
-            // At most half full, so a search for an id that is not there soon ends.
-            const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.items.len * 2, 2));
+            const slots = idsSlots(hashes.items.len);
             var ids_out = try WritableIds.open(io, self.dir, ids_name, slots, self.options.power);
             var finished = false;
             defer if (!finished) ids_out.abort(io);
@@ -1144,7 +1149,7 @@ pub const Collection = struct {
     fn writeIdsFromHashes(self: *Collection, id: u64, hashes: []const u64) !void {
         var ids_buf: [32]u8 = undefined;
         const ids_name = try std.fmt.bufPrint(&ids_buf, "{d}.ids", .{id});
-        const slots = std.math.ceilPowerOfTwoAssert(u64, @max(hashes.len * 2, 2));
+        const slots = idsSlots(hashes.len);
         var ids_out = try WritableIds.open(self.io, self.dir, ids_name, slots, self.options.power);
         var finished = false;
         defer if (!finished) ids_out.abort(self.io);
