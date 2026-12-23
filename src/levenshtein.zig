@@ -118,46 +118,65 @@ pub const Automaton = struct {
         return next;
     }
 
-    /// Returns the sole ASCII byte that can keep `state` alive when all allowed edits are spent
-    /// (including max==1 at read==0), letting `fst.Stream` jump via `node.find(req)`.
-    pub fn requiredByte(self: *const Automaton, state: State) ?u8 {
-        if (state.dead or state.need != 0) return null;
-        if (state.read == 0 and self.max == 1 and self.len > 0 and self.word[0] < 0x80) {
-            return @intCast(self.word[0]);
+    /// The bytes that can come next: any, or only these, in ascending order.
+    pub const Allowed = struct {
+        any: bool = false,
+        len: u8 = 0,
+        bytes: [4]u8 = undefined,
+
+        /// Adds a character. False when the set cannot say it, so any byte has to be tried.
+        fn add(self: *Allowed, cp: u21) bool {
+            if (cp >= 0x80) return false;
+            const byte: u8 = @intCast(cp);
+            var at: usize = 0;
+            while (at < self.len and self.bytes[at] < byte) at += 1;
+            if (at < self.len and self.bytes[at] == byte) return true;
+            if (self.len == self.bytes.len) return false;
+            var end: usize = self.len;
+            while (end > at) : (end -= 1) self.bytes[end] = self.bytes[end - 1];
+            self.bytes[at] = byte;
+            self.len += 1;
+            return true;
+        }
+    };
+
+    /// The bytes that can keep `state` alive once every allowed edit is spent: the letters of
+    /// the word that come next in the alignments still within reach. `fst.Stream` then looks
+    /// for those instead of trying every transition of a node.
+    pub fn allowedBytes(self: *const Automaton, state: State) Allowed {
+        const any = Allowed{ .any = true };
+        if (state.dead) return .{};
+        if (state.need != 0) return any;
+        var allowed = Allowed{};
+        if (state.read == 0 and self.max == 1 and self.len > 0) {
+            // A wrong first letter costs more than one edit.
+            return if (allowed.add(self.word[0])) allowed else any;
         }
         const budget = self.max -| state.penalty;
-        if (self.prefix and state.best <= budget) return null;
-        if (state.read == 0 and self.max > 0) return null;
-        // If any cell in `row` or `before` is strictly below `budget`, edits or swaps remain available.
+        if (self.prefix and state.best <= budget) return any;
+        if (state.read == 0 and self.max > 0) return any;
         const len_i: i32 = self.len;
         const read_i: i32 = state.read;
-        var req: ?u21 = null;
         inline for (0..band_len) |k| {
             const col: i32 = read_i + @as(i32, @intCast(k)) - band_half;
             if (col >= 0 and col <= len_i) {
                 const v = state.row[k];
-                if (v < budget) return null;
+                if (v < budget) return any; // an edit is left, so any letter will do
                 if (v == budget) {
                     if (col < len_i) {
-                        const cp = self.word[@intCast(col)];
-                        if (cp >= 0x80) return null;
-                        if (req) |prev| {
-                            if (prev != cp) return null;
-                        } else {
-                            req = cp;
-                        }
-                    } else {
-                        // Already at word end with distance == budget: in prefix mode or end-of-word,
-                        // non-prefix can't take more chars without exceeding budget.
-                        if (self.prefix) return null;
-                    }
+                        if (!allowed.add(self.word[@intCast(col)])) return any;
+                    } else if (self.prefix) return any;
                 }
             }
+            // Two letters swapped: the first has been read, and only the other completes it.
             const prev_col: i32 = read_i - 1 + @as(i32, @intCast(k)) - band_half;
-            if (prev_col >= 0 and prev_col + 2 <= len_i and state.before[k] < budget) return null;
+            if (prev_col >= 0 and prev_col + 2 <= len_i and state.before[k] < budget and
+                self.word[@intCast(prev_col + 1)] == state.last)
+            {
+                if (!allowed.add(self.word[@intCast(prev_col)])) return any;
+            }
         }
-        if (req) |cp| return @intCast(cp);
-        return null;
+        return allowed;
     }
 
     fn step(self: *const Automaton, state: *const State, cp: u21) State {
@@ -217,11 +236,13 @@ pub const Automaton = struct {
                 if (clamped <= budget) alive = true;
             }
         }
-        // Check `next.before` (previous row) for a pending transposition reach.
+        // Or two letters swapped, of which this was the first.
         if (!alive) {
             inline for (0..band_len) |k| {
                 const prev_col: i32 = read_i - 1 + @as(i32, @intCast(k)) - band_half;
-                if (prev_col >= 0 and prev_col + 2 <= len_i and next.before[k] < budget) alive = true;
+                if (prev_col >= 0 and prev_col + 2 <= len_i and next.before[k] < budget and self.word[@intCast(prev_col + 1)] == cp) {
+                    alive = true;
+                }
             }
         }
         if (self.prefix and next.best <= budget) alive = true;
@@ -332,5 +353,54 @@ test "searching a dictionary finds exactly the terms within reach" {
                 try std.testing.expectEqual(expected, found);
             }
         }
+    }
+}
+
+test "a dictionary search and measuring every term agree, on words that are all alike" {
+    const fst = @import("fst.zig");
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const random = prng.random();
+    // Every word of up to six letters from three, one of them two bytes long.
+    const letters = [_][]const u8{ "a", "b", "\u{E6}" };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var words: std.ArrayList([]const u8) = .empty;
+    try words.append(arena, "");
+    var from: usize = 0;
+    for (0..6) |_| {
+        const until = words.items.len;
+        while (from < until) : (from += 1) {
+            for (letters) |letter| try words.append(arena, try std.mem.concat(arena, u8, &.{ words.items[from], letter }));
+        }
+    }
+    std.mem.sort([]const u8, words.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    var builder = try fst.Builder.init(allocator, .{});
+    defer builder.deinit();
+    for (words.items, 0..) |word, i| try builder.insert(word, i);
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    const dictionary = try fst.Fst.init(bytes);
+
+    for (0..400) |_| {
+        const word = words.items[random.uintLessThan(usize, words.items.len)];
+        for (0..3) |max| for ([_]bool{ false, true }) |prefix| {
+            const automaton = Automaton.init(word, @intCast(max), prefix) orelse continue;
+            var stream = dictionary.search(&automaton);
+            for (words.items, 0..) |term, i| {
+                const typos = automaton.distanceOf(term);
+                if (typos > max) continue;
+                const entry = stream.next() orelse return error.TestExpectedMore;
+                try std.testing.expectEqualStrings(term, entry.key);
+                try std.testing.expectEqual(@as(u64, i), entry.value);
+                try std.testing.expectEqual(typos, automaton.distance(stream.currentState()));
+            }
+            try std.testing.expect(stream.next() == null);
+        };
     }
 }

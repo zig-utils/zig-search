@@ -469,6 +469,20 @@ pub fn Stream(comptime AutomatonPtr: type) type {
             key_len: u16,
             out: u64,
             state: Automaton.State,
+            way: Way = .each,
+            /// The bytes left to follow, when the way is `.these`.
+            bytes: [4]u8 = undefined,
+            bytes_len: u8 = 0,
+            bytes_at: u8 = 0,
+        };
+        /// How the transitions of a node are gone through, settled once when it is entered.
+        const Way = enum(u8) {
+            /// One after the other, asking the automaton about each.
+            each,
+            /// One after the other, and every key below is accepted.
+            all,
+            /// Only the few bytes that the automaton can take.
+            these,
         };
 
         fn init(fst: *const Fst, automaton: AutomatonPtr) Self {
@@ -478,6 +492,67 @@ pub fn Stream(comptime AutomatonPtr: type) type {
         /// Automaton state for the entry most recently returned by `next()`.
         pub inline fn currentState(self: *const Self) Automaton.State {
             return self.last_state;
+        }
+
+        fn enter(self: *const Self, node: Node, key_len: usize, out: u64, state: Automaton.State) Frame {
+            var frame = Frame{ .node = node, .next = 0, .key_len = @intCast(key_len), .out = out, .state = state };
+            if (comptime @hasDecl(Automaton, "matchesAll")) {
+                if (self.automaton.matchesAll(state)) {
+                    frame.way = .all;
+                    return frame;
+                }
+            }
+            if (comptime @hasDecl(Automaton, "allowedBytes")) {
+                const allowed = self.automaton.allowedBytes(state);
+                if (!allowed.any) {
+                    frame.way = .these;
+                    frame.bytes = allowed.bytes;
+                    frame.bytes_len = allowed.len;
+                }
+            } else if (comptime @hasDecl(Automaton, "requiredByte")) {
+                if (self.automaton.requiredByte(state)) |byte| {
+                    frame.way = .these;
+                    frame.bytes[0] = byte;
+                    frame.bytes_len = 1;
+                }
+            }
+            return frame;
+        }
+
+        /// The next key below a frame whose every key is accepted, or null when there are no
+        /// more on this transition. Runs of nodes with one way on are followed without a frame.
+        fn follow(self: *Self, frame: *Frame) ?Entry {
+            const data = self.fst.data;
+            const t = frame.node.at(data, frame.next);
+            frame.next += 1;
+            var key_len: usize = frame.key_len;
+            self.key[key_len] = t.label;
+            key_len += 1;
+            var out = frame.out + t.out;
+            var addr: usize = @intCast(t.target);
+            while (data[addr] & 0x80 != 0 and key_len < max_key_len) {
+                const header = data[addr];
+                self.key[key_len] = data[addr - 1];
+                key_len += 1;
+                if (header & 0x40 != 0) {
+                    addr -= 2;
+                    continue;
+                }
+                const addr_width: u4 = @intCast(((header >> 3) & 7) + 1);
+                const out_width: u4 = @intCast(header & 7);
+                const target = addr - 1 - addr_width;
+                const start = target - out_width;
+                out += readUint(data, start, out_width);
+                addr = start - @as(usize, @intCast(readUint(data, target, addr_width)));
+            }
+            const child = Node.read(data, addr);
+            if (child.count > 0) {
+                self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(key_len), .out = out, .state = frame.state, .way = .all };
+                self.depth += 1;
+            }
+            if (!child.final) return null;
+            self.last_state = frame.state;
+            return .{ .key = self.key[0..key_len], .value = out + child.final_out };
         }
 
         pub fn next(self: *Self) ?Entry {
@@ -499,14 +574,14 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                         node = self.fst.node(t.target);
                         state += 1;
                     }
-                    self.frames[0] = .{ .node = node, .next = 0, .key_len = @intCast(p.len), .out = out, .state = state };
+                    self.frames[0] = .{ .node = node, .next = 0, .key_len = @intCast(p.len), .out = out, .state = state, .way = .all };
                     self.depth = 1;
                     if (node.final) {
                         self.last_state = state;
                         return .{ .key = self.key[0..p.len], .value = out + node.final_out };
                     }
                 } else {
-                    self.frames[0] = .{ .node = node, .next = 0, .key_len = 0, .out = 0, .state = state };
+                    self.frames[0] = self.enter(node, 0, 0, state);
                     self.depth = 1;
                     if (node.final and self.automaton.isMatch(state)) {
                         self.last_state = state;
@@ -514,117 +589,25 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     }
                 }
             }
-            if (Automaton == Prefix) {
-                // Tight subtree DFS with zero automaton calls, leaf fast-return, and chain collapse.
-                while (self.depth > 0) {
-                    const frame = &self.frames[self.depth - 1];
-                    if (frame.next >= frame.node.count or frame.key_len >= max_key_len) {
-                        self.depth -= 1;
-                        continue;
-                    }
-                    const t = frame.node.at(data, frame.next);
-                    frame.next += 1;
-                    var key_len: usize = frame.key_len;
-                    self.key[key_len] = t.label;
-                    key_len += 1;
-                    var out = frame.out + t.out;
-                    var child = Node.read(data, t.target);
-                    // Collapse non-final single-child chains inline without pushing stack frames.
-                    while (!child.final and child.count == 1 and key_len < max_key_len) {
-                        const ct = child.at(data, 0);
-                        self.key[key_len] = ct.label;
-                        key_len += 1;
-                        out += ct.out;
-                        child = Node.read(data, ct.target);
-                    }
-                    if (child.count == 0) {
-                        if (child.final) {
-                            self.last_state = frame.state;
-                            return .{ .key = self.key[0..key_len], .value = out + child.final_out };
-                        }
-                        continue;
-                    }
-                    self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(key_len), .out = out, .state = frame.state };
-                    self.depth += 1;
-                    if (child.final) {
-                        self.last_state = frame.state;
-                        return .{ .key = self.key[0..key_len], .value = out + child.final_out };
-                    }
-                }
-                return null;
-            }
             while (self.depth > 0) {
                 const frame = &self.frames[self.depth - 1];
                 if (frame.next >= frame.node.count or frame.key_len >= max_key_len) {
                     self.depth -= 1;
                     continue;
                 }
-                // Subtree bypass: when the automaton guarantees every descendant matches (e.g.
-                // Levenshtein prefix mode once distance <= max), skip `accept()` for the subtree!
-                if (comptime @hasDecl(Automaton, "matchesAll")) {
-                    if (self.automaton.matchesAll(frame.state)) {
-                        const t = frame.node.at(data, frame.next);
-                        frame.next += 1;
-                        var key_len: usize = frame.key_len;
-                        self.key[key_len] = t.label;
-                        key_len += 1;
-                        var out = frame.out + t.out;
-                        var child = Node.read(data, t.target);
-                        while (!child.final and child.count == 1 and key_len < max_key_len) {
-                            const ct = child.at(data, 0);
-                            self.key[key_len] = ct.label;
-                            key_len += 1;
-                            out += ct.out;
-                            child = Node.read(data, ct.target);
-                        }
-                        if (child.count == 0) {
-                            if (child.final) {
-                                self.last_state = frame.state;
-                                return .{ .key = self.key[0..key_len], .value = out + child.final_out };
-                            }
-                            continue;
-                        }
-                        self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(key_len), .out = out, .state = frame.state };
-                        self.depth += 1;
-                        if (child.final) {
-                            self.last_state = frame.state;
-                            return .{ .key = self.key[0..key_len], .value = out + child.final_out };
-                        }
-                        continue;
-                    }
+                if (Automaton == Prefix or frame.way == .all) {
+                    if (self.follow(frame)) |entry| return entry;
+                    continue;
                 }
-                if (comptime @hasDecl(Automaton, "requiredByte")) {
-                    if (self.automaton.requiredByte(frame.state)) |req| {
-                        frame.next = frame.node.count;
-                        const t = frame.node.find(data, req) orelse {
-                            self.depth -= 1;
-                            continue;
-                        };
-                        const state = self.automaton.accept(frame.state, t.label);
-                        if (!self.automaton.canMatch(state)) {
-                            self.depth -= 1;
-                            continue;
-                        }
-                        const key_len: usize = frame.key_len;
-                        self.key[key_len] = t.label;
-                        const next_len = key_len + 1;
-                        const out = frame.out + t.out;
-                        const child = Node.read(data, t.target);
-                        if (child.count == 0) {
-                            if (child.final and self.automaton.isMatch(state)) {
-                                self.last_state = state;
-                                return .{ .key = self.key[0..next_len], .value = out + child.final_out };
-                            }
-                            continue;
-                        }
-                        self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(next_len), .out = out, .state = state };
-                        self.depth += 1;
-                        if (child.final and self.automaton.isMatch(state)) {
-                            self.last_state = state;
-                            return .{ .key = self.key[0..next_len], .value = out + child.final_out };
-                        }
+                if (frame.way == .these) {
+                    if (frame.bytes_at == frame.bytes_len) {
+                        self.depth -= 1;
                         continue;
                     }
+                    const byte = frame.bytes[frame.bytes_at];
+                    frame.bytes_at += 1;
+                    const at = findLabel(data[frame.node.labels..][0..frame.node.count], byte) orelse continue;
+                    frame.next = @intCast(at);
                 }
                 const idx = frame.next;
                 frame.next += 1;
@@ -645,7 +628,7 @@ pub fn Stream(comptime AutomatonPtr: type) type {
                     }
                     continue;
                 }
-                self.frames[self.depth] = .{ .node = child, .next = 0, .key_len = @intCast(next_len), .out = out, .state = state };
+                self.frames[self.depth] = self.enter(child, next_len, out, state);
                 self.depth += 1;
                 if (child.final and self.automaton.isMatch(state)) {
                     self.last_state = state;

@@ -65,6 +65,42 @@ const ascii_ws_lut: [128]u8 = blk: {
     break :blk t;
 };
 
+/// What a letter of U+0080..U+017F (two bytes of UTF-8, the first 0xC2..0xC5) becomes, so that
+/// accented Latin text need not leave the fast path.
+const Latin2 = struct {
+    separator: bool = false,
+    /// Bytes of the folded letter, or 0 to leave it to the general loop.
+    len: u8 = 0,
+    bytes: [2]u8 = .{ 0, 0 },
+
+    /// The entry for the two bytes at `at`, or null when they are not such a letter.
+    inline fn of(input: []const u8, at: usize) ?*const Latin2 {
+        if (input[at] < 0xC2 or input[at] > 0xC5) return null;
+        if (at + 1 >= input.len or input[at + 1] & 0xC0 != 0x80) return null;
+        const entry = &latin2_lut[input[at] - 0xC2][input[at + 1] & 0x3F];
+        return if (entry.len == 0) null else entry;
+    }
+};
+
+const latin2_lut: [4][64]Latin2 = .{ latin2Row(0xC2), latin2Row(0xC3), latin2Row(0xC4), latin2Row(0xC5) };
+
+/// The entries of one first byte, made with the same rules as the general loop.
+fn latin2Row(comptime first: u21) [64]Latin2 {
+    @setEvalBranchQuota(100_000);
+    var row: [64]Latin2 = @splat(.{});
+    for (&row, 0..) |*entry, i| {
+        const cp = canonical((first & 0x1F) << 6 | i);
+        if (cp == soft_hyphen) continue;
+        const folded = fold(cp);
+        var bytes: [8]u8 = @splat(0);
+        var len: usize = 0;
+        for (folded.slice()) |c| len += encode(c, bytes[len..]);
+        if (len > 2) continue;
+        entry.* = .{ .separator = isLatinSeparator(cp), .len = len, .bytes = bytes[0..2].* };
+    }
+    return row;
+}
+
 pub const Tokenizer = struct {
     input: []const u8,
     config: Config,
@@ -94,12 +130,24 @@ pub const Tokenizer = struct {
                         off += 1;
                         continue;
                     }
-                    if (m0 == 1) break; // non-ASCII
-                    started = true;
-                    start = off;
-                    buf[0] = m0;
-                    len = 1;
-                    off += 1;
+                    if (m0 == 1) {
+                        const letter = Latin2.of(inp, off) orelse break; // other non-ASCII
+                        if (letter.separator) {
+                            off += 2;
+                            continue;
+                        }
+                        started = true;
+                        start = off;
+                        buf[0..2].* = letter.bytes;
+                        len = letter.len;
+                        off += 2;
+                    } else {
+                        started = true;
+                        start = off;
+                        buf[0] = m0;
+                        len = 1;
+                        off += 1;
+                    }
                     while (off < inp.len) {
                         const m = punct_lut256[inp[off]];
                         if (m <= 1) {
@@ -116,12 +164,35 @@ pub const Tokenizer = struct {
                                 self.position += 1;
                                 return tok;
                             }
-                            // Hit non-ASCII mid-token: fall through to Unicode loop.
+                            if (Latin2.of(inp, off)) |letter| {
+                                if (letter.separator) {
+                                    end = off;
+                                    self.offset = off + 2;
+                                    const out_len = if (self.config.stem != .none) stemmer.stemInPlace(self.config.stem, buf, len) else len;
+                                    const tok = Token{
+                                        .text = buf[0..out_len],
+                                        .position = self.position,
+                                        .start = @intCast(start),
+                                        .end = @intCast(end),
+                                    };
+                                    self.position += 1;
+                                    return tok;
+                                }
+                                if (!full and len + letter.len <= buf.len) {
+                                    @memcpy(buf[len..][0..letter.len], letter.bytes[0..letter.len]);
+                                    len += letter.len;
+                                } else {
+                                    full = true;
+                                }
+                                off += 2;
+                                continue;
+                            }
+                            // Hit other non-ASCII mid-token: fall through to Unicode loop.
                             end = off;
                             self.offset = off;
                             break;
                         }
-                        if (len < buf.len) {
+                        if (!full and len < buf.len) {
                             buf[len] = m;
                             len += 1;
                         } else {
@@ -408,6 +479,8 @@ fn canonical(cp: u21) u21 {
     };
 }
 
+const soft_hyphen = 0x00AD;
+
 fn isCombiningMark(cp: u21) bool {
     return switch (cp) {
         0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F => true,
@@ -415,7 +488,7 @@ fn isCombiningMark(cp: u21) bool {
         0x0591...0x05BD, 0x05BF, 0x05C1...0x05C2, 0x05C4...0x05C5, 0x05C7 => true,
         0x064B...0x065F, 0x0670 => true,
         // Zero-width joiners and the soft hyphen sit inside words without being part of them.
-        0x00AD, 0x200B...0x200D, 0x2060, 0xFEFF => true,
+        soft_hyphen, 0x200B...0x200D, 0x2060, 0xFEFF => true,
         else => false,
     };
 }
@@ -441,9 +514,17 @@ fn isSpace(cp: u21) bool {
 
 /// Characters past ASCII that are punctuation, symbols or spaces. Everything else past ASCII is
 /// taken to be a letter, so scripts this table does not know about are still searchable.
-fn isSeparator(cp: u21) bool {
+/// `isSeparator` for U+0080..U+017F.
+fn isLatinSeparator(cp: u21) bool {
     return switch (cp) {
         0x0080...0x00A9, 0x00AB...0x00B4, 0x00B6...0x00B9, 0x00BB...0x00BF, 0x00D7, 0x00F7 => true,
+        else => false,
+    };
+}
+
+fn isSeparator(cp: u21) bool {
+    if (cp < 0x180) return isLatinSeparator(cp);
+    return switch (cp) {
         0x02B9...0x02FF => true, // spacing modifier letters
         0x037E, 0x0387 => true, // Greek question mark and ano teleia
         0x055A...0x055F, 0x0589, 0x058A => true, // Armenian punctuation
@@ -608,15 +689,27 @@ pub fn foldInto(input: []const u8, out: []u8) []const u8 {
     const upper_z: @Vector(16, u8) = @splat('Z');
     const to_lower: @Vector(16, u8) = @splat(32);
     const zero_v: @Vector(16, u8) = @splat(0);
-    while (offset < input.len) {
-        // Fast SIMD ASCII run (resumes after every non-ASCII codepoint).
+    const high_v: @Vector(16, u8) = @splat(0x80);
+    while (offset < input.len and len < out.len) {
+        // ASCII sixteen bytes at a time, and accented Latin letters by table.
         while (offset + 16 <= input.len and len + 16 <= out.len) {
             const chunk: @Vector(16, u8) = input[offset..][0..16].*;
-            if (@reduce(.Or, chunk) >= 0x80) break;
             const is_upper = (chunk >= upper_a) & (chunk <= upper_z);
             out[len..][0..16].* = chunk + @select(u8, is_upper, to_lower, zero_v);
-            offset += 16;
-            len += 16;
+            const high_mask: u16 = @bitCast(chunk >= high_v);
+            if (high_mask == 0) {
+                offset += 16;
+                len += 16;
+                continue;
+            }
+            const ascii_run: usize = @ctz(high_mask);
+            offset += ascii_run;
+            len += ascii_run;
+            const letter = Latin2.of(input, offset) orelse break;
+            if (len + letter.len > out.len) return out[0..len];
+            @memcpy(out[len..][0..letter.len], letter.bytes[0..letter.len]);
+            offset += 2;
+            len += letter.len;
         }
         while (offset < input.len and len < out.len) {
             const b = input[offset];
@@ -626,6 +719,13 @@ pub fn foldInto(input: []const u8, out: []u8) []const u8 {
             len += 1;
         }
         if (offset >= input.len or len >= out.len) break;
+        if (Latin2.of(input, offset)) |letter| {
+            if (len + letter.len > out.len) break;
+            @memcpy(out[len..][0..letter.len], letter.bytes[0..letter.len]);
+            offset += 2;
+            len += letter.len;
+            continue;
+        }
         const decoded = decode(input[offset..]);
         offset += decoded.len;
         const cp = canonical(decoded.cp);
@@ -766,4 +866,75 @@ test "whitespace split token end excludes trailing ignored punctuation" {
     const second = tokenizer.next(&buf).?;
     try std.testing.expectEqualStrings("world", second.text);
     try std.testing.expectEqualStrings("world", input[second.start..second.end]);
+}
+
+test "accented Latin letters read the same by table as by the general rules" {
+    // The general loop is what a tokenizer with a symbol of its own to keep uses.
+    const table = Config{};
+    const general = Config{ .index_symbols = "\x01" };
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var text: [96]u8 = undefined;
+    for (0..20_000) |round| {
+        var len: usize = 0;
+        if (round < 256) {
+            len = encode(@intCast(0x80 + round), &text);
+        } else while (len + 4 <= text.len and random.uintLessThan(u8, 40) != 0) {
+            len += switch (random.uintLessThan(u8, 8)) {
+                0...3 => encode(random.intRangeAtMost(u21, 0x80, 0x17F), text[len..]),
+                4 => encode(random.intRangeAtMost(u21, 0x180, 0x30FF), text[len..]),
+                5 => blk: {
+                    text[len] = random.intRangeAtMost(u8, 0x80, 0xFF); // most likely not UTF-8
+                    break :blk 1;
+                },
+                else => blk: {
+                    text[len] = random.intRangeAtMost(u8, ' ', '~');
+                    break :blk 1;
+                },
+            };
+        }
+        const input = text[0..len];
+        var a = Tokenizer.init(input, table);
+        var b = Tokenizer.init(input, general);
+        var a_buf: [max_token_len]u8 = undefined;
+        var b_buf: [max_token_len]u8 = undefined;
+        while (true) {
+            const x = a.next(&a_buf);
+            const y = b.next(&b_buf) orelse {
+                try std.testing.expect(x == null);
+                break;
+            };
+            try std.testing.expectEqualStrings(y.text, x.?.text);
+            try std.testing.expectEqual(y.start, x.?.start);
+            try std.testing.expectEqual(y.end, x.?.end);
+            try std.testing.expectEqual(y.position, x.?.position);
+        }
+
+        // `foldInto`, against the rules applied one character at a time.
+        var want: [256]u8 = undefined;
+        var want_len: usize = 0;
+        var at: usize = 0;
+        while (at < input.len) {
+            const decoded = decode(input[at..]);
+            at += decoded.len;
+            const cp = canonical(decoded.cp);
+            if (isCombiningMark(cp)) continue;
+            for (fold(cp).slice()) |c| want_len += encode(c, want[want_len..]);
+        }
+        var got: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(want[0..want_len], foldInto(input, &got));
+    }
+}
+
+test "a long word of accented letters is cut whole" {
+    const letters: [100][2]u8 = @splat("\u{F0}".*);
+    const input: []const u8 = @ptrCast(&letters);
+    var a = Tokenizer.init(input, .{});
+    var b = Tokenizer.init(input, .{ .index_symbols = "\x01" });
+    var a_buf: [max_token_len]u8 = undefined;
+    var b_buf: [max_token_len]u8 = undefined;
+    const x = a.next(&a_buf).?;
+    const y = b.next(&b_buf).?;
+    try std.testing.expectEqualStrings(y.text, x.text);
+    try std.testing.expectEqual(input.len, x.end);
 }
