@@ -96,6 +96,23 @@ pub const Writer = struct {
         return .{ .allocator = allocator, .kind = kind, .arena = std.heap.ArenaAllocator.init(allocator) };
     }
 
+    /// Makes room for this many documents in all, when that is known.
+    pub fn reserve(self: *Writer, docs: usize) !void {
+        const allocator = self.allocator;
+        switch (self.kind) {
+            .int => try self.ints.ensureTotalCapacityPrecise(allocator, docs),
+            .float => try self.floats.ensureTotalCapacityPrecise(allocator, docs),
+            .geo => try self.points.ensureTotalCapacityPrecise(allocator, docs),
+            .keyword => {
+                // At least one each, for most columns exactly.
+                try self.held.ensureTotalCapacityPrecise(allocator, docs);
+                try self.starts.ensureTotalCapacityPrecise(allocator, docs + 1);
+                return;
+            },
+        }
+        try self.present.ensureTotalCapacityPrecise(allocator, docs);
+    }
+
     pub fn deinit(self: *Writer) void {
         self.ints.deinit(self.allocator);
         self.floats.deinit(self.allocator);
@@ -380,6 +397,8 @@ pub const Writer = struct {
             }.lt);
             for (order, pairs.items) |*slot, item| slot.* = item.doc;
         }
+        // Not needed while the lists are packed.
+        pairs.clearAndFree(allocator);
 
         const size: usize = if (self.bucket_docs > 0)
             self.bucket_docs

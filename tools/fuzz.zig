@@ -704,6 +704,8 @@ fn mergeBuilder(allocator: std.mem.Allocator, options: search.merge.Options, tex
     builder.bucket_docs = options.bucket_docs;
     builder.bucket_fan = options.bucket_fan;
     builder.store_block = options.store_block;
+    // Neighbours found for one term at a time or for all at once are the same lists.
+    if (docs.len % 2 == 1) builder.pair_memory = 1;
     for (docs) |*doc| {
         var tags: [fuzz_tags.len][]const u8 = undefined;
         if (doc.cols) |*cols| {

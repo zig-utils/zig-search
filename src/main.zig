@@ -65,6 +65,8 @@ const usage =
     \\options for create / index:
     \\  --vector <name:dims[:metric[:quant]]>  repeatable (e.g. emb:384:cosine:int8)
     \\  --id <key>            --split punctuation|whitespace  --stem <lang>  --cjk-bigrams
+    \\  --memory-mb <n>       index only: what the segment may take in memory before it is built in
+    \\                        parts and merged, 512 by default (not with --vector)
     \\
     \\options for search:
     \\  --filter <filter>     country = dk AND rank >= 3, kind IN [a, b], postcode EXISTS,
@@ -100,6 +102,7 @@ const Args = struct {
     sync: bool = true,
     background: bool = true,
     flush: usize = (search.collection.Options{}).flush_docs,
+    memory: usize = (search.bulk.Options{}).memory,
 
     fn parse(arena: std.mem.Allocator, args: []const []const u8) !Args {
         var self = Args{};
@@ -184,6 +187,10 @@ const Args = struct {
             } else if (std.mem.eql(u8, name, "--flush")) {
                 self.flush = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
                 if (self.flush == 0) return error.InvalidArguments;
+            } else if (std.mem.eql(u8, name, "--memory-mb")) {
+                const mb = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+                if (mb == 0) return error.InvalidArguments;
+                self.memory = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidArguments;
             } else if (std.mem.eql(u8, name, "--id")) {
                 self.id = value;
             } else if (std.mem.eql(u8, name, "--split")) {
@@ -547,8 +554,8 @@ fn index(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     // Values that were not of their column's kind, and so were left out.
     var mistyped: usize = 0;
 
-    // Documents are read a line at a time and the segment is written as it is built, so
-    // neither the input nor the output is ever in memory whole.
+    // Documents are read a line at a time and the segment is written as it is built, in parts
+    // when there is more to it than `--memory-mb`, so nothing is ever in memory whole.
     const input = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer input.close(io);
     const line_buffer = try gpa.alloc(u8, max_line);
@@ -556,17 +563,9 @@ fn index(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     var input_reader = input.reader(io, line_buffer);
     const in = &input_reader.interface;
 
-    const output = try std.Io.Dir.cwd().createFile(io, segment_path, .{});
-    defer output.close(io);
-    const output_buffer = try gpa.alloc(u8, 256 * 1024);
-    defer gpa.free(output_buffer);
-    var output_writer = output.writer(io, output_buffer);
-    const segment = &output_writer.interface;
-
-    var builder = try search.segment.Builder.initTo(gpa, schema.fields, schema.text, segment);
+    var builder: search.bulk.Bulk = undefined;
+    try builder.init(gpa, io, std.Io.Dir.cwd(), segment_path, schema, .{ .memory = args.memory });
     defer builder.deinit();
-    try builder.setColumns(schema.columns);
-    try builder.setVectors(schema.vectors);
 
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
@@ -586,12 +585,11 @@ fn index(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
             else => return err,
         };
         mistyped += document.mistyped;
-        _ = try builder.addFull(line, document.values, document.column_values, document.vector_values);
+        try builder.add(line, document);
     }
 
-    const documents = builder.count();
-    const size = try builder.finishTo();
-    try segment.flush();
+    const documents = builder.docs;
+    const size = try builder.finish();
 
     try out.print("indexed {d} documents ({d} lines skipped) from {d} bytes into a {d}-byte segment in {d:.0} ms\n", .{
         documents, skipped, read, size, milliseconds(start, io),

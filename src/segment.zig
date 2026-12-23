@@ -117,6 +117,9 @@ pub const Builder = struct {
     store_block: u32 = 8192,
     /// A term in at least this many documents of a field gets neighbour lists there.
     pair_min_docs: u32 = 4096,
+    /// About how many bytes finding the neighbours may take. Terms that need more are done a
+    /// few at a time, each time reading the words of every document again.
+    pair_memory: usize = 64 * 1024 * 1024,
     /// Documents in one bucket of a column of numbers or points, and buckets in a group: 0
     /// leaves it to the column. See `columns`.
     bucket_docs: u32 = 0,
@@ -843,6 +846,9 @@ pub const Builder = struct {
         }
     };
 
+    /// About how many starts of other words are near a term in a document that has it.
+    const near_each = 4;
+
     /// Writes the neighbour lists of the field's common terms, and returns the dictionary to
     /// them. A key is the term, a zero byte, the start of the other word and the distance; its
     /// value points at a length and a posting list of documents. The term and a zero byte alone
@@ -878,51 +884,6 @@ pub const Builder = struct {
         defer places.deinit(self.allocator);
         var here: std.ArrayList(Near) = .empty;
         defer here.deinit(self.allocator);
-        var doc: u32 = 0;
-        var position: u32 = 0;
-        for (field.forward.items) |entry| {
-            if (entry != end_of_doc) {
-                try ids.append(self.allocator, entry & ~ends_word_value);
-                try places.append(self.allocator, position);
-                position += if (entry & ends_word_value != 0) 1 + max_pair_distance else 1;
-                continue;
-            }
-            here.clearRetainingCapacity();
-            for (ids.items, places.items, 0..) |id, a, at| {
-                if (!common[id]) continue;
-                // Only words a few places either side can be near enough.
-                const first = at -| max_pair_distance;
-                const last = @min(ids.items.len, at + max_pair_distance);
-                for (ids.items[first..last], places.items[first..last]) |other, b| {
-                    if (a == b) continue;
-                    const distance = if (b > a) b - a else a - b + 1;
-                    if (distance >= max_pair_distance) continue;
-                    for ([_]usize{ 1, 2 }) |chars| {
-                        const start = firstChars(field.texts.items[other], chars) orelse continue;
-                        var packed_start: [8]u8 = @splat(0);
-                        @memcpy(packed_start[0..start.len], start);
-                        try here.append(self.allocator, .{
-                            .term = rank[id],
-                            .start = std.mem.readInt(u64, &packed_start, .big),
-                            .distance = @intCast(distance),
-                            .doc = doc,
-                        });
-                    }
-                }
-            }
-            // Of a term and a start that are near more than once, the nearest counts.
-            std.sort.pdq(Near, here.items, {}, Near.lessThan);
-            for (here.items, 0..) |one, i| {
-                if (i > 0 and here.items[i - 1].term == one.term and here.items[i - 1].start == one.start) continue;
-                try near.append(self.allocator, one);
-            }
-            ids.clearRetainingCapacity();
-            places.clearRetainingCapacity();
-            position = 0;
-            doc += 1;
-        }
-        std.sort.pdq(Near, near.items, {}, Near.lessThan);
-
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         var keys: std.ArrayList(PairKey) = .empty;
@@ -934,26 +895,87 @@ pub const Builder = struct {
         defer docs.deinit(self.allocator);
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(self.allocator);
-        var first: usize = 0;
-        while (first < near.items.len) {
-            const head = near.items[first];
-            var end = first;
-            docs.clearRetainingCapacity();
-            while (end < near.items.len and near.items[end].term == head.term and near.items[end].start == head.start and near.items[end].distance == head.distance) : (end += 1) {
-                try docs.append(self.allocator, near.items[end].doc);
+        // Lists are written by term, so finding them a few terms at a time changes nothing
+        // but how much is held at once.
+        var from: usize = 0;
+        while (from < sorted_ptrs.len) {
+            var to = from;
+            var expected: usize = 0;
+            while (to < sorted_ptrs.len) : (to += 1) {
+                if (sorted_ptrs[to].docs < self.pair_min_docs) continue;
+                const more = @as(usize, sorted_ptrs[to].docs) * near_each * @sizeOf(Near);
+                if (expected > 0 and expected + more > self.pair_memory) break;
+                expected += more;
             }
-            var packed_start: [8]u8 = undefined;
-            std.mem.writeInt(u64, &packed_start, head.start, .big);
-            const start = std.mem.sliceTo(&packed_start, 0);
-            try keys.append(arena.allocator(), .{
-                .key = try std.mem.concat(arena.allocator(), u8, &.{ sorted[head.term], "\x00", start, &.{head.distance} }),
-                .offset = out.items.len - postings_start,
-            });
-            list.clearRetainingCapacity();
-            try postings.encode(self.allocator, docs.items, &list);
-            try putVarint(self.allocator, out, list.items.len);
-            try out.appendSlice(self.allocator, list.items);
-            first = end;
+            defer from = to;
+            if (expected == 0) continue;
+            near.clearRetainingCapacity();
+            var doc: u32 = 0;
+            var position: u32 = 0;
+            for (field.forward.items) |entry| {
+                if (entry != end_of_doc) {
+                    try ids.append(self.allocator, entry & ~ends_word_value);
+                    try places.append(self.allocator, position);
+                    position += if (entry & ends_word_value != 0) 1 + max_pair_distance else 1;
+                    continue;
+                }
+                here.clearRetainingCapacity();
+                for (ids.items, places.items, 0..) |id, a, at| {
+                    if (!common[id] or rank[id] < from or rank[id] >= to) continue;
+                    // Only words a few places either side can be near enough.
+                    const first = at -| max_pair_distance;
+                    const last = @min(ids.items.len, at + max_pair_distance);
+                    for (ids.items[first..last], places.items[first..last]) |other, b| {
+                        if (a == b) continue;
+                        const distance = if (b > a) b - a else a - b + 1;
+                        if (distance >= max_pair_distance) continue;
+                        for ([_]usize{ 1, 2 }) |chars| {
+                            const start = firstChars(field.texts.items[other], chars) orelse continue;
+                            var packed_start: [8]u8 = @splat(0);
+                            @memcpy(packed_start[0..start.len], start);
+                            try here.append(self.allocator, .{
+                                .term = rank[id],
+                                .start = std.mem.readInt(u64, &packed_start, .big),
+                                .distance = @intCast(distance),
+                                .doc = doc,
+                            });
+                        }
+                    }
+                }
+                // Of a term and a start that are near more than once, the nearest counts.
+                std.sort.pdq(Near, here.items, {}, Near.lessThan);
+                for (here.items, 0..) |one, i| {
+                    if (i > 0 and here.items[i - 1].term == one.term and here.items[i - 1].start == one.start) continue;
+                    try near.append(self.allocator, one);
+                }
+                ids.clearRetainingCapacity();
+                places.clearRetainingCapacity();
+                position = 0;
+                doc += 1;
+            }
+            std.sort.pdq(Near, near.items, {}, Near.lessThan);
+
+            var first: usize = 0;
+            while (first < near.items.len) {
+                const head = near.items[first];
+                var end = first;
+                docs.clearRetainingCapacity();
+                while (end < near.items.len and near.items[end].term == head.term and near.items[end].start == head.start and near.items[end].distance == head.distance) : (end += 1) {
+                    try docs.append(self.allocator, near.items[end].doc);
+                }
+                var packed_start: [8]u8 = undefined;
+                std.mem.writeInt(u64, &packed_start, head.start, .big);
+                const start = std.mem.sliceTo(&packed_start, 0);
+                try keys.append(arena.allocator(), .{
+                    .key = try std.mem.concat(arena.allocator(), u8, &.{ sorted[head.term], "\x00", start, &.{head.distance} }),
+                    .offset = out.items.len - postings_start,
+                });
+                list.clearRetainingCapacity();
+                try postings.encode(self.allocator, docs.items, &list);
+                try putVarint(self.allocator, out, list.items.len);
+                try out.appendSlice(self.allocator, list.items);
+                first = end;
+            }
         }
         std.sort.pdq(PairKey, keys.items, {}, PairKey.lessThan);
         for (keys.items) |key| try dictionary.insert(key.key, key.offset);

@@ -31,6 +31,7 @@ pub const document = @import("document.zig");
 pub const wal = @import("wal.zig");
 pub const collection = @import("collection.zig");
 pub const merge = @import("merge.zig");
+pub const bulk = @import("bulk.zig");
 pub const power = @import("power.zig");
 pub const cpu = @import("cpu.zig");
 pub const vector = @import("vector.zig");

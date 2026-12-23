@@ -727,6 +727,9 @@ const Merger = struct {
         defer writer.deinit();
         if (self.options.bucket_docs > 0) writer.bucket_docs = self.options.bucket_docs;
         if (self.options.bucket_fan > 0) writer.bucket_fan = self.options.bucket_fan;
+        var total: usize = 0;
+        for (self.maps) |map| total += map.live;
+        try writer.reserve(total);
         switch (kind) {
             .keyword => {
                 // Intern each source's unique dictionary strings ONCE instead of hashing every doc.
