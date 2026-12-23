@@ -201,7 +201,9 @@ const WritableIds = struct {
     }
 
     fn finish(self: *WritableIds, io: Io, tracker: ?*power.Tracker, ids_name: []const u8, sync: bool) !void {
-        if (sync or tracker != null) try self.map.write(io);
+        // Nothing to do for a file that is really mapped. Where it could not be, what is in memory
+        // reaches the file here and nowhere else.
+        try self.map.write(io);
         self.map.destroy(io);
         if (sync or tracker != null) try power.sync(tracker, io, self.file, ids_name);
         self.file.close(io);
@@ -3487,6 +3489,36 @@ test "a search beside writes sees every document once, as it was or as it is" {
     }
     try collection.settle();
     try expectIds(&collection, "road 1499", .{}, &.{"13"});
+}
+
+test "a collection is whole where files cannot be mapped" {
+    const allocator = std.testing.allocator;
+    // What the standard library does then is read a file into memory, and write it back when told.
+    var unmapped = Io.Threaded.init(allocator, .{ .disable_memory_mapping = true });
+    defer unmapped.deinit();
+    const io = unmapped.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [96]u8 = undefined;
+    for ([_][]const u8{ "synced", "not" }, [_]bool{ true, false }) |name, sync| {
+        const options = Options{ .flush_docs = 16, .merge_factor = 2, .sync = sync };
+        {
+            var collection = try Collection.create(allocator, io, tmp.dir, name, test_schema, options);
+            defer collection.close();
+            for (0..100) |id| {
+                try collection.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"Main Street\"}}", .{id}));
+                try collection.commit();
+            }
+            try collection.flush();
+        }
+        var collection = try Collection.open(allocator, io, tmp.dir, name, options);
+        defer collection.close();
+        for (0..100) |id| {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            try std.testing.expect(try collection.get(arena.allocator(), try std.fmt.bufPrint(&buf, "{d}", .{id})) != null);
+        }
+    }
 }
 
 test "how text is split is kept with the collection" {
