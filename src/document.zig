@@ -142,13 +142,18 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
     const members = try scratch.alloc(?std.json.Value, base_count + schema.vectors.len);
     @memset(members, null);
     var quick_vectors: []?[]const f32 = &.{};
+    var quick_points: []?[2]f64 = &.{};
     var used_quick = false;
     if (quick) {
         if (schema.vectors.len > 0) {
             quick_vectors = try scratch.alloc(?[]const f32, schema.vectors.len);
             @memset(quick_vectors, null);
         }
-        used_quick = try quickMembers(scratch, schema, json, members[0..base_count], quick_vectors);
+        for (schema.columns) |spec| if (spec.kind == .geo) {
+            quick_points = try scratch.alloc(?[2]f64, schema.columns.len);
+            break;
+        };
+        used_quick = try quickMembers(scratch, schema, json, members[0..base_count], quick_vectors, quick_points);
     }
     if (!used_quick) {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
@@ -165,7 +170,11 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
     for (values, members[1..][0..schema.fields.len]) |*value, member| value.* = try textOf(scratch, member);
     const column_values = try scratch.alloc(columns.Value, schema.columns.len);
     var mistyped: usize = 0;
-    for (schema.columns, column_values, members[1 + schema.fields.len ..][0..schema.columns.len]) |spec, *value, member| {
+    for (schema.columns, column_values, members[1 + schema.fields.len ..][0..schema.columns.len], 0..) |spec, *value, member, i| {
+        if (used_quick and quick_points.len > 0) if (quick_points[i]) |point| {
+            value.* = .{ .geo = point };
+            continue;
+        };
         value.* = try columnValue(scratch, spec.kind, member, &mistyped);
     }
     const vector_values = if (schema.vectors.len == 0)
@@ -207,7 +216,7 @@ fn vectorValue(scratch: Allocator, dims: u16, maybe_value: ?std.json.Value, mist
 /// Only the id of a document, or null when it has none.
 pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!?[]const u8 {
     var members = [1]?std.json.Value{null};
-    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{})) return idText(scratch, members[0]);
+    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{}, &.{})) return idText(scratch, members[0]);
     return idOfSlow(scratch, schema, json);
 }
 
@@ -215,7 +224,7 @@ pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Erro
 /// Avoids parsing fields, columns, and dense vectors while preserving `read`'s exact error semantics.
 pub fn validateId(scratch: Allocator, schema: Schema, json: []const u8) Error!?[]const u8 {
     var members = [1]?std.json.Value{null};
-    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{})) return idText(scratch, members[0]);
+    if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{}, &.{})) return idText(scratch, members[0]);
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotAnObject,
@@ -244,9 +253,12 @@ fn quickMembers(
     json: []const u8,
     members: []?std.json.Value,
     out_vectors: []?[]const f32,
+    /// For each column, or empty when none is a point: the point, read without a `Value`.
+    out_points: []?[2]f64,
 ) Allocator.Error!bool {
     // What an earlier try left behind must not be taken for this document's.
     @memset(members, null);
+    @memset(out_points, null);
     @memset(out_vectors, null);
     var quick = Quick{ .json = json };
     quick.space();
@@ -314,6 +326,15 @@ fn quickMembers(
         } else {
             // If a name is shared between a base field/column and a vector, fall back cleanly.
             if (vec_match != null) return false;
+            if (out_points.len > 0 and quick.opens()) if (pointColumn(schema, name)) |column| {
+                // Anything but a point is for the general reader to judge.
+                out_points[column] = quick.point() orelse return false;
+                quick.space();
+                if (quick.take('}')) break;
+                if (!quick.take(',')) return false;
+                quick.space();
+                continue;
+            };
             const value = try quick.value(scratch) orelse return false;
             if (wanted_marks[0] == mark and std.mem.eql(u8, name, schema.id)) members[0] = value;
             for (schema.fields, wanted_marks[1..][0..schema.fields.len], members[1..][0..schema.fields.len]) |field, fm, *member| {
@@ -330,6 +351,19 @@ fn quickMembers(
     };
     quick.space();
     return quick.pos == json.len;
+}
+
+/// The column of points called `name`, when nothing else of the schema goes by it.
+fn pointColumn(schema: Schema, name: []const u8) ?usize {
+    if (std.mem.eql(u8, name, schema.id)) return null;
+    for (schema.fields) |field| if (std.mem.eql(u8, name, field)) return null;
+    var found: ?usize = null;
+    for (schema.columns, 0..) |spec, i| {
+        if (!std.mem.eql(u8, name, spec.name)) continue;
+        if (spec.kind != .geo or found != null) return null;
+        found = i;
+    }
+    return found;
 }
 
 /// Different for most pairs of different names: the length and the bytes at both ends.
@@ -766,6 +800,39 @@ const Quick = struct {
         }
     }
 
+    /// Whether a list or an object comes next.
+    inline fn opens(self: *const Quick) bool {
+        return self.pos < self.json.len and (self.json[self.pos] == '[' or self.json[self.pos] == '{');
+    }
+
+    /// `[lat, lng]` or `{"lat": .., "lng": ..}` with a place on earth in it.
+    fn point(self: *Quick) ?[2]f64 {
+        var at: [2]?f64 = .{ null, null };
+        const in_list = self.take('[');
+        if (!in_list and !self.take('{')) return null;
+        for (0..2) |i| {
+            self.space();
+            var axis = i;
+            if (!in_list) {
+                const name = self.string() orelse return null;
+                axis = if (std.mem.eql(u8, name, "lat")) 0 else if (std.mem.eql(u8, name, "lng")) 1 else return null;
+                self.space();
+                if (!self.take(':')) return null;
+                self.space();
+            }
+            if (at[axis] != null) return null;
+            at[axis] = numberOf(self.number() orelse return null);
+            self.space();
+            if (i == 0 and !self.take(',')) return null;
+        }
+        if (!self.take(if (in_list) ']' else '}')) return null;
+        const lat = at[0] orelse return null;
+        const lng = at[1] orelse return null;
+        // Also refuses what is not a number.
+        if (!(@abs(lat) <= 90 and @abs(lng) <= 180)) return null;
+        return .{ lat, lng };
+    }
+
     /// A value the schema names: one of the above, or a list of them.
     fn value(self: *Quick, scratch: Allocator) Allocator.Error!?std.json.Value {
         if (!self.take('[')) return self.scalar(scratch);
@@ -1014,6 +1081,23 @@ test "the quick reader takes what the general parser takes" {
         "{\"id\":1.}",
         "{\"id\":nul}",
         "{\"id\":1,\"at\":[1,2",
+        "{\"id\":1,\"at\":{\"lat\":55.5,\"lng\":12.5}}",
+        "{\"id\":1,\"at\": { \"lng\" : -12 , \"lat\" : 5.25 } , \"rank\":2}",
+        "{\"id\":1,\"at\":{\"lat\":1,\"lat\":2}}",
+        "{\"id\":1,\"at\":{\"lat\":1,\"lng\":2,\"lat\":3}}",
+        "{\"id\":1,\"at\":{\"lat\":1,\"lng\":2,\"height\":3}}",
+        "{\"id\":1,\"at\":{\"lat\":1}}",
+        "{\"id\":1,\"at\":{\"lat\":\"1\",\"lng\":2}}",
+        "{\"id\":1,\"at\":{\"lat\":91,\"lng\":2}}",
+        "{\"id\":1,\"at\":{}}",
+        "{\"id\":1,\"at\":[]}",
+        "{\"id\":1,\"at\":[1,2,3]}",
+        "{\"id\":1,\"at\":[1,2,]}",
+        "{\"id\":1,\"at\":[[1,2],[3,4]]}",
+        "{\"id\":1,\"at\":[1e1,2.5]}",
+        "{\"id\":1,\"at\":null}",
+        "{\"id\":1,\"at\":[1,2],\"at\":[1,2]}",
+        "{\"id\":1,\"at\":[1,2],\"name\":\"not \\u0041 quick\"}",
     }) |json| {
         if (!try agree(arena, schema, json)) {
             std.debug.print("differs on: {s}\n", .{json});
@@ -1022,9 +1106,13 @@ test "the quick reader takes what the general parser takes" {
     }
     // And the quick reader is the one that read the ordinary ones.
     var members = [1]?std.json.Value{null};
-    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":7,\"name\":[\"a\",2.5,null]}", &members, &.{}));
+    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":7,\"name\":[\"a\",2.5,null]}", &members, &.{}, &.{}));
     try std.testing.expectEqual(@as(i64, 7), members[0].?.integer);
-    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\nb\",\"extra\":\"skip\\nme\\u0041\"}", &members, &.{}));
+    try std.testing.expect(try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\nb\",\"extra\":\"skip\\nme\\u0041\"}", &members, &.{}, &.{}));
     try std.testing.expectEqualStrings("a\nb", members[0].?.string);
-    try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\u0041b\"}", &members, &.{}));
+    var all: [8]?std.json.Value = @splat(null);
+    var points: [4]?[2]f64 = @splat(null);
+    try std.testing.expect(try quickMembers(arena, schema, "{\"id\":7,\"at\":{\"lat\":1.5,\"lng\":2}}", &all, &.{}, &points));
+    try std.testing.expectEqual([2]f64{ 1.5, 2 }, points[3].?);
+    try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\u0041b\"}", &members, &.{}, &.{}));
 }

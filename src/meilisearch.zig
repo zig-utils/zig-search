@@ -1471,7 +1471,11 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
         if (extras) |ex| {
             ex.mutex.lockUncancelable(node.io);
             defer ex.mutex.unlock(node.io);
-            for (ex.tasks.items) |*t| {
+            // From the newest: a client asks after the task it has just been given.
+            var at = ex.tasks.items.len;
+            while (at > 0) {
+                at -= 1;
+                const t = &ex.tasks.items[at];
                 if (t.uid == want) {
                     if (t.index_uid) |tuid| {
                         if (!server.allows(access.collections, tuid)) return error.Forbidden;

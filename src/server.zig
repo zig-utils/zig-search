@@ -3096,7 +3096,129 @@ pub const Call = struct {
         hybrid: ?AskedHybrid = null,
     };
 
-    fn parseAskedFast(raw: []const u8) ?Asked {
+    /// Reads the members of an object of the kinds a search asks with, a list of numbers among
+    /// them, without the general parser. Null for anything out of the ordinary, which that
+    /// one is then to judge.
+    const Members = struct {
+        raw: []const u8,
+        at: usize,
+
+        fn space(self: *Members) void {
+            while (self.at < self.raw.len and (self.raw[self.at] == ' ' or self.raw[self.at] == '\t' or self.raw[self.at] == '\r' or self.raw[self.at] == '\n')) self.at += 1;
+        }
+
+        fn take(self: *Members, c: u8) bool {
+            if (self.at >= self.raw.len or self.raw[self.at] != c) return false;
+            self.at += 1;
+            return true;
+        }
+
+        fn string(self: *Members) ?[]const u8 {
+            if (!self.take('"')) return null;
+            const start = self.at;
+            while (self.at < self.raw.len) : (self.at += 1) switch (self.raw[self.at]) {
+                '"' => {
+                    const it = self.raw[start..self.at];
+                    self.at += 1;
+                    return if (std.unicode.utf8ValidateSlice(it)) it else null;
+                },
+                '\\', 0...0x1f => return null,
+                else => {},
+            };
+            return null;
+        }
+
+        fn whole(self: *Members) ?usize {
+            const start = self.at;
+            while (self.at < self.raw.len and std.ascii.isDigit(self.raw[self.at])) self.at += 1;
+            if (self.at - start > 1 and self.raw[start] == '0') return null;
+            return std.fmt.parseInt(usize, self.raw[start..self.at], 10) catch null;
+        }
+
+        fn number(self: *Members) ?f32 {
+            // Each is a whole number to an f32, so that one division gives the nearest one.
+            const powers = [_]f32{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10 };
+            const start = self.at;
+            const minus = self.take('-');
+            const first = self.at;
+            var digits: u64 = 0;
+            while (self.at < self.raw.len and std.ascii.isDigit(self.raw[self.at])) : (self.at += 1) digits = digits *| 10 +| (self.raw[self.at] - '0');
+            if (self.at == first or (self.at - first > 1 and self.raw[first] == '0')) return null;
+            var after_point: usize = 0;
+            if (self.take('.')) {
+                const point = self.at;
+                while (self.at < self.raw.len and std.ascii.isDigit(self.raw[self.at])) : (self.at += 1) digits = digits *| 10 +| (self.raw[self.at] - '0');
+                after_point = self.at - point;
+                if (after_point == 0) return null;
+            }
+            if (self.at < self.raw.len and (self.raw[self.at] == 'e' or self.raw[self.at] == 'E')) {
+                self.at += 1;
+                if (!self.take('-')) _ = self.take('+');
+                const exponent = self.at;
+                while (self.at < self.raw.len and std.ascii.isDigit(self.raw[self.at])) self.at += 1;
+                if (self.at == exponent) return null;
+            } else if (digits <= 1 << 24 and after_point < powers.len) {
+                const size = @as(f32, @floatFromInt(digits)) / powers[after_point];
+                return if (minus) -size else size;
+            }
+            return std.fmt.parseFloat(f32, self.raw[start..self.at]) catch null;
+        }
+
+        /// A `T` whose fields are of the above. Each at most once, and none that `T` has not.
+        fn object(self: *Members, comptime T: type, arena: Allocator) Allocator.Error!?T {
+            const names = comptime std.meta.fieldNames(T);
+            var out: T = undefined;
+            var seen: [names.len]bool = @splat(false);
+            if (!self.take('{')) return null;
+            self.space();
+            if (!self.take('}')) while (true) {
+                const key = self.string() orelse return null;
+                self.space();
+                if (!self.take(':')) return null;
+                self.space();
+                inline for (names, 0..) |name, i| {
+                    if (std.mem.eql(u8, key, name)) {
+                        if (seen[i]) return null;
+                        seen[i] = true;
+                        const Field = @FieldType(T, name);
+                        @field(out, name) = switch (Field) {
+                            []const u8, ?[]const u8 => self.string() orelse return null,
+                            usize, ?usize => self.whole() orelse return null,
+                            f32, ?f32 => self.number() orelse return null,
+                            []const f32 => (try self.numbers(arena)) orelse return null,
+                            else => comptime unreachable,
+                        };
+                        break;
+                    }
+                } else return null;
+                self.space();
+                if (self.take('}')) break;
+                if (!self.take(',')) return null;
+                self.space();
+            };
+            inline for (names, @typeInfo(T).@"struct".field_attrs, 0..) |name, attrs, i| {
+                if (!seen[i]) @field(out, name) = attrs.defaultValue(@FieldType(T, name)) orelse return null;
+            }
+            return out;
+        }
+
+        fn numbers(self: *Members, arena: Allocator) Allocator.Error!?[]const f32 {
+            if (!self.take('[')) return null;
+            var list: std.ArrayList(f32) = .empty;
+            self.space();
+            if (self.take(']')) return list.items;
+            try list.ensureTotalCapacity(arena, 256);
+            while (true) {
+                try list.append(arena, self.number() orelse return null);
+                self.space();
+                if (self.take(']')) return list.items;
+                if (!self.take(',')) return null;
+                self.space();
+            }
+        }
+    };
+
+    fn parseAskedFast(arena: Allocator, raw: []const u8) Allocator.Error!?Asked {
         var i: usize = 0;
         while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '\r' or raw[i] == '\n')) : (i += 1) {}
         if (i >= raw.len or raw[i] != '{') return null;
@@ -3184,8 +3306,18 @@ pub const Call = struct {
                     out.count = false;
                     i += 5;
                 } else return null;
+            } else if (!is_str and std.mem.eql(u8, key, "vector")) {
+                if (out.vector != null) return null;
+                var members = Members{ .raw = raw, .at = i };
+                out.vector = (try members.object(AskedVector, arena)) orelse return null;
+                i = members.at;
+            } else if (!is_str and std.mem.eql(u8, key, "hybrid")) {
+                if (out.hybrid != null) return null;
+                var members = Members{ .raw = raw, .at = i };
+                out.hybrid = (try members.object(AskedHybrid, arena)) orelse return null;
+                i = members.at;
             } else {
-                // Unknown field, vector, or hybrid: fall back to full JSON parser.
+                // Any other field is for the full JSON parser.
                 return null;
             }
 
@@ -3206,7 +3338,7 @@ pub const Call = struct {
 
     fn asked(self: *Call) !Asked {
         if (self.req.method == .POST) {
-            if (parseAskedFast(self.req.body)) |fast| return fast;
+            if (try parseAskedFast(self.arena, self.req.body)) |fast| return fast;
             return self.body(Asked);
         }
         var out = Asked{};
@@ -3390,6 +3522,9 @@ pub const Call = struct {
                 });
                 if (hres.partial) add(&node.metrics.partial, 1);
                 try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ hres.found, hres.found_exact, hres.partial });
+                var size: usize = 0;
+                for (hres.hits) |hit| size += hit.document.len + 72;
+                try res.body.ensureUnusedCapacity(res.gpa, size);
                 for (hres.hits, 0..) |hit, at| {
                     if (at > 0) try text(res, ",");
                     try text(res, "{\"document\":");
@@ -3413,6 +3548,9 @@ pub const Call = struct {
             });
             if (vres.partial) add(&node.metrics.partial, 1);
             try print(res, "{{\"found\":{d},\"found_exact\":{},\"partial\":{},\"hits\":[", .{ vres.found, vres.found_exact, vres.partial });
+            var size: usize = 0;
+            for (vres.hits) |hit| size += hit.document.len + 48;
+            try res.body.ensureUnusedCapacity(res.gpa, size);
             for (vres.hits, 0..) |hit, at| {
                 if (at > 0) try text(res, ",");
                 try text(res, "{\"document\":");
@@ -5183,4 +5321,70 @@ test "wave 8.2: OpenAPI, native explain/bm25/dbsf, Typesense auto/return_id/weig
     try testing.expect(t.has("\"type\":\"snapshotCreation\""));
     try expectStatus(200, try t.call(.GET, "/batches", "root-secret", ""), &t);
     try testing.expect(t.has("\"results\":["));
+}
+
+test "a vector search is read as the general parser reads it, or left to it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ordinary = [_][]const u8{
+        \\{"vector":{"field":"e","values":[0.1,-0.25,1,-0,3.4028235e38,1e-46,0.30000001192092896,16777217,12345678.9,0.00000000001]},"limit":5}
+        ,
+        \\ { "q" : "a" , "vector" : { "values" : [ 1.5 , 2 ] , "field" : "e" , "k" : 7 , "ef" : 0 , "max_distance" : 0.5 } , "hybrid" : { "alpha" : 1 , "rrf_k" : 2.5 , "candidates" : 9 , "method" : "dbsf" } }
+        ,
+        \\{"hybrid":{},"vector":{"field":"","values":[]}}
+        ,
+    };
+    const odd = [_][]const u8{
+        \\{"vector":{"field":"e"}}
+        ,
+        \\{"vector":{"field":"e","values":[1],"values":[2]}}
+        ,
+        \\{"vector":{"field":"e","values":[1]},"vector":{"field":"e","values":[1]}}
+        ,
+        \\{"vector":{"field":"e","values":[1,]}}
+        ,
+        \\{"vector":{"field":"e","values":[01]}}
+        ,
+        \\{"vector":{"field":"e","values":[1.]}}
+        ,
+        \\{"vector":{"field":"e","values":[.5]}}
+        ,
+        \\{"vector":{"field":"e","values":["1"]}}
+        ,
+        \\{"vector":{"field":"e","values":[NaN]}}
+        ,
+        \\{"vector":{"field":"\u0065","values":[1],"other":3}}
+        ,
+        \\{"vector":{"field":"e","values":[1],"k":null}}
+        ,
+        \\{"vector":{"field":"e","values":[1],"k":07}}
+        ,
+        \\{"vector":{"field":"e","values":[1],"k":99999999999999999999999}}
+        ,
+        \\{"vector":{"field":"e","values":[1]
+        ,
+        \\{"vector":null}
+        ,
+        "{\"vector\":{\"field\":\"\xff\",\"values\":[1]}}",
+    };
+    for (ordinary) |raw| {
+        const fast = (try Call.parseAskedFast(arena, raw)) orelse return error.TestUnexpectedResult;
+        const full = try std.json.parseFromSliceLeaky(Call.Asked, arena, raw, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualDeep(full, fast);
+        for (full.vector.?.values, fast.vector.?.values) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+    for (odd) |raw| try std.testing.expectEqual(null, try Call.parseAskedFast(arena, raw));
+
+    var prng = std.Random.DefaultPrng.init(5);
+    const random = prng.random();
+    for (0..20_000) |_| {
+        var buf: [64]u8 = undefined;
+        const value = if (random.boolean()) random.floatNorm(f64) else @as(f64, @floatFromInt(random.int(i32)));
+        const places = random.uintLessThan(u8, 14);
+        const number = try std.fmt.bufPrint(&buf, "{d:.[1]}", .{ value, places });
+        var members = Call.Members{ .raw = number, .at = 0 };
+        try std.testing.expectEqual(@as(u32, @bitCast(try std.fmt.parseFloat(f32, number))), @as(u32, @bitCast(members.number().?)));
+        try std.testing.expectEqual(number.len, members.at);
+    }
 }

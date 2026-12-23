@@ -835,6 +835,20 @@ fn writeObject(arena: Allocator, object: std.json.ObjectMap, id: ?[]const u8) ![
 /// Fast zero-DOM JSON scanner/validator for `action == .upsert` bulk imports.
 /// Returns `Ready.document` on clean valid objects, or `null` to fall back to the full
 /// `std.json.Value` path (which handles rewrites, escapes in keys/ids, and detailed error messages).
+/// Where the first byte from `from` on is that may end or bend a JSON string (a quote, a
+/// backslash or a control character), or some place before it near the end of `s`.
+fn plainUntil(s: []const u8, from: usize) usize {
+    const Chunk = @Vector(16, u8);
+    var at = from;
+    while (at + 16 <= s.len) : (at += 16) {
+        const chunk: Chunk = s[at..][0..16].*;
+        const special = (chunk == @as(Chunk, @splat('"'))) | (chunk == @as(Chunk, @splat('\\'))) | (chunk < @as(Chunk, @splat(0x20)));
+        const mask: u16 = @bitCast(special);
+        if (mask != 0) return at + @ctz(mask);
+    }
+    return at;
+}
+
 const FastJson = struct {
     s: []const u8,
     pos: usize = 0,
@@ -874,6 +888,8 @@ const FastJson = struct {
     fn skipString(self: *FastJson) bool {
         if (!self.take('"')) return false;
         while (self.pos < self.s.len) {
+            self.pos = plainUntil(self.s, self.pos);
+            if (self.pos >= self.s.len) return false;
             const c = self.s[self.pos];
             if (c == '"') {
                 self.pos += 1;
@@ -3096,7 +3112,7 @@ const Marks = struct {
         matched: std.ArrayList([]const u8) = .empty,
         by_name: std.ArrayList(u8) = .empty,
         listed: std.ArrayList(u8) = .empty,
-        tokens_buf: std.ArrayList(u8) = .empty,
+        common: std.ArrayList(u8) = .empty,
     };
 
     const Asked = struct {
@@ -3217,39 +3233,31 @@ const Marks = struct {
             if (scratch.by_name.items.len > 0) try scratch.by_name.append(a, ',');
             if (self.v1 and scratch.listed.items.len > 0) try scratch.listed.append(a, ',');
 
-            scratch.tokens_buf.clearRetainingCapacity();
-            try scratch.tokens_buf.append(a, '[');
+            // What the two forms have in common is written, and its text escaped, once.
+            const common = &scratch.common;
+            common.clearRetainingCapacity();
+            try common.appendSlice(a, "\"matched_tokens\":[");
             for (one.matched, 0..) |tok, ti| {
-                if (ti > 0) try scratch.tokens_buf.append(a, ',');
-                try server.appendJsonString(a, &scratch.tokens_buf, tok);
+                if (ti > 0) try common.append(a, ',');
+                try server.appendJsonString(a, common, tok);
             }
-            try scratch.tokens_buf.append(a, ']');
+            try common.appendSlice(a, "],\"snippet\":");
+            try server.appendJsonString(a, common, one.snippet);
+            if (in_full) {
+                try common.appendSlice(a, ",\"value\":");
+                try server.appendJsonString(a, common, one.value);
+            }
+            try common.append(a, '}');
 
             try server.appendJsonString(a, &scratch.by_name, name);
-            try scratch.by_name.appendSlice(a, ":{\"matched_tokens\":");
-            try scratch.by_name.appendSlice(a, scratch.tokens_buf.items);
-            try scratch.by_name.appendSlice(a, ",\"snippet\":");
-            try server.appendJsonString(a, &scratch.by_name, one.snippet);
-
+            try scratch.by_name.appendSlice(a, ":{");
+            try scratch.by_name.appendSlice(a, common.items);
             if (self.v1) {
                 try scratch.listed.appendSlice(a, "{\"field\":");
                 try server.appendJsonString(a, &scratch.listed, name);
-                try scratch.listed.appendSlice(a, ",\"matched_tokens\":");
-                try scratch.listed.appendSlice(a, scratch.tokens_buf.items);
-                try scratch.listed.appendSlice(a, ",\"snippet\":");
-                try server.appendJsonString(a, &scratch.listed, one.snippet);
+                try scratch.listed.append(a, ',');
+                try scratch.listed.appendSlice(a, common.items);
             }
-
-            if (in_full) {
-                try scratch.by_name.appendSlice(a, ",\"value\":");
-                try server.appendJsonString(a, &scratch.by_name, one.value);
-                if (self.v1) {
-                    try scratch.listed.appendSlice(a, ",\"value\":");
-                    try server.appendJsonString(a, &scratch.listed, one.value);
-                }
-            }
-            try scratch.by_name.append(a, '}');
-            if (self.v1) try scratch.listed.append(a, '}');
         }
         try to.appendSlice(a, ",\"highlight\":{");
         try to.appendSlice(a, scratch.by_name.items);
@@ -3276,6 +3284,10 @@ const Marks = struct {
         geo_out.* = null;
         for (fields) |fname| if (std.mem.indexOfScalar(u8, fname, '.') != null) return false;
         if (geo_name) |gn| if (std.mem.indexOfScalar(u8, gn, '.') != null) return false;
+        // Once all are found the rest need not be read: a document that has a key twice is
+        // refused when it is written.
+        var missing = fields.len + @intFromBool(geo_name != null);
+        if (missing == 0) return true;
         var i: usize = 0;
         while (i < raw_doc.len and (raw_doc[i] == ' ' or raw_doc[i] == '\t' or raw_doc[i] == '\r' or raw_doc[i] == '\n')) : (i += 1) {}
         if (i >= raw_doc.len or raw_doc[i] != '{') return false;
@@ -3310,7 +3322,9 @@ const Marks = struct {
                 i += 1;
                 const vs = i;
                 var has_escape = false;
-                while (i < raw_doc.len) : (i += 1) {
+                while (true) : (i += 1) {
+                    i = plainUntil(raw_doc, i);
+                    if (i >= raw_doc.len) break;
                     const c = raw_doc[i];
                     if (c == '\\') {
                         has_escape = true;
@@ -3324,6 +3338,8 @@ const Marks = struct {
                 if (matched_field) |fi| {
                     if (has_escape) return false;
                     out_vals[fi] = raw_doc[vs..i];
+                    missing -= 1;
+                    if (missing == 0) return true;
                 }
                 i += 1;
             } else if (raw_doc[i] == '[' or raw_doc[i] == '{') {
@@ -3358,6 +3374,8 @@ const Marks = struct {
                     const lat = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[0..comma], " \t\r\n")) catch return false;
                     const lng = std.fmt.parseFloat(f64, std.mem.trim(u8, inner[comma + 1 ..], " \t\r\n")) catch return false;
                     geo_out.* = .{ lat, lng };
+                    missing -= 1;
+                    if (missing == 0) return true;
                 }
             } else {
                 while (i < raw_doc.len and raw_doc[i] != ',' and raw_doc[i] != '}') : (i += 1) {}
