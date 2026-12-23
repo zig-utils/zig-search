@@ -1495,12 +1495,22 @@ pub const Allow = struct {
     excluded: []const []const u8 = &.{},
     /// Optional direct column check replacing `passes()` on dense single-column filters.
     fast_filter: ?FastFilter = null,
+    /// Optional: gives all that pass the filter at once, a bit each, removed documents among
+    /// them. For a search that would ask about a good part of the index.
+    whole: ?Whole = null,
     /// Optional deleted-doc bitset so windowed bitset scans can mask deletions word-at-a-time.
     deleted_bits: []const u64 = &.{},
     deleted_offset: u32 = 0,
     deleted_count: u32 = 0,
     /// True when `passes` checks ONLY `deleted_bits` (no filter predicate).
     only_deleted: bool = false,
+
+    pub const Whole = struct {
+        context: *const anyopaque,
+        /// Null when it is less work to ask about each document. After a stop that was hit,
+        /// documents are missing.
+        bits: *const fn (context: *const anyopaque, arena: Allocator, doc_count: u32, stop: ?*Stop) Allocator.Error!?[]const u64,
+    };
 };
 
 /// A bit for each document that passes a filter made of nothing but posting lists: the lists
@@ -1871,6 +1881,10 @@ pub const Tuning = struct {
     /// Before the streams, the documents with both words are read for this many steps. The
     /// streams are used only if that finds as many as were asked for. 0 is: always use them.
     probe_steps: u64 = 4096,
+    /// How many documents a read of several words turns down before it may put their lists
+    /// together as bits (see `Intersection.settle`), and one more for every sixteen documents
+    /// in lists that are not bits yet. 0 is: at the first.
+    settle_after: u64 = 1024,
 };
 
 /// Why a document is where it is in the results. Lower is better in every part.
@@ -2584,13 +2598,19 @@ pub const Segment = struct {
                 (allow.fast_filter != null and (smallest_req == std.math.maxInt(u64) or smallest_req >= fewest))
             else
                 false;
-            const exact_bitset = if (options.allow) |allow|
+            // All that pass at once, when most of the index would be asked about one by one.
+            const passing: ?[]const u64 = if (options.allow) |allow| passing: {
+                const whole = allow.whole orelse break :passing null;
+                if (allow.required_exact or allow.fast_filter != null or effective_fewest < self.doc_count / 16) break :passing null;
+                break :passing try whole.bits(whole.context, arena, self.doc_count, options.stop);
+            } else null;
+            const exact_bitset = passing != null or if (options.allow) |allow|
                 (allow.only_deleted or (allow.required_exact and !use_fast_filter_in_bitset))
             else
                 true;
 
             if (options.allow) |allow| {
-                if (!use_fast_filter_in_bitset) {
+                if (!use_fast_filter_in_bitset and passing == null) {
                     for (allow.required) |group| {
                         if (req_groups_len >= req_iters_buf.len) break;
                         var gdocs: u64 = 0;
@@ -2632,6 +2652,10 @@ pub const Segment = struct {
                 const win_words: usize = (@as(usize, end - base) + 63) / 64;
                 @memset(bits0[0..win_words], 0);
                 for (word_iters[0]) |*it| it.orWindow(base, end, &bits0);
+
+                if (passing) |all| {
+                    for (bits0[0..win_words], all[base / 64 ..][0..win_words]) |*word, pass| word.* &= pass;
+                }
 
                 if (word_iters.len > 1 or req_groups_len > 0 or excl_iters.len > 0) {
                     var any_w0: u64 = 0;
@@ -3404,22 +3428,71 @@ const HitOrder = struct {
     }
 };
 
+/// Sorts what is mostly in order already: each way a query was searched gives its documents best
+/// first, so `found` is as many ordered runs as there were ways.
+fn sortRuns(arena: Allocator, found: []Found, order: HitOrder) !void {
+    var ends: [16]usize = undefined;
+    var runs: usize = 0;
+    for (1..found.len + 1) |i| {
+        if (i < found.len and !Found.before(order, found[i], found[i - 1])) continue;
+        if (runs == ends.len) return std.sort.pdq(Found, found, order, Found.before);
+        ends[runs] = i;
+        runs += 1;
+    }
+    if (runs < 2) return;
+    if (found.len < 64) return std.sort.pdq(Found, found, order, Found.before);
+    var from = found;
+    var to = try arena.alloc(Found, found.len);
+    while (runs > 1) {
+        // Each two neighbours into one.
+        var first: usize = 0;
+        var made: usize = 0;
+        var run: usize = 0;
+        while (run < runs) : (run += 2) {
+            const middle = ends[run];
+            const end = if (run + 1 < runs) ends[run + 1] else middle;
+            var a = first;
+            var b = middle;
+            for (to[first..end]) |*slot| {
+                const second = a == middle or (b < end and Found.before(order, from[b], from[a]));
+                slot.* = from[if (second) b else a];
+                if (second) b += 1 else a += 1;
+            }
+            ends[made] = end;
+            made += 1;
+            first = end;
+        }
+        runs = made;
+        std.mem.swap([]Found, &from, &to);
+    }
+    if (from.ptr != found.ptr) @memcpy(found, from);
+}
+
 /// The best `limit` of `found`, where a document found more than one way keeps its best score.
 fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, tie: ?Tie, newest_first: bool) !SearchResult {
-    std.sort.pdq(Found, found, HitOrder{ .tie = tie, .newest_first = newest_first }, Found.before);
+    try sortRuns(arena, found, .{ .tie = tie, .newest_first = newest_first });
+    var last: u32 = 0;
+    for (found) |hit| last = @max(last, hit.doc);
+    // A bit for each document when that is less than a table of the ones found.
+    const dense = found.len >= last / 64;
+    const bits = try arena.alloc(u64, if (dense) @as(usize, last) / 64 + 1 else 0);
+    @memset(bits, 0);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    var docs: std.ArrayList(u32) = .empty;
-    var scores: std.ArrayList(Score) = .empty;
+    const most = @min(limit, found.len);
+    if (!dense) try seen.ensureTotalCapacity(arena, @intCast(most));
+    var docs = try std.ArrayList(u32).initCapacity(arena, most);
+    var scores = try std.ArrayList(Score).initCapacity(arena, most);
     var more = false;
     for (found) |hit| {
-        if (seen.contains(hit.doc)) continue;
+        const bit = @as(u64, 1) << @intCast(hit.doc % 64);
+        if (if (dense) bits[hit.doc / 64] & bit != 0 else seen.contains(hit.doc)) continue;
         if (docs.items.len == limit) {
             more = true;
             break;
         }
-        try seen.put(arena, hit.doc, {});
-        try docs.append(arena, hit.doc);
-        try scores.append(arena, hit.score);
+        if (dense) bits[hit.doc / 64] |= bit else seen.putAssumeCapacity(hit.doc, {});
+        docs.appendAssumeCapacity(hit.doc);
+        scores.appendAssumeCapacity(hit.score);
     }
     return .{ .docs = docs.items, .scores = scores.items, .exhaustive = complete and !more };
 }
@@ -3615,6 +3688,47 @@ pub const Typed = struct {
 /// is tried again in other ways, mostly with the same words: each is looked up once.
 pub const Memo = struct {
     entries: std.ArrayList(Entry) = .empty,
+    /// The documents of long unions of lists, a bit each: see `Intersection.settle`.
+    sets: std.ArrayList(Set) = .empty,
+    /// What passes the filter, a bit each, once someone asked: null when it would not say.
+    passing: ?struct { bits: ?[]const u64 } = null,
+
+    const Set = struct {
+        /// Where the lists start, in order: the same lists are the same documents.
+        lists: []const usize,
+        bits: []const u64,
+    };
+
+    /// The documents of a union, or null when time ran out.
+    fn setOf(self: *Memo, arena: Allocator, doc_count: u32, sources: []const Source, stop: ?*Stop) !?[]const u64 {
+        const lists = try keyOf(arena, sources);
+        if (self.find(lists)) |bits| return bits;
+        const window = 65536;
+        const bits = try arena.alloc(u64, std.mem.alignForward(usize, @as(usize, doc_count), window) / 64);
+        @memset(bits, 0);
+        const iterators = try arena.alloc(postings.Iterator, sources.len);
+        for (iterators, sources) |*it, source| it.* = postings.Iterator.init(source.list);
+        var base: usize = 0;
+        while (base < doc_count) : (base += window) {
+            if (stop) |it| if (it.look()) return null;
+            const end: u32 = @intCast(@min(doc_count, base + window));
+            for (iterators) |*it| it.orWindow(@intCast(base), end, bits[base / 64 ..][0 .. window / 64]);
+        }
+        try self.sets.append(arena, .{ .lists = lists, .bits = bits });
+        return bits;
+    }
+
+    fn keyOf(arena: Allocator, sources: []const Source) ![]usize {
+        const lists = try arena.alloc(usize, sources.len);
+        for (lists, sources) |*slot, source| slot.* = @intFromPtr(source.list.ptr);
+        std.sort.pdq(usize, lists, {}, std.sort.asc(usize));
+        return lists;
+    }
+
+    fn find(self: *const Memo, lists: []const usize) ?[]const u64 {
+        for (self.sets.items) |set| if (std.mem.eql(usize, set.lists, lists)) return set.bits;
+        return null;
+    }
 
     const Entry = struct {
         text: []const u8,
@@ -4952,6 +5066,7 @@ const Searcher = struct {
         // Only what leads a loop is stopped: the lists read beside it end with it.
         main.stop = self.stop;
         main.allow = self.allow;
+        if (self.memo) |memo| if (n > 1) try main.settleWith(memo, self.arena, self.doc_count, self.tuning.settle_after);
         // How many earlier words of the query each word repeats.
         const repeats = try self.arena.alloc(u8, n);
         for (repeats, 0..) |*repeat, w| {
@@ -5101,6 +5216,74 @@ const Intersection = struct {
     allow: ?Allow = null,
     /// When set and out of time, there are no more documents.
     stop: ?*Stop = null,
+    /// When set, a walk that keeps finding nothing is given up for `settle`.
+    sets: ?struct { memo: *Memo, arena: Allocator, doc_count: u32 } = null,
+    /// How many more documents may be turned down before that.
+    patience: u64 = 0,
+    /// The documents that are in every union, a bit each, once `settle` has made them.
+    settled: ?[]const u64 = null,
+
+    /// Lets a long walk that finds little put the lists together as bits instead. Long lists
+    /// that share few documents are the worst there is for a walk: every document of the
+    /// shortest is looked for in another. As bits they cost what reading them once does, and
+    /// `memo` has them for the next search with the same words.
+    fn settleWith(self: *Intersection, memo: *Memo, arena: Allocator, doc_count: u32, after: u64) !void {
+        // What is still to be read for it.
+        var total: u64 = 0;
+        for (self.unions) |word_union| {
+            const ready = memo.sets.items.len > 0 and memo.find(try Memo.keyOf(arena, word_union.sources)) != null;
+            if (!ready) total += word_union.cost;
+        }
+        self.sets = .{ .memo = memo, .arena = arena, .doc_count = doc_count };
+        // Turning a document down costs about as much as reading sixteen from a list.
+        self.patience = if (after == 0) 1 else after + total / 16;
+    }
+
+    fn settle(self: *Intersection) !void {
+        const with = self.sets.?;
+        self.sets = null;
+        const both = try with.arena.alloc(u64, std.mem.alignForward(usize, @as(usize, with.doc_count), 65536) / 64);
+        @memset(both, std.math.maxInt(u64));
+        for (self.unions) |word_union| {
+            const bits = (try with.memo.setOf(with.arena, with.doc_count, word_union.sources, self.stop)) orelse return;
+            for (both, bits) |*word, also| word.* &= also;
+        }
+        if (self.allow) |allow| if (allow.whole) |whole| if (!allow.required_exact) {
+            if (with.memo.passing == null) {
+                const bits = try whole.bits(whole.context, with.arena, with.doc_count, self.stop);
+                if (self.stop) |stop| if (stop.look()) return;
+                with.memo.passing = .{ .bits = bits };
+            }
+            if (with.memo.passing.?.bits) |bits| {
+                for (both[0..bits.len], bits) |*word, also| word.* &= also;
+            }
+        };
+        self.settled = both;
+    }
+
+    /// `advance`, from the bits.
+    fn advanceSettled(self: *Intersection, both: []const u64, target: u32) u32 {
+        var at: usize = target / 64;
+        if (at >= both.len) return postings.no_more;
+        var word = both[at] & (@as(u64, std.math.maxInt(u64)) << @intCast(target % 64));
+        while (true) {
+            while (word != 0) : (word &= word - 1) {
+                const doc: u32 = @intCast(at * 64 + @ctz(word));
+                self.steps += 1;
+                if (self.steps > self.step_limit) return postings.no_more;
+                if (self.stop) |stop| if (stop.now()) return postings.no_more;
+                if (self.allow) |allow| if (!allow.passes(allow.context, doc)) continue;
+                for (self.unions) |*word_union| {
+                    const reached = word_union.advance(doc);
+                    std.debug.assert(reached == doc);
+                }
+                return doc;
+            }
+            at += 1;
+            if (at == both.len) return postings.no_more;
+            word = both[at];
+        }
+    }
 
     /// Without `field` and `exact`: one union per word of all its lists, in the order of the
     /// query. With `field`, every word must be in that field. With `exact`, every word that
@@ -5149,6 +5332,7 @@ const Intersection = struct {
     /// Moves to the first document at or after `target` that is in every union.
     fn advance(self: *Intersection, target: u32) u32 {
         if (self.empty) return postings.no_more;
+        if (self.settled) |both| return self.advanceSettled(both, target);
         const lead = &self.unions[self.order[0]];
         var candidate = lead.advance(target);
         self.steps += 1;
@@ -5171,6 +5355,14 @@ const Intersection = struct {
             for (self.order[1..]) |other| {
                 const reached = self.unions[other].advance(candidate);
                 if (reached != candidate) {
+                    if (self.sets != null) {
+                        self.patience -|= 1;
+                        if (self.patience == 0) {
+                            // Out of memory for it, the walk goes on as it was.
+                            self.settle() catch {};
+                            if (self.settled) |both| return self.advanceSettled(both, candidate);
+                        }
+                    }
                     candidate = lead.advance(reached);
                     self.steps += 1;
                     continue :next_candidate;
@@ -6193,5 +6385,72 @@ test "a filter of lists alone is read a word of documents at a time" {
         const counted = try everyDocumentCounted(arena, doc_count, .{ .context = undefined, .passes = Never.passes, .required_exact = true, .excluded = &.{x.list} }, 3, null, false);
         try std.testing.expectEqual(all.docs.len, counted.found);
         try std.testing.expectEqualSlices(u32, all.docs[0..@min(3, all.docs.len)], counted.docs);
+    }
+}
+
+test "long lists that share little are put together as bits, with the same result" {
+    const allocator = std.testing.allocator;
+    var random_source = std.Random.DefaultPrng.init(5);
+    const random = random_source.random();
+    var builder = try Builder.init(allocator, &.{"name"}, .{});
+    defer builder.deinit();
+    // More than one window of documents, and "rue" is never beside "street".
+    for (0..70_000) |i| {
+        const both = i % 9001 == 0;
+        const name = if (both) "rue de quay" else if (random.boolean()) (if (random.boolean()) "rue de" else "rue la") else (if (random.boolean()) "street de" else "quay la");
+        _ = try builder.add("", &.{name});
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+
+    const Odd = struct {
+        fn passes(_: *const anyopaque, doc: u32) bool {
+            return doc % 2 == 1;
+        }
+        fn bits(_: *const anyopaque, arena: Allocator, doc_count: u32, _: ?*Stop) Allocator.Error!?[]const u64 {
+            const words = try arena.alloc(u64, (doc_count + 63) / 64);
+            @memset(words, 0xaaaaaaaaaaaaaaaa);
+            return words;
+        }
+    };
+    for ([_][]const u8{ "rue de quay", "rue de la street", "rue street", "quay rue", "de rue la", "strete rue la" }) |text| {
+        for ([_]?Allow{ null, .{ .context = undefined, .passes = Odd.passes }, .{ .context = undefined, .passes = Odd.passes, .whole = .{ .context = undefined, .bits = Odd.bits } } }) |allow| {
+            for ([_]usize{ 5, std.math.maxInt(usize) }) |limit| {
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                var options = SearchOptions{ .limit = limit, .allow = allow, .tuning = .{ .settle_after = std.math.maxInt(u32) } };
+                const walked = try index.search(arena.allocator(), text, options);
+                options.tuning.settle_after = 0;
+                const settled = try index.search(arena.allocator(), text, options);
+                try std.testing.expectEqualSlices(u32, walked.docs, settled.docs);
+                try std.testing.expectEqualSlices(Score, walked.scores, settled.scores);
+                try std.testing.expectEqual(walked.exhaustive, settled.exhaustive);
+            }
+        }
+    }
+}
+
+test "ordered runs are sorted by putting them together" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var random_source = std.Random.DefaultPrng.init(6);
+    const random = random_source.random();
+    const score = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+    for ([_]usize{ 0, 1, 2, 3, 5, 8, 16, 17, 40 }) |runs| {
+        for ([_]bool{ false, true }) |newest_first| {
+            const order = HitOrder{ .newest_first = newest_first };
+            var found: std.ArrayList(Found) = .empty;
+            for (0..runs) |_| {
+                const first = found.items.len;
+                for (0..random.uintLessThan(usize, 60)) |_| try found.append(arena.allocator(), .{ .key = random.uintLessThan(u64, 4), .doc = random.uintLessThan(u32, 200), .score = score });
+                std.sort.pdq(Found, found.items[first..], order, Found.before);
+            }
+            const wanted = try arena.allocator().dupe(Found, found.items);
+            std.sort.pdq(Found, wanted, order, Found.before);
+            try sortRuns(arena.allocator(), found.items, order);
+            for (wanted, found.items) |a, b| try std.testing.expect(a.key == b.key and a.doc == b.doc);
+        }
     }
 }

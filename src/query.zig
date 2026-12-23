@@ -276,6 +276,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
                     .required_exact = it.required_exact,
                     .excluded = it.excluded,
                     .fast_filter = it.fast_filter,
+                    .whole = it.whole,
                     .deleted_bits = deleted.bits,
                     .deleted_offset = deleted.offset,
                     .deleted_count = deleted.count,
@@ -655,16 +656,16 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
             } else {
                 exact = in_order.all;
             }
-        } else if (if (compiled != null and everything) try compiled.?.nearby(arena, index.doc_count, search.stop) else null) |near| {
+        } else if (if (compiled != null and everything) try compiled.?.bits(arena, index.doc_count, search.stop) else null) |passing| {
             if (options.deleted) |deleted| {
-                if (deleted.count > 0) Segment.maskDeletedWindow(near.bits, 0, deleted.bits, deleted.offset);
+                if (deleted.count > 0) Segment.maskDeletedWindow(passing.bits, 0, deleted.bits, deleted.offset);
             }
             const want_all = !by_relevance or options.facets.len > 0 or has_group;
             var kept: std.ArrayList(u32) = .empty;
-            try segment.takeBits(arena, near.bits, if (want_all) std.math.maxInt(usize) else page_end, by_relevance and options.newest_first, &kept);
+            try segment.takeBits(arena, passing.bits, if (want_all) std.math.maxInt(usize) else page_end, by_relevance and options.newest_first, &kept);
             docs = kept.items;
-            known = segment.countBits(near.bits);
-            exact = near.whole;
+            known = segment.countBits(passing.bits);
+            exact = passing.whole;
         } else if (by_relevance and options.newest_first) {
             // Newest-first scan when no sort is requested (Typesense default insertion order).
             const want_all = options.facets.len > 0 or has_group;

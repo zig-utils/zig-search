@@ -1177,42 +1177,292 @@ pub const Filter = struct {
         }
     }
 
-    /// The documents within a circle, as one bit each, when the whole filter is that. The
-    /// documents are in buckets of points close together: a bucket wholly inside is taken
-    /// without looking at a point of it, and one wholly outside is not opened. `whole` is
-    /// false when time ran out first.
-    pub fn nearby(self: *const Filter, arena: Allocator, doc_count: u32, stop: ?*segment.Stop) Allocator.Error!?struct { bits: []u64, whole: bool } {
-        const it = switch (self.tests[self.root]) {
-            .geo_radius => |radius| radius,
-            else => return null,
+    /// The documents that pass, as one bit each, put together from the posting lists of values
+    /// and buckets: for whoever wants to know of all of them. A bucket wholly inside a range is
+    /// taken without looking at a value in it, one wholly outside is not opened, and `NOT` turns
+    /// the bits over. `whole` is false when time ran out first, and then documents are missing.
+    ///
+    /// Null when asking about few documents is less work: when some list they must all be in is
+    /// short, or the whole filter is lists already.
+    pub fn bits(self: *const Filter, arena: Allocator, doc_count: u32, stop: ?*segment.Stop) Allocator.Error!?struct { bits: []u64, whole: bool } {
+        if (self.required_exact or self.tests[self.root] == .docs) return null;
+        const words = try arena.alloc(u64, (@as(usize, doc_count) + 63) / 64);
+        if (self.tests[self.root] == .all_of) for (self.required) |group| {
+            var total: u64 = 0;
+            for (group) |list| total += postings.Iterator.init(list).len();
+            if (total < doc_count / 64) return null;
         };
-        const bits = try arena.alloc(u64, (@as(usize, doc_count) + 63) / 64);
-        @memset(bits, 0);
-        // On less than half the globe, and off the date line, the point of a box that is
-        // furthest from the centre is one of its corners.
-        const corners_tell = it.a_min > 0 and it.a_max < 0.45 and !it.wraps_dateline;
-        var looked: usize = 0;
-        for (0..it.column.buckets) |at| {
-            const bucket: u32 = @intCast(at);
-            const box = it.column.bucketBox(bucket);
-            if (!columns.boxesMeet(box, it.box)) continue;
-            if (columns.atLeastAFast(it.centre, it.cos_lat1, box) > it.a_max) continue;
-            const inside = corners_tell and inBox(box[0], it.box[0], it.box[1]) and inBox(box[1], it.box[0], it.box[1]) and
-                for ([4][2]f64{ box[0], box[1], .{ box[0][0], box[1][1] }, .{ box[1][0], box[0][1] } }) |corner| {
-                    if (columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_deg, corner) > it.a_min) break false;
-                } else true;
-            var list = postings.Iterator.init(it.column.bucketDocs(bucket));
-            if (stop) |out_of_time| if (looked >= 4096) {
-                if (out_of_time.look()) return .{ .bits = bits, .whole = false };
-                looked = 0;
+        var sets = Sets{ .arena = arena, .filter = self, .docs = doc_count, .stop = stop };
+        if (Sets.adds(self.tests[self.root])) {
+            // What was found in time does pass.
+            @memset(words, 0);
+            try sets.add(self.root, words);
+        } else {
+            try sets.into(self.root, words);
+            if (sets.late) @memset(words, 0);
+        }
+        return .{ .bits = words, .whole = !sets.late };
+    }
+
+    /// Sets of documents, one bit each, for the tests of a filter.
+    const Sets = struct {
+        arena: Allocator,
+        filter: *const Filter,
+        docs: u32,
+        stop: ?*segment.Stop,
+        looked: usize = 0,
+        /// Time ran out: the sets are not to be trusted.
+        late: bool = false,
+
+        const Reach = enum { outside, partly, inside };
+
+        fn spent(self: *Sets, documents: usize) bool {
+            self.looked += documents;
+            if (self.looked >= 4096) {
+                self.looked = 0;
+                if (self.stop) |stop| self.late = self.late or stop.look();
+            }
+            return self.late;
+        }
+
+        /// Whether `add` can do a test without a set of its own.
+        fn adds(made: Test) bool {
+            return switch (made) {
+                .all_of, .any_of, .not, .all => false,
+                .int => |it| it.op != .ne,
+                .number => |it| it.op != .ne,
+                else => true,
             };
-            looked += list.len();
-            var doc = list.next();
-            while (doc != postings.no_more) : (doc = list.next()) {
-                if (inside or self.passes(doc)) bits[doc / 64] |= @as(u64, 1) << @intCast(doc % 64);
+        }
+
+        /// Whether a test is answered from lists, not by asking about each document.
+        fn byLists(made: Test) bool {
+            return switch (made) {
+                .exists => |column| column.kind != .keyword,
+                else => true,
+            };
+        }
+
+        /// Makes `out` the documents that pass a test.
+        fn into(self: *Sets, at: u32, out: []u64) Allocator.Error!void {
+            const tests = self.filter.tests;
+            switch (tests[at]) {
+                .all => self.ones(out),
+                .not => |inner| {
+                    try self.into(inner, out);
+                    self.flip(out);
+                },
+                .any_of => |parts| {
+                    @memset(out, 0);
+                    for (parts) |part| {
+                        if (self.late) return;
+                        try self.add(part, out);
+                    }
+                },
+                .all_of => |parts| {
+                    self.ones(out);
+                    var other: ?[]u64 = null;
+                    var left: usize = self.docs;
+                    for ([_]bool{ true, false }) |lists| for (parts) |part| {
+                        if (self.late) return;
+                        if (byLists(tests[part]) != lists) continue;
+                        if (left < self.docs / 64 or (!lists and left < self.docs)) {
+                            self.keep(part, out);
+                        } else if (left == self.docs) {
+                            try self.into(part, out);
+                        } else {
+                            if (other == null) other = try self.arena.alloc(u64, out.len);
+                            try self.into(part, other.?);
+                            for (out, other.?) |*word, also| word.* &= also;
+                        }
+                        left = segment.countBits(out);
+                    };
+                },
+                .int => |it| if (it.op == .ne) {
+                    @memset(out, 0);
+                    try self.ofBuckets(it.column, Test{ .int = .{ .column = it.column, .op = .eq, .value = it.value } }, out, false);
+                    self.flip(out);
+                } else try self.ranged(it.column, tests[at], out),
+                .number => |it| if (it.op == .ne) {
+                    @memset(out, 0);
+                    try self.ofBuckets(it.column, Test{ .number = .{ .column = it.column, .op = .eq, .value = it.value } }, out, false);
+                    self.flip(out);
+                } else try self.ranged(it.column, tests[at], out),
+                .int_range => |it| try self.ranged(it.column, tests[at], out),
+                else => {
+                    @memset(out, 0);
+                    try self.add(at, out);
+                },
             }
         }
-        return .{ .bits = bits, .whole = true };
+
+        /// Adds to `out` the documents that pass a test.
+        fn add(self: *Sets, at: u32, out: []u64) Allocator.Error!void {
+            const made = self.filter.tests[at];
+            if (!adds(made)) {
+                const own = try self.arena.alloc(u64, out.len);
+                try self.into(at, own);
+                for (out, own) |*word, also| word.* |= also;
+                return;
+            }
+            switch (made) {
+                .none => {},
+                .exists => |column| if (column.kind == .keyword) {
+                    for (0..self.docs) |doc| {
+                        if (doc % 4096 == 0 and self.spent(4096)) return;
+                        if (column.has(@intCast(doc))) set(out, @intCast(doc));
+                    }
+                } else if (column.present.len == 0) {
+                    self.ones(out);
+                } else {
+                    for (column.present, 0..) |byte, i| out[i / 8] |= @as(u64, byte) << @intCast(i % 8 * 8);
+                },
+                .docs => |it| for (it.docs) |doc| set(out, doc),
+                .keyword => |it| for (it.low..it.high) |number| {
+                    if (self.addList(it.column.docsWith(@intCast(number)), out)) return;
+                },
+                .keyword_set => |it| for (it.values) |number| {
+                    if (self.addList(it.column.docsWith(number), out)) return;
+                },
+                inline .int, .int_range, .int_set, .number, .geo_radius, .geo_box, .geo_polygon => |it| try self.ofBuckets(it.column, made, out, false),
+                .all, .all_of, .any_of, .not => unreachable,
+            }
+        }
+
+        /// `into` for a range of numbers: when most documents are in it, what is outside is read
+        /// and turned over.
+        fn ranged(self: *Sets, column: *const columns.Column, made: Test, out: []u64) Allocator.Error!void {
+            @memset(out, 0);
+            // A document in no bucket is outside too, and would be turned over with the rest.
+            if (column.present.len == 0 and column.outside == 0) {
+                var inside: usize = 0;
+                for (0..column.buckets) |bucket| inside += @intFromBool(self.reachOf(column, made, @intCast(bucket)) == .inside);
+                if (inside * 2 > column.buckets) {
+                    try self.ofBuckets(column, made, out, true);
+                    self.flip(out);
+                    return;
+                }
+            }
+            try self.ofBuckets(column, made, out, false);
+        }
+
+        /// Adds the documents with a value that passes, or with one that does not (`failing`).
+        fn ofBuckets(self: *Sets, column: *const columns.Column, made: Test, out: []u64, failing: bool) Allocator.Error!void {
+            const alone = Filter{ .tests = &.{made}, .root = 0 };
+            for (0..column.buckets) |at| {
+                const bucket: u32 = @intCast(at);
+                const reach = self.reachOf(column, made, bucket);
+                if (reach == if (failing) Reach.inside else Reach.outside) continue;
+                const list = column.bucketDocs(bucket);
+                if (reach != .partly) {
+                    if (self.addList(list, out)) return;
+                    continue;
+                }
+                var it = postings.Iterator.init(list);
+                if (self.spent(it.len())) return;
+                while (it.nextBlock()) |block| {
+                    for (block) |doc| if (alone.check(0, doc) != failing) set(out, doc);
+                }
+            }
+        }
+
+        /// Whether the documents of a bucket all pass, or none does, as far as its bounds tell.
+        fn reachOf(self: *const Sets, column: *const columns.Column, made: Test, bucket: u32) Reach {
+            _ = self;
+            switch (made) {
+                .int => |it| return reachIn(i64, column.bucketInts(bucket), it.op, it.value),
+                .number => |it| return reachIn(f64, column.bucketNumbers(bucket), it.op, it.value),
+                .int_range => |it| {
+                    const bounds = column.bucketInts(bucket);
+                    if (bounds[1] < it.low or bounds[0] > it.high) return .outside;
+                    return if (bounds[0] >= it.low and bounds[1] <= it.high) .inside else .partly;
+                },
+                .int_set => |it| {
+                    const bounds = column.bucketInts(bucket);
+                    for (it.values) |value| {
+                        if (bounds[0] <= value and value <= bounds[1]) return if (bounds[0] == bounds[1]) .inside else .partly;
+                    }
+                    return .outside;
+                },
+                .geo_radius => |it| {
+                    const box = column.bucketBox(bucket);
+                    if (!columns.boxesMeet(box, it.box)) return .outside;
+                    if (columns.atLeastAFast(it.centre, it.cos_lat1, box) > it.a_max) return .outside;
+                    // On less than half the globe, and off the date line, the point of a box
+                    // that is furthest from the centre is one of its corners.
+                    if (!(it.a_min > 0 and it.a_max < 0.45) or it.wraps_dateline) return .partly;
+                    if (!inBox(box[0], it.box[0], it.box[1]) or !inBox(box[1], it.box[0], it.box[1])) return .partly;
+                    for ([4][2]f64{ box[0], box[1], .{ box[0][0], box[1][1] }, .{ box[1][0], box[0][1] } }) |corner| {
+                        if (columns.haversineA(it.lat1_rad, it.cos_lat1, it.lng1_deg, corner) > it.a_min) return .partly;
+                    }
+                    return .inside;
+                },
+                .geo_box => |it| {
+                    const box = column.bucketBox(bucket);
+                    const south = @min(it.from[0], it.to[0]);
+                    const north = @max(it.from[0], it.to[0]);
+                    if (!columns.boxesMeet(box, .{ .{ south, it.from[1] }, .{ north, it.to[1] } })) return .outside;
+                    // Across the date line both corners can be inside and the middle not.
+                    if (it.from[1] > it.to[1]) return .partly;
+                    return if (inBox(box[0], it.from, it.to) and inBox(box[1], it.from, it.to)) .inside else .partly;
+                },
+                .geo_polygon => |it| return if (columns.boxesMeet(column.bucketBox(bucket), it.box)) .partly else .outside,
+                else => unreachable,
+            }
+        }
+
+        fn reachIn(comptime T: type, bounds: [2]T, op: Op, wanted: T) Reach {
+            if (!reaches(T, bounds, op, wanted)) return .outside;
+            // The values between two that pass a comparison pass it too, except for `!=`.
+            return if (op != .ne and holds(T, bounds[0], op, wanted) and holds(T, bounds[1], op, wanted)) .inside else .partly;
+        }
+
+        /// Adds a posting list. True when time ran out.
+        fn addList(self: *Sets, list: []const u8, out: []u64) bool {
+            var it = postings.Iterator.init(list);
+            if (self.spent(it.len())) return true;
+            while (it.nextBlock()) |block| {
+                for (block) |doc| set(out, doc);
+            }
+            return false;
+        }
+
+        /// Leaves in `out` what passes a test, asking about each document there.
+        fn keep(self: *Sets, at: u32, out: []u64) void {
+            for (out, 0..) |*word, i| {
+                var rest = word.*;
+                if (rest == 0) continue;
+                if (self.spent(@popCount(rest))) return;
+                while (rest != 0) : (rest &= rest - 1) {
+                    const bit: u6 = @intCast(@ctz(rest));
+                    if (!self.filter.check(at, @intCast(i * 64 + bit))) word.* &= ~(@as(u64, 1) << bit);
+                }
+            }
+        }
+
+        inline fn set(out: []u64, doc: u32) void {
+            out[doc / 64] |= @as(u64, 1) << @intCast(doc % 64);
+        }
+
+        fn ones(self: *const Sets, out: []u64) void {
+            @memset(out, std.math.maxInt(u64));
+            self.trim(out);
+        }
+
+        fn flip(self: *const Sets, out: []u64) void {
+            for (out) |*word| word.* = ~word.*;
+            self.trim(out);
+        }
+
+        fn trim(self: *const Sets, out: []u64) void {
+            if (self.docs % 64 != 0) out[out.len - 1] &= (@as(u64, 1) << @intCast(self.docs % 64)) - 1;
+        }
+    };
+
+    fn bitsOpaque(context: *const anyopaque, arena: Allocator, doc_count: u32, stop: ?*segment.Stop) Allocator.Error!?[]const u64 {
+        const self: *const Filter = @ptrCast(@alignCast(context));
+        const made = (try self.bits(arena, doc_count, stop)) orelse return null;
+        return made.bits;
     }
 
     /// For `SearchOptions.allow`. The filter must outlive the search.
@@ -1224,6 +1474,7 @@ pub const Filter = struct {
             .required_exact = self.required_exact,
             .excluded = self.excluded,
             .fast_filter = self.fast_filter,
+            .whole = .{ .context = self, .bits = bitsOpaque },
         };
     }
 
@@ -1635,4 +1886,68 @@ fn inOne(lists: []const []const u8, doc: u32) bool {
         if (it.advance(doc) == doc) return true;
     }
     return false;
+}
+
+test "the documents that pass, all at once, are those that pass one by one" {
+    const allocator = std.testing.allocator;
+    var random_source = std.Random.DefaultPrng.init(7);
+    const random = random_source.random();
+    var builder = try segment.Builder.init(allocator, &.{"name"}, .{});
+    defer builder.deinit();
+    // `full` and `flat` are in every document, the others are missing here and there.
+    try builder.setColumns(&(TestIndex.specs ++ [_]columns.Spec{ .{ .name = "full", .kind = .int }, .{ .name = "flat", .kind = .float } }));
+    const count = 3001;
+    for (0..count) |_| {
+        const lost = random.int(u8);
+        _ = try builder.addWith("", &.{"a"}, &.{
+            if (lost & 1 != 0) .none else .{ .keyword = ([_][]const u8{ "dk", "no", "se", "fj" })[random.uintLessThan(usize, 4)] },
+            if (lost & 6 == 0) .none else .{ .int = @as(i64, random.uintLessThan(u16, 50)) - 20 },
+            if (lost & 24 == 0) .none else .{ .float = if (lost & 24 == 8 and random.boolean()) std.math.nan(f64) else random.float(f64) * 10 },
+            if (lost & 32 != 0) .none else .{ .keywords = &.{ "port", if (random.boolean()) "capital" else "spa" } },
+            if (lost & 192 == 0) .none else .{ .geo = .{ random.float(f64) * 180 - 90, random.float(f64) * 360 - 180 } },
+            .{ .int = random.uintLessThan(u16, 1000) },
+            .{ .float = random.float(f64) * 10 },
+        });
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try segment.Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+
+    const plain = [_][]const u8{
+        "rank != 3",              "rank = 3",           "rank > -5",                       "rank <= 100",                     "rank > 100",                       "rank IN [1, 2, 40]",
+        "rank >= 0 AND rank < 9", "full != 7",          "full > 100",                      "full <= 20",                      "full >= 0",                        "full != 5000",
+        "area != 5",              "area > 2.5",         "area <= 9",                       "area EXISTS",                     "flat > 1",                         "flat <= 8.5",
+        "flat != 1",              "rank EXISTS",        "full EXISTS",                     "at EXISTS",                       "country EXISTS",                   "country = dk",
+        "country != dk",          "country > dk",       "tags IN [port, spa]",             "tags != spa",                     "country STARTS WITH d",            "tags CONTAINS a",
+        "country = nowhere",      "country != nowhere", "geo_radius(at, 50, 10, 3000000)", "geo_radius(at, 89, 10, 5000000)", "geo_radius(at, 0, 179, 9000000)",  "geo_radius(at, 10, 10, 15000000)",
+        "rank = 1.5",             "rank != 1.5",        "geo_box(at, -40, -100, 60, 120)", "geo_box(at, -40, 100, 60, -120)", "geo_radius(at, 10, 10, 19000000)", "geo_polygon(at, 0, 0, 60, 0, 60, 90, 0, 90)",
+        "name HAS a",             "name IS b",          "",
+    };
+    for (0..600) |round| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        if (round < plain.len) {
+            try text.appendSlice(arena.allocator(), plain[round]);
+        } else {
+            // A few of them, put together at random. The last one says nothing by itself.
+            for (0..2 + random.uintLessThan(usize, 3)) |part| {
+                if (part > 0) try text.appendSlice(arena.allocator(), if (random.boolean()) " AND " else " OR ");
+                const one = plain[random.uintLessThan(usize, plain.len - 1)];
+                const other = plain[random.uintLessThan(usize, plain.len - 1)];
+                try text.print(arena.allocator(), "{s}({s} {s} {s})", .{ if (random.boolean()) "NOT " else "", one, if (random.boolean()) "AND" else "OR", other });
+            }
+        }
+        const made = try Filter.init(arena.allocator(), try parse(arena.allocator(), text.items, null), &index);
+        const passing = (try made.bits(arena.allocator(), index.doc_count, null)) orelse continue;
+        try std.testing.expect(passing.whole);
+        try std.testing.expectEqual(@as(usize, (count + 63) / 64), passing.bits.len);
+        for (0..passing.bits.len * 64) |doc| {
+            const wanted = doc < count and made.passes(@intCast(doc));
+            if (wanted == (passing.bits[doc / 64] >> @intCast(doc % 64) & 1 != 0)) continue;
+            std.debug.print("document {d}, filter: {s}\n", .{ doc, text.items });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
