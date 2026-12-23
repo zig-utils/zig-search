@@ -2,12 +2,12 @@
 # Usage: docker build -t zig-search:latest .
 FROM alpine:3.21 AS builder
 
-ARG ZIG_VERSION=0.17.0-dev.1857+3c46da14d
+ARG ZIG_VERSION=0.17.1
 ARG TARGETARCH=amd64
 
 RUN apk add --no-cache curl xz tar
 RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") && \
-    curl -fsSL "https://ziglang.org/builds/zig-${ARCH}-linux-${ZIG_VERSION}.tar.xz" | \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ARCH}-linux-${ZIG_VERSION}.tar.xz" | \
     tar -xJ -C /usr/local --strip-components=1
 
 WORKDIR /src

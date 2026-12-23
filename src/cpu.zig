@@ -117,10 +117,6 @@ fn detectX86() Variant {
     return if (has_sha) .x86_64_v3_sha else .x86_64_v3;
 }
 
-/// `AT_HWCAP` of the Linux kernel's auxiliary vector: where the standard library has it differs
-/// between Zig releases.
-const at_hwcap = 16;
-
 fn aarch64HasSha2() bool {
     if (builtin.cpu.arch != .aarch64) return false;
     switch (builtin.os.tag) {
@@ -128,7 +124,7 @@ fn aarch64HasSha2() bool {
         .macos, .ios, .tvos, .watchos, .visionos => return true,
         .linux => {
             const HWCAP_SHA2: usize = 1 << 6;
-            return std.os.linux.getauxval(at_hwcap) & HWCAP_SHA2 != 0;
+            return std.os.linux.getauxval(std.elf.AT.HWCAP) & HWCAP_SHA2 != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2),
     }
@@ -141,7 +137,7 @@ fn aarch64HasDotProd() bool {
         .macos, .ios, .tvos, .watchos, .visionos => return true,
         .linux => {
             const HWCAP_ASIMDDP: usize = 1 << 20;
-            return std.os.linux.getauxval(at_hwcap) & HWCAP_ASIMDDP != 0;
+            return std.os.linux.getauxval(std.elf.AT.HWCAP) & HWCAP_ASIMDDP != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod),
     }

@@ -387,7 +387,7 @@ bun test ts
 
 ## Requirements
 
-- Zig `0.17.0-dev.1857+3c46da14d` (`pantry install` provides it from `deps.yaml`).
+- Zig `0.17.1` (`pantry install` provides it from `deps.yaml`).
 - Bun 1.3.14 or newer, for the TypeScript binding, compatibility suites, and head-to-head benchmarks.
 
 ## Commands

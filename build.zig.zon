@@ -2,7 +2,7 @@
     .name = .zig_search,
     .version = "0.1.1",
     .fingerprint = 0xf8a00020c730bbf4, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.17.0-dev.1857",
+    .minimum_zig_version = "0.17.1",
 
     // Dependencies come from the pantry registry as tarballs with a hash, never as relative paths,
     // so a fresh clone builds without sibling checkouts. Example:
