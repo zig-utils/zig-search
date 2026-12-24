@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
 
-    const unwind_tables: ?std.builtin.UnwindTables = if (strip) .none else null;
+    const unwind_tables = unwindTables(target, strip);
     const error_tracing: ?bool = if (strip) false else null;
     const omit_frame_pointer: ?bool = if (strip) true else null;
 
@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const http_mod = b.dependency("http", .{ .target = target, .optimize = optimize }).module("http");
     if (strip) {
         http_mod.strip = true;
-        http_mod.unwind_tables = .none;
+        http_mod.unwind_tables = unwind_tables;
         http_mod.error_tracing = false;
         http_mod.omit_frame_pointer = true;
     }
@@ -194,9 +194,16 @@ fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .unwind_tables = if (strip) .none else null,
+        .unwind_tables = unwindTables(target, strip),
         .error_tracing = if (strip) false else null,
         .omit_frame_pointer = if (strip) true else null,
         .imports = &.{.{ .name = "search", .module = lib_mod }},
     });
+}
+
+/// None in what is stripped, but for Windows on ARM: Zig's C runtime does not compile there
+/// without them.
+fn unwindTables(target: std.Build.ResolvedTarget, strip: bool) ?std.builtin.UnwindTables {
+    const needed = target.result.os.tag == .windows and target.result.cpu.arch == .aarch64;
+    return if (strip and !needed) .none else null;
 }
