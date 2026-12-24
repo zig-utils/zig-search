@@ -94,6 +94,16 @@ function check(status: number): void {
 }
 
 const encoder = new TextEncoder()
+
+/** JSON of a value, with the halves of characters that were cut in two (an emoji by `slice`,
+ * say) written as U+FFFD: alone they are not text, and would be refused. */
+function toJson(value: unknown): string {
+  const text = JSON.stringify(value)
+  // Only such halves are written as `\ud…`, so all else is done here.
+  if (text === undefined || !/\\ud[89a-f]/i.test(text)) return text
+  return JSON.stringify(value, (_key, one) => (typeof one === 'string' ? (one as any).toWellFormed() : one))
+}
+
 const decoder = new TextDecoder()
 
 function toCStr(text: string): Uint8Array {
@@ -255,7 +265,7 @@ export class EmbeddedCollection {
 
   put(doc: Record<string, unknown> | Array<Record<string, unknown>>): void {
     const h = this.ensureOpen()
-    const ndjson = Array.isArray(doc) ? doc.map(d => JSON.stringify(d)).join('\n') : JSON.stringify(doc)
+    const ndjson = Array.isArray(doc) ? doc.map(d => toJson(d)).join('\n') : toJson(doc)
     if (ndjson.length === 0) return
     const buf = encoder.encode(ndjson)
     check(getLib().symbols.zig_search_put_v1(h as any, ptr(buf), buf.length))
@@ -290,7 +300,7 @@ export class EmbeddedCollection {
 
   search<T = Record<string, unknown>>(query: SearchQuery = {}): EmbeddedSearchResult<T> {
     const h = this.ensureOpen()
-    const buf = encoder.encode(JSON.stringify(query))
+    const buf = encoder.encode(toJson(query))
     const ptrOut = new BigUint64Array(1)
     const lenOut = new BigUint64Array(1)
     check(getLib().symbols.zig_search_search_v1(h as any, ptr(buf), buf.length, ptr(ptrOut), ptr(lenOut)))

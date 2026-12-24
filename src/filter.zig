@@ -22,6 +22,10 @@
 //! - A document with no value in a column passes no comparison on it. `!=` is exactly the
 //!   opposite of `=`, so it does pass a document with no value.
 //! - In an integer column `true` and `false` are 1 and 0.
+//! - `number(column) >= 5` and `number(column, 5, 7)` read the values of a keyword column as
+//!   numbers, for one that keeps lists of them: it passes when any of its values does.
+//! - A collection reads `id = x`, `id != x` and `id IN [x, y]` as the ids of its documents,
+//!   when it has no column of that name.
 //! - `geo_radius(column, latitude, longitude, metres)` passes points at most that far away.
 //!   `geo_box(column, lat1, lng1, lat2, lng2)` passes points with a latitude between the two
 //!   and a longitude from `lng1` eastwards to `lng2`, so a box may cross the date line.
@@ -72,7 +76,16 @@ pub const Node = union(enum) {
     starts_with: struct { column: []const u8, prefix: []const u8 },
     /// A keyword column having at least one value containing `needle`.
     contains: struct { column: []const u8, needle: []const u8 },
+    /// A keyword column with at least one value that is a number and compares so.
+    number: struct { column: []const u8, op: Op, value: f64 },
+    /// A keyword column with at least one value that is a number from `low` to `high`.
+    number_range: struct { column: []const u8, low: f64, high: f64 },
+    /// Documents someone has already found in each segment, smallest first: see
+    /// `Collection.placeIds`.
+    placed: []const Placed,
 };
+
+pub const Placed = struct { index: *const segment.Segment, docs: []const u32 };
 
 /// A filter that is not yet tied to a segment. `root` is an index into `nodes`, as are the
 /// numbers inside a node.
@@ -236,6 +249,7 @@ const Parser = struct {
             const radius = std.ascii.eqlIgnoreCase(name, "geo_radius");
             const box = std.ascii.eqlIgnoreCase(name, "geo_box");
             const polygon = std.ascii.eqlIgnoreCase(name, "geo_polygon");
+            if (std.ascii.eqlIgnoreCase(name, "number")) return self.numbered();
             if (!radius and !box and !polygon) return error.InvalidFilter;
             try self.advance();
             if (self.token != .word) return error.InvalidFilter;
@@ -267,7 +281,11 @@ const Parser = struct {
                 try self.advance();
             }
             try self.expect(.close);
-            if (radius) return self.add(.{ .geo_radius = .{ .column = column, .centre = .{ numbers[0], numbers[1] }, .metres = numbers[2] } });
+            if (radius) {
+                if (@abs(numbers[0]) > 90) return error.InvalidFilter;
+                // A map that was turned past the date line says 190 for -170.
+                return self.add(.{ .geo_radius = .{ .column = column, .centre = .{ numbers[0], turned(numbers[1]) }, .metres = numbers[2] } });
+            }
             return self.add(.{ .geo_box = .{ .column = column, .from = .{ numbers[0], numbers[1] }, .to = .{ numbers[2], numbers[3] } } });
         }
         if (self.isWord("exists")) {
@@ -311,6 +329,35 @@ const Parser = struct {
         const op = self.token.op;
         try self.advance();
         return self.add(.{ .compare = .{ .column = name, .op = op, .value = try self.literal() } });
+    }
+
+    /// What follows `number`: `(column) > 5` or `(column, 5, 7)`.
+    fn numbered(self: *Parser) Failure!u32 {
+        try self.advance();
+        if (self.token != .word) return error.InvalidFilter;
+        const column = self.token.word;
+        try self.advance();
+        if (self.token == .comma) {
+            try self.advance();
+            const low = try self.finite();
+            try self.expect(.comma);
+            const high = try self.finite();
+            try self.expect(.close);
+            return self.add(.{ .number_range = .{ .column = column, .low = low, .high = high } });
+        }
+        try self.expect(.close);
+        if (self.token != .op) return error.InvalidFilter;
+        const op = self.token.op;
+        try self.advance();
+        return self.add(.{ .number = .{ .column = column, .op = op, .value = try self.finite() } });
+    }
+
+    fn finite(self: *Parser) Failure!f64 {
+        if (self.token != .word) return error.InvalidFilter;
+        const value = std.fmt.parseFloat(f64, self.token.word) catch return error.InvalidFilter;
+        if (!std.math.isFinite(value)) return error.InvalidFilter;
+        try self.advance();
+        return value;
     }
 
     fn literal(self: *Parser) Failure!Literal {
@@ -427,7 +474,7 @@ pub const Filter = struct {
             a_max: f64,
         },
         geo_box: struct { column: *const columns.Column, from: [2]f64, to: [2]f64 },
-        geo_polygon: struct { column: *const columns.Column, vertices: []const [2]f64, box: [2][2]f64 },
+        geo_polygon: struct { column: *const columns.Column, vertices: []const [2]f64, box: [2][2]f64, across: bool },
         /// The documents that pass, smallest first: read once from the words' own lists.
         /// `groups` are those lists, one group for each word: a document that passes is in a
         /// list of every group.
@@ -789,6 +836,7 @@ pub const Filter = struct {
                     .drop_words = false,
                     .split_join = false,
                     .parse_phrases = false,
+                    .parse_syntax = false,
                     .limit = std.math.maxInt(usize),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -847,6 +895,7 @@ pub const Filter = struct {
                     .drop_words = false,
                     .split_join = false,
                     .parse_phrases = false,
+                    .parse_syntax = false,
                     .limit = std.math.maxInt(usize),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -970,10 +1019,15 @@ pub const Filter = struct {
                     min_lng = @min(min_lng, v[1]);
                     max_lng = @max(max_lng, v[1]);
                 }
+                // One over the date line goes on past 180, or -180: 170 to 190.
+                const across = min_lng < -180 or max_lng > 180;
+                const west: f64 = if (!across) min_lng else if (max_lng - min_lng >= 360) -180 else turned(min_lng);
+                const east: f64 = if (!across) max_lng else if (max_lng - min_lng >= 360) 180 else turned(max_lng);
                 return put(arena, tests, .{ .geo_polygon = .{
                     .column = column,
                     .vertices = geo.vertices,
-                    .box = .{ .{ min_lat, min_lng }, .{ max_lat, max_lng } },
+                    .across = across,
+                    .box = .{ .{ min_lat, west }, .{ max_lat, east } },
                 } });
             },
             .starts_with => |sw| {
@@ -984,6 +1038,24 @@ pub const Filter = struct {
                 while (high < column.count and std.mem.startsWith(u8, column.text(high), sw.prefix)) : (high += 1) {}
                 if (low >= high) return put(arena, tests, .none);
                 return put(arena, tests, .{ .keyword = .{ .column = column, .low = low, .high = high } });
+            },
+            .placed => |all| {
+                for (all) |one| {
+                    if (one.index == index and one.docs.len > 0) return put(arena, tests, .{ .docs = .{ .docs = one.docs } });
+                }
+                return put(arena, tests, .none);
+            },
+            .number => |it| {
+                const column = try find(index, it.column);
+                if (column.kind != .keyword) return error.WrongType;
+                // As with `=` and `!=`: exactly the documents the other does not pass.
+                if (it.op == .ne) return put(arena, tests, .{ .not = try numeric(arena, tests, column, .eq, it.value, it.value) });
+                return numeric(arena, tests, column, it.op, it.value, it.value);
+            },
+            .number_range => |it| {
+                const column = try find(index, it.column);
+                if (column.kind != .keyword) return error.WrongType;
+                return numeric(arena, tests, column, null, it.low, it.high);
             },
             .contains => |ct| {
                 const column = try find(index, ct.column);
@@ -1001,6 +1073,21 @@ pub const Filter = struct {
                 return put(arena, tests, .{ .keyword_set = .{ .column = column, .values = nums.items } });
             },
         }
+    }
+
+    /// The values of a keyword column that are numbers and compare so with `low`, or without
+    /// an `op` are from `low` to `high`.
+    fn numeric(arena: Allocator, tests: *std.ArrayList(Test), column: *const columns.Column, op: ?Op, low: f64, high: f64) (Error || Allocator.Error)!u32 {
+        var found: std.ArrayList(u32) = .empty;
+        for (0..column.count) |i| {
+            const id: u32 = @intCast(i);
+            const value = std.fmt.parseFloat(f64, column.text(id)) catch continue;
+            const passes_it = if (op) |how| holds(f64, value, how, low) else value >= low and value <= high;
+            if (passes_it) try found.append(arena, id);
+        }
+        if (found.items.len == 0) return put(arena, tests, .none);
+        if (found.items.len == 1) return put(arena, tests, .{ .keyword = .{ .column = column, .low = found.items[0], .high = found.items[0] + 1 } });
+        return put(arena, tests, .{ .keyword_set = .{ .column = column, .values = found.items } });
     }
 
     fn comparison(arena: Allocator, tests: *std.ArrayList(Test), column: *const columns.Column, op: Op, value: Literal) (Error || Allocator.Error)!u32 {
@@ -1172,7 +1259,9 @@ pub const Filter = struct {
             .geo_polygon => |it| {
                 const point = it.column.geo(doc) orelse return false;
                 if (!inBox(point, it.box[0], it.box[1])) return false;
-                return pointInPolygon(point, it.vertices);
+                if (pointInPolygon(point, it.vertices)) return true;
+                return it.across and (pointInPolygon(.{ point[0], point[1] + 360 }, it.vertices) or
+                    pointInPolygon(.{ point[0], point[1] - 360 }, it.vertices));
             },
         }
     }
@@ -1488,6 +1577,12 @@ fn clampGeoI32(scaled: f64, lo: i32, hi: i32) i32 {
     if (std.math.isNan(scaled) or scaled <= @as(f64, @floatFromInt(lo))) return lo;
     if (scaled >= @as(f64, @floatFromInt(hi))) return hi;
     return @intFromFloat(scaled);
+}
+
+/// The same longitude between -180 and 180.
+pub fn turned(longitude: f64) f64 {
+    if (@abs(longitude) <= 180) return longitude;
+    return @mod(longitude + 180, 360) - 180;
 }
 
 /// Ray-casting point-in-polygon test in `(lat, lng)` degrees (including boundary tolerance).

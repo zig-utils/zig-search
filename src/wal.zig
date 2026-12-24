@@ -8,8 +8,9 @@
 //!
 //! A process can die part-way through a write, which leaves a record cut short or half old
 //! bytes at the end of the file. Reading stops at the first record that is not whole and
-//! right, and the file is cut there before anything is added. Nothing after a bad record is
-//! used, wherever it is.
+//! right, and the file is cut there before anything is added. When whole records follow a bad
+//! one the log was damaged, not cut short: `Reader.resumeAfter` finds them. See
+//! `Collection.open`, which reads those too and keeps the log as it was found.
 const std = @import("std");
 const power = @import("power.zig");
 const Allocator = std.mem.Allocator;
@@ -60,6 +61,28 @@ pub const Reader = struct {
         const kind = std.enums.fromInt(Kind, rest[8]) orelse return null;
         self.good += head_len + len;
         return .{ .kind = kind, .payload = rest[head_len .. head_len + len] };
+    }
+
+    /// Goes on at the next whole record after the bad one that `next` stopped at. False when
+    /// none follows, as after a write that was cut short: then nothing has moved.
+    pub fn resumeAfter(self: *Reader) bool {
+        var at = self.good + 1;
+        while (at + head_len <= self.bytes.len) : (at += 1) {
+            const head = self.bytes[at..];
+            const kind = std.enums.fromInt(Kind, head[8]) orelse continue;
+            const len = std.mem.readInt(u32, head[0..4], .little);
+            if (len > max_payload or head.len - head_len < len) continue;
+            const payload = head[head_len..][0..len];
+            // Told by sight first, so that few places are worth a hash.
+            const likely = switch (kind) {
+                .put => len >= 2 and payload[0] == '{' and payload[len - 1] == '}',
+                .delete => len > 0 and len <= 4096,
+            };
+            if (!likely or check(head[8], payload) != std.mem.readInt(u32, head[4..8], .little)) continue;
+            self.good = at;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -200,6 +223,9 @@ test "records come back, and a cut or damaged end is left out" {
     var damaged_reader = try Reader.init(damaged);
     _ = damaged_reader.next().?;
     try std.testing.expect(damaged_reader.next() == null);
+    // What follows is an empty payload, which is no document.
+    try std.testing.expect(!damaged_reader.resumeAfter());
+    try std.testing.expectEqual(ends[1], damaged_reader.good);
     try std.testing.expectError(error.CorruptLog, Reader.init("ZWAL"));
 
     // Opened again after the first record, the rest is gone and new records follow it.

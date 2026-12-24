@@ -1292,8 +1292,9 @@ pub const SearchOptions = struct {
     /// A word needs at least this many characters to be allowed one typo, or two.
     min_len_one_typo: u8 = 4,
     min_len_two_typos: u8 = 7,
-    /// Typos are looked for only when the query has fewer matches than this without them (or
-    /// fewer than `limit`, if that is smaller). 1 means: only when nothing matches as typed.
+    /// Typos are looked for only when the query has fewer matches than this without them,
+    /// however few are asked for: every page is of the same list. 1 means: only when nothing
+    /// matches as typed.
     typos_below: usize = 1,
     /// When no document matches every word, try again without the last word, and so on.
     drop_words: bool = true,
@@ -1361,6 +1362,9 @@ pub const DocExplain = struct {
     words: []const WordExplain,
 };
 
+/// The most a query may have of what is between its ` OR `s. Each is a search of its own.
+pub const max_alternatives = 64;
+
 /// Splits a query string on top-level uppercase ` OR ` operators outside quotes.
 /// Returns a 1-element slice `{text}` when no top-level ` OR ` is present.
 pub fn splitOrClauses(arena: Allocator, text: []const u8) ![]const []const u8 {
@@ -1384,6 +1388,7 @@ pub fn splitOrClauses(arena: Allocator, text: []const u8) ![]const []const u8 {
         {
             const clause = std.mem.trim(u8, text[start..i], " \t\r\n");
             if (clause.len > 0) try clauses.append(arena, clause);
+            if (clauses.items.len >= max_alternatives) return error.TooComplex;
             i += 4;
             start = i;
             continue;
@@ -2248,12 +2253,20 @@ pub const Segment = struct {
                 if (has_alnum and all_valid) {
                     const lower = try arena.alloc(u8, raw.len);
                     for (raw, lower) |b, *slot| slot.* = std.ascii.toLower(b);
+                    var asked: []const u8 = "";
+                    const before_marks = std.mem.trimEnd(u8, raw, "?");
+                    if (before_marks.len < raw.len and std.mem.indexOfAny(u8, before_marks, "*?") == null) {
+                        var itself = analysis.Tokenizer.init(before_marks, self.config);
+                        if (itself.next(&buf)) |token| asked = try arena.dupe(u8, token.text);
+                        if (itself.next(&buf) != null) asked = "";
+                    }
                     const w = Word{
                         .text = lower,
                         .chars = charCount(lower),
                         .typos = 0,
                         .field_mask = field_mask,
                         .wildcard = true,
+                        .asked = asked,
                     };
                     if (is_negated) {
                         if (excluded.items.len < max_query_words) try excluded.append(arena, w);
@@ -2303,7 +2316,9 @@ pub const Segment = struct {
 
         var searched: std.ArrayList(*const Field) = .empty;
         if (options.fields.len == 0) {
-            for (self.fields) |*candidate| try searched.append(arena, candidate);
+            // An index can come to have more fields than a search takes, one new name in a
+            // document at a time. Then it searches the first of them.
+            for (self.fields[0..@min(self.fields.len, max_search_fields)]) |*candidate| try searched.append(arena, candidate);
         } else {
             for (options.fields) |name| {
                 if (self.field(name)) |found| try searched.append(arena, found);
@@ -2326,19 +2341,28 @@ pub const Segment = struct {
                 const q1 = std.mem.indexOfScalarPos(u8, query, pos, '"');
                 var plain_end = q1 orelse query.len;
                 var phrase_field_mask: u64 = 0;
+                // Whether the phrase is one to leave out: `-"new york"` or `-title:"new york"`.
+                var negated = false;
                 if (q1) |open_idx| {
                     // Check if immediately preceded by `field:` (e.g., `title:"new york"`).
                     if (options.parse_syntax and open_idx > pos and query[open_idx - 1] == ':') {
                         var fs = open_idx - 1;
                         while (fs > pos and !std.ascii.isWhitespace(query[fs - 1])) fs -= 1;
-                        const fname = query[fs .. open_idx - 1];
+                        const minus = query[fs] == '-' and (fs == 0 or std.ascii.isWhitespace(query[fs - 1]));
+                        const fname = query[fs + @intFromBool(minus) .. open_idx - 1];
                         for (searched.items, 0..) |sf, fi| {
                             if (std.mem.eql(u8, sf.name, fname)) {
                                 phrase_field_mask = @as(u64, 1) << @intCast(fi);
                                 plain_end = fs;
+                                negated = minus;
                                 break;
                             }
                         }
+                    } else if (options.parse_syntax and open_idx > pos and query[open_idx - 1] == '-' and
+                        (open_idx == 1 or std.ascii.isWhitespace(query[open_idx - 2])))
+                    {
+                        negated = true;
+                        plain_end = open_idx - 1;
                     }
                 }
                 if (plain_end > pos) {
@@ -2360,12 +2384,17 @@ pub const Segment = struct {
                     after_close = d_end;
                 }
                 const inner = query[open_idx + 1 .. close_idx];
-                const before_count = words.items.len;
+                const into = if (negated) &excluded else &words;
+                const before_count = into.items.len;
                 var tokenizer = analysis.Tokenizer.init(inner, self.config);
                 while (tokenizer.next(&buf)) |token| {
-                    if (words.items.len == max_query_words) break;
+                    if (into.items.len == max_query_words) {
+                        // Half a phrase would leave out more than was asked.
+                        if (negated) into.shrinkRetainingCapacity(before_count);
+                        break;
+                    }
                     const chars = charCount(token.text);
-                    try words.append(arena, .{
+                    try into.append(arena, .{
                         .text = try arena.dupe(u8, token.text),
                         .chars = chars,
                         .typos = 0,
@@ -2373,10 +2402,10 @@ pub const Segment = struct {
                         .phrase_slop = phrase_slop,
                         .field_mask = phrase_field_mask,
                     });
-                    last_quoted = true;
+                    if (!negated) last_quoted = true;
                 }
-                const added = words.items.len - before_count;
-                if (added >= 2) has_phrases = true;
+                const added = into.items.len - before_count;
+                if (added >= 2 and !negated) has_phrases = true;
                 if (added > 0 and next_group < 255) next_group += 1;
                 pos = after_close;
             }
@@ -2894,7 +2923,7 @@ pub const Segment = struct {
     pub fn typed(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !?Typed {
         const ready = (try self.prepare(arena, query, options)) orelse return null;
         if (ready.has_phrases or ready.excluded.len > 0) return null;
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning, .infix = options.infix, .infix_modes = options.infix_modes };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .tuning = options.tuning, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, ready.words.len);
         var fewest: u64 = std.math.maxInt(u64);
         var more_ways = options.split_join;
@@ -2913,6 +2942,13 @@ pub const Segment = struct {
         return .{ .found = found, .fewest = fewest, .enough = if (more_ways) @max(options.typos_below, 1) else 1 };
     }
 
+    /// Whether the query has phrases, or words to leave out: `matching`, `countMatching` and
+    /// `typed` do not answer those, and only a search says what matches them.
+    pub fn onlySearched(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions) !bool {
+        const ready = (try self.prepare(arena, query, options)) orelse return false;
+        return ready.has_phrases or ready.excluded.len > 0;
+    }
+
     /// How well each of `docs` matches the query as typed: what `search` gives a document it
     /// finds that way. Every one of them must match it so, as the documents of `matching` do.
     pub fn scoresOf(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, docs: []const u32) ![]Score {
@@ -2920,7 +2956,7 @@ pub const Segment = struct {
         if (docs.len == 0) return scores;
         const ready = (try self.prepare(arena, query, options)).?;
         const n = ready.words.len;
-        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = docs.len, .rules = options.rules, .tuning = options.tuning, .infix = options.infix, .infix_modes = options.infix_modes };
+        var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = docs.len, .rules = options.rules, .tuning = options.tuning, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes };
         const found = try arena.alloc([]const Source, n);
         for (found, ready.words) |*slot, word| slot.* = try searcher.sources(word, .without_typos);
         const main = try Intersection.init(arena, found, null, false);
@@ -2943,10 +2979,7 @@ pub const Segment = struct {
             }
         }.lessThan);
         for (order) |place| {
-            for (main.unions[0..n]) |*word_union| {
-                const reached = word_union.advance(docs[place]);
-                std.debug.assert(reached == docs[place]);
-            }
+            for (main.unions[0..n]) |*word_union| _ = word_union.advance(docs[place]);
             scores[place] = try scorer.score(docs[place]);
         }
         return scores;
@@ -3049,11 +3082,25 @@ pub const Segment = struct {
     pub fn countAsTypedUpTo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, target: usize) !usize {
         if (target == 0) return 0;
         const ready = (try self.prepare(arena, query, options)) orelse return 0;
-        if (ready.has_phrases or ready.excluded.len > 0) return 0;
         if (options.allow) |allow| {
             for (allow.required) |group| {
                 if (group.len == 0) return 0;
             }
+        }
+        if (ready.has_phrases or ready.excluded.len > 0) {
+            // Lists alone do not say which documents those are: a search does.
+            const kept = if (options.stage) |stage| switch (stage.part) {
+                .all => true,
+                .first => |kept| kept > 0 and kept < ready.words.len,
+                .without => |left_out| ready.words.len > 1 and left_out < ready.words.len,
+                .subset => |indices| indices.len > 0 and indices.len < ready.words.len,
+                .one_out => false,
+            } else false;
+            if (!kept) return 0;
+            var whole = options;
+            whole.limit = target;
+            whole.max_score_key = std.math.maxInt(u64);
+            return (try self.search(arena, query, whole)).docs.len;
         }
         var words: []const Word = ready.words;
         if (options.stage) |stage| switch (stage.part) {
@@ -3157,7 +3204,27 @@ pub const Segment = struct {
                 .infix_modes = options.infix_modes,
             };
             var any_excluded = false;
-            for (ready.excluded) |ew| {
+            var next_excluded: usize = 0;
+            while (next_excluded < ready.excluded.len) {
+                const at = next_excluded;
+                const ew = ready.excluded[at];
+                next_excluded += 1;
+                if (ew.phrase_group != 0) {
+                    while (next_excluded < ready.excluded.len and ready.excluded[next_excluded].phrase_group == ew.phrase_group) next_excluded += 1;
+                }
+                if (next_excluded - at > 1) {
+                    // Only the documents with these words next to each other.
+                    var phrase = probe;
+                    phrase.words = ready.excluded[at..next_excluded];
+                    phrase.has_phrases = true;
+                    phrase.limit = std.math.maxInt(usize);
+                    phrase.stop = options.stop;
+                    for ((try phrase.run(.without_typos)).docs) |d| {
+                        bits[d >> 6] |= @as(u64, 1) << @truncate(d);
+                        any_excluded = true;
+                    }
+                    continue;
+                }
                 const srcs = try probe.sources(ew, .without_typos);
                 for (srcs) |src| {
                     var it = postings.Iterator.init(src.list);
@@ -3547,13 +3614,24 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     var typed: ?Searcher.Pass = null;
     // Looking with typos finds what matches as typed as well.
     if (as_typed == .not_tried or !any_typos) {
+        var counting = searcher;
         const pass = try searcher.run(.without_typos);
-        const cut = if (options.stop) |stop| stop.hit else false;
-        if (!more_ways or pass.matched >= @min(options.typos_below, options.limit) or cut) {
+        var cut = if (options.stop) |stop| stop.hit else false;
+        var enough = !more_ways or pass.matched >= options.typos_below;
+        // A search that stopped when the page was full has not seen how many match: one for
+        // as many as it takes does. No count is enough when there are fewer documents.
+        if (!enough and !pass.finished and !cut and options.typos_below <= doc_count) {
+            counting.limit = options.typos_below;
+            counting.max_score_key = std.math.maxInt(u64);
+            counting.tie = null;
+            enough = (try counting.run(.without_typos)).matched >= options.typos_below;
+            cut = if (options.stop) |stop| stop.hit else false;
+        }
+        if (enough or cut) {
             return .{
                 .docs = pass.docs,
                 .scores = pass.scores,
-                .exhaustive = !cut and pass.finished and pass.matched <= options.limit and (!more_ways or pass.matched >= options.typos_below),
+                .exhaustive = !cut and enough and pass.finished and pass.matched <= options.limit,
             };
         }
         typed = pass;
@@ -3569,9 +3647,10 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
         const n = words.len;
         // Two neighbours written as one word.
         for (0..n -| 1) |i| {
+            if (words[i].alone() or words[i + 1].alone() or words[i].field_mask != words[i + 1].field_mask) continue;
             const text = try std.mem.concat(arena, u8, &.{ words[i].text, words[i + 1].text });
             if (text.len > analysis.max_token_len) continue;
-            const joined = Word{ .text = text, .chars = words[i].chars + words[i + 1].chars, .typos = 0, .as_prefix = words[i + 1].as_prefix };
+            const joined = Word{ .text = text, .chars = words[i].chars + words[i + 1].chars, .typos = 0, .as_prefix = words[i + 1].as_prefix, .field_mask = words[i].field_mask };
             if (!known(fields, joined, options)) continue;
             const other = try arena.alloc(Word, n - 1);
             @memcpy(other[0..i], words[0..i]);
@@ -3581,14 +3660,15 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
         }
         // One word written as two.
         if (n < max_query_words) for (words, 0..) |word, i| {
+            if (word.alone()) continue;
             var at: usize = 0;
             var chars: usize = 0;
             while (true) {
                 at += std.unicode.utf8ByteSequenceLength(word.text[at]) catch 1;
                 chars += 1;
                 if (at >= word.text.len) break;
-                const left = Word{ .text = word.text[0..at], .chars = chars, .typos = 0 };
-                const right = Word{ .text = word.text[at..], .chars = word.chars -| chars, .typos = 0, .as_prefix = word.as_prefix };
+                const left = Word{ .text = word.text[0..at], .chars = chars, .typos = 0, .field_mask = word.field_mask };
+                const right = Word{ .text = word.text[at..], .chars = word.chars -| chars, .typos = 0, .as_prefix = word.as_prefix, .field_mask = word.field_mask };
                 if (!known(fields, left, options) or !known(fields, right, options)) continue;
                 const other = try arena.alloc(Word, n + 1);
                 @memcpy(other[0..i], words[0..i]);
@@ -3642,6 +3722,7 @@ fn otherWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fie
 /// Whether any searched field has a term this word can match as typed.
 fn known(fields: []const *const Segment.Field, word: Word, options: SearchOptions) bool {
     for (fields, 0..) |candidate, i| {
+        if (word.field_mask != 0 and word.field_mask & (@as(u64, 1) << @intCast(i)) == 0) continue;
         if (candidate.dictionary.get(word.text) != null) return true;
         if (word.as_prefix) {
             if (word.chars <= 2) {
@@ -3766,6 +3847,15 @@ const Word = struct {
     field_mask: u64 = 0,
     /// True when `text` is a glob pattern (`*`/`?`) evaluated with `fst.Wildcard`.
     wildcard: bool = false,
+    /// For a pattern that is a word with a question mark behind it: the word itself, which is
+    /// found too, because that is how a question ends.
+    asked: []const u8 = "",
+
+    /// Whether the word stands as it was written: a pattern, or in quotes. No space is taken
+    /// out beside it or put into it.
+    fn alone(self: Word) bool {
+        return self.wildcard or self.phrase_group != 0;
+    }
 };
 
 /// One posting list a word can match through, and what kind of match it is.
@@ -3884,6 +3974,9 @@ const Searcher = struct {
             const rank: u8 = @intCast(i);
             if (word.wildcard) {
                 if (which != .only_typos) {
+                    if (word.asked.len > 0) if (candidate.dictionary.get(word.asked)) |offset| {
+                        try self.addEntry(&found, candidate, offset, .{ .list = undefined, .rank = rank, .typos = 0, .exact = true });
+                    };
                     const wc = fst.Wildcard.init(word.text) orelse continue;
                     var stream = candidate.dictionary.search(&wc);
                     while (stream.next()) |entry| {
@@ -5115,6 +5208,8 @@ const Searcher = struct {
             }
             pass.matched += 1;
             const key = if (score) |it| it.keyBy(self.rules) else std.math.maxInt(u64);
+            // Dropped for what other segments have: no page further on is to count on it.
+            if (key >= score_cap) pass.finished = false;
             if (key < score_cap) {
                 const item = Hit{ .key = key, .doc = candidate, .score = score.? };
                 if (use_unbounded) {
@@ -5467,6 +5562,11 @@ const Scorer = struct {
         for (self.unions, self.matches, self.in_fields) |*word_union, *matches, *in_fields| {
             matches.clearRetainingCapacity();
             try word_union.collect(doc, 0, matches, self.arena);
+            if (matches.items.len == 0) {
+                in_fields.* = 0;
+                result.missing +|= 1;
+                continue;
+            }
             var fewest: u8 = 255;
             for (matches.items) |index| fewest = @min(fewest, word_union.sources[index].typos);
             var kept: usize = 0;

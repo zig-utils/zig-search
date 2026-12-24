@@ -81,7 +81,7 @@ fn fuzzTokenizer(random: std.Random, iterations: usize) !void {
     // Bytes that make interesting UTF-8: ASCII, lead bytes, continuation bytes and invalid ones.
     const alphabet = "aZ09 -'.,\t\n\xC3\xA9\xC5\x81\xE6\x9D\xB1\xF0\x9F\x98\x80\xCC\x81\xFF\xC0\xED\xA0\x80\xEF\xBC\xA1";
 
-    const stems = [_]search.stemmer.Language{ .none, .english, .french, .german, .spanish, .italian, .portuguese, .dutch };
+    const stems = [_]search.stemmer.Language{ .none, .english, .french, .german, .spanish, .italian, .portuguese, .dutch, .french_1, .spanish_1, .portuguese_1 };
     for (0..iterations) |_| {
         const len = random.uintLessThan(usize, input.len + 1);
         if (random.boolean()) {
@@ -392,7 +392,7 @@ fn slowSearch(
     var typed: std.ArrayList(Ranked) = .empty;
     try slowMatches(arena, docs, order, words, last_is_prefix, options, false, 0, &typed);
     std.mem.sort(Ranked, typed.items, {}, Ranked.before);
-    if (typed.items.len >= @min(options.typos_below, options.limit)) return typed;
+    if (typed.items.len >= options.typos_below) return typed;
 
     var all: std.ArrayList(Ranked) = .empty;
     try slowMatches(arena, docs, order, words, last_is_prefix, options, true, 0, &all);
@@ -588,12 +588,16 @@ fn fuzzSegment(allocator: std.mem.Allocator, random: std.Random, iterations: usi
                 .fields = names[0..order.len],
             };
             const result = try segment.search(arena, text.items, options);
+            errdefer std.debug.print("query `{s}` in fields {any}, {any}\nfound {any}\n", .{ text.items, order, options, result.docs });
 
             const ranked = try slowQuery(arena, docs, order, query_words[0..n], options);
             const expected = ranked.items[0..@min(ranked.items.len, options.limit)];
             if (result.docs.len != expected.len) return error.FuzzSegmentCount;
             for (expected, result.docs, result.scores) |want, doc, score| {
-                if (want.doc != doc) return error.FuzzSegmentOrder;
+                if (want.doc != doc) {
+                    std.debug.print("wanted {any}\nhas `{s}`, wanted {any} `{s}`\n", .{ score, kept[doc], want, kept[want.doc] });
+                    return error.FuzzSegmentOrder;
+                }
                 if (want.key != score.keyBy(options.rules)) {
                     std.debug.print("query '{s}' prefix={} typos={} below={} drop={} sj={} fields={d} doc={d}\n want {any}\n got  {any}\n", .{ text.items, options.prefix, options.typos, options.typos_below, options.drop_words, options.split_join, order.len, doc, want.score, score });
                     for (order) |f| {
@@ -1310,7 +1314,6 @@ fn fuzzQuery(arena: std.mem.Allocator, random: std.Random, segment: *const segme
     if (n > 0) {
         var unlimited = options.search;
         unlimited.limit = std.math.maxInt(usize);
-        unlimited.typos_below = @min(unlimited.typos_below, @max(page_end, 1));
         fuzz_allowed = allowed;
         defer fuzz_allowed = null;
         all = try slowQuery(arena, docs, order, query_words[0..n], unlimited);

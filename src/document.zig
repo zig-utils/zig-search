@@ -20,6 +20,16 @@ pub const Schema = struct {
     /// How text is split into words, for documents and for queries alike.
     text: analysis.Config = .{},
 
+    /// Names are kept with their length in two bytes, and there is no use for long ones.
+    pub const max_name = 1024;
+
+    pub fn checkNames(self: Schema) error{NameTooLong}!void {
+        if (self.id.len > max_name or self.text.separators.len > max_name or self.text.index_symbols.len > max_name) return error.NameTooLong;
+        for (self.fields) |name| if (name.len > max_name) return error.NameTooLong;
+        for (self.columns) |spec| if (spec.name.len > max_name) return error.NameTooLong;
+        for (self.vectors) |spec| if (spec.name.len > max_name) return error.NameTooLong;
+    }
+
     /// A copy that owns its names.
     pub fn dupe(self: Schema, arena: Allocator) !Schema {
         const fields = try arena.alloc([]const u8, self.fields.len);
@@ -85,7 +95,33 @@ pub const Read = struct {
     mistyped: usize,
 };
 
-pub const Error = error{NotAnObject} || Allocator.Error;
+pub const Error = error{ NotAnObject, TooDeep } || Allocator.Error;
+
+/// Lists and objects are read this deep inside one another and no deeper. A document that
+/// goes further is refused before it is logged; one that is in a log already is read as if
+/// what is below were not there.
+pub const max_depth = 100;
+
+/// Whether lists and objects in `json` are more than `most` deep in one another.
+pub fn nestedDeeper(json: []const u8, most: usize) bool {
+    var depth: usize = 0;
+    var at: usize = 0;
+    while (at < json.len) : (at += 1) switch (json[at]) {
+        '{', '[' => {
+            depth += 1;
+            if (depth > most) return true;
+        },
+        '}', ']' => depth -|= 1,
+        '"' => {
+            at += 1;
+            while (at < json.len and json[at] != '"') : (at += 1) {
+                if (json[at] == '\\') at += 1;
+            }
+        },
+        else => {},
+    };
+    return false;
+}
 
 /// What the schema takes from a document. Everything returned lives in `scratch`, or is part
 /// of `json`.
@@ -98,6 +134,66 @@ pub fn readSlow(scratch: Allocator, schema: Schema, json: []const u8) Error!Read
     return readWith(scratch, schema, json, false);
 }
 
+/// What is left of an object with only what `include` names (all of it when that is empty)
+/// and nothing `exclude` does. A name is of a member, `title`; of one inside another,
+/// `user.email`, in every item where that is a list; or, ending in `*`, of all that start so.
+/// `path` is where the object itself is, with a dot after it, or empty.
+pub fn shaped(arena: Allocator, object: std.json.ObjectMap, path: []const u8, include: []const []const u8, exclude: []const []const u8) Allocator.Error!std.json.ObjectMap {
+    var out: std.json.ObjectMap = .empty;
+    if (std.mem.count(u8, path, ".") > max_depth) return out;
+    var members = object.iterator();
+    while (members.next()) |member| {
+        const name = try std.mem.concat(arena, u8, &.{ path, member.key_ptr.* });
+        if (namedIn(exclude, name)) continue;
+        const whole = include.len == 0 or namedIn(include, name);
+        if (!whole and !namesWithin(include, name)) continue;
+        if (whole and !namesWithin(exclude, name)) {
+            try out.put(arena, member.key_ptr.*, member.value_ptr.*);
+            continue;
+        }
+        const inner = try std.mem.concat(arena, u8, &.{ name, "." });
+        const inside: []const []const u8 = if (whole) &.{} else include;
+        switch (member.value_ptr.*) {
+            .object => |it| {
+                const part = try shaped(arena, it, inner, inside, exclude);
+                if (whole or part.count() > 0) try out.put(arena, member.key_ptr.*, .{ .object = part });
+            },
+            .array => |items| {
+                var parts = std.json.Array.init(arena);
+                var any = false;
+                for (items.items) |item| {
+                    if (item != .object) {
+                        if (whole) try parts.append(item);
+                        continue;
+                    }
+                    const part = try shaped(arena, item.object, inner, inside, exclude);
+                    any = any or part.count() > 0;
+                    if (whole or part.count() > 0) try parts.append(.{ .object = part });
+                }
+                if (whole or any) try out.put(arena, member.key_ptr.*, .{ .array = parts });
+            },
+            else => if (whole) try out.put(arena, member.key_ptr.*, member.value_ptr.*),
+        }
+    }
+    return out;
+}
+
+fn namedIn(list: []const []const u8, name: []const u8) bool {
+    for (list) |one| {
+        if (std.mem.eql(u8, one, name)) return true;
+        if (std.mem.endsWith(u8, one, "*") and std.mem.startsWith(u8, name, one[0 .. one.len - 1])) return true;
+    }
+    return false;
+}
+
+/// Whether any of `list` is of something inside what `name` is of.
+fn namesWithin(list: []const []const u8, name: []const u8) bool {
+    for (list) |one| {
+        if (one.len > name.len and one[name.len] == '.' and std.mem.startsWith(u8, one, name)) return true;
+    }
+    return false;
+}
+
 /// Traverses a dot-separated path (e.g. `author.address.city` or `items.name`) inside a JSON
 /// object, falling back from a literal flat key to nested object/array traversal. When traversing
 /// through a JSON array of objects, matching leaf values from every element are collected into
@@ -106,10 +202,11 @@ pub fn getPath(scratch: Allocator, root: std.json.Value, path: []const u8) Alloc
     if (root != .object) return null;
     if (root.object.get(path)) |direct| return direct;
     if (std.mem.indexOfScalar(u8, path, '.') == null) return null;
-    return getPathRec(scratch, root, path);
+    return getPathRec(scratch, root, path, 0);
 }
 
-fn getPathRec(scratch: Allocator, current: std.json.Value, path: []const u8) Allocator.Error!?std.json.Value {
+fn getPathRec(scratch: Allocator, current: std.json.Value, path: []const u8, depth: usize) Allocator.Error!?std.json.Value {
+    if (depth > max_depth) return null;
     switch (current) {
         .object => |obj| {
             if (obj.get(path)) |direct| return direct;
@@ -117,12 +214,12 @@ fn getPathRec(scratch: Allocator, current: std.json.Value, path: []const u8) All
             const head = path[0..dot];
             const tail = path[dot + 1 ..];
             const next = obj.get(head) orelse return null;
-            return getPathRec(scratch, next, tail);
+            return getPathRec(scratch, next, tail, depth + 1);
         },
         .array => |arr| {
             var collected = std.json.Array.init(scratch);
             for (arr.items) |item| {
-                const sub = try getPathRec(scratch, item, path) orelse continue;
+                const sub = try getPathRec(scratch, item, path, depth + 1) orelse continue;
                 switch (sub) {
                     .array => |nested| try collected.appendSlice(nested.items),
                     .null => {},
@@ -209,6 +306,11 @@ fn vectorValue(scratch: Allocator, dims: u16, maybe_value: ?std.json.Value, mist
             return null;
         }
         slot.* = @floatCast(num);
+        // Too large for what is kept.
+        if (!std.math.isFinite(slot.*)) {
+            mistyped.* += 1;
+            return null;
+        }
     }
     return out;
 }
@@ -225,6 +327,7 @@ pub fn idOf(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Erro
 pub fn validateId(scratch: Allocator, schema: Schema, json: []const u8) Error!?[]const u8 {
     var members = [1]?std.json.Value{null};
     if (try quickMembers(scratch, .{ .id = schema.id, .fields = &.{} }, json, &members, &.{}, &.{})) return idText(scratch, members[0]);
+    if (nestedDeeper(json, max_depth)) return error.TooDeep;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotAnObject,
@@ -867,19 +970,27 @@ fn columnValue(scratch: Allocator, kind: columns.Kind, maybe_value: ?std.json.Va
     switch (kind) {
         .int => switch (value) {
             .integer => |number| return .{ .int = number },
+            // `5.0` is a whole number, however it is written.
+            .float => |number| if (@trunc(number) == number and @abs(number) <= 9007199254740992) return .{ .int = @intFromFloat(number) },
             .bool => |yes| return .{ .int = @intFromBool(yes) },
-            .array => |items| if (items.items.len == 1) return columnValue(scratch, kind, items.items[0], mistyped),
+            .array => |items| if (items.items.len == 1 and items.items[0] != .array) return columnValue(scratch, kind, items.items[0], mistyped),
             else => {},
         },
         .float => switch (value) {
             .integer => |number| return .{ .float = @floatFromInt(number) },
             .float => |number| return .{ .float = number },
-            .array => |items| if (items.items.len == 1) return columnValue(scratch, kind, items.items[0], mistyped),
+            // More digits than an integer has.
+            .number_string => |text| if (std.fmt.parseFloat(f64, text)) |number| {
+                if (std.math.isFinite(number)) return .{ .float = number };
+            } else |_| {},
+            .array => |items| if (items.items.len == 1 and items.items[0] != .array) return columnValue(scratch, kind, items.items[0], mistyped),
             else => {},
         },
         .keyword => switch (value) {
             .string => |text| return .{ .keyword = text },
             .integer => |number| return .{ .keyword = try std.fmt.allocPrint(scratch, "{d}", .{number}) },
+            .float => |number| return .{ .keyword = try std.fmt.allocPrint(scratch, "{d}", .{number}) },
+            .number_string => |text| return .{ .keyword = text },
             .bool => |yes| return .{ .keyword = if (yes) "true" else "false" },
             .array => |items| {
                 var texts: std.ArrayList([]const u8) = .empty;
@@ -922,19 +1033,25 @@ fn numberOf(value: std.json.Value) ?f64 {
     };
 }
 
-/// Appends every leaf text value inside an array or nested object, one per line.
-fn appendNestedText(scratch: Allocator, text: *std.ArrayList(u8), value: std.json.Value) Allocator.Error!void {
+/// Appends every leaf text value inside an array or nested object, one per line. Whole
+/// numbers are text too, as they are outside one; fractions only as members of an object: a
+/// list of them is a vector or a place, and nobody types those.
+fn appendNestedText(scratch: Allocator, text: *std.ArrayList(u8), value: std.json.Value, in_list: bool, depth: usize) Allocator.Error!void {
+    if (depth > max_depth) return;
     switch (value) {
+        .integer => |number| try text.print(scratch, "{d}\n", .{number}),
+        .number_string => |digits| if (!in_list) try text.print(scratch, "{s}\n", .{digits}),
+        .float => |number| if (!in_list) try text.print(scratch, "{d}\n", .{number}),
         .string => |s| {
             try text.appendSlice(scratch, s);
             try text.append(scratch, '\n');
         },
         .array => |items| {
-            for (items.items) |item| try appendNestedText(scratch, text, item);
+            for (items.items) |item| try appendNestedText(scratch, text, item, true, depth + 1);
         },
         .object => |obj| {
             var it = obj.iterator();
-            while (it.next()) |entry| try appendNestedText(scratch, text, entry.value_ptr.*);
+            while (it.next()) |entry| try appendNestedText(scratch, text, entry.value_ptr.*, false, depth + 1);
         },
         else => {},
     }
@@ -951,7 +1068,7 @@ fn textOf(scratch: Allocator, maybe_value: ?std.json.Value) Allocator.Error![]co
         .float => |number| try std.fmt.allocPrint(scratch, "{d}", .{number}),
         .array, .object => joined: {
             var text: std.ArrayList(u8) = .empty;
-            try appendNestedText(scratch, &text, value);
+            try appendNestedText(scratch, &text, value, false, 0);
             break :joined text.items;
         },
         else => "",
@@ -1026,18 +1143,18 @@ fn sameRead(a: Read, b: Read) bool {
 
 /// Whether the quick reader and the general parser agree on a document: both refuse it, or
 /// both take the same from it.
-pub fn agree(scratch: Allocator, schema: Schema, json: []const u8) Allocator.Error!bool {
+pub fn agree(scratch: Allocator, schema: Schema, json: []const u8) Error!bool {
     const quick = read(scratch, schema, json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAnObject => null,
+        error.NotAnObject, error.TooDeep => null,
     };
     const slow = readSlow(scratch, schema, json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAnObject => null,
+        error.NotAnObject, error.TooDeep => null,
     };
     if ((quick == null) != (slow == null)) return false;
     if (quick != null and !sameRead(quick.?, slow.?)) return false;
-    const id = try idOf(scratch, schema, json);
+    const id = idOf(scratch, schema, json) catch |err| if (err == error.TooDeep) return true else return err;
     const slow_id = try idOfSlow(scratch, schema, json);
     if ((id == null) != (slow_id == null)) return false;
     return id == null or std.mem.eql(u8, id.?, slow_id.?);
@@ -1115,4 +1232,51 @@ test "the quick reader takes what the general parser takes" {
     try std.testing.expect(try quickMembers(arena, schema, "{\"id\":7,\"at\":{\"lat\":1.5,\"lng\":2}}", &all, &.{}, &points));
     try std.testing.expectEqual([2]f64{ 1.5, 2 }, points[3].?);
     try std.testing.expect(!try quickMembers(arena, .{ .id = "id", .fields = &.{} }, "{\"id\":\"a\\u0041b\"}", &members, &.{}, &.{}));
+}
+
+test "a document nested without end is refused, and read from an old log as far as it goes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const deep = try std.mem.concat(a, u8, &.{ "{\"id\":\"1\",\"title\":", &@as([20_000]u8, @splat('[')), "\"far\"", &@as([20_000]u8, @splat(']')), ",\"n\":", &@as([20_000]u8, @splat('[')), "5", &@as([20_000]u8, @splat(']')), "}" });
+    const schema = Schema{ .id = "id", .fields = &.{ "title", "a.b" }, .columns = &.{.{ .name = "n", .kind = .int }} };
+    try std.testing.expectError(error.TooDeep, validateId(a, schema, deep));
+    _ = try readSlow(a, schema, deep);
+    // A bracket in a text is no depth.
+    const flat = try std.mem.concat(a, u8, &.{ "{\"id\":\"1\",\"title\":\"\\\"", &@as([500]u8, @splat('[')), "\"}" });
+    try std.testing.expectEqualStrings("1", (try validateId(a, schema, flat)).?);
+}
+
+test "numbers however they are written, in columns and as text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const schema = Schema{ .id = "id", .fields = &.{ "tags", "size" }, .columns = &.{ .{ .name = "n", .kind = .int }, .{ .name = "f", .kind = .float }, .{ .name = "k", .kind = .keyword } } };
+    const read_ = (try readSlow(a, schema, "{\"id\":\"1\",\"tags\":[2024,\"red\"],\"size\":{\"w\":10,\"h\":2.5},\"n\":5.0,\"f\":123456789012345678901234567890,\"k\":1.5}"));
+    try std.testing.expectEqualStrings("2024\nred\n", read_.values[0]);
+    try std.testing.expectEqualStrings("10\n2.5\n", read_.values[1]);
+    try std.testing.expectEqual(@as(i64, 5), read_.column_values[0].int);
+    try std.testing.expectEqual(@as(f64, 1.2345678901234568e29), read_.column_values[1].float);
+    try std.testing.expectEqualStrings("1.5", read_.column_values[2].keyword);
+}
+
+test "a document is cut to the fields that are named, however deep they are" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const whole = (try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":1,\"user\":{\"name\":\"x\",\"email\":\"y\"},\"lines\":[{\"sku\":1,\"cost\":2},{\"cost\":3}]}", .{})).object;
+    for ([_][3][]const u8{
+        .{ "user.name", "", "{\"user\":{\"name\":\"x\"}}" },
+        .{ "", "user.email", "{\"id\":1,\"user\":{\"name\":\"x\"},\"lines\":[{\"sku\":1,\"cost\":2},{\"cost\":3}]}" },
+        .{ "user", "user.email", "{\"user\":{\"name\":\"x\"}}" },
+        .{ "lines.sku", "", "{\"lines\":[{\"sku\":1}]}" },
+        .{ "", "lines.cost", "{\"id\":1,\"user\":{\"name\":\"x\",\"email\":\"y\"},\"lines\":[{\"sku\":1},{}]}" },
+        .{ "u*", "", "{\"user\":{\"name\":\"x\",\"email\":\"y\"}}" },
+        .{ "use", "", "{}" },
+    }) |one| {
+        const include: []const []const u8 = if (one[0].len > 0) &.{one[0]} else &.{};
+        const exclude: []const []const u8 = if (one[1].len > 0) &.{one[1]} else &.{};
+        const got = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = try shaped(a, whole, "", include, exclude) }, .{});
+        try std.testing.expectEqualStrings(one[2], got);
+    }
 }

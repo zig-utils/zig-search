@@ -208,7 +208,15 @@ pub fn quantize(values: []const f32, metric: Metric, quant: Quantization, out: [
             const effective_scale: f32 = if (metric == .cosine and q_norm_sq > 0) 1.0 / @sqrt(q_norm_sq) else scale;
             const raw_norm_sq_f64 = scaled_norm_sq * @as(f64, raw_max_abs) * @as(f64, raw_max_abs);
             const raw_norm_sq: f32 = if (raw_norm_sq_f64 > std.math.floatMax(f32)) std.math.floatMax(f32) else @floatCast(raw_norm_sq_f64);
-            const stored_norm_sq: f32 = if (metric == .cosine) (if (q_norm_sq > 0) 1.0 else 0.0) else raw_norm_sq;
+            // For distances the norm is that of what is kept, as the dot products are: with the
+            // one it had before, each vector is off by an amount of its own, and that is more
+            // than what tells neighbours apart when they all lie far from zero.
+            const kept_norm_sq: f32 = @floatCast(@min(@as(f64, q_norm_sq) * @as(f64, scale) * @as(f64, scale), std.math.floatMax(f32)));
+            const stored_norm_sq: f32 = switch (metric) {
+                .cosine => if (q_norm_sq > 0) 1.0 else 0.0,
+                .l2 => kept_norm_sq,
+                .dot => raw_norm_sq,
+            };
             std.mem.writeInt(u32, out[0..4], @bitCast(effective_scale), .little);
             std.mem.writeInt(u32, out[4..8], @bitCast(stored_norm_sq), .little);
         },

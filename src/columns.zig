@@ -84,6 +84,8 @@ pub const Writer = struct {
     /// Keyword: every document's strings one after another, and where each document starts.
     held: std.ArrayList(u32) = .empty,
     starts: std.ArrayList(u32) = .empty,
+    /// Keyword: for each distinct string, how many documents there were when it was last held.
+    last_doc: std.ArrayList(u32) = .empty,
     /// Documents in a bucket: 0 picks a size that makes at most `most_buckets` of them.
     bucket_docs: u32 = 0,
     /// Buckets in a group.
@@ -122,6 +124,7 @@ pub const Writer = struct {
         self.texts.deinit(self.allocator);
         self.held.deinit(self.allocator);
         self.starts.deinit(self.allocator);
+        self.last_doc.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -231,10 +234,13 @@ pub const Writer = struct {
     /// Notes one string of the document being added, once.
     fn hold(self: *Writer, text: []const u8) !void {
         const id = try self.internKeyword(text);
-        const first = self.starts.items[self.starts.items.len - 1];
-        for (self.held.items[first..]) |already| {
-            if (already == id) return;
+        // The last document each string was held for, by its number: a document may have a
+        // great many of them.
+        if (self.last_doc.items.len < self.texts.items.len) {
+            try self.last_doc.appendNTimes(self.allocator, 0, self.texts.items.len - self.last_doc.items.len);
         }
+        if (self.last_doc.items[id] == self.docs) return;
+        self.last_doc.items[id] = self.docs;
         try self.held.append(self.allocator, id);
     }
 

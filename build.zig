@@ -99,8 +99,9 @@ pub fn build(b: *std.Build) void {
 
     // Tests: every Zig module, plus a C program that links the static library through the header.
     const test_step = b.step("test", "Run all tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name has this in it (may be given more than once)") orelse &.{};
     // The library's own tests run in the module itself, so files under src/ see each other.
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod, .filters = test_filters })).step);
     for ([_][]const u8{ "src/capi.zig", "src/main.zig" }) |path| {
         const mod = b.createModule(.{
             .root_source_file = b.path(path),
@@ -108,7 +109,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{ .{ .name = "search", .module = lib_mod }, .{ .name = "http", .module = http_mod } },
         });
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = test_filters })).step);
     }
 
     const c_smoke = b.addExecutable(.{

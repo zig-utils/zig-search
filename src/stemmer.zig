@@ -14,15 +14,24 @@
 //! - `dutch` (`nl`): Snowball-style Dutch suffix rules
 const std = @import("std");
 
+/// The number is kept in every segment and manifest, and says by which rules its words were
+/// cut. Rules that change get a number of their own: an index goes on with the ones it was
+/// built with, or its words would no longer be found.
 pub const Language = enum(u8) {
     none = 0,
     english = 1,
-    french = 2,
+    /// Until 0.1.1: `chevaux` was not cut to the same as `cheval`.
+    french_1 = 2,
     german = 3,
-    spanish = 4,
-    portuguese = 5,
+    /// Until 0.1.1: `libros` was not cut to the same as `libro`.
+    spanish_1 = 4,
+    /// Until 0.1.1: `livros` was not cut to the same as `livro`.
+    portuguese_1 = 5,
     italian = 6,
     dutch = 7,
+    french = 8,
+    spanish = 9,
+    portuguese = 10,
 
     pub fn parse(raw: []const u8) ?Language {
         if (raw.len == 0 or eqIgnoreCase(raw, "none") or eqIgnoreCase(raw, "off")) return .none;
@@ -42,10 +51,10 @@ pub const Language = enum(u8) {
         return switch (self) {
             .none => "none",
             .english => "en",
-            .french => "fr",
+            .french, .french_1 => "fr",
             .german => "de",
-            .spanish => "es",
-            .portuguese => "pt",
+            .spanish, .spanish_1 => "es",
+            .portuguese, .portuguese_1 => "pt",
             .italian => "it",
             .dutch => "nl",
         };
@@ -71,10 +80,13 @@ pub fn stemInPlace(lang: Language, buf: []u8, len: usize) usize {
     return switch (lang) {
         .none => len,
         .english => stemEnglish(buf, len),
-        .french => stemFrench(buf, len),
+        .french => stemFrench(buf, frenchSingular(buf, len)),
+        .french_1 => stemFrench(buf, len),
         .german => stemGerman(buf, len),
         .spanish => stemSpanish(buf, len),
+        .spanish_1 => stemSpanish1(buf, len),
         .portuguese => stemPortuguese(buf, len),
+        .portuguese_1 => stemPortuguese1(buf, len),
         .italian => stemItalian(buf, len),
         .dutch => stemDutch(buf, len),
     };
@@ -461,6 +473,75 @@ fn stemFrench(buf: []u8, init_len: usize) usize {
     return len;
 }
 
+/// `maisons` to `maison`, `chevaux` to `cheval`, `bateaux` to `bateau`. The `s` goes first:
+/// the endings of verbs would take `ons` off `maisons`, and leave `maison` as it is.
+fn frenchSingular(buf: []u8, len: usize) usize {
+    const word = buf[0..len];
+    if (len >= 5 and word[len - 1] == 's' and word[len - 2] != 's') return len - 1;
+    if (len >= 5 and std.mem.endsWith(u8, word, "eaux")) return len - 1;
+    if (len >= 6 and std.mem.endsWith(u8, word, "aux")) return replaceSuffix(buf, len, 3, "al");
+    return len;
+}
+
+/// Where the endings of a Spanish or Portuguese word may start: the region Snowball calls RV.
+fn regionRV(w: []const u8) usize {
+    const vowel = struct {
+        fn at(word: []const u8, i: usize) bool {
+            return isVowel(word[i]) and word[i] != 'y';
+        }
+    }.at;
+    if (w.len < 3) return w.len;
+    // After the next vowel, the next consonant, or the third letter.
+    const wanted = !vowel(w, 1);
+    if (!wanted and !vowel(w, 0)) return 3;
+    var i: usize = 2;
+    while (i < w.len and vowel(w, i) != wanted) : (i += 1) {}
+    return @min(i + 1, w.len);
+}
+
+/// Takes off what says the number and the gender, so that `libro` and `libros` are one word,
+/// and so are `ciudad` and `ciudades`.
+fn withoutNumber(buf: []u8, len: usize) usize {
+    const rv = @max(@as(usize, 3), regionRV(buf[0..len]));
+    return stripLongestInRegion(buf, len, rv, &.{ "os", "as", "es", "o", "a", "e" });
+}
+
+fn stemSpanish(buf: []u8, init_len: usize) usize {
+    var len = withoutNumber(buf, init_len);
+    // `luz` and `luces`.
+    if (len >= 3 and buf[len - 1] == 'z') buf[len - 1] = 'c';
+    const region = @max(@as(usize, 3), regionR1(buf[0..len]));
+    // As they are without their last vowel: the plural and the singular have the same now.
+    len = stripLongestInRegion(buf, len, region, &.{ "amient", "imient", "ament", "acion", "iend", "idad", "ment", "ador", "aron", "and", "ant", "abl", "ibl" });
+    return len;
+}
+
+fn stemPortuguese(buf: []u8, init_len: usize) usize {
+    var len = init_len;
+    // Plurals that change more than their end: `nacoes`, `animais`, `hoteis`, `homens`.
+    if (len >= 5) {
+        const word = buf[0..len];
+        if (std.mem.endsWith(u8, word, "oes") or std.mem.endsWith(u8, word, "aes")) {
+            len = replaceSuffix(buf, len, 3, "ao");
+        } else if (std.mem.endsWith(u8, word, "ais")) {
+            len = replaceSuffix(buf, len, 3, "al");
+        } else if (std.mem.endsWith(u8, word, "eis")) {
+            len = replaceSuffix(buf, len, 3, "el");
+        } else if (std.mem.endsWith(u8, word, "ens") or std.mem.endsWith(u8, word, "ins") or std.mem.endsWith(u8, word, "ons")) {
+            len = replaceSuffix(buf, len, 2, "m");
+        }
+    }
+    len = withoutNumber(buf, len);
+    const region = @max(@as(usize, 3), regionR1(buf[0..len]));
+    // `nacao` is `naca` by now.
+    for (0..2) |_| {
+        const cut = stripLongestInRegion(buf, len, region, &.{ "ament", "iment", "idad", "ment", "aca", "and", "end", "ind", "avel", "ivel", "al" });
+        if (cut == len) break;
+        len = cut;
+    }
+    return len;
+}
+
 fn stemGerman(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
@@ -474,7 +555,7 @@ fn stemGerman(buf: []u8, init_len: usize) usize {
     return len;
 }
 
-fn stemSpanish(buf: []u8, init_len: usize) usize {
+fn stemSpanish1(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const stage1 = [_][]const u8{
@@ -492,7 +573,7 @@ fn stemSpanish(buf: []u8, init_len: usize) usize {
     return len;
 }
 
-fn stemPortuguese(buf: []u8, init_len: usize) usize {
+fn stemPortuguese1(buf: []u8, init_len: usize) usize {
     var len = init_len;
     const r1 = @max(@as(usize, 3), regionR1(buf[0..len]));
     const stage1 = [_][]const u8{
@@ -573,6 +654,34 @@ test "english Porter2 stemming collapses inflections and derivations" {
     try std.testing.expectEqualStrings("earring", stemAlloc(.english, "earrings", &buf));
 }
 
+test "the plural of a word is cut to the same as the word" {
+    const pairs = [_]struct { Language, []const u8, []const u8 }{
+        .{ .spanish, "libro", "libros" },     .{ .spanish, "casa", "casas" },          .{ .spanish, "ciudad", "ciudades" },
+        .{ .spanish, "luz", "luces" },        .{ .spanish, "clase", "clases" },        .{ .spanish, "hombre", "hombres" },
+        .{ .spanish, "posible", "posibles" }, .{ .spanish, "autobus", "autobuses" },   .{ .spanish, "ingles", "ingleses" },
+        .{ .spanish, "final", "finales" },    .{ .spanish, "nacion", "naciones" },     .{ .spanish, "pais", "paises" },
+        .{ .spanish, "mes", "meses" },        .{ .spanish, "estacion", "estaciones" }, .{ .portuguese, "livro", "livros" },
+        .{ .portuguese, "casa", "casas" },    .{ .portuguese, "nacao", "nacoes" },     .{ .portuguese, "animal", "animais" },
+        .{ .portuguese, "hotel", "hoteis" },  .{ .portuguese, "homem", "homens" },     .{ .portuguese, "flor", "flores" },
+        .{ .portuguese, "luz", "luzes" },     .{ .portuguese, "cidade", "cidades" },   .{ .french, "cheval", "chevaux" },
+        .{ .french, "bateau", "bateaux" },    .{ .french, "journal", "journaux" },     .{ .french, "maison", "maisons" },
+        .{ .italian, "libro", "libri" },      .{ .italian, "casa", "case" },           .{ .german, "haus", "hauser" },
+    };
+    for (pairs) |pair| {
+        var one: [128]u8 = undefined;
+        var many: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(stemAlloc(pair[0], pair[1], &one), stemAlloc(pair[0], pair[2], &many));
+    }
+    // Words that only look alike stay apart, and indexes from before keep their rules.
+    var one: [128]u8 = undefined;
+    var other: [128]u8 = undefined;
+    try std.testing.expect(!std.mem.eql(u8, stemAlloc(.portuguese, "mais", &one), stemAlloc(.portuguese, "mal", &other)));
+    try std.testing.expectEqualStrings("libro", stemAlloc(.spanish_1, "libro", &one));
+    try std.testing.expectEqualStrings("libr", stemAlloc(.spanish_1, "libros", &one));
+    try std.testing.expectEqual(4, @backingInt(Language.spanish_1));
+    try std.testing.expectEqual(Language.spanish, Language.parse("es-MX").?);
+}
+
 test "european languages stem common inflections and parse ISO codes" {
     var buf: [128]u8 = undefined;
     try std.testing.expectEqual(Language.english, Language.parse("en").?);
@@ -581,7 +690,10 @@ test "european languages stem common inflections and parse ISO codes" {
     try std.testing.expectEqual(Language.none, Language.parse("").?);
 
     try std.testing.expectEqualStrings("cherch", stemAlloc(.french, "chercher", &buf));
-    try std.testing.expectEqualStrings("cherch", stemAlloc(.french, "cherchons", &buf));
+    try std.testing.expectEqualStrings("cherch", stemAlloc(.french, "cherchez", &buf));
+    try std.testing.expectEqualStrings("cherch", stemAlloc(.french_1, "cherchons", &buf));
+    // `ons` ends more nouns than verbs in what is searched: as Snowball has it, the `s` goes.
+    try std.testing.expectEqualStrings("cherchon", stemAlloc(.french, "cherchons", &buf));
     try std.testing.expectEqualStrings("lauf", stemAlloc(.german, "laufen", &buf));
     try std.testing.expectEqualStrings("lauf", stemAlloc(.german, "laufend", &buf));
     try std.testing.expectEqualStrings("busc", stemAlloc(.spanish, "buscando", &buf));

@@ -79,7 +79,7 @@ git commit -m "test: add tests for error handling"
 zig build test
 
 # Run specific test
-zig build test --test-filter "my_test_name"
+zig build test -Dtest-filter="my_test_name"
 ```
 
 ### Pull Request Process
@@ -165,7 +165,7 @@ zig build test
 zig build test --verbose
 
 # Filter tests
-zig build test --test-filter "checksum"
+zig build test -Dtest-filter="checksum"
 ```
 
 ## Adding Dependencies
@@ -208,7 +208,7 @@ pub fn processData(data: []const u8) Result([]u8, ProcessError) {
 
 ## Release Process
 
-`bun run release` (or `release:minor`, `release:major`) bumps the version, tags `vX.Y.Z` and pushes. The release workflow builds the prebuilt libraries and publishes to the pantry registry and npm. See [SETUP.md](SETUP.md#8-release).
+`bun run release` (or `release:minor`, `release:major`) bumps the version, tags `vX.Y.Z` and pushes. The release workflow builds the prebuilt libraries and publishes to the pantry registry and npm.
 
 ## Getting Help
 

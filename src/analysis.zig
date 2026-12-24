@@ -484,9 +484,11 @@ const soft_hyphen = 0x00AD;
 fn isCombiningMark(cp: u21) bool {
     return switch (cp) {
         0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F => true,
+        // Which way a character is drawn, as an emoji or as text: nothing of its own.
+        0xFE00...0xFE0F, 0xE0100...0xE01EF => true,
         // Hebrew niqqud / cantillation marks and Arabic harakat / tatweel vowel marks.
         0x0591...0x05BD, 0x05BF, 0x05C1...0x05C2, 0x05C4...0x05C5, 0x05C7 => true,
-        0x064B...0x065F, 0x0670 => true,
+        0x0640, 0x064B...0x065F, 0x0670 => true,
         // Zero-width joiners and the soft hyphen sit inside words without being part of them.
         soft_hyphen, 0x200B...0x200D, 0x2060, 0xFEFF => true,
         else => false,

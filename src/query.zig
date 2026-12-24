@@ -191,11 +191,28 @@ pub const Result = struct {
     facets: []const Facet = &.{},
 };
 
-pub const Error = filter_mod.Error || error{ InvalidRules, TooManyFields };
+pub const Error = filter_mod.Error || error{ InvalidRules, InvalidSort, TooManyFields };
+
+/// The sorts with every place they measure from as it is on the globe. One that is on none,
+/// such as a latitude of 95 or no number, is refused: what reads a column counts on it.
+pub fn placed(arena: Allocator, sorts: []const SortBy) (Error || Allocator.Error)![]const SortBy {
+    for (sorts, 0..) |by, at| {
+        if (by != .distance) continue;
+        const own = try arena.dupe(SortBy, sorts);
+        for (own[at..]) |*one| if (one.* == .distance) {
+            const from = &one.distance.from;
+            if (!std.math.isFinite(from[0]) or !std.math.isFinite(from[1]) or @abs(from[0]) > 90) return error.InvalidSort;
+            from[1] = filter_mod.turned(from[1]);
+        };
+        return own;
+    }
+    return sorts;
+}
 
 pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_options: Options) !Result {
     var text = raw_text;
     var options = raw_options;
+    options.sort = try placed(arena, options.sort);
     if (options.search.parse_syntax and options.search.parse_phrases and options.alternatives.len == 0) {
         if (std.mem.indexOf(u8, text, " OR ") != null or std.mem.indexOf(u8, text, "\tOR ") != null) {
             const clauses = try segment.splitOrClauses(arena, text);
@@ -304,8 +321,6 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     // How many match, when that is known without reading them all.
     var known: ?usize = null;
     var search = options.search;
-    // Typos are decided by the page asked for, however many matches are read.
-    search.typos_below = @min(search.typos_below, @max(page_end, 1));
     search.allow = allow;
     const Rest = struct {
         sort: []const SortBy,
@@ -464,7 +479,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
                     known = matched_count;
                 }
             } else if (search.stage != null and search.stage.?.part == .all and search.stage.?.ways[0] == .as_typed and
-                (!search.parse_phrases or std.mem.indexOfScalar(u8, text, '"') == null))
+                !try index.onlySearched(arena, text, search))
             {
                 docs = &.{};
                 scores = &.{};
@@ -1128,7 +1143,7 @@ fn readInOrder(
             }
         };
         var heap: std.ArrayList(Entry) = .empty;
-        try heap.ensureTotalCapacity(arena, wanted);
+        try heap.ensureTotalCapacity(arena, @min(wanted, index.doc_count));
         var stopped = false;
         var truncated = false;
         var looked_at: usize = 0;
@@ -1434,7 +1449,8 @@ fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32, key: *std
             while (numbers.next()) |number| try key.appendSlice(arena, std.mem.asBytes(&number));
         },
         .int => if (column.int(doc)) |value| try key.appendSlice(arena, std.mem.asBytes(&value)),
-        .float => if (column.float(doc)) |value| try key.appendSlice(arena, std.mem.asBytes(&value)),
+        // -0.0 is 0.0, as a filter has it.
+        .float => if (column.float(doc)) |value| try key.appendSlice(arena, std.mem.asBytes(&(value + 0.0))),
         .geo => unreachable,
     }
 }

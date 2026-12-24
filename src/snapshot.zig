@@ -85,6 +85,12 @@ fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !FileHash {
 /// Immutable segments are hard-linked (falling back to copy across filesystems); `MANIFEST`
 /// and the active WAL are copied so later mutations never affect the snapshot.
 pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, dest_path: []const u8) !Info {
+    // One that is there is not written into: it may be of another collection.
+    {
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const manifest = try std.fmt.bufPrint(&name_buf, "{s}/MANIFEST", .{dest_path});
+        if (dest_parent.access(io, manifest, .{})) |_| return error.DestinationNotEmpty else |_| {}
+    }
     try col.flush();
     try col.takeUp(true);
 
@@ -324,7 +330,7 @@ pub fn restore(io: Io, src_parent: Io.Dir, src_path: []const u8, dest_parent: Io
     }
     // A snapshot that cannot be opened takes the place of nothing.
     {
-        var whole = try Collection.openReadOnly(std.heap.page_allocator, io, dest_parent, made, .{});
+        var whole = try Collection.openReadOnly(std.heap.page_allocator, io, dest_parent, made, .{ .check = true });
         whole.close();
     }
 

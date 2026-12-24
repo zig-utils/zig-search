@@ -56,6 +56,9 @@ fn statusCodeFromErr(err: anyerror) Status {
         error.NoFields,
         error.NoId,
         error.NotAnObject,
+        error.TooDeep,
+        error.TooComplex,
+        error.NameTooLong,
         error.DimensionMismatch,
         error.InvalidArgument,
         error.SyntaxError,
@@ -271,7 +274,7 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
     }
     if (single_pretty or std.mem.indexOfScalar(u8, data, '\n') == null) {
         _ = (search.document.idOf(a, h.collection.schema, data) catch |err| return @backingInt(statusFromErr(err))) orelse {
-            setError("document missing id");
+            setError("a document is not a JSON object with an id");
             return @backingInt(Status.invalid_argument);
         };
         docs.append(a, data) catch return @backingInt(Status.out_of_memory);
@@ -281,7 +284,7 @@ export fn zig_search_put_v1(handle: ?*Handle, json_ptr: ?[*]const u8, json_len: 
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0) continue;
             _ = (search.document.idOf(a, h.collection.schema, line) catch |err| return @backingInt(statusFromErr(err))) orelse {
-                setError("document missing id");
+                setError("a document is not a JSON object with an id");
                 return @backingInt(Status.invalid_argument);
             };
             docs.append(a, line) catch return @backingInt(Status.out_of_memory);
@@ -768,6 +771,8 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             .offset = opts.offset,
             .ef = vec.ef,
             .max_distance = vec.max_distance,
+            .only = opts.only,
+            .without = opts.without,
         });
         try out.print(a, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ vres.found, vres.found_exact });
         for (vres.hits, 0..) |hit, i| {
@@ -1046,9 +1051,13 @@ export fn zig_search_schema_v1(
             v.dims, @tagName(v.metric), @tagName(v.quantization), v.m, v.ef_construction,
         }) catch return @backingInt(Status.out_of_memory);
     }
-    out.print(a, "],\"text\":{{\"split\":\"{s}\",\"stem\":\"{s}\",\"cjk_bigrams\":{}}}}}", .{
+    out.print(a, "],\"text\":{{\"split\":\"{s}\",\"stem\":\"{s}\",\"cjk_bigrams\":{},\"separators\":", .{
         @tagName(s.text.split), @tagName(s.text.stem), s.text.cjk_bigrams,
     }) catch return @backingInt(Status.out_of_memory);
+    appendJsonStr(a, &out, s.text.separators) catch return @backingInt(Status.out_of_memory);
+    out.appendSlice(a, ",\"symbols\":") catch return @backingInt(Status.out_of_memory);
+    appendJsonStr(a, &out, s.text.index_symbols) catch return @backingInt(Status.out_of_memory);
+    out.appendSlice(a, "}}") catch return @backingInt(Status.out_of_memory);
 
     const copy = gpa.dupe(u8, out.items) catch return @backingInt(Status.out_of_memory);
     oj.* = copy.ptr;

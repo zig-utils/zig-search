@@ -118,4 +118,17 @@ describe('zig-search Bun FFI binding', () => {
     expect(engine.listCollections()).toEqual(['books_v1', 'books_v2'])
     engine.close()
   })
+
+  it('takes text cut in the middle of a character, and leaves the rest of the batch as it is', () => {
+    const col = EmbeddedCollection.open(join(tempDir(), 'cut'), { fields: ['t'], sync: false })
+    const pizza = String.fromCodePoint(0x1F355)
+    col.put([{ id: '1', t: 'plain \\ud83c' }, { id: '2', t: `great ${pizza}`.slice(0, 7) }, { id: '3', t: `whole ${pizza}` }])
+    col.commit()
+    expect(col.get('1')).toEqual({ id: '1', t: 'plain \\ud83c' })
+    expect(col.get('2')).toEqual({ id: '2', t: 'great \uFFFD' })
+    expect(col.get('3')).toEqual({ id: '3', t: `whole ${pizza}` })
+    expect(col.search({ q: `great ${pizza}`.slice(0, 7) }).hits[0]?.document.id).toBe('2')
+    expect(() => col.search({ q: 'x', limit: Number.MAX_SAFE_INTEGER })).not.toThrow()
+    col.close()
+  })
 })

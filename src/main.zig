@@ -48,7 +48,7 @@ const usage =
     \\      [--split punctuation|whitespace] [--separators <chars>] [--symbols <chars>] [--stem <lang>] [--cjk-bigrams]
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
-    \\      [--timeout-ms 1000] [--cors-origins <origins>] [--slow-query-ms <ms>] [--no-sync]
+    \\      [--timeout-ms 1000] [--cors-origins <origins>] [--slow-query-ms <ms>] [--no-sync] [--check]
     \\      env: ZIG_SEARCH_ADMIN_KEY (required), ZIG_SEARCH_PORT, ZIG_SEARCH_HOST, ZIG_SEARCH_THREADS,
     \\           ZIG_SEARCH_CACHE_MB, ZIG_SEARCH_TIMEOUT_MS, ZIG_SEARCH_CORS_ORIGINS, ZIG_SEARCH_SLOW_QUERY_MS
     \\  zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
@@ -342,7 +342,14 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
             cursor = pg.next;
             if (cursor == null) break;
         }
+        const unknown = try collection.check();
+        if (collection.log_damage > 0) {
+            try out.print("damaged: {d} bytes of the log cannot be read, and the changes in them are lost; {d} documents can be read\n", .{ collection.log_damage, verified });
+            try out.flush();
+            return error.CorruptLog;
+        }
         try out.print("verified ok: {d} readable documents across {d} segments\n", .{ verified, st.segments + @intFromBool(st.fresh > 0) });
+        if (unknown > 0) try out.print("{d} of the segments were written by an older version, which kept nothing to check them by: `optimize` writes them again\n", .{unknown});
     } else if (std.mem.eql(u8, command, "export") and args.count == 1) {
         var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
@@ -479,6 +486,10 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         const raw = rest[at];
         if (std.mem.eql(u8, raw, "--no-sync")) {
             options.sync = false;
+            continue;
+        }
+        if (std.mem.eql(u8, raw, "--check")) {
+            options.check = true;
             continue;
         }
         if (!std.mem.startsWith(u8, raw, "--")) {
