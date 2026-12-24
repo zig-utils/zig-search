@@ -104,6 +104,9 @@ pub const Spec = struct {
 pub const Allow = struct {
     context: *const anyopaque,
     passes: *const fn (context: *const anyopaque, doc: u32) bool,
+    /// Optional: a bit for each document below `docs` that passes, or null when it is less
+    /// work to ask about each. For a search that is about to ask about all of them.
+    whole: ?*const fn (context: *const anyopaque, arena: Allocator) Allocator.Error!?[]const u64 = null,
 
     pub fn ok(self: ?Allow, doc: u32) bool {
         return if (self) |a| a.passes(a.context, doc) else true;
@@ -1886,7 +1889,15 @@ pub const Index = struct {
     off_adj_nodes: usize,
     total_slots: u32,
     total_edges: u32,
+    /// Of the bytes after the header as they were written; null in the first version, which
+    /// had none. See `verify`.
+    crc: ?u32,
+    /// Every document is below this.
+    docs_end: u32,
 
+    /// Reads nothing of the vectors, which are most of an index: only what leads from one to
+    /// another is looked at, so that no index, however damaged, is read past its end. `verify`
+    /// tells whether it is what was written.
     pub fn open(data: []const u8) Error!Index {
         if (data.len < 24) return error.InvalidVectorIndex;
         const is_v2 = std.mem.eql(u8, data[0..8], magic_v2);
@@ -1903,10 +1914,6 @@ pub const Index = struct {
         const entry_point = std.mem.readInt(u32, data[16..20], .little);
         const n = std.mem.readInt(u32, data[20..24], .little);
         const ef_construction: u16 = if (is_v2) std.mem.readInt(u16, data[24..26], .little) else 128;
-        if (is_v2) {
-            const expected_crc = std.mem.readInt(u32, data[28..32], .little);
-            if (std.hash.Crc32.hash(data[32..]) != expected_crc) return error.InvalidVectorIndex;
-        }
         if (dims == 0 or dims > max_dims or m < min_hnsw_m or m > max_hnsw_m or max_level > 32) return error.InvalidVectorIndex;
         if (n > 0 and entry_point >= n) return error.InvalidVectorIndex;
 
@@ -1928,35 +1935,18 @@ pub const Index = struct {
         const expected_end = std.math.add(usize, off_adj_nodes, std.math.mul(usize, @as(usize, total_edges), 4) catch return error.InvalidVectorIndex) catch return error.InvalidVectorIndex;
         if (expected_end != data.len) return error.InvalidVectorIndex;
 
-        // For legacy ZVEC0001 (no CRC32), scan CSR tables at open time. For ZVEC0002, the CRC32
-        // check above already authenticated every byte written by `Builder.finish`, enabling
-        // instant cold mmap open without touching every adjacency page.
-        if (is_v1) {
-            var expected_slot: u32 = 0;
-            if (std.mem.readInt(u32, data[off_level_offsets..][0..4], .little) != 0) return error.InvalidVectorIndex;
-            for (0..n_usize) |node_idx| {
-                const lvl = data[off_levels + node_idx];
-                if (lvl > max_level) return error.InvalidVectorIndex;
-                expected_slot = std.math.add(u32, expected_slot, @as(u32, lvl) + 1) catch return error.InvalidVectorIndex;
-                const next_slot = std.mem.readInt(u32, data[off_level_offsets + (node_idx + 1) * 4 ..][0..4], .little);
-                if (next_slot != expected_slot) return error.InvalidVectorIndex;
-            }
-            if (expected_slot != total_slots) return error.InvalidVectorIndex;
-
-            var prev_edge: u32 = std.mem.readInt(u32, data[off_adj_offsets..][0..4], .little);
-            if (prev_edge != 0) return error.InvalidVectorIndex;
-            for (1..@as(usize, total_slots) + 1) |slot_idx| {
-                const cur_edge = std.mem.readInt(u32, data[off_adj_offsets + slot_idx * 4 ..][0..4], .little);
-                if (cur_edge < prev_edge or cur_edge > total_edges) return error.InvalidVectorIndex;
-                prev_edge = cur_edge;
-            }
-            if (prev_edge != total_edges) return error.InvalidVectorIndex;
-
-            for (0..@as(usize, total_edges)) |edge_idx| {
-                const nb = std.mem.readInt(u32, data[off_adj_nodes + edge_idx * 4 ..][0..4], .little);
-                if (nb >= n) return error.InvalidVectorIndex;
-            }
-        }
+        const level_of = data[off_levels..][0..n_usize];
+        const docs_end = checkGraph(
+            data[off_node_to_doc..][0 .. n_usize * 4],
+            level_of,
+            data[off_level_offsets..][0 .. (n_usize + 1) * 4],
+            data[off_adj_offsets..][0 .. (@as(usize, total_slots) + 1) * 4],
+            data[off_adj_nodes..],
+            n,
+            max_level,
+        ) orelse return error.InvalidVectorIndex;
+        // The search goes down from the top at this one.
+        if (n > 0 and level_of[entry_point] != max_level) return error.InvalidVectorIndex;
 
         return .{
             .data = data,
@@ -1977,7 +1967,54 @@ pub const Index = struct {
             .off_adj_nodes = off_adj_nodes,
             .total_slots = total_slots,
             .total_edges = total_edges,
+            .crc = if (is_v2) std.mem.readInt(u32, data[28..32], .little) else null,
+            .docs_end = docs_end,
         };
+    }
+
+    /// Reads all of it: whether it is what was written, or null when that is not known.
+    pub fn verify(self: *const Index) ?bool {
+        return std.hash.Crc32.hash(self.data[self.off_node_to_doc..]) == (self.crc orelse return null);
+    }
+
+    /// Whether the tables of the graph lead nowhere but to one another. Gives the number after
+    /// the last document's, or null when they do not.
+    fn checkGraph(docs: []const u8, level_of: []const u8, slots: []const u8, starts: []const u8, edges: []const u8, n: u32, max_level: u16) ?u32 {
+        const at = struct {
+            inline fn at(bytes: []const u8, index: usize) u32 {
+                return std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
+            }
+        }.at;
+        // Without a branch in them, these are done many at a time.
+        var last_doc: u32 = 0;
+        for (0..docs.len / 4) |node| last_doc = @max(last_doc, at(docs, node));
+        if (last_doc == std.math.maxInt(u32)) return null;
+
+        const total_edges = edges.len / 4;
+        var bad: u32 = 0;
+        for (0..total_edges) |edge| bad |= @intFromBool(at(edges, edge) >= n);
+        if (bad != 0) return null;
+
+        const total_slots = starts.len / 4 - 1;
+        if (at(starts, 0) != 0 or at(starts, total_slots) != total_edges) return null;
+        for (1..total_slots + 1) |slot| bad |= @intFromBool(at(starts, slot) < at(starts, slot - 1));
+        if (bad != 0) return null;
+
+        var slot: u32 = 0;
+        for (level_of, 0..) |level, node| {
+            if (at(slots, node) != slot or level > max_level) return null;
+            // A neighbour on a layer has to be on it itself.
+            for (1..@as(usize, level) + 1) |layer| {
+                if (slot + layer >= total_slots) return null;
+                for (at(starts, slot + layer)..at(starts, slot + layer + 1)) |edge| {
+                    if (level_of[at(edges, edge)] < layer) return null;
+                }
+            }
+            slot += @as(u32, level) + 1;
+            if (slot > total_slots) return null;
+        }
+        if (slot != total_slots or at(slots, level_of.len) != slot) return null;
+        return if (n > 0) last_doc + 1 else 0;
     }
 
     inline fn readU32(self: *const Index, byte_offset: usize) u32 {
@@ -2073,16 +2110,18 @@ pub const Index = struct {
     }
 
     /// Searches for the `k` nearest documents matching `options.allow`.
-    pub fn search(self: *const Index, arena: Allocator, query: []const f32, k: usize, options: SearchOptions) (Error || Allocator.Error)![]Hit {
+    pub fn search(self: *const Index, arena: Allocator, query: []const f32, most: usize, options: SearchOptions) (Error || Allocator.Error)![]Hit {
         if (query.len != self.dims) return error.DimensionMismatch;
-        if (self.count == 0 or k == 0) return &.{};
+        // There are no more than that, whatever is asked for.
+        const k: usize = @min(most, self.count);
+        if (k == 0) return &.{};
 
         var stack_f32: [256]f32 = undefined;
         var stack_bin: [64]u8 = undefined;
         const pq = try self.prepareQuery(arena, query, &stack_f32, &stack_bin);
 
         // For very small indexes, an exact SIMD scan is both faster and 100% recall.
-        const ef = @max(options.ef, k);
+        const ef: usize = @min(@max(options.ef, k), self.count);
         if (self.count <= ef * 2) {
             return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
         }
@@ -2543,7 +2582,8 @@ pub const Index = struct {
                     while (keep < take and allowed_hits.items[keep].dist <= md) : (keep += 1) {}
                     take = keep;
                 }
-                if (!stopped and options.fallback_scan and take < k) {
+                // Not when it is the distance that keeps them out: a scan would find as few.
+                if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
                     return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
                 }
                 const out = try arena.alloc(Hit, take);
@@ -2628,11 +2668,11 @@ pub const Index = struct {
         }
 
         const stopped = if (options.stop) |s| s.hit else false;
-        if (options.max_distance) |md| {
-            while (allowed_hits.items.len > 0 and allowed_hits.items[0].dist > md) _ = maxHeapPop(&allowed_hits);
-        }
         if (!stopped and options.fallback_scan and allowed_hits.items.len < k) {
             return self.exactScanPrepared(arena, pq, k, options.allow, options.max_distance, options.stop);
+        }
+        if (options.max_distance) |md| {
+            while (allowed_hits.items.len > 0 and allowed_hits.items[0].dist > md) _ = maxHeapPop(&allowed_hits);
         }
         const out = try arena.alloc(Hit, allowed_hits.items.len);
         var i = out.len;
@@ -2644,13 +2684,21 @@ pub const Index = struct {
     }
 
     /// Exact brute-force scan over all quantized vectors (oracle & selective-filter fallback).
-    pub fn exactSearch(self: *const Index, arena: Allocator, query: []const f32, k: usize, allow: ?Allow) (Error || Allocator.Error)![]Hit {
+    pub fn exactSearch(self: *const Index, arena: Allocator, query: []const f32, most: usize, allow: ?Allow) (Error || Allocator.Error)![]Hit {
         if (query.len != self.dims) return error.DimensionMismatch;
-        if (self.count == 0 or k == 0) return &.{};
+        const k: usize = @min(most, self.count);
+        if (k == 0) return &.{};
         var stack_f32: [256]f32 = undefined;
         var stack_bin: [64]u8 = undefined;
         const pq = try self.prepareQuery(arena, query, &stack_f32, &stack_bin);
         return self.exactScanPrepared(arena, pq, k, allow, null, null);
+    }
+
+    inline fn allowed(self: *const Index, allow: ?Allow, whole: ?[]const u64, node: u32) bool {
+        const one = allow orelse return true;
+        const doc = self.docOf(node);
+        if (whole) |bits| return bits[doc / 64] & (@as(u64, 1) << @intCast(doc % 64)) != 0;
+        return one.passes(one.context, doc);
     }
 
     fn exactScanPrepared(self: *const Index, arena: Allocator, pq: PreparedQuery, k: usize, allow: ?Allow, max_distance: ?f32, stop: ?*Stop) Allocator.Error![]Hit {
@@ -2659,6 +2707,7 @@ pub const Index = struct {
         const data = self.data;
         const off_vecs = self.off_vectors;
         const stride = self.stride;
+        const whole: ?[]const u64 = if (allow) |a| if (a.whole) |all| try all(a.context, arena) else null else null;
         switch (self.quantization) {
             .int8 => {
                 const q_vec = pq.f32_vec;
@@ -2668,7 +2717,7 @@ pub const Index = struct {
                 for (0..self.count) |idx| {
                     if (stop) |s| if (s.now()) break;
                     const node: u32 = @intCast(idx);
-                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    if (!self.allowed(allow, whole, node)) continue;
                     const d = asymmetricDistanceInt8(q_vec, q_norm_sq, data[off_vecs + @as(usize, node) * stride ..][0..stride], dims, metric);
                     if (max_distance) |md| if (d > md) continue;
                     if (top.items.len < k) {
@@ -2683,7 +2732,7 @@ pub const Index = struct {
                 for (0..self.count) |idx| {
                     if (stop) |s| if (s.now()) break;
                     const node: u32 = @intCast(idx);
-                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    if (!self.allowed(allow, whole, node)) continue;
                     const d: f32 = @floatFromInt(hammingBytes(q_bin, data[off_vecs + @as(usize, node) * stride ..][0..stride]));
                     if (max_distance) |md| if (d > md) continue;
                     if (top.items.len < k) {
@@ -2697,7 +2746,7 @@ pub const Index = struct {
                 for (0..self.count) |idx| {
                     if (stop) |s| if (s.now()) break;
                     const node: u32 = @intCast(idx);
-                    if (allow != null and !Allow.ok(allow, self.docOf(node))) continue;
+                    if (!self.allowed(allow, whole, node)) continue;
                     const d = self.distPrepared(pq, node);
                     if (max_distance) |md| if (d > md) continue;
                     if (top.items.len < k) {
@@ -3069,6 +3118,82 @@ test "binary quantization and hybrid RRF fusion" {
     try testing.expectEqual(@as(usize, 3), fused.total);
     try testing.expectEqualStrings("B", fused.hits[0].id);
     try testing.expect(fused.hits[0].vector_distance != null);
+}
+
+test "an index opens without its vectors being read, and says whether they are damaged" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa, .{ .name = "v", .dims = 8, .metric = .l2, .quantization = .f32, .m = 4 });
+    defer b.deinit();
+    var random = std.Random.DefaultPrng.init(5);
+    var values: [8]f32 = undefined;
+    for (0..600) |doc| {
+        for (&values) |*x| x.* = random.random().floatNorm(f32);
+        try b.add(@intCast(doc), &values);
+    }
+    const bytes = try b.finish(gpa);
+    defer gpa.free(bytes);
+    const idx = try Index.open(bytes);
+    try testing.expectEqual(@as(?bool, true), idx.verify());
+    try testing.expectEqual(@as(u32, 600), idx.docs_end);
+
+    const bad = try gpa.dupe(u8, bytes);
+    defer gpa.free(bad);
+    bad[idx.off_vectors + 100] ^= 0x40;
+    const hurt = try Index.open(bad);
+    try testing.expectEqual(@as(?bool, false), hurt.verify());
+
+    // A neighbour on a layer that it is not on itself: it would be looked for past the end.
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try testing.expect(idx.max_level > 0);
+    const top = idx.neighborSlice(idx.entry_point, 1);
+    try testing.expect(top.len > 0);
+    @memcpy(bad, bytes);
+    for (0..600) |node| if (bytes[idx.off_levels + node] == 0) {
+        std.mem.writeInt(u32, bad[idx.off_adj_nodes + @as(usize, top.start) * 4 ..][0..4], @intCast(node), .little);
+        break;
+    };
+    try testing.expectError(error.InvalidVectorIndex, Index.open(bad));
+
+    // More than there are, however many: all of them, and no more memory than for that.
+    for ([_]usize{ 600, 1 << 40, std.math.maxInt(usize) }) |k| {
+        try testing.expectEqual(@as(usize, 600), (try idx.search(arena_state.allocator(), &values, k, .{ .ef = k })).len);
+        try testing.expectEqual(@as(usize, 600), (try idx.exactSearch(arena_state.allocator(), &values, k, null)).len);
+    }
+}
+
+test "a distance that keeps documents out does not have all of them read" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const Even = struct {
+        asked: usize = 0,
+        fn passes(context: *const anyopaque, doc: u32) bool {
+            const self: *@This() = @constCast(@as(*const @This(), @ptrCast(@alignCast(context))));
+            self.asked += 1;
+            return doc % 2 == 0;
+        }
+    };
+    for ([_]Quantization{ .int8, .f32 }) |quantization| {
+        var b = Builder.init(gpa, .{ .name = "v", .dims = 8, .metric = .l2, .quantization = quantization, .m = 8 });
+        defer b.deinit();
+        var random = std.Random.DefaultPrng.init(9);
+        var values: [8]f32 = undefined;
+        for (0..6000) |doc| {
+            for (&values) |*x| x.* = random.random().floatNorm(f32);
+            try b.add(@intCast(doc), &values);
+        }
+        const bytes = try b.finish(gpa);
+        defer gpa.free(bytes);
+        const idx = try Index.open(bytes);
+        var even = Even{};
+        const all = try idx.search(arena_state.allocator(), &values, 10, .{ .ef = 32, .allow = .{ .context = &even, .passes = Even.passes } });
+        try testing.expectEqual(@as(usize, 10), all.len);
+        even.asked = 0;
+        const near = try idx.search(arena_state.allocator(), &values, 10, .{ .ef = 32, .max_distance = all[3].distance, .allow = .{ .context = &even, .passes = Even.passes } });
+        try testing.expectEqual(@as(usize, 4), near.len);
+        try testing.expect(even.asked < 6000);
+    }
 }
 
 test "vector Index.open rejects corrupt CSR tables and quantize handles 1e25 and NaN safely" {

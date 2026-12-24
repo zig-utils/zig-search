@@ -14,7 +14,7 @@ pub const StemLanguage = stemmer.Language;
 /// Longest token kept, in bytes after folding. The rest of a longer word is read and dropped.
 pub const max_token_len = 128;
 
-pub const Split = enum {
+pub const Split = enum(u1) {
     /// Every character that is not a letter or a digit ends a token: "o'brien" is "o", "brien".
     punctuation,
     /// Only whitespace (and `Config.separators`) ends a token; other punctuation is removed from
@@ -33,6 +33,48 @@ pub const Config = struct {
     /// When true, runs of 2+ consecutive CJK ideographs emit overlapping 2-character bigrams
     /// (e.g. "東京都" -> "東京", "京都") while isolated ideographs still emit as unigrams.
     cjk_bigrams: bool = false,
+    /// Which characters are words, and which are read alike. An index keeps those it was made
+    /// with: words in it are found only when a query is read the same way.
+    rules: Rules = .second,
+
+    /// The settings that are not text, as a segment and a manifest keep them.
+    pub fn flags(self: Config) u8 {
+        const split: u8 = @as(u8, @backingInt(self.split)) + 2 * @as(u8, @backingInt(self.rules));
+        return split | @as(u8, @backingInt(self.stem)) << 2 | @as(u8, @intFromBool(self.cjk_bigrams)) << 7;
+    }
+
+    /// Null when no version that this one knows of has written `byte`.
+    pub fn fromFlags(byte: u8, separators: []const u8, index_symbols: []const u8) ?Config {
+        return .{
+            .split = @fromBackingInt(@as(u1, @truncate(byte))),
+            .rules = @fromBackingInt(@as(u1, @truncate(byte >> 1))),
+            .stem = std.enums.fromInt(StemLanguage, (byte >> 2) & 0x1F) orelse return null,
+            .cjk_bigrams = byte & 0x80 != 0,
+            .separators = separators,
+            .index_symbols = index_symbols,
+        };
+    }
+
+    /// Whether both read a text the same way.
+    pub fn same(a: Config, b: Config) bool {
+        return a.flags() == b.flags() and std.mem.eql(u8, a.separators, b.separators) and
+            std.mem.eql(u8, a.index_symbols, b.index_symbols);
+    }
+};
+
+comptime {
+    // A new language needs more room than `Config.flags` has.
+    for (std.enums.values(StemLanguage)) |language| std.debug.assert(@backingInt(language) < 32);
+}
+
+pub const Rules = enum(u1) {
+    first,
+    /// Besides what the first do: Thai, Lao, Khmer and Burmese, which put no space between
+    /// words, are read by the syllable, as Chinese is by the character. An emoji is a word. A
+    /// letter and its marks are the same written as one character or as several. Arabic letters
+    /// that are often written for one another are one, Greek loses its older accents too, and
+    /// digits of other scripts are digits.
+    second,
 };
 
 pub const Token = struct {
@@ -300,8 +342,8 @@ pub const Tokenizer = struct {
                 }
                 continue;
             }
-            const decoded = decode(self.input[at..]);
-            const cp = canonical(decoded.cp);
+            const decoded = self.char(at);
+            const cp = decoded.cp;
             switch (self.classify(cp)) {
                 .separator => {
                     self.offset += decoded.len;
@@ -310,37 +352,23 @@ pub const Tokenizer = struct {
                 .ignored => {
                     self.offset += decoded.len;
                 },
-                .ideograph => {
+                .ideograph, .emoji => |class| {
                     // Each ideograph ends the word before it.
                     if (started) break;
-                    const first_end = at + decoded.len;
+                    const first = self.unit(at, buf[0 .. buf.len / 2]);
                     started = true;
                     start = at;
-                    len = encode(cp, buf[0..]);
-                    if (self.config.cjk_bigrams and first_end < self.input.len) {
-                        const next_dec = decode(self.input[first_end..]);
-                        const next_cp = canonical(next_dec.cp);
-                        if (self.classify(next_cp) == .ideograph) {
-                            const second_end = first_end + next_dec.len;
-                            len += encode(next_cp, buf[len..]);
-                            end = second_end;
-                            // Advance by 1 ideograph if a 3rd ideograph follows (overlapping bigram);
-                            // otherwise consume both so no stray trailing unigram is emitted.
-                            if (second_end < self.input.len) {
-                                const third_dec = decode(self.input[second_end..]);
-                                if (self.classify(canonical(third_dec.cp)) == .ideograph) {
-                                    self.offset = first_end;
-                                } else {
-                                    self.offset = second_end;
-                                }
-                            } else {
-                                self.offset = second_end;
-                            }
-                            break;
-                        }
+                    len = first.len;
+                    self.offset = first.end;
+                    end = first.end;
+                    if (self.config.cjk_bigrams and class == .ideograph and self.ideographAt(first.end)) {
+                        const second = self.unit(first.end, buf[len..]);
+                        len += second.len;
+                        end = second.end;
+                        // Advance by one ideograph if a third follows (overlapping bigram);
+                        // otherwise consume both so no stray trailing unigram is emitted.
+                        if (!self.ideographAt(second.end)) self.offset = second.end;
                     }
-                    self.offset = first_end;
-                    end = first_end;
                     break;
                 },
                 .letter => {
@@ -350,7 +378,7 @@ pub const Tokenizer = struct {
                         start = at;
                     }
                     end = self.offset;
-                    const folded = fold(cp);
+                    const folded = if (self.config.rules == .second and cp >= 0x600) foldSecond(cp) else fold(cp);
                     // A folded character is written whole or not at all, so a cut token is
                     // still valid UTF-8.
                     var need: usize = 0;
@@ -376,7 +404,67 @@ pub const Tokenizer = struct {
         return token;
     }
 
-    const Class = enum { letter, separator, ignored, ideograph };
+    /// The character at `at`, and how many bytes it takes: with the second rules those of a
+    /// letter written as several characters.
+    fn char(self: *const Tokenizer, at: usize) Decoded {
+        const decoded = decode(self.input[at..]);
+        var out = Decoded{ .cp = canonical(decoded.cp), .len = decoded.len };
+        if (self.config.rules == .first or out.cp < 0x400) return out;
+        out.cp = alike(out.cp);
+        // Three at most: the letters of a Korean syllable.
+        for (0..2) |_| {
+            if (!composes(out.cp) or at + out.len >= self.input.len) break;
+            const mark = decode(self.input[at + out.len ..]);
+            out.cp = compose(out.cp, alike(mark.cp)) orelse break;
+            out.len += mark.len;
+        }
+        return out;
+    }
+
+    const Unit = struct { end: usize, len: usize };
+
+    /// What is read as a word at `at` though it is not written apart: an ideograph, an emoji, or
+    /// a consonant with the vowels and marks around it. As much as fits goes to `out`.
+    fn unit(self: *const Tokenizer, at: usize, out: []u8) Unit {
+        const first = self.char(at);
+        var end = at + first.len;
+        var len = encode(first.cp, out);
+        if (self.config.rules == .first) return .{ .end = end, .len = len };
+        if (isRegional(first.cp)) {
+            // Two of them are a flag.
+            if (end < self.input.len) {
+                const other = self.char(end);
+                if (isRegional(other.cp)) return .{ .end = end + other.len, .len = len + encode(other.cp, out[len..]) };
+            }
+            return .{ .end = end, .len = len };
+        }
+        var wants_base = switch (syllabic(first.cp)) {
+            .none => return .{ .end = end, .len = len },
+            .before => true,
+            .base, .after, .stacks => false,
+        };
+        while (end < self.input.len) {
+            const next_char = self.char(end);
+            switch (syllabic(next_char.cp)) {
+                .after => {},
+                .stacks => wants_base = true,
+                .base => {
+                    if (!wants_base) break;
+                    wants_base = false;
+                },
+                .before, .none => break,
+            }
+            end += next_char.len;
+            if (len + encodedLen(next_char.cp) <= out.len) len += encode(next_char.cp, out[len..]);
+        }
+        return .{ .end = end, .len = len };
+    }
+
+    fn ideographAt(self: *const Tokenizer, at: usize) bool {
+        return at < self.input.len and self.classify(self.char(at).cp) == .ideograph;
+    }
+
+    const Class = enum { letter, separator, ignored, ideograph, emoji };
 
     fn classify(self: *const Tokenizer, cp: u21) Class {
         if (cp < 0x80) {
@@ -390,6 +478,12 @@ pub const Tokenizer = struct {
             };
         }
         if (isCombiningMark(cp)) return .ignored;
+        if (self.config.rules == .second and cp >= 0x400) {
+            if (isWordBreak(cp)) return .separator;
+            if (syllabic(cp) != .none or cp >= 0x3005 and cp <= 0x3007) return .ideograph;
+            if (isEmojiPart(cp)) return .ignored;
+            if (self.config.split == .punctuation and isEmoji(cp)) return .emoji;
+        }
         if (isIdeograph(cp)) return .ideograph;
         if (isSeparator(cp)) return switch (self.config.split) {
             .punctuation => .separator,
@@ -407,7 +501,7 @@ fn sequenceLen(first: u8) usize {
     return 0;
 }
 
-const Decoded = struct { cp: u21, len: u3 };
+const Decoded = struct { cp: u21, len: u8 };
 
 /// Reads one character. Bytes that are not valid UTF-8 come back one at a time as U+FFFD, which
 /// is a separator.
@@ -481,6 +575,180 @@ fn canonical(cp: u21) u21 {
 
 const soft_hyphen = 0x00AD;
 
+// ---- The second rules ----
+
+/// As `canonical`, for what the first rules leave as it is: digits of other scripts, small
+/// digits, and the half-width letters of Japanese.
+fn alike(cp: u21) u21 {
+    return switch (cp) {
+        0x0660...0x1819 => {
+            for (digit_zeros) |zero| if (cp >= zero and cp < zero + 10) return '0' + (cp - zero);
+            return cp;
+        },
+        0x2070, 0x2074...0x2079 => '0' + (cp - 0x2070),
+        0x2080...0x2089 => '0' + (cp - 0x2080),
+        0xFF66...0xFF9F => half_width[cp - 0xFF66],
+        else => cp,
+    };
+}
+
+/// The zero of each script that has digits of its own.
+const digit_zeros = [_]u21{ 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810 };
+
+/// U+FF66..U+FF9F, at their usual width.
+const half_width = blk: {
+    const wide = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン\u{3099}\u{309A}";
+    var out: [0xFF9F - 0xFF66 + 1]u21 = undefined;
+    var view = std.unicode.Utf8View.initComptime(wide).iterator();
+    @setEvalBranchQuota(10_000);
+    for (&out) |*slot| slot.* = view.nextCodepoint().?;
+    std.debug.assert(view.nextCodepoint() == null);
+    break :blk out;
+};
+
+/// Whether another character may make one letter of `cp`.
+fn composes(cp: u21) bool {
+    return switch (cp) {
+        0x0406, 0x0413, 0x0418, 0x041A, 0x0423, 0x0433, 0x0438, 0x043A, 0x0443, 0x0456 => true,
+        0x1100...0x1112, 0x3046...0x307B, 0x30A6...0x30F2, 0xAC00...0xD7A3 => true,
+        else => false,
+    };
+}
+
+/// The one letter that a letter and the mark after it are.
+fn compose(cp: u21, mark: u21) ?u21 {
+    switch (mark) {
+        0x0301 => return switch (cp) {
+            0x0413, 0x0433 => 0x0453,
+            0x041A, 0x043A => 0x045C,
+            else => null,
+        },
+        0x0306 => return switch (cp) {
+            0x0418, 0x0438 => 0x0439,
+            0x0423, 0x0443 => 0x045E,
+            else => null,
+        },
+        0x0308 => return switch (cp) {
+            0x0406, 0x0456 => 0x0457,
+            else => null,
+        },
+        0x3099, 0x309A => {
+            // Katakana is as hiragana is, 0x60 on.
+            const shift: u21 = if (cp >= 0x30A1) 0x60 else 0;
+            const kana = cp - @min(shift, cp);
+            if (kana >= 0x306F and kana <= 0x307B and kana % 3 == 0) return cp + (mark - 0x3098);
+            if (mark == 0x309A) return null;
+            return switch (kana) {
+                0x3046 => 0x3094 + shift,
+                0x304B...0x3062 => if (kana % 2 == 1) cp + 1 else null,
+                0x3064, 0x3066, 0x3068 => cp + 1,
+                0x308F...0x3092 => if (shift != 0) cp + 8 else null,
+                else => null,
+            };
+        },
+        // A Korean syllable is a consonant, a vowel and perhaps a consonant.
+        0x1161...0x1175 => return if (cp >= 0x1100 and cp <= 0x1112) 0xAC00 + ((cp - 0x1100) * 21 + (mark - 0x1161)) * 28 else null,
+        0x11A8...0x11C2 => return if (cp >= 0xAC00 and cp <= 0xD7A3 and (cp - 0xAC00) % 28 == 0) cp + (mark - 0x11A7) else null,
+        else => return null,
+    }
+}
+
+/// What a character of Thai, Lao, Khmer or Burmese is in its syllable.
+const Syllabic = enum {
+    none,
+    base,
+    /// A vowel that is written before the consonant it is said after.
+    before,
+    after,
+    /// Puts the consonant after it under the one before.
+    stacks,
+};
+
+fn syllabic(cp: u21) Syllabic {
+    if (cp < 0x0E01 or cp > 0x17DD) return .none;
+    return switch (cp) {
+        0x0E40...0x0E44, 0x0EC0...0x0EC4 => .before,
+        0x0E30...0x0E3A, 0x0E45, 0x0E47...0x0E4E => .after,
+        0x0EB0...0x0EBC, 0x0EC8...0x0ECE => .after,
+        0x0E01...0x0E2E, 0x0E81...0x0EAE, 0x0EBD, 0x0EDC...0x0EDF => .base,
+        0x1039, 0x17D2 => .stacks,
+        0x102B...0x1038, 0x103A...0x103E, 0x1056...0x1059, 0x105E...0x1060, 0x1062...0x1064 => .after,
+        0x1067...0x106D, 0x1071...0x1074, 0x1082...0x108D, 0x108F, 0x109A...0x109D => .after,
+        0x1000...0x102A, 0x103F, 0x1050...0x1055, 0x105A...0x105D, 0x1061, 0x1065, 0x1066 => .base,
+        0x106E...0x1070, 0x1075...0x1081, 0x108E => .base,
+        0x17B4...0x17D1, 0x17D3, 0x17DD => .after,
+        0x1780...0x17B3, 0x17DC => .base,
+        else => .none,
+    };
+}
+
+/// What ends a word in scripts that the first rules took it for a letter in.
+fn isWordBreak(cp: u21) bool {
+    return switch (cp) {
+        0x0EAF, 0x0EC6, 0x0F0B...0x0F14, 0x104A...0x104F, 0x1361...0x1368, 0x17D4...0x17DB => true,
+        0x309B, 0x309C, 0x30A0, 0x30FB => true,
+        else => false,
+    };
+}
+
+fn isRegional(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
+fn isEmoji(cp: u21) bool {
+    return switch (cp) {
+        // Not the plain stars, which are mostly there for looks.
+        0x2600...0x2604, 0x2607...0x26FF, 0x2705, 0x2728, 0x274C, 0x2764, 0x2B50 => true,
+        0x1F1E6...0x1F1FF, 0x1F300...0x1F3FA, 0x1F400...0x1FAFF => true,
+        else => false,
+    };
+}
+
+/// The colour of a skin, and what spells out the flag of a region.
+fn isEmojiPart(cp: u21) bool {
+    return cp >= 0x1F3FB and cp <= 0x1F3FF or cp >= 0xE0020 and cp <= 0xE007F;
+}
+
+/// As `fold`, with the letters it leaves as they are.
+fn foldSecond(cp: u21) Folded {
+    return switch (cp) {
+        // Alef with and without its marks, and letters typed for one another in Arabic, Persian
+        // and Urdu.
+        0x0622, 0x0623, 0x0625, 0x0671 => Folded.one(0x0627),
+        0x0624 => Folded.one(0x0648),
+        0x0626, 0x0649, 0x06CC => Folded.one(0x064A),
+        0x0629, 0x06C0, 0x06C1, 0x06C2, 0x06C3 => Folded.one(0x0647),
+        0x06A9 => Folded.one(0x0643),
+        // Georgian capitals.
+        0x1C90...0x1CBA, 0x1CBD...0x1CBF => Folded.one(cp - 0x1C90 + 0x10D0),
+        0x1F00...0x1FFF => Folded.one(greek_old[cp - 0x1F00]),
+        0xFB00 => Folded.two('f', 'f'),
+        0xFB01 => Folded.two('f', 'i'),
+        0xFB02 => Folded.two('f', 'l'),
+        0xFB03 => .{ .cps = .{ 'f', 'f', 'i' }, .len = 3 },
+        0xFB04 => .{ .cps = .{ 'f', 'f', 'l' }, .len = 3 },
+        0xFB05, 0xFB06 => Folded.two('s', 't'),
+        else => fold(cp),
+    };
+}
+
+/// U+1F00..U+1FFF, Greek with its older accents, without them.
+const greek_old: [256]u21 = blk: {
+    var out: [256]u21 = undefined;
+    for (&out, 0x1F00..) |*slot, cp| slot.* = switch (cp) {
+        0x1F00...0x1F0F, 0x1F70, 0x1F71, 0x1F80...0x1F8F, 0x1FB0...0x1FBC => 0x03B1,
+        0x1F10...0x1F1F, 0x1F72, 0x1F73, 0x1FC8, 0x1FC9 => 0x03B5,
+        0x1F20...0x1F2F, 0x1F74, 0x1F75, 0x1F90...0x1F9F, 0x1FC2...0x1FC7, 0x1FCA...0x1FCC => 0x03B7,
+        0x1F30...0x1F3F, 0x1F76, 0x1F77, 0x1FBE, 0x1FD0...0x1FDB => 0x03B9,
+        0x1F40...0x1F4F, 0x1F78, 0x1F79, 0x1FF8, 0x1FF9 => 0x03BF,
+        0x1FE4, 0x1FE5, 0x1FEC => 0x03C1,
+        0x1F50...0x1F5F, 0x1F7A, 0x1F7B, 0x1FE0...0x1FE3, 0x1FE6...0x1FEB => 0x03C5,
+        0x1F60...0x1F6F, 0x1F7C, 0x1F7D, 0x1FA0...0x1FAF, 0x1FF2...0x1FF7, 0x1FFA...0x1FFC => 0x03C9,
+        else => cp,
+    };
+    break :blk out;
+};
+
 fn isCombiningMark(cp: u21) bool {
     return switch (cp) {
         0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF, 0xFE20...0xFE2F => true,
@@ -550,14 +818,14 @@ fn isSeparator(cp: u21) bool {
 }
 
 pub const Folded = struct {
-    cps: [2]u21,
+    cps: [3]u21,
     len: u2,
 
     fn one(cp: u21) Folded {
-        return .{ .cps = .{ cp, 0 }, .len = 1 };
+        return .{ .cps = .{ cp, 0, 0 }, .len = 1 };
     }
     fn two(a: u8, b: u8) Folded {
-        return .{ .cps = .{ a, b }, .len = 2 };
+        return .{ .cps = .{ a, b, 0 }, .len = 2 };
     }
     fn slice(self: *const Folded) []const u21 {
         return self.cps[0..self.len];
@@ -939,4 +1207,53 @@ test "a long word of accented letters is cut whole" {
     const y = b.next(&b_buf).?;
     try std.testing.expectEqualStrings(y.text, x.text);
     try std.testing.expectEqual(input.len, x.end);
+}
+
+test "scripts without spaces are read by the syllable" {
+    try expectTokens("ภาษาไทย ดีมาก", .{}, &.{ "ภา", "ษา", "ไท", "ย", "ดี", "มา", "ก" });
+    try expectTokens("กรุงเทพฯ ๒๕๖๗", .{}, &.{ "ก", "รุ", "ง", "เท", "พ", "2567" });
+    try expectTokens("ພາສາລາວ", .{}, &.{ "ພາ", "ສາ", "ລາ", "ວ" });
+    try expectTokens("ភាសាខ្មែរ។", .{}, &.{ "ភា", "សា", "ខ្មែ", "រ" });
+    try expectTokens("မြန်မာ၊ ၁၂", .{}, &.{ "မြ", "န်", "မာ", "12" });
+    // Where the writer has put a break nobody sees, no pair goes across it.
+    const pairs = Config{ .cjk_bigrams = true };
+    try expectTokens("ภาษาไทย", pairs, &.{ "ภาษา", "ษาไท", "ไทย" });
+    try expectTokens("ภาษา\u{200B}ไทย", pairs, &.{ "ภาษา", "ไทย" });
+    // An index made before keeps to what it was made with.
+    try expectTokens("ภาษาไทย", .{ .rules = .first }, &.{"ภาษาไทย"});
+}
+
+test "a letter is the same written as one character or as several" {
+    try expectTokens("и\u{306}од їжак у\u{306}", .{}, &.{ "йод", "їжак", "ў" });
+    try expectTokens("і\u{308}жак", .{}, &.{"їжак"});
+    try expectTokens("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 한글", .{}, &.{ "한글", "한글" });
+    try expectTokens("か\u{3099}は\u{309A}ウ\u{3099}", .{}, &.{ "が", "ぱ", "ヴ" });
+    try expectTokens("ｶﾞﾊﾟｰ", .{}, &.{ "ガ", "パ", "ー" });
+    try expectTokens("人々・東京", .{}, &.{ "人", "々", "東", "京" });
+}
+
+test "Arabic letters written for one another, older Greek, ligatures and small digits" {
+    try expectTokens("أحمد احمد إلى الي مدرسة مدرسه", .{}, &.{ "احمد", "احمد", "الي", "الي", "مدرسه", "مدرسه" });
+    try expectTokens("ا\u{654}حمد کتاب كتاب", .{}, &.{ "احمد", "كتاب", "كتاب" });
+    try expectTokens("ᾍδης ἄνθρωπος ῥήτωρ", .{}, &.{ "αδησ", "ανθρωποσ", "ρητωρ" });
+    try expectTokens("ﬁne oﬃce H₂O x²", .{}, &.{ "fine", "office", "h2o", "x2" });
+}
+
+test "an emoji is a word, and none where punctuation is left out of words" {
+    try expectTokens("Party 🎉🎊 now", .{}, &.{ "party", "🎉", "🎊", "now" });
+    try expectTokens("👍🏽 ❤️ 🇫🇷🇩🇪", .{}, &.{ "👍", "❤", "🇫🇷", "🇩🇪" });
+    try expectTokens("★ Sony ★", .{}, &.{"sony"});
+    try expectTokens("Party🎉 now", .{ .split = .whitespace }, &.{ "party", "now" });
+    try expectTokens("Party 🎉 now", .{ .rules = .first }, &.{ "party", "now" });
+}
+
+test "the settings of an index are kept in a byte" {
+    for ([_]Split{ .punctuation, .whitespace }) |split| for ([_]Rules{ .first, .second }) |rules| {
+        const config = Config{ .split = split, .rules = rules, .stem = .english, .cjk_bigrams = rules == .first };
+        try std.testing.expect(Config.fromFlags(config.flags(), "", "").?.same(config));
+    };
+    // As versions before the second rules wrote it.
+    const old = Config.fromFlags(0x01 | 0x80, "", "").?;
+    try std.testing.expect(old.split == .whitespace and old.rules == .first and old.cjk_bigrams and old.stem == .none);
+    try std.testing.expect(Config.fromFlags(0x7C, "", "") == null);
 }

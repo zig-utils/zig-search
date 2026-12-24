@@ -19,7 +19,10 @@ This is the plan the engine is being built to. Parts that exist are marked in th
 
 - `src/analysis.zig` turns text into tokens: lower-cased, accents removed, invalid UTF-8 tolerated. The same code runs at index and query time.
 - Two splitting modes: on any punctuation, or on whitespace only with punctuation removed (how Typesense reads text).
-- Each ideograph is a token of its own.
+- Each ideograph is a token of its own. Thai, Lao, Khmer and Burmese, which are written without spaces, are split into syllables, and those of a query have to be next to each other. An emoji is a word.
+- Forms of one letter are one: composed and decomposed accents, half-width kana, Arabic letters and their marks, polytonic Greek, ligatures, the digits of other scripts.
+- **The rules have a version** (`analysis.Rules`), kept in every segment and in the manifest. Text has to be read for a search as it was for the index, so a collection goes on with the rules it was made with, and new ones are only for new collections. To move one to the new rules, index its documents again.
+- With stemming, a word still being typed may be on its way to a stem that does not start with it ("happin", "happi"). For the last word of a query the stems of its likely endings are looked up as well.
 
 ## Term dictionary
 
@@ -47,7 +50,9 @@ What is built so far, in order of importance:
 
 A query of one word is answered by merging its posting lists best class first, and stops when it has enough. A query of several words follows every matching document until it has enough, and from then on only narrower streams of documents that can still score better than the worst one kept. Both give exactly the result of scoring every document, which the fuzzer checks against a brute-force ranker.
 
-The order of rules 2 to 6 is a setting.
+The order of rules 2 to 6 is a setting. A sort may also come between them: by the first few of the rules, then by a column, then by the rest.
+
+How rare a word is, for BM25, is counted over all segments, so scores do not depend on how the documents are spread. Removed documents count until a merge drops them.
 
 A query of two common words is read as streams, best score first: the lists of each word that score one way, crossed with how near the two are. It stops at the first stream that cannot beat the worst document kept. For a common word followed by one or two letters still being typed ("vej s"), how near they are comes from **neighbour lists**: a term in 4,096 documents or more of a field keeps, for each one- and two-character start of a nearby word, the documents where the two are next to each other, one word apart, and two words apart.
 
@@ -131,7 +136,7 @@ What comes back does not depend on how the documents are spread over segments. A
 
 ## Vectors
 
-An HNSW graph per segment with int8 (and optionally binary) quantization, memory-mapped. A segment indexed in parts has only the vectors in its parts; the merge makes the graph once, in document order, so it is the graph that indexing in one go makes. Filtered nearest-neighbour search uses the same bitmaps as text filters. Hybrid search fuses the text and vector rankings.
+An HNSW graph per segment with int8 (and optionally binary) quantization, memory-mapped. A segment indexed in parts has only the vectors in its parts; the merge makes the graph once, in document order, so it is the graph that indexing in one go makes. Filtered nearest-neighbour search uses the same bitmaps as text filters. Hybrid search fuses the text and vector rankings. It takes so many of the best of each, and more for a later page; what was put in place from the first so many keeps its place, so pages do not repeat a document.
 
 ## Server
 
@@ -140,6 +145,7 @@ An HNSW graph per segment with int8 (and optionally binary) quantization, memory
 - **Threads.** One event loop per core. A search is answered by the worker that read it: a shared lock on the node to find the collection, the collection's own shared lock to read it, and no hand-off. On Linux every worker has its own `SO_REUSEPORT` listener; macOS would give every connection to one of them, so there one thread accepts and gives each worker its turn.
 - **Searches beside writes.** A collection keeps two answers to "which documents are removed": the truth, which the writer changes as it goes, and what searches have been shown. `refresh` builds the segments of fresh documents outside the lock, then under it puts them in place and shows the removals. So a search sees each document as it was or as it is, never neither, and is held up only for that swap. A flush and a merge swap their segments in the same way.
 - **Writes.** Everything that changes something is handed to a few threads kept for that (`zig-http`'s `ctx.later()`): the worker goes on with its other connections and sends the answer when a writer has it, so no worker waits for a drive or for a write's turn. The request's body is read where the worker has it; nothing is copied but its head. Writes to one collection take turns. A request's documents are logged, committed, refreshed and only then answered. A collection that is dropped is closed when the last search of it ends.
+- **Room for searches.** The lock lets a writer that has just let go take it again before the searches that wait. So a large write is done in small parts, and before each it waits a little while searches are waiting. Merges are taken up, their files synced and dropped collections closed by one thread for such chores, never by a search.
 - **Namespaces** are tenants: a directory each, with limits on collections, documents and searches a second (a bucket that holds a second's worth), and counters of what was used. Nothing of one can be named from another.
 - **Keys.** The node's own key comes from the environment and may do anything. Other keys are random, shown once and kept as SHA-256 hashes in `node.json` beside the namespaces and aliases, which is written whole and renamed into place. A key has a namespace, a role, the collections it reaches and its own rate.
 - **Scoped keys.** `zss_<key id>.<scope>.<mac>`: the scope is base64url of a JSON object (`filter`, `collections`, `expires`), the mac is HMAC-SHA256 of that text under the SHA-256 of the key, which is what the node keeps of a key. So the holder of a search key makes one without asking, and the node checks it without a table. It has its key's namespace, collections and rate, searches only, and its filter is put before the search's own with `AND`. It goes when its key goes.

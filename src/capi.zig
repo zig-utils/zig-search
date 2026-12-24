@@ -663,6 +663,69 @@ fn parseQueryFast(a: std.mem.Allocator, raw: []const u8) !?QueryJson {
     }
 }
 
+/// What follows the hits, which every kind of search has: whether it was cut short, the
+/// groups and the facets.
+fn writeRest(a: std.mem.Allocator, out: *std.ArrayList(u8), res: anytype, grouped: bool) !void {
+    if (res.partial) {
+        try out.appendSlice(a, ",\"partial\":true");
+    }
+    if (grouped) {
+        try out.appendSlice(a, ",\"found_groups\":");
+        try appendU64(a, out, res.found_groups);
+        try out.appendSlice(a, ",\"groups\":[");
+        for (res.groups, 0..) |g, gi| {
+            if (gi > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"first\":");
+            try appendU64(a, out, g.first);
+            try out.appendSlice(a, ",\"len\":");
+            try appendU64(a, out, g.len);
+            try out.appendSlice(a, ",\"total\":");
+            try appendU64(a, out, if (g.total > 0) g.total else g.len);
+            try out.append(a, '}');
+        }
+        try out.append(a, ']');
+    }
+    if (res.facets.len > 0) {
+        try out.appendSlice(a, ",\"facets\":[");
+        for (res.facets, 0..) |facet, fi| {
+            if (fi > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"column\":");
+            try appendJsonStr(a, out, facet.column);
+            try out.appendSlice(a, ",\"distinct\":");
+            try appendU64(a, out, facet.distinct);
+            try out.appendSlice(a, ",\"values\":[");
+            for (facet.values, 0..) |fv, vi| {
+                if (vi > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"value\":");
+                switch (fv.value) {
+                    .keyword => |s| try appendJsonStr(a, out, s),
+                    .int => |n| try out.print(a, "{d}", .{n}),
+                    .float => |f| if (std.math.isFinite(f)) try out.print(a, "{d}", .{f}) else try out.appendSlice(a, "null"),
+                }
+                try out.appendSlice(a, ",\"count\":");
+                try appendU64(a, out, fv.count);
+                try out.append(a, '}');
+            }
+            try out.append(a, ']');
+            if (facet.stats) |st| if (st.count > 0) {
+                try out.appendSlice(a, ",\"stats\":{\"min\":");
+                try appendJsonFloat(a, out, st.min);
+                try out.appendSlice(a, ",\"max\":");
+                try appendJsonFloat(a, out, st.max);
+                try out.appendSlice(a, ",\"sum\":");
+                try appendJsonFloat(a, out, st.sum);
+                try out.appendSlice(a, ",\"avg\":");
+                try appendJsonFloat(a, out, st.sum / @as(f64, @floatFromInt(st.count)));
+                try out.appendSlice(a, ",\"count\":");
+                try appendU64(a, out, st.count);
+                try out.append(a, '}');
+            };
+            try out.append(a, '}');
+        }
+        try out.append(a, ']');
+    }
+}
+
 fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -678,6 +741,15 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
         return error.InvalidArgument;
     } else .off;
 
+    var group_fields: std.ArrayList([]const u8) = .empty;
+    if (parsed.group_by) |given| {
+        var names = std.mem.splitScalar(u8, given, ',');
+        while (names.next()) |raw| {
+            const name = std.mem.trim(u8, raw, " ");
+            if (name.len > 0) try group_fields.append(a, name);
+        }
+    }
+    const grouped = group_fields.items.len > 0;
     var opts = search.query.Options{
         .search = .{
             .fields = parsed.fields,
@@ -691,7 +763,7 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
         },
         .limit = parsed.limit,
         .offset = parsed.offset,
-        .group_by = parsed.group_by,
+        .group_by_fields = group_fields.items,
         .group_limit = @max(parsed.group_limit, 1),
         .count = parsed.count,
         .without = parsed.without,
@@ -740,7 +812,9 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             const method: search.vector.FusionMethod = if (hyb.method) |m| blk: {
                 if (std.ascii.eqlIgnoreCase(m, "linear_minmax") or std.ascii.eqlIgnoreCase(m, "minmax")) break :blk .linear_minmax;
                 if (std.ascii.eqlIgnoreCase(m, "dbsf")) break :blk .dbsf;
-                break :blk .rrf;
+                if (std.ascii.eqlIgnoreCase(m, "rrf")) break :blk .rrf;
+                setError("unknown hybrid method");
+                return error.InvalidArgument;
             } else .rrf;
             const hres = try h.collection.hybridFind(a, parsed.q, vec.field, vec.values, .{
                 .query = opts,
@@ -762,7 +836,9 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
                 }
                 try out.append(a, '}');
             }
-            try out.appendSlice(a, "]}");
+            try out.append(a, ']');
+            try writeRest(a, &out, hres, grouped);
+            try out.append(a, '}');
             return gpa.dupe(u8, out.items);
         }
         const vres = try h.collection.vectorFind(a, vec.field, vec.values, .{
@@ -773,6 +849,10 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             .max_distance = vec.max_distance,
             .only = opts.only,
             .without = opts.without,
+            .facets = opts.facets,
+            .group_by_fields = opts.group_by_fields,
+            .group_limit = opts.group_limit,
+            .deadline = opts.deadline,
         });
         try out.print(a, "{{\"found\":{d},\"found_exact\":{},\"hits\":[", .{ vres.found, vres.found_exact });
         for (vres.hits, 0..) |hit, i| {
@@ -783,7 +863,9 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
             try appendJsonFloat6(a, &out, hit.distance);
             try out.append(a, '}');
         }
-        try out.appendSlice(a, "]}");
+        try out.append(a, ']');
+        try writeRest(a, &out, vres, grouped);
+        try out.append(a, '}');
         return gpa.dupe(u8, out.items);
     }
 
@@ -830,64 +912,7 @@ fn searchImpl(h: *Handle, query_bytes: []const u8) ![]u8 {
         try out.append(a, '}');
     }
     try out.append(a, ']');
-    if (res.partial) {
-        try out.appendSlice(a, ",\"partial\":true");
-    }
-    if (res.groups.len > 0 or opts.group_by != null) {
-        try out.appendSlice(a, ",\"found_groups\":");
-        try appendU64(a, &out, res.found_groups);
-        try out.appendSlice(a, ",\"groups\":[");
-        for (res.groups, 0..) |g, gi| {
-            if (gi > 0) try out.append(a, ',');
-            try out.appendSlice(a, "{\"first\":");
-            try appendU64(a, &out, g.first);
-            try out.appendSlice(a, ",\"len\":");
-            try appendU64(a, &out, g.len);
-            try out.appendSlice(a, ",\"total\":");
-            try appendU64(a, &out, if (g.total > 0) g.total else g.len);
-            try out.append(a, '}');
-        }
-        try out.append(a, ']');
-    }
-    if (res.facets.len > 0) {
-        try out.appendSlice(a, ",\"facets\":[");
-        for (res.facets, 0..) |facet, fi| {
-            if (fi > 0) try out.append(a, ',');
-            try out.appendSlice(a, "{\"column\":");
-            try appendJsonStr(a, &out, facet.column);
-            try out.appendSlice(a, ",\"distinct\":");
-            try appendU64(a, &out, facet.distinct);
-            try out.appendSlice(a, ",\"values\":[");
-            for (facet.values, 0..) |fv, vi| {
-                if (vi > 0) try out.append(a, ',');
-                try out.appendSlice(a, "{\"value\":");
-                switch (fv.value) {
-                    .keyword => |s| try appendJsonStr(a, &out, s),
-                    .int => |n| try out.print(a, "{d}", .{n}),
-                    .float => |f| if (std.math.isFinite(f)) try out.print(a, "{d}", .{f}) else try out.appendSlice(a, "null"),
-                }
-                try out.appendSlice(a, ",\"count\":");
-                try appendU64(a, &out, fv.count);
-                try out.append(a, '}');
-            }
-            try out.append(a, ']');
-            if (facet.stats) |st| if (st.count > 0) {
-                try out.appendSlice(a, ",\"stats\":{\"min\":");
-                try appendJsonFloat(a, &out, st.min);
-                try out.appendSlice(a, ",\"max\":");
-                try appendJsonFloat(a, &out, st.max);
-                try out.appendSlice(a, ",\"sum\":");
-                try appendJsonFloat(a, &out, st.sum);
-                try out.appendSlice(a, ",\"avg\":");
-                try appendJsonFloat(a, &out, st.sum / @as(f64, @floatFromInt(st.count)));
-                try out.appendSlice(a, ",\"count\":");
-                try appendU64(a, &out, st.count);
-                try out.append(a, '}');
-            };
-            try out.append(a, '}');
-        }
-        try out.append(a, ']');
-    }
+    try writeRest(a, &out, res, grouped);
     try out.append(a, '}');
     return gpa.dupe(u8, out.items);
 }

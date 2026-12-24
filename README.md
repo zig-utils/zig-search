@@ -107,6 +107,8 @@ zig build lib -Doptimize=fast && bun run bench:embedded -- --docs 50000 --iters 
 zig build bench -Doptimize=fast -- zig-out/bench.json
 ```
 
+Two builds side by side, on imports, searches, and searches during an import: `python3 tools/compare_speed.py <old binary> <new binary>`, or the *Compare speed* workflow on GitHub.
+
 <details>
 <summary><strong>Larger-scale tests: 665,385 real Nordic/Baltic streets, load tests (macOS & Linux VM), and crash/power-cut durability</strong></summary>
 
@@ -259,6 +261,8 @@ Key native server capabilities (full route table at the top of [src/server.zig](
 - **Names differ in more than their capitals:** `Books` is refused while there is a `books`, since on many drives both are one directory.
 - **Areas may cross the 180th meridian:** give a polygon longitudes that go on past it (`170` to `190`).
 - **CORS is off until it is asked for:** `serve --cors-origins 'https://app.example.com,https://admin.example.com'` (or `'*'`) says which origins a browser may read answers from. Without it no `Access-Control-Allow-Origin` is sent.
+- **What does not fit is said:** a query parameter there is no such thing as is a `400` that names it, and so is a query vector of the wrong length. A document's value that does not fit its column (`"many"` in an `int`) is left out of the column, not of the document, and the answer to the write counts and lists such values under `mistyped`.
+- **Searches go on during large imports:** a request of any size is taken in small parts with room for searches between them, and merges, their syncing and the closing of replaced files are the work of a thread of their own.
 - **Deadlines, pagination & observability:** `timeout_ms` returns `"partial": true` on timeout; `GET /v1/collections/streets/documents?limit=10000` streams full exports via `X-Next`; `GET /metrics` exposes Prometheus metrics.
 
 ### 4. Vector & Hybrid Search (Memory-Mapped HNSW + RRF)
@@ -287,6 +291,8 @@ curl -X POST -H "$K" localhost:8108/v1/collections/articles/search -d '{
   "limit": 10
 }'
 ```
+
+Searches by vector and hybrid searches take `filter`, `facets` and `group_by` as others do. The pages of a hybrid search do not repeat a hit, however far they go.
 
 ### 5. Drop-in Typesense API
 
@@ -324,7 +330,9 @@ STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/types
 - Curations apply the first matching rule (`exact`/`contains`, tags, effective window, pins/hides via `Options.without` so `found` stays exact, `filter_curated_hits`, `filter_by`, `sort_by`, `replace_query`, `remove_matched_tokens`); a `contains` rule matches whole words.
 - A string field is kept a second time, as a column, only when it is declared `facet: true` or `sort: true`. On any other string `field:=value` and `field:!=value` are answered from the search index: the value's words, in order, as the whole of one value (so it does not mind case or accents, like the field's search). 665,385 streets with three such fields take 198 MB on disk against 235 MB with a column for each; `locality:=helsinki` (4,353 streets) takes 0.14 ms and `name:=liepu g` (839) 0.35 ms; the query mix filtered that way is 1.7 ms at the median and 5.7 ms at the 95th percentile. `q=*&filter_by=name:vej` (303,187 streets) takes 4.8 ms, down from 24 ms.
 - `text_match` preserves Typesense ordering semantics without mirroring Typesense's exact integer encoding.
-- Not implemented on Typesense routes: `_eval` and `_text_match(buckets:)` in `sort_by`, `missing_values`, facets and grouping of vector searches, `store: false`, `num_typos` and `prefix` for each field of `query_by`, and pre-v30 synonym/override routes.
+- `num_typos` and `prefix` may be lists with a value for each field of `query_by`; a list of another length is a `400`, as it is there.
+- A field with `store: false` is left out of every answer and export, but is still kept in the data directory: do not count on it to keep a secret from someone with the files.
+- Not implemented on Typesense routes: `_rand` in `sort_by`, `exclude_radius` and `precision` of a distance, and pre-v30 synonym/override routes.
 - Dropping a collection also drops aliases pointing to it. Keys created through the Typesense API are stored verbatim in `node.json` (as Typesense does) so client-signed scoped keys can be verified; native API keys are stored as SHA-256 hashes.
 
 </details>
@@ -343,6 +351,8 @@ curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/
 curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/books/search \
   -d '{"q":"hobbti","filter":"year 1930 TO 1960","facets":["author"],"attributesToHighlight":["title"]}'
 ```
+
+The order of `rankingRules` is kept, `sort` and rules such as `year:desc` among them. `matchingStrategy`, `rankingScoreThreshold`, `distinct` (in searches by vector too) and `disableOnAttributes` do as they say there. `IS NULL`, `IS EMPTY` and `EXISTS` are told apart; the first search that asks reads the documents without a value in each segment, and later ones do not. `_rankingScore` is on a scale of this engine's own, so a threshold tuned against Meilisearch has to be tuned again. With a threshold, hits past the first `maxTotalHits` are not looked at.
 
 `POST /dumps` and `POST /snapshots` copy every index, with its settings, to `.snapshots/<namespace>/<uid>/<index>` in the data directory (the task's `details.path` says where), and the task is `failed` if any index could not be copied. They are not Meilisearch's own `.dump` files: put an index back with `zig-search restore <data>/<path>/<index> <data>/<namespace>/<index>` while the server is stopped. API keys and tasks are not in them.
 

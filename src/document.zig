@@ -56,6 +56,7 @@ pub const Schema = struct {
                 .index_symbols = try arena.dupe(u8, self.text.index_symbols),
                 .stem = self.text.stem,
                 .cjk_bigrams = self.text.cjk_bigrams,
+                .rules = self.text.rules,
             },
         };
     }
@@ -93,6 +94,8 @@ pub const Read = struct {
     vector_values: []const ?[]const f32 = &.{},
     /// Values that were not of their column's kind, and so were left out.
     mistyped: usize,
+    /// The column or vector of the last of those.
+    misfit: []const u8 = "",
 };
 
 pub const Error = error{ NotAnObject, TooDeep } || Allocator.Error;
@@ -267,12 +270,15 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
     for (values, members[1..][0..schema.fields.len]) |*value, member| value.* = try textOf(scratch, member);
     const column_values = try scratch.alloc(columns.Value, schema.columns.len);
     var mistyped: usize = 0;
+    var misfit: []const u8 = "";
     for (schema.columns, column_values, members[1 + schema.fields.len ..][0..schema.columns.len], 0..) |spec, *value, member, i| {
         if (used_quick and quick_points.len > 0) if (quick_points[i]) |point| {
             value.* = .{ .geo = point };
             continue;
         };
+        const before = mistyped;
         value.* = try columnValue(scratch, spec.kind, member, &mistyped);
+        if (mistyped != before) misfit = spec.name;
     }
     const vector_values = if (schema.vectors.len == 0)
         &[_]?[]const f32{}
@@ -281,11 +287,13 @@ fn readWith(scratch: Allocator, schema: Schema, json: []const u8, quick: bool) E
     else blk: {
         const out = try scratch.alloc(?[]const f32, schema.vectors.len);
         for (schema.vectors, out, members[base_count..]) |spec, *slot, member| {
+            const before = mistyped;
             slot.* = try vectorValue(scratch, spec.dims, member, &mistyped);
+            if (mistyped != before) misfit = spec.name;
         }
         break :blk out;
     };
-    return .{ .id = try idText(scratch, members[0]), .values = values, .column_values = column_values, .vector_values = vector_values, .mistyped = mistyped };
+    return .{ .id = try idText(scratch, members[0]), .values = values, .column_values = column_values, .vector_values = vector_values, .mistyped = mistyped, .misfit = misfit };
 }
 
 fn vectorValue(scratch: Allocator, dims: u16, maybe_value: ?std.json.Value, mistyped: *usize) Allocator.Error!?[]const f32 {

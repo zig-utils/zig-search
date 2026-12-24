@@ -520,6 +520,10 @@ pub const Entry = struct {
     reserved: std.atomic.Value(u64) = .init(0),
     name_box: std.atomic.Value(?*const NameBox) = .init(null),
     retired_boxes: std.ArrayList(*const NameBox) = .empty,
+    /// Whether a merge that is done is about to be taken up. See `maybeTakeUpMerge`.
+    merge_asked: std.atomic.Value(bool) = .init(false),
+    /// For `Chores`, which has an entry at most once for each.
+    next_chore: [2]?*Entry = @splat(null),
 
     pub const NameBox = struct {
         slice: []const u8,
@@ -543,14 +547,24 @@ pub const Entry = struct {
         self.name = new_name;
     }
 
-    /// Opportunistically adopts a completed background segment merge without blocking searches.
-    /// Costs a single acquire atomic load (<1 ns) when no merge is pending.
+    /// Has a merge that is done taken up, on the thread for that: it writes to disk and waits
+    /// for it. Costs a single acquire atomic load (<1 ns) when no merge is pending.
     pub inline fn maybeTakeUpMerge(self: *Entry) void {
         if (!self.collection.hasReadyMerge()) return;
-        self.takeUpMergeSlow();
+        self.takeUpMergeSoon();
     }
 
-    fn takeUpMergeSlow(self: *Entry) void {
+    fn takeUpMergeSoon(self: *Entry) void {
+        if (self.merge_asked.swap(true, .acq_rel)) return;
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        if (self.node.chores.give(self, .merge)) return;
+        self.takeUpMerge();
+        self.release();
+    }
+
+    fn takeUpMerge(self: *Entry) void {
+        // Before it is looked at: a merge that is done after that is asked about again.
+        self.merge_asked.store(false, .release);
         if (!self.writer.tryLock()) return;
         defer self.writer.unlock(self.node.io);
         if (!self.dropped.load(.acquire) and self.collection.hasReadyMerge()) {
@@ -561,6 +575,14 @@ pub const Entry = struct {
 
     pub fn release(self: *Entry) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        // Closing large files and deleting them takes a while, and whoever lets go last may
+        // hold a lock that everyone needs. One still under its own name is deleted at once:
+        // the name may be another's soon.
+        if ((!self.dropped.load(.acquire) or self.aside != null) and self.node.chores.give(self, .close)) return;
+        self.destroy();
+    }
+
+    fn destroy(self: *Entry) void {
         const node = self.node;
         self.cache.deinit(node);
         if (self.ts.load(.acquire)) |meta| meta.destroy(node.gpa);
@@ -949,6 +971,77 @@ const Writers = struct {
     }
 };
 
+/// What need not be waited for, on a thread of its own: taking up merges, and closing
+/// collections nobody uses any more.
+const Chores = struct {
+    mutex: http.io.Mutex = .{},
+    changed: http.io.Condition = .{},
+    first: [2]?*Entry = @splat(null),
+    thread: ?std.Thread = null,
+    stopping: bool = false,
+    busy: bool = false,
+
+    const What = enum(u1) { merge, close };
+
+    /// False when there is no thread to do it.
+    fn give(self: *Chores, entry: *Entry, what: What) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.thread == null or self.stopping) return false;
+        const slot = @backingInt(what);
+        entry.next_chore[slot] = self.first[slot];
+        self.first[slot] = entry;
+        self.changed.broadcast();
+        return true;
+    }
+
+    fn work(self: *Chores) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (true) {
+            for (&self.first, 0..) |*first, slot| {
+                const entry = first.* orelse continue;
+                first.* = entry.next_chore[slot];
+                entry.next_chore[slot] = null;
+                self.busy = true;
+                self.mutex.unlock();
+                switch (@as(What, @fromBackingInt(@intCast(slot)))) {
+                    .merge => {
+                        entry.takeUpMerge();
+                        entry.release();
+                    },
+                    .close => entry.destroy(),
+                }
+                self.mutex.lock();
+                self.busy = false;
+                break;
+            } else {
+                self.changed.broadcast();
+                if (self.stopping) return;
+                self.changed.wait(&self.mutex);
+            }
+        }
+    }
+
+    /// Waits until all that was given is done.
+    pub fn settle(self: *Chores) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.thread != null and (self.busy or self.first[0] != null or self.first[1] != null)) self.changed.wait(&self.mutex);
+    }
+
+    /// Does what is left. Nothing is taken after this.
+    fn stop(self: *Chores) void {
+        const thread = self.thread orelse return;
+        self.mutex.lock();
+        self.stopping = true;
+        self.mutex.unlock();
+        self.changed.broadcast();
+        thread.join();
+        self.thread = null;
+    }
+};
+
 pub const Node = struct {
     gpa: Allocator,
     io: Io,
@@ -966,6 +1059,7 @@ pub const Node = struct {
     metrics: Metrics = .{},
     started_ns: u64,
     writers: Writers = .{},
+    chores: Chores = .{},
     raft_lock: Io.Mutex = .init,
     raft_apply_lock: Io.Mutex = .init,
     raft_node: search.raft.Node,
@@ -1055,6 +1149,8 @@ pub const Node = struct {
             try self.save();
         }
         if (options.writers > 0) {
+            self.chores.thread = try std.Thread.spawn(.{}, Chores.work, .{&self.chores});
+            errdefer self.chores.stop();
             const active_lanes = try gpa.alloc(u64, options.writers);
             errdefer gpa.free(active_lanes);
             @memset(active_lanes, 0);
@@ -1098,6 +1194,7 @@ pub const Node = struct {
             self.raft_thread = null;
         }
         self.stopWriters(self.writers.threads);
+        self.chores.stop();
         typesense.flushAllAnalytics(self);
         self.gpa.free(self.writers.threads);
         self.gpa.free(self.writers.active_lanes);
@@ -2789,7 +2886,7 @@ pub const Call = struct {
         try string(res, schema.text.separators);
         try text(res, ",\"symbols\":");
         try string(res, schema.text.index_symbols);
-        try print(res, ",\"stem\":\"{s}\",\"cjk_bigrams\":{}}}}}", .{ schema.text.stem.code(), schema.text.cjk_bigrams });
+        try print(res, ",\"stem\":\"{s}\",\"cjk_bigrams\":{},\"rules\":{d}}}}}", .{ schema.text.stem.code(), schema.text.cjk_bigrams, @as(u8, @backingInt(schema.text.rules)) + 1 });
     }
 
     fn describeCollection(self: *Call, name: []const u8) !void {
@@ -3347,9 +3444,12 @@ pub const Call = struct {
         var failed: u64 = 0;
         var refused: u64 = 0;
         var notes: std.ArrayList(u8) = .empty;
+        // What is kept and cannot be found by one of its values.
+        var mistyped: std.ArrayList(u8) = .empty;
         {
             try self.lockWriter(entry);
             defer entry.writer.unlock(self.node.io);
+            entry.collection.misfits.forget();
             var batch = entry.collection.beginBatch();
             batch.room = room;
             defer batch.end();
@@ -3378,10 +3478,22 @@ pub const Call = struct {
             try entry.collection.commit();
             try entry.collection.refresh();
             add(&entry.generation, 1);
+            const misfits = &entry.collection.misfits;
+            if (misfits.values > 0) {
+                try mistyped.print(self.arena, ",\"mistyped\":{{\"values\":{d},\"in\":[", .{misfits.values});
+                for (misfits.some[0..misfits.count], 0..) |*one, at| {
+                    if (at > 0) try mistyped.append(self.arena, ',');
+                    try mistyped.print(self.arena, "{{\"id\":{s},\"field\":{s}}}", .{
+                        try std.json.Stringify.valueAlloc(self.arena, @as([]const u8, one.id[0..one.id_len]), .{}),
+                        try std.json.Stringify.valueAlloc(self.arena, one.column, .{}),
+                    });
+                }
+                try mistyped.appendSlice(self.arena, "]}");
+            }
         }
         self.counted(entry.namespace, put, 0);
         if (put == 0 and refused > 0) return error.QuotaExceeded;
-        try print(res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]}}\n", .{ put, failed, refused, notes.items });
+        try print(res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]{s}}}\n", .{ put, failed, refused, notes.items, mistyped.items });
     }
 
     /// Every document, a page at a time, one a line. `X-Next` is what to ask for after it.
@@ -3774,6 +3886,13 @@ pub const Call = struct {
                 out.split_join = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "timeout_ms")) {
                 out.timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "field_weights") or std.mem.eql(u8, param.key, "vector") or std.mem.eql(u8, param.key, "hybrid")) {
+                self.detail = try std.fmt.allocPrint(self.arena, "`{s}` goes with a POST, as JSON.", .{param.key});
+                return error.InvalidParameter;
+            } else if (!std.mem.eql(u8, param.key, "consistency") and !std.mem.startsWith(u8, param.key, "_")) {
+                // A filter with its name misspelt would let everything through.
+                self.detail = try std.fmt.allocPrint(self.arena, "There is no parameter `{s}`.", .{param.key});
+                return error.InvalidParameter;
             }
         }
         return out;
@@ -3812,9 +3931,23 @@ pub const Call = struct {
             },
             .limit = from.limit,
             .offset = from.offset,
-            .group_by = if (from.group_by) |column| (if (column.len == 0) null else column) else null,
+            .group_by_fields = fields: {
+                var fields: std.ArrayList([]const u8) = .empty;
+                var parts = std.mem.tokenizeScalar(u8, from.group_by orelse "", ',');
+                while (parts.next()) |column| try fields.append(self.arena, column);
+                break :fields fields.items;
+            },
             .group_limit = @max(from.group_limit, 1),
             .count = from.count,
+        };
+        const most = limits.max_offset +| limits.max_limit;
+        if (from.vector) |vec| if ((vec.k orelse 0) > limits.max_limit or vec.ef > most) {
+            self.detail = "vector.k or vector.ef is larger than this node allows.";
+            return error.InvalidParameter;
+        };
+        if (from.hybrid) |hyb| if (hyb.candidates > most) {
+            self.detail = "hybrid.candidates is larger than this node allows.";
+            return error.InvalidParameter;
         };
         if (from.filter) |filter| if (filter.len > 0) {
             options.filter = try self.filterOf(filter);
@@ -3919,7 +4052,9 @@ pub const Call = struct {
                 const fusion_method: search.vector.FusionMethod = if (hyb.method) |m| blk: {
                     if (std.ascii.eqlIgnoreCase(m, "linear_minmax") or std.ascii.eqlIgnoreCase(m, "minmax")) break :blk .linear_minmax;
                     if (std.ascii.eqlIgnoreCase(m, "dbsf")) break :blk .dbsf;
-                    break :blk .rrf;
+                    if (std.ascii.eqlIgnoreCase(m, "rrf")) break :blk .rrf;
+                    self.detail = "hybrid.method is `rrf`, `linear_minmax` or `dbsf`.";
+                    return error.InvalidParameter;
                 } else .rrf;
                 const hres = try entry.collection.hybridFind(self.arena, from.q, vec.field, vec.values, .{
                     .query = options,
@@ -3941,7 +4076,10 @@ pub const Call = struct {
                     if (hit.vector_distance) |d| try print(res, ",\"vector_distance\":{d:.6}", .{d});
                     try text(res, "}");
                 }
-                try text(res, "]}\n");
+                try text(res, "]");
+                try writeGroups(res, options, hres.found_groups, hres.groups);
+                try writeFacets(res, hres.facets);
+                try text(res, "}\n");
                 if (!hres.partial) entry.cache.put(node, hash, question, generation, res.body.items);
                 node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
                 return;
@@ -3952,6 +4090,9 @@ pub const Call = struct {
                 .offset = options.offset,
                 .ef = vec.ef,
                 .max_distance = vec.max_distance,
+                .facets = options.facets,
+                .group_by_fields = options.group_by_fields,
+                .group_limit = options.group_limit,
                 .deadline = options.deadline,
             });
             if (vres.partial) add(&node.metrics.partial, 1);
@@ -3965,7 +4106,10 @@ pub const Call = struct {
                 try text(res, hit.document);
                 try print(res, ",\"vector_distance\":{d:.6}}}", .{hit.distance});
             }
-            try text(res, "]}\n");
+            try text(res, "]");
+            try writeGroups(res, options, vres.found_groups, vres.groups);
+            try writeFacets(res, vres.facets);
+            try text(res, "}\n");
             if (!vres.partial) entry.cache.put(node, hash, question, generation, res.body.items);
             node.metrics.searched(self.ctx.worker_id, http.io.monotonicNs() - started);
             return;
@@ -4016,17 +4160,33 @@ pub const Call = struct {
             try text(res, "}");
         }
         try text(res, "]");
-        if (options.group_by != null) {
-            try print(res, ",\"found_groups\":{d},\"groups\":[", .{result.found_groups});
-            for (result.groups, 0..) |group, at| {
+        try writeGroups(res, options, result.found_groups, result.groups);
+        try writeFacets(res, result.facets);
+        try text(res, "}\n");
+        if (result.partial) add(&node.metrics.partial, 1) else if (use_cache) entry.cache.put(node, hash, question, generation, res.body.items);
+        const took = http.io.monotonicNs() - started;
+        node.metrics.searched(self.ctx.worker_id, took);
+        const us = took / 1000;
+        var timing_buf: [64]u8 = undefined;
+        const timing = std.fmt.bufPrint(&timing_buf, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }) catch "";
+        if (timing.len > 0) try res.addHeader(try self.arena.dupe(u8, timing));
+    }
+
+    fn writeGroups(res: *http.Response, options: search.query.Options, found: usize, groups: []const search.query.Group) !void {
+        if (search.query.hasGroup(options)) {
+            try print(res, ",\"found_groups\":{d},\"groups\":[", .{found});
+            for (groups, 0..) |group, at| {
                 if (at > 0) try text(res, ",");
                 try print(res, "{{\"first\":{d},\"len\":{d}}}", .{ group.first, group.len });
             }
             try text(res, "]");
         }
-        if (result.facets.len > 0) {
+    }
+
+    fn writeFacets(res: *http.Response, facets: []const search.query.Facet) !void {
+        if (facets.len > 0) {
             try text(res, ",\"facets\":[");
-            for (result.facets, 0..) |facet, at| {
+            for (facets, 0..) |facet, at| {
                 if (at > 0) try text(res, ",");
                 try text(res, "{\"column\":");
                 try string(res, facet.column);
@@ -4058,14 +4218,6 @@ pub const Call = struct {
             }
             try text(res, "]");
         }
-        try text(res, "}\n");
-        if (result.partial) add(&node.metrics.partial, 1) else if (use_cache) entry.cache.put(node, hash, question, generation, res.body.items);
-        const took = http.io.monotonicNs() - started;
-        node.metrics.searched(self.ctx.worker_id, took);
-        const us = took / 1000;
-        var timing_buf: [64]u8 = undefined;
-        const timing = std.fmt.bufPrint(&timing_buf, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }) catch "";
-        if (timing.len > 0) try res.addHeader(try self.arena.dupe(u8, timing));
     }
 
     // ---- Aliases ----
@@ -5986,6 +6138,7 @@ test "a dropped namespace leaves nothing to the next one of its name" {
     try expectStatus(201, try b.t.callWith(.PUT, "/v1/collections/c", &auth, streets), &b.t);
     try expectStatus(200, try b.t.callWith(.POST, "/v1/collections/c/documents", &auth, "{\"id\":\"1\",\"name\":\"mine\"}"), &b.t);
     entry.release();
+    b.node.chores.settle();
     try b.tmp.dir.access(io, "node/t/c/MANIFEST", .{});
     try testing.expectError(error.FileNotFound, b.tmp.dir.access(io, "node/t/typesense-extras.json", .{}));
     var dir = try b.tmp.dir.openDir(io, "node", .{ .iterate = true });
@@ -6097,4 +6250,99 @@ test "snapshots of two collections by one name, and files in parts" {
     try testing.expectEqual(whole.len, try std.fmt.parseInt(usize, b.t.header("X-Size").?, 10));
     try b.ask(200, .GET, "/v1/collections/a/files/MANIFEST?offset=100000", "");
     try testing.expectEqual(@as(usize, 0), b.t.body.len);
+}
+
+test "a dropped collection is closed, and a merge taken up, by neither the one who asks" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const io = testing.io;
+    try b.ask(201, .PUT, "/v1/collections/c", streets);
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"name\":\"Main\"}");
+    const entry = b.node.namespaces.get("default").?.collections.get("c").?;
+    // Two segments of which one is all removed: a merge is due, and is done with no write after it.
+    try entry.collection.flush();
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"name\":\"Main again\"}");
+    try entry.collection.flush();
+    try entry.collection.commit();
+    try testing.expect(entry.collection.running != null);
+    var waited: usize = 0;
+    while (!entry.collection.hasReadyMerge()) : (waited += 1) {
+        try testing.expect(waited < 5000);
+        http.io.sleepMs(1);
+    }
+    // Held here, the merge cannot be taken up, and a search does not wait for that.
+    entry.writer.lockUncancelable(io);
+    try b.ask(200, .GET, "/v1/collections/c/search?q=main", "");
+    b.node.chores.settle();
+    try testing.expect(entry.collection.running != null);
+    entry.writer.unlock(io);
+    try b.ask(200, .GET, "/v1/collections/c/search?q=main&limit=9", "");
+    b.node.chores.settle();
+    try testing.expect(!entry.collection.hasReadyMerge());
+    try testing.expectEqual(@as(usize, 1), entry.collection.stats().segments);
+    try testing.expect(b.t.has("Main again"));
+
+    try b.ask(200, .DELETE, "/v1/collections/c", "");
+    try b.ask(201, .PUT, "/v1/collections/c", streets);
+    b.node.chores.settle();
+    var dir = try b.tmp.dir.openDir(io, "node/default", .{ .iterate = true });
+    defer dir.close(io);
+    var found = dir.iterate();
+    var collections: usize = 0;
+    while (try found.next(io)) |one| {
+        if (one.kind == .directory) collections += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), collections);
+}
+
+test "vector and hybrid searches by HTTP: facets, groups, limits and what is misspelt" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const url = "/v1/collections/v/search";
+    try b.ask(201, .PUT, "/v1/collections/v", "{\"fields\":[\"t\"],\"columns\":[{\"name\":\"k\",\"type\":\"keyword\"},{\"name\":\"n\",\"type\":\"int\"}],\"vectors\":[{\"name\":\"e\",\"dims\":2}]}");
+    try b.ask(400, .GET, url ++ "?facets=none", "");
+    try b.ask(400, .POST, url, "{\"vector\":{\"field\":\"e\",\"values\":[1,2,3]}}");
+    try b.ask(200, .POST, "/v1/collections/v/documents",
+        \\{"id":"1","t":"red street","k":"a","n":1,"e":[1,0]}
+        \\{"id":"2","t":"red road","k":"a","n":1,"e":[1,0.1]}
+        \\{"id":"3","t":"blue street","k":"b","n":2,"e":[0,1]}
+    );
+    try b.ask(200, .POST, url, "{\"vector\":{\"field\":\"e\",\"values\":[1,0]},\"facets\":\"k\",\"group_by\":\"k,n\"}");
+    try testing.expect(b.t.has("\"found_groups\":2") and b.t.has("{\"value\":\"a\",\"count\":2}"));
+    try b.ask(200, .POST, url, "{\"q\":\"red\",\"vector\":{\"field\":\"e\",\"values\":[1,0]},\"facets\":\"k\",\"group_by\":\"k\"}");
+    try testing.expect(b.t.has("\"found_groups\":2") and b.t.has("{\"value\":\"b\",\"count\":1}"));
+    try b.ask(200, .GET, url ++ "?q=street&group_by=k&_=17", "");
+    try testing.expect(b.t.has("\"found_groups\":2"));
+    try b.ask(200, .GET, url ++ "?q=nothing%20OR%20road&explain=true", "");
+    try testing.expect(b.t.has("\"_explain\"") and b.t.has("\"word\":\"road\""));
+    for ([_][]const u8{
+        "{\"vector\":{\"field\":\"e\",\"values\":[1,0],\"k\":100000}}",
+        "{\"vector\":{\"field\":\"e\",\"values\":[1,0],\"ef\":100000000}}",
+        "{\"q\":\"red\",\"vector\":{\"field\":\"e\",\"values\":[1,0]},\"hybrid\":{\"candidates\":100000000}}",
+        "{\"q\":\"red\",\"vector\":{\"field\":\"e\",\"values\":[1,0]},\"hybrid\":{\"method\":\"best\"}}",
+        "{\"vector\":{\"field\":\"e\",\"values\":[1,0]},\"group_by\":\"none\"}",
+    }) |body| try b.ask(400, .POST, url, body);
+    try b.ask(400, .GET, url ++ "?q=red&fitler=n%20%3E%201", "");
+    try testing.expect(b.t.has("`fitler`"));
+}
+
+test "values that do not fit their column are told of" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const url = "/v1/collections/m/documents";
+    try b.ask(201, .PUT, "/v1/collections/m", "{\"fields\":[\"t\"],\"columns\":[{\"name\":\"n\",\"type\":\"int\"}],\"vectors\":[{\"name\":\"e\",\"dims\":2}]}");
+    try b.ask(200, .POST, url, "{\"id\":\"1\",\"t\":\"a\",\"n\":1,\"e\":[1,2]}\n{\"id\":\"2\",\"t\":\"b\"}");
+    try testing.expect(!b.t.has("mistyped"));
+    try b.ask(200, .POST, url, "{\"id\":\"\\\"3\",\"t\":\"a\",\"n\":\"seven\",\"e\":[1,2]}\n{\"id\":\"4\",\"t\":\"b\",\"e\":[1,2,3]}");
+    try testing.expect(b.t.has("\"put\":2") and b.t.has("\"mistyped\":{\"values\":2,\"in\":[{\"id\":\"\\\"3\",\"field\":\"n\"},{\"id\":\"4\",\"field\":\"e\"}]}"));
+    // Not of those before, which are read again as segments are made.
+    try b.ask(200, .POST, url, "{\"id\":\"5\",\"t\":\"a\",\"n\":1}");
+    try testing.expect(!b.t.has("mistyped"));
+    const entry = b.node.namespaces.get("default").?.collections.get("m").?;
+    try entry.collection.flush();
+    try b.ask(200, .POST, url, "{\"id\":\"6\",\"t\":\"a\",\"n\":[]}\n{\"id\":\"7\",\"t\":\"a\",\"n\":1.5}");
+    try testing.expect(b.t.has("\"mistyped\"") and !b.t.has("\"id\":\"4\""));
 }

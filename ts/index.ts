@@ -191,6 +191,7 @@ export interface SearchQuery {
   filter?: string
   sort?: string[]
   facets?: string[]
+  /** One column, or several with commas between. */
   group_by?: string
   group_limit?: number
   count?: boolean

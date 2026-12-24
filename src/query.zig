@@ -26,9 +26,60 @@ const Score = segment.Score;
 pub const SortBy = union(enum) {
     /// Best match first.
     relevance,
+    /// Best match first, by only so many of the rules: the rest of them count where
+    /// `relevance` comes after.
+    relevance_by: u8,
     column: struct { name: []const u8, descending: bool = false },
     /// How far the document's point in a geo column is from a point, nearest first.
     distance: struct { column: []const u8, from: [2]f64, descending: bool = false },
+    /// By the number of the first of these filters that a document passes, or 0.
+    cases: Cases,
+
+    pub const Cases = struct {
+        list: []const Case,
+        descending: bool = false,
+        /// The filters, made ready for one segment. See `prepared`.
+        ready: []const ?segment.Allow = &.{},
+
+        pub fn of(self: Cases, doc: u32) i64 {
+            for (self.list, self.ready) |case, allow| {
+                if (if (allow) |it| it.passes(it.context, doc) else true) return case.number;
+            }
+            return 0;
+        }
+
+        pub fn key(self: Cases, doc: u32) u64 {
+            const up = @as(u64, @bitCast(self.of(doc))) ^ (1 << 63);
+            return if (self.descending) ~up else up;
+        }
+    };
+
+    pub const Case = struct { when: filter_mod.Expr, number: i64 };
+
+    /// Documents with no value in the column before all others: goes before a sort by it.
+    pub fn missingFirst(arena: Allocator, column: []const u8) Allocator.Error!SortBy {
+        const nodes = try arena.dupe(filter_mod.Node, &.{.{ .exists = column }});
+        const list = try arena.dupe(Case, &.{.{ .when = .{ .nodes = nodes, .root = 0 }, .number = 1 }});
+        return .{ .cases = .{ .list = list } };
+    }
+
+    /// The same sorts, with the filters in them made ready for `index`.
+    pub fn prepared(arena: Allocator, sorts: []const SortBy, index: *const Segment, most_lists: usize) (Error || Allocator.Error)![]const SortBy {
+        for (sorts) |by| {
+            if (by == .cases) break;
+        } else return sorts;
+        const own = try arena.dupe(SortBy, sorts);
+        for (own) |*by| if (by.* == .cases) {
+            const ready = try arena.alloc(?segment.Allow, by.cases.list.len);
+            for (ready, by.cases.list) |*slot, case| {
+                const made = try arena.create(filter_mod.Filter);
+                made.* = try filter_mod.Filter.initWith(arena, case.when, index, most_lists);
+                slot.* = made.allow();
+            }
+            by.cases.ready = ready;
+        };
+        return own;
+    }
 };
 
 pub const FacetRequest = struct {
@@ -212,7 +263,7 @@ pub fn placed(arena: Allocator, sorts: []const SortBy) (Error || Allocator.Error
 pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_options: Options) !Result {
     var text = raw_text;
     var options = raw_options;
-    options.sort = try placed(arena, options.sort);
+    options.sort = try SortBy.prepared(arena, try placed(arena, options.sort), index, options.filter_lists);
     if (options.search.parse_syntax and options.search.parse_phrases and options.alternatives.len == 0) {
         if (std.mem.indexOf(u8, text, " OR ") != null or std.mem.indexOf(u8, text, "\tOR ") != null) {
             const clauses = try segment.splitOrClauses(arena, text);
@@ -232,7 +283,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     const sort_columns = try arena.alloc(?*const columns.Column, options.sort.len);
     for (options.sort, sort_columns) |by, *slot| {
         slot.* = switch (by) {
-            .relevance => null,
+            .relevance, .relevance_by, .cases => null,
             .column => |it| column: {
                 const column = index.column(it.name) orelse return error.UnknownColumn;
                 if (column.kind == .geo) return error.WrongType;
@@ -263,7 +314,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     // By how well they match and then by something else: the search is told the rest of the
     // order, finds the best page by all of it, and the others are not read for it.
     var then_other = options.sort.len > 1 and options.sort[0] == .relevance and !has_group and options.alternatives.len == 0;
-    for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance;
+    for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance and by != .relevance_by;
     // With no words every document matches equally and they are read in the order asked for.
     if (then_other) {
         var asked = analysis.Tokenizer.init(text, index.config);
@@ -279,7 +330,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
 
     // Whether the order asked for looks at how well a document matches.
     var by_score = options.sort.len == 0;
-    for (options.sort) |by| by_score = by_score or by == .relevance;
+    for (options.sort) |by| by_score = by_score or by == .relevance or by == .relevance_by;
     var allow: ?segment.Allow = if (compiled) |*made| made.allow() else null;
     var live: Live = undefined;
     if (options.deleted) |deleted| {
@@ -878,7 +929,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
                 if (search.stop) |s| if (s.now()) break;
                 const score = if (scores) |known_scores| known_scores[i] else unscored;
                 const item = Single{
-                    .key = if (sort_by == .relevance) score.keyBy(options.search.rules) else prep.key128(doc),
+                    .key = if (prep.kind == .relevance) sortKey(sort_by, null, doc, score, options.search.rules) else prep.key128(doc),
                     .doc = doc,
                     .place = @intCast(i),
                 };
@@ -1083,7 +1134,7 @@ fn readInOrder(
     const from = column orelse return null;
     if (from.buckets == 0) return null;
     switch (by) {
-        .relevance => return null,
+        .relevance, .relevance_by, .cases => return null,
         .column => if (from.kind == .keyword) return null,
         .distance => |it| if (it.descending) return null,
     }
@@ -1111,7 +1162,7 @@ fn readInOrder(
     for (buckets, 0..) |*slot, at| {
         const bucket: u32 = @intCast(at);
         slot.* = .{ .at = bucket, .least = switch (by) {
-            .relevance => unreachable,
+            .relevance, .relevance_by, .cases => unreachable,
             .column => |it| least: {
                 const ends: [2]u64 = if (from.kind == .int) ends: {
                     const ints = from.bucketInts(bucket);
@@ -1374,7 +1425,7 @@ fn readInOrder(
             }
             try docs.append(arena, doc);
             const key: u64 = switch (by) {
-                .relevance => unreachable,
+                .relevance, .relevance_by, .cases => unreachable,
                 .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
                 .distance => columns.floatKey(columns.metresFrom(lat1_rad, cos_lat1, lng1_deg, from.geo(doc).?)),
             };
@@ -1427,6 +1478,7 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
     const missing: u128 = @as(u128, 1) << 64;
     switch (by) {
         .relevance => return score.keyBy(rules),
+        .relevance_by => |count| return score.keyByFirst(rules, count),
         .column => |it| {
             if (!column.?.has(doc)) return missing;
             const key = column.?.sortKey(doc);
@@ -1438,6 +1490,7 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
             const key = columns.floatKey(columns.metresFrom(lat1, @cos(lat1), it.from[1], point));
             return if (it.descending) columns.invertSortKey(.float, key) else key;
         },
+        .cases => |it| return it.key(doc),
     }
 }
 
@@ -1456,7 +1509,8 @@ fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32, key: *std
 }
 
 const SortPrep = struct {
-    kind: enum { int_dense, column, distance, relevance },
+    kind: enum { int_dense, column, distance, cases, relevance },
+    cases: SortBy.Cases = undefined,
     column: ?*const columns.Column = null,
     descending: bool = false,
     width: u8 = 0,
@@ -1467,7 +1521,8 @@ const SortPrep = struct {
 
     fn init(by: SortBy, column: ?*const columns.Column) SortPrep {
         return switch (by) {
-            .relevance => .{ .kind = .relevance },
+            .relevance, .relevance_by => .{ .kind = .relevance },
+            .cases => |it| .{ .kind = .cases, .cases = it },
             .column => |it| blk: {
                 const col = column.?;
                 if (col.kind == .int and col.present.len == 0) {
@@ -1508,6 +1563,7 @@ const SortPrep = struct {
                 const k = columns.floatKey(columns.metresFrom(self.lat1_rad, self.cos_lat1, self.lng1_deg, point));
                 break :blk if (self.descending) columns.invertSortKey(.float, k) else k;
             },
+            .cases => self.cases.key(doc),
             .relevance => unreachable,
         };
     }
@@ -1580,6 +1636,7 @@ const TopKVisitor = struct {
                 const raw = columns.floatKey(columns.metresFrom(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_deg, point));
                 break :blk .{ .key = if (self.prep.descending) columns.invertSortKey(.float, raw) else raw, .missing = false, .doc = doc };
             },
+            .cases => .{ .key = self.prep.cases.key(doc), .missing = false, .doc = doc },
             .relevance => unreachable,
         };
     }

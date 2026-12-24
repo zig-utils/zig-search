@@ -3149,8 +3149,8 @@ fn buildFilterExpr(call: *Call, out: *std.ArrayList(u8), val: Value, dec: Declar
 /// Translates a Meilisearch filter string into `search.filter` syntax:
 /// - `_geoRadius(lat, lng, m)` -> `geo_radius(_geo, lat, lng, m)`
 /// - `_geoBoundingBox([n, e], [s, w])` -> `geo_box(_geo, s, w, n, e)`
-/// - `field IS NULL` / `field NOT EXISTS` / `field IS EMPTY` -> `(NOT field EXISTS)`
-/// - `field IS NOT NULL` / `field IS NOT EMPTY` -> `(field EXISTS)`
+/// - `field IS NULL`, `field IS EMPTY`, `field EXISTS` -> `is_null(field)`, `is_empty(field)`,
+///   `has_member(field)`, and with a `NOT` those the other does not pass
 /// - `field NOT IN [...]` -> `(NOT field IN [...])`
 /// - `field a TO b` -> `(field >= a AND field <= b)`
 /// Also checks that referenced fields are in `dec.filterable_attributes`.
@@ -3193,12 +3193,11 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
         } else while (i < input.len and !std.ascii.isWhitespace(input[i]) and
             std.mem.indexOfScalar(u8, "()[],=!<>'\"", input[i]) == null) i += 1;
         const word = if (named) input[start + 1 .. i - 1] else input[start..i];
-        // A name the filter has no word for: quoted there as it was here.
+        // A name that may not be one word: quoted there too, in its own way.
         if (named) {
-            for (word) |byte| {
-                if (std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "()[],=!<>'\"\\", byte) != null) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `{s}`: a name with spaces or signs in it cannot be filtered by.", .{word});
-            }
+            if (std.mem.indexOfAny(u8, word, "`\\") != null) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `{s}` cannot be filtered by for the signs in its name.", .{word});
         }
+        const shown = if (named) try std.fmt.allocPrint(a, "`{s}`", .{word}) else word;
 
         // Geo functions
         if (std.ascii.eqlIgnoreCase(word, "_geoRadius")) {
@@ -3255,12 +3254,12 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                         pos = skipWs(input, pos + w2.len);
                         const w3 = peekWord(input, pos);
                         if (std.ascii.eqlIgnoreCase(w3, "NULL") or std.ascii.eqlIgnoreCase(w3, "EMPTY")) {
-                            try out.print(a, "({s} EXISTS)", .{word});
+                            try out.print(a, "(NOT {s}({s}))", .{ if (std.ascii.eqlIgnoreCase(w3, "NULL")) "is_null" else "is_empty", shown });
                             i = pos + w3.len;
                             continue;
                         }
                     } else if (std.ascii.eqlIgnoreCase(w2, "NULL") or std.ascii.eqlIgnoreCase(w2, "EMPTY")) {
-                        try out.print(a, "(NOT {s} EXISTS)", .{word});
+                        try out.print(a, "{s}({s})", .{ if (std.ascii.eqlIgnoreCase(w2, "NULL")) "is_null" else "is_empty", shown });
                         i = pos + w2.len;
                         continue;
                     }
@@ -3271,7 +3270,7 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                     const w2 = peekWord(input, pos2);
                     if (std.ascii.eqlIgnoreCase(w2, "EXISTS")) {
                         try checkFilterable(call, dec, word);
-                        try out.print(a, "(NOT {s} EXISTS)", .{word});
+                        try out.print(a, "(NOT has_member({s}))", .{shown});
                         i = pos2 + w2.len;
                         continue;
                     }
@@ -3280,7 +3279,7 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                         const pos3 = skipWs(input, pos2 + w2.len);
                         if (pos3 < input.len and input[pos3] == '[') {
                             if (findMatchingBracket(input, pos3)) |end_br| {
-                                try out.print(a, "(NOT {s} IN {s})", .{ word, input[pos3 .. end_br + 1] });
+                                try out.print(a, "(NOT {s} IN {s})", .{ shown, input[pos3 .. end_br + 1] });
                                 i = end_br + 1;
                                 continue;
                             }
@@ -3291,7 +3290,7 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                         const pos3 = skipWs(input, pos2 + w2.len);
                         const lit_end = scanFilterLiteralEnd(input, pos3);
                         if (lit_end > pos3) {
-                            try out.print(a, "(NOT {s} CONTAINS {s})", .{ word, input[pos3..lit_end] });
+                            try out.print(a, "(NOT {s} CONTAINS {s})", .{ shown, input[pos3..lit_end] });
                             i = lit_end;
                             continue;
                         }
@@ -3304,7 +3303,7 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                             const pos4 = skipWs(input, pos3 + w3.len);
                             const lit_end = scanFilterLiteralEnd(input, pos4);
                             if (lit_end > pos4) {
-                                try out.print(a, "(NOT {s} STARTS WITH {s})", .{ word, input[pos4..lit_end] });
+                                try out.print(a, "(NOT {s} STARTS WITH {s})", .{ shown, input[pos4..lit_end] });
                                 i = lit_end;
                                 continue;
                             }
@@ -3316,7 +3315,12 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                     std.ascii.eqlIgnoreCase(next_word, "CONTAINS") or std.ascii.eqlIgnoreCase(next_word, "STARTS"))
                 {
                     try checkFilterable(call, dec, word);
-                    try out.appendSlice(a, word);
+                    if (std.ascii.eqlIgnoreCase(next_word, "EXISTS")) {
+                        try out.print(a, "has_member({s})", .{shown});
+                        i = after_ws + next_word.len;
+                        continue;
+                    }
+                    try out.appendSlice(a, shown);
                     continue;
                 }
                 // `field low TO high`
@@ -3328,8 +3332,8 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                     const hi = peekWord(input, pos_hi);
                     if (hi.len > 0) {
                         if (isKept(dec, word) and isNumber(next_word) and isNumber(hi)) {
-                            try out.print(a, "number({s}, {s}, {s})", .{ word, next_word, hi });
-                        } else try out.print(a, "({s} >= {s} AND {s} <= {s})", .{ word, next_word, word, hi });
+                            try out.print(a, "number({s}, {s}, {s})", .{ shown, next_word, hi });
+                        } else try out.print(a, "({s} >= {s} AND {s} <= {s})", .{ shown, next_word, shown, hi });
                         i = pos_hi + hi.len;
                         continue;
                     }
@@ -3342,14 +3346,14 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                 const from = skipWs(input, at);
                 const end = scanFilterLiteralEnd(input, from);
                 const given = input[from..end];
-                if (try numberOp(a, dec, word, op, given)) |made| {
+                if (try numberOp(a, dec, word, shown, op, given)) |made| {
                     try out.appendSlice(a, made);
                     i = end;
                     continue;
                 }
             }
         }
-        try out.appendSlice(a, word);
+        try out.appendSlice(a, shown);
     }
 }
 
@@ -3379,7 +3383,7 @@ fn isKept(dec: Declared, name: []const u8) bool {
 
 /// A comparison with a number, written for how the attribute is kept. Null when it can stay
 /// as it was given.
-fn numberOp(arena: Allocator, dec: Declared, name: []const u8, op: []const u8, given: []const u8) !?[]const u8 {
+fn numberOp(arena: Allocator, dec: Declared, name: []const u8, shown: []const u8, op: []const u8, given: []const u8) !?[]const u8 {
     if (given.len == 0) return null;
     const quoted = given.len >= 2 and (given[0] == '"' or given[0] == '\'');
     const inner = if (quoted) given[1 .. given.len - 1] else given;
@@ -3387,10 +3391,10 @@ fn numberOp(arena: Allocator, dec: Declared, name: []const u8, op: []const u8, g
     const equal = eql(u8, op, "=") or eql(u8, op, "!=");
     if (!isKept(dec, name)) {
         // `id = "1"` is asked of a number too.
-        return if (quoted) try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ name, op, inner }) else null;
+        return if (quoted) try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ shown, op, inner }) else null;
     }
     // `10` is found as it is written, and only what is greater or less needs the numbers.
-    return if (equal or quoted) null else try std.fmt.allocPrint(arena, "number({s}) {s} {s}", .{ name, op, inner });
+    return if (equal or quoted) null else try std.fmt.allocPrint(arena, "number({s}) {s} {s}", .{ shown, op, inner });
 }
 
 fn checkFilterable(call: *Call, dec: Declared, field: []const u8) !void {
@@ -3467,6 +3471,8 @@ const SearchReq = struct {
     show_matches_position: bool = false,
     show_ranking_score: bool = false,
     distinct: ?[]const u8 = null,
+    /// Nothing that scores less is found.
+    least_score: ?f64 = null,
     matching_strategy: []const u8 = "last",
     vector: ?[]const f32 = null,
     hybrid_ratio: ?f32 = null,
@@ -3685,6 +3691,9 @@ fn parseSearchReq(call: *Call, obj: std.json.ObjectMap) !SearchReq {
     if (obj.get("distinct")) |v| if (v == .string) {
         r.distinct = v.string;
     };
+    if (obj.get("rankingScoreThreshold")) |v| if (v != .null) {
+        r.least_score = try leastScore(call, jsonFloat(v));
+    };
     if (obj.get("matchingStrategy")) |v| if (v == .string) {
         r.matching_strategy = v.string;
     };
@@ -3731,6 +3740,7 @@ fn parseSearchReqFromQuery(call: *Call) !SearchReq {
     if (param(call, "highlightPostTag")) |v| r.highlight_post_tag = v;
     if (param(call, "distinct")) |v| r.distinct = v;
     if (param(call, "matchingStrategy")) |v| r.matching_strategy = v;
+    if (param(call, "rankingScoreThreshold")) |v| r.least_score = try leastScore(call, std.fmt.parseFloat(f64, v) catch null);
     if (param(call, "showMatchesPosition")) |v| r.show_matches_position = eql(u8, v, "true");
     if (param(call, "showRankingScore")) |v| r.show_ranking_score = eql(u8, v, "true");
     return r;
@@ -3876,45 +3886,62 @@ fn jsonFloat(v: Value) ?f64 {
     };
 }
 
-fn mapRankingRules(rules_list: []const []const u8) struct { rules: [5]search.segment.Rule, sort_first: bool } {
+fn ruleOf(name: []const u8) ?search.segment.Rule {
+    const names = [_][]const u8{ "typo", "proximity", "attribute", "exactness" };
+    const rules = [_]search.segment.Rule{ .typos, .proximity, .attribute, .exactness };
+    for (names, rules) |known, rule| if (eql(u8, name, known)) return rule;
+    return null;
+}
+
+/// The rules by which matches are told apart, those of the list first and in its order.
+fn matchRules(list: []const []const u8) [5]search.segment.Rule {
     var out: [5]search.segment.Rule = undefined;
     var count: usize = 0;
-    var sort_first = false;
     var seen: [5]bool = @splat(false);
+    for (list) |name| {
+        const rule = ruleOf(name) orelse continue;
+        if (seen[@backingInt(rule)]) continue;
+        seen[@backingInt(rule)] = true;
+        out[count] = rule;
+        count += 1;
+    }
+    for (search.segment.default_rules) |rule| {
+        if (seen[@backingInt(rule)]) continue;
+        out[count] = rule;
+        count += 1;
+    }
+    return out;
+}
 
-    for (rules_list, 0..) |name, idx| {
-        if (eql(u8, name, "sort") and idx == 0) {
-            sort_first = true;
-            continue;
+/// The whole order: what `sort` asks for and rules such as `year:desc` go where the list has
+/// them among the rules of how well a document matches.
+fn orderBy(arena: Allocator, sorts: *std.ArrayList(search.query.SortBy), list: []const []const u8, asked: []const search.query.SortBy, has_query: bool) !void {
+    var by_match: usize = 0;
+    var total: usize = 0;
+    for (list) |name| total += @intFromBool(ruleOf(name) != null);
+    var words = false;
+    var done = !has_query;
+    var asked_there = false;
+    for (list) |name| {
+        if (ruleOf(name) != null) by_match += 1;
+        if (eql(u8, name, "words")) words = true;
+        const own: ?search.query.SortBy = if (std.mem.lastIndexOfScalar(u8, name, ':')) |colon| own: {
+            const direction = name[colon + 1 ..];
+            if (!eql(u8, direction, "asc") and !eql(u8, direction, "desc")) break :own null;
+            break :own .{ .column = .{ .name = name[0..colon], .descending = eql(u8, direction, "desc") } };
+        } else null;
+        const here: []const search.query.SortBy = if (own) |*one| one[0..1] else if (eql(u8, name, "sort")) asked else continue;
+        asked_there = asked_there or own == null;
+        if (here.len == 0) continue;
+        if (!done and (by_match > 0 or words)) {
+            // With none of the rules after it, all of how well it matches comes first.
+            done = by_match == total;
+            try sorts.append(arena, if (done) .relevance else .{ .relevance_by = @intCast(by_match) });
         }
-        const mapped: ?search.segment.Rule = if (eql(u8, name, "typo"))
-            .typos
-        else if (eql(u8, name, "proximity"))
-            .proximity
-        else if (eql(u8, name, "attribute"))
-            .attribute
-        else if (eql(u8, name, "exactness"))
-            .exactness
-        else
-            null;
-        if (mapped) |r| {
-            const tag = @backingInt(r);
-            if (!seen[tag]) {
-                seen[tag] = true;
-                out[count] = r;
-                count += 1;
-            }
-        }
+        try sorts.appendSlice(arena, here);
     }
-    for (search.segment.default_rules) |r| {
-        const tag = @backingInt(r);
-        if (!seen[tag]) {
-            seen[tag] = true;
-            out[count] = r;
-            count += 1;
-        }
-    }
-    return .{ .rules = out, .sort_first = sort_first };
+    if (!done) try sorts.append(arena, .relevance);
+    if (!asked_there) try sorts.appendSlice(arena, asked);
 }
 
 fn stripStopWords(arena: Allocator, text: []const u8, stop_words: []const []const u8) ![]const u8 {
@@ -4095,6 +4122,11 @@ const Marker = struct {
     }
 };
 
+fn leastScore(call: *Call, given: ?f64) !f64 {
+    if (given) |score| if (score >= 0 and score <= 1) return score;
+    return refuse(call, error.InvalidParameter, "invalid_search_ranking_score_threshold", "Invalid value for `rankingScoreThreshold`: it is a number from `0.0` to `1.0`.", .{});
+}
+
 const SearchExecution = struct {
     /// How the index reads text.
     text: search.analysis.Config,
@@ -4120,7 +4152,7 @@ const SearchExecution = struct {
     /// How many there are to page through: of one kind each when hits are made distinct.
     fn total(self: *const SearchExecution, req: SearchReq) usize {
         const distinct = req.distinct != null or self.declared.distinct_attribute != null;
-        const found = if (distinct and self.nearness == null) self.result.found_groups else self.result.found;
+        const found = if (distinct) self.result.found_groups else self.result.found;
         return @min(found, self.declared.pagination.maxTotalHits);
     }
 };
@@ -4147,14 +4179,18 @@ fn executeVector(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, ve
     var hits: std.ArrayList(search.collection.Hit) = .empty;
     var nearness: std.ArrayList(f64) = .empty;
     var found: usize = 0;
+    var found_groups: usize = 0;
+    const distinct = req.distinct orelse dec.distinct_attribute;
+    const depth = page.toScore(call, req, dec);
     var partial = false;
     if (req.q.len > 0 or req.hybrid_ratio != null) {
         const res = entry.collection.hybridFind(a, req.q, field, vector, .{
             .query = .{
                 .search = .{ .fields = if (isStar(req.attributes_to_search_on)) &.{} else req.attributes_to_search_on },
                 .filter = filter,
-                .limit = page.limit,
-                .offset = page.offset,
+                .limit = depth.limit,
+                .offset = depth.offset,
+                .group_by = distinct,
                 .deadline = deadline,
             },
             .fusion = .{ .alpha = req.hybrid_ratio orelse 0.5 },
@@ -4164,12 +4200,14 @@ fn executeVector(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, ve
             try nearness.append(a, hit.score);
         }
         found = res.found;
+        found_groups = res.found_groups;
         partial = res.partial;
     } else {
         const res = entry.collection.vectorFind(a, field, vector, .{
             .filter = filter,
-            .k = page.limit,
-            .offset = page.offset,
+            .k = depth.limit,
+            .offset = depth.offset,
+            .group_by_fields = if (distinct) |name| &.{name} else &.{},
             .deadline = deadline,
         }) catch |err| return vectorTrouble(call, err);
         for (res.hits) |hit| {
@@ -4177,7 +4215,23 @@ fn executeVector(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, ve
             try nearness.append(a, std.math.clamp(1.0 - @as(f64, hit.distance), 0.0, 1.0));
         }
         found = res.found;
+        found_groups = res.found_groups;
         partial = res.partial;
+    }
+    if (req.least_score) |least| {
+        var kept: usize = 0;
+        for (hits.items, nearness.items) |hit, near| {
+            if (near < least) continue;
+            hits.items[kept] = hit;
+            nearness.items[kept] = near;
+            kept += 1;
+        }
+        found = kept;
+        found_groups = kept;
+        const from = @min(page.offset, kept);
+        const to = @min(from +| page.limit, kept);
+        hits.items = hits.items[from..to];
+        nearness.items = nearness.items[from..to];
     }
     var facets: []const search.query.Facet = &.{};
     if (req.facets.len > 0) {
@@ -4191,7 +4245,7 @@ fn executeVector(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, ve
     return .{
         .text = entry.collection.schema.text,
         .nearness = nearness.items,
-        .result = .{ .hits = hits.items, .found = found, .found_exact = !partial, .facets = facets, .partial = partial },
+        .result = .{ .hits = hits.items, .found = found, .found_groups = found_groups, .found_exact = !partial, .facets = facets, .partial = partial },
         .geo_point = null,
         .declared = dec,
         .effective_q = req.q,
@@ -4229,6 +4283,13 @@ const Page = struct {
         const limit = if (raw_offset > last) 0 else @min(raw_limit, call.node.options.max_limit, dec.pagination.maxTotalHits -| offset);
         return .{ .limit = limit, .offset = offset, .numbered = numbered, .page = page, .hits_per_page = hpp };
     }
+
+    /// What to ask for: this page, or, when what scores too little is taken out afterwards,
+    /// everything there is to see.
+    fn toScore(self: Page, call: *Call, req: SearchReq, dec: Declared) struct { limit: usize, offset: usize } {
+        if (req.least_score == null) return .{ .limit = self.limit, .offset = self.offset };
+        return .{ .limit = @min(call.node.options.max_offset +| call.node.options.max_limit, dec.pagination.maxTotalHits), .offset = 0 };
+    }
 };
 
 fn facetsOf(call: *Call, req: SearchReq, dec: Declared) ![]const search.query.FacetRequest {
@@ -4256,14 +4317,9 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
 
     const filter_expr = try searchFilterOf(call, req.filter, tenant_filter, dec);
 
-    // Sort rules + custom ranking rules.
-    const rule_info = mapRankingRules(dec.ranking_rules);
     var sorts: std.ArrayList(search.query.SortBy) = .empty;
     var geo_point: ?[2]f64 = null;
 
-    if (!rule_info.sort_first and req.q.len > 0) {
-        try sorts.append(call.arena, .relevance);
-    }
     for (req.sort) |s| {
         if (parseGeoPointSort(s)) |gp| {
             if (!dec.isSortable("_geo")) return refuse(call, error.InvalidParameter, "invalid_search_sort", "Attribute `_geo` is not sortable.", .{});
@@ -4280,19 +4336,9 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
             return refuse(call, error.InvalidParameter, "invalid_search_sort", "Invalid sort syntax `{s}`.", .{s});
         }
     }
-    if (rule_info.sort_first and req.q.len > 0) {
-        try sorts.append(call.arena, .relevance);
-    }
-    // Append custom ranking rules like `year:desc` as tie-breakers.
-    for (dec.ranking_rules) |rr| {
-        if (std.mem.lastIndexOfScalar(u8, rr, ':')) |colon| {
-            const fname = rr[0..colon];
-            const dir = rr[colon + 1 ..];
-            if (eql(u8, dir, "asc") or eql(u8, dir, "desc")) {
-                try sorts.append(call.arena, .{ .column = .{ .name = fname, .descending = eql(u8, dir, "desc") } });
-            }
-        }
-    }
+    const asked_sorts = try call.arena.dupe(search.query.SortBy, sorts.items);
+    sorts.clearRetainingCapacity();
+    try orderBy(call.arena, &sorts, dec.ranking_rules, asked_sorts, req.q.len > 0);
 
     const facets = try facetsOf(call, req, dec);
 
@@ -4309,6 +4355,8 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     const text_config = entry.collection.schema.text;
     const syn_ctx = try SynonymLookup.init(call.arena, text_config, dec.synonyms);
 
+    // None in the attributes that are to be found as they are written.
+    var typos_by_field: []const u8 = &.{};
     var typos_allowed: u8 = if (dec.typo_tolerance.enabled) 2 else 0;
     if (typos_allowed > 0 and dec.typo_tolerance.disableOnWords.len > 0 and effective_q.len > 0) {
         var q_it = std.mem.tokenizeAny(u8, effective_q, " \t\r\n,.;:!?");
@@ -4323,18 +4371,12 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     }
     if (typos_allowed > 0 and dec.typo_tolerance.disableOnAttributes.len > 0) {
         const active_fields = if (search_fields.len > 0) search_fields else entry.collection.schema.fields;
-        if (active_fields.len > 0) {
-            var all_disabled = true;
-            for (active_fields) |af| {
-                if (!containsAttr(dec.typo_tolerance.disableOnAttributes, af)) {
-                    all_disabled = false;
-                    break;
-                }
-            }
-            if (all_disabled) typos_allowed = 0;
-        }
+        const each = try call.arena.alloc(u8, @min(active_fields.len, search.segment.max_search_fields));
+        for (each, active_fields[0..each.len]) |*slot, name| slot.* = if (containsAttr(dec.typo_tolerance.disableOnAttributes, name)) 0 else typos_allowed;
+        typos_by_field = each;
     }
 
+    const depth = page.toScore(call, req, dec);
     var opts: search.query.Options = .{
         .search = .{
             .fields = search_fields,
@@ -4344,7 +4386,9 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
             .min_len_two_typos = dec.typo_tolerance.minWordSizeForTypos.twoTypos,
             .drop_words = !eql(u8, req.matching_strategy, "all"),
             .bm25 = eql(u8, req.matching_strategy, "frequency"),
-            .rules = rule_info.rules,
+            .rules = matchRules(dec.ranking_rules),
+            .drop_any = !eql(u8, req.matching_strategy, "last"),
+            .field_typos = typos_by_field,
             .synonyms = if (syn_ctx.entries.len > 0) .{ .context = &syn_ctx, .of = SynonymLookup.of } else null,
         },
         .alternatives = if (dec.synonyms.len > 0 and effective_q.len > 0) try SynonymLookup.variants(call.arena, text_config, dec.synonyms, effective_q) else &.{},
@@ -4353,8 +4397,8 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         .facets = facets,
         .group_by = req.distinct orelse dec.distinct_attribute,
         .group_limit = 1,
-        .offset = page.offset,
-        .limit = page.limit,
+        .offset = depth.offset,
+        .limit = depth.limit,
         .count = true,
     };
 
@@ -4369,12 +4413,26 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         opts.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
     }
 
-    const res = entry.collection.find(call.arena, effective_q, opts) catch |err| switch (err) {
+    var res = entry.collection.find(call.arena, effective_q, opts) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownColumn => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Unknown filter or sort attribute.", .{}),
         error.WrongType => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Filter value has wrong type for attribute.", .{}),
         else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Search failed: {s}.", .{@errorName(err)}),
     };
+
+    if (req.least_score) |least| {
+        const kept = try call.arena.dupe(search.collection.Hit, res.hits);
+        var count: usize = 0;
+        for (res.hits) |hit| {
+            if (rankingScoreOf(hit.score, req.q.len > 0) < least) continue;
+            kept[count] = hit;
+            count += 1;
+        }
+        res.found = count;
+        res.found_groups = count;
+        const from = @min(page.offset, count);
+        res.hits = kept[from..@min(from +| page.limit, count)];
+    }
 
     const elapsed_ns = http.io.monotonicNs() -| started_ns;
     call.node.metrics.searched(call.ctx.worker_id, elapsed_ns);
@@ -5864,4 +5922,52 @@ test "Meilisearch: what is not displayed is shown by no way of asking" {
         try testing.expect(b.t.has("\"title\"") and b.t.has("\"name\""));
         try testing.expect(!b.t.has("\"email\"") and !b.t.has("_vectors") and !b.t.has("user.email"));
     }
+}
+
+test "Meilisearch: null, empty and absent; names in quotes; least score; where sort counts; strategies" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(202, .POST, "/indexes", "{\"uid\":\"m\",\"primaryKey\":\"id\"}");
+    try b.ask(202, .PATCH, "/indexes/m/settings", "{\"filterableAttributes\":[\"k\",\"a b\"],\"sortableAttributes\":[\"n\"],\"searchableAttributes\":[\"t\",\"d\"],\"typoTolerance\":{\"disableOnAttributes\":[\"d\"]}}");
+    try b.ask(202, .POST, "/indexes/m/documents",
+        \\[{"id":1,"t":"copper lamp","k":"x","n":1,"a b":5},{"id":2,"t":"copper lamps","k":null,"n":9,"a b":7},
+        \\{"id":3,"t":"iron lamp","k":[],"n":3},{"id":4,"t":"wool","d":"zinc","k":"","n":2},{"id":5,"t":"silk","n":7}]
+    );
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all = "\"q\":\"\",\"filter\":";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ all ++ "\"k IS NULL\"", "2" },
+        .{ all ++ "\"k IS NOT NULL\"", "1,3,4,5" },
+        .{ all ++ "\"k IS EMPTY\"", "3,4" },
+        .{ all ++ "\"NOT k IS EMPTY\"", "1,2,5" },
+        .{ all ++ "\"k EXISTS\"", "1,2,3,4" },
+        .{ all ++ "\"k NOT EXISTS\"", "5" },
+        .{ all ++ "\"'a b' > 5\"", "2" },
+        .{ all ++ "\"'a b' 5 TO 7 AND 'a b' EXISTS\"", "1,2" },
+        .{ all ++ "[\"'a b' = 5\"]", "1" },
+        // How exact a match is comes after the sort, how many typos it takes before.
+        .{ "\"q\":\"copper lamp\",\"sort\":[\"n:desc\"]", "2,1" },
+        .{ "\"q\":\"copper lamp\"", "1,2" },
+        .{ "\"q\":\"copper lamp\",\"rankingScoreThreshold\":0.99", "1" },
+        .{ "\"q\":\"copper lamp\",\"rankingScoreThreshold\":0,\"offset\":1", "2" },
+        // Words are left out from the end, or any of them.
+        .{ "\"q\":\"wool lamp\"", "4" },
+        .{ "\"q\":\"nothing lamp\"", "" },
+        .{ "\"q\":\"nothing lamp\",\"matchingStrategy\":\"frequency\",\"sort\":[\"n:asc\"]", "1,3,2" },
+        .{ "\"q\":\"zinc\"", "4" },
+        .{ "\"q\":\"zind\"", "" },
+        .{ "\"q\":\"cooper\"", "1,2" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case[0], b.t.body });
+        try b.ask(200, .POST, "/indexes/m/search", try std.fmt.allocPrint(arena, "{{{s}}}", .{case[0]}));
+        const got = try std.json.parseFromSliceLeaky(Value, arena, b.t.body, .{});
+        var ids: std.ArrayList(u8) = .empty;
+        for (got.object.get("hits").?.array.items, 0..) |hit, i| try ids.print(arena, "{s}{d}", .{ if (i > 0) "," else "", hit.object.get("id").?.integer });
+        try testing.expectEqualStrings(case[1], ids.items);
+    }
+    try b.ask(400, .POST, "/indexes/m/search", "{\"rankingScoreThreshold\":1.5}");
+    try testing.expect(b.t.has("invalid_search_ranking_score_threshold"));
 }

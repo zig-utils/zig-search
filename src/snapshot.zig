@@ -154,7 +154,7 @@ pub fn listFiles(arena: Allocator, io: Io, col: *Collection) !Info {
     var wal_id: u64 = 0;
     var next_segment: u64 = 0;
     {
-        col.guard.lockSharedUncancelable(io);
+        col.lockRead();
         defer col.guard.unlockShared(io);
         wal_id = col.wal_id;
         next_segment = col.next_segment;

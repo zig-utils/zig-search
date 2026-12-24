@@ -421,7 +421,11 @@ pub const Wildcard = struct {
     }
 
     pub inline fn accept(self: *const Wildcard, state: State, byte: u8) State {
-        var next = (state & self.star_mask) | ((state & (self.qmark_mask | self.char_masks[byte])) << 1);
+        // A `?` is one character, of however many bytes: it begins with the first of them, and
+        // where it ends the rest may follow.
+        const inside = byte & 0xc0 == 0x80;
+        var next = (state & self.star_mask) | ((state & self.char_masks[byte]) << 1);
+        next |= if (inside) state & (self.qmark_mask << 1) else (state & self.qmark_mask) << 1;
         next |= (next & self.star_mask) << 1;
         return next;
     }
@@ -440,7 +444,7 @@ pub const Wildcard = struct {
 
     pub inline fn requiredByte(self: *const Wildcard, state: State) ?u8 {
         if (state == 0 or (state & (state - 1)) != 0) return null;
-        if ((state & (self.star_mask | self.qmark_mask | self.accept_bit)) != 0) return null;
+        if ((state & (self.star_mask | self.qmark_mask | (self.qmark_mask << 1) | self.accept_bit)) != 0) return null;
         return self.pattern[@ctz(state)];
     }
 };

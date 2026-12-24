@@ -64,6 +64,9 @@ pub const Node = union(enum) {
     compare: struct { column: []const u8, op: Op, value: Literal },
     in: struct { column: []const u8, values: []const Literal },
     exists: []const u8,
+    /// By what a document has in place of a value, which a column does not keep: `null`, or a
+    /// list, an object or a text with nothing in it; or whether it has the member at all.
+    member: struct { column: []const u8, what: Member },
     /// A searched field that has every word of `text`, each as a whole word, anywhere in it.
     has: struct { field: []const u8, text: []const u8 },
     /// A searched field with a value that is the words of `text` and no others, in that order.
@@ -84,6 +87,8 @@ pub const Node = union(enum) {
     /// `Collection.placeIds`.
     placed: []const Placed,
 };
+
+pub const Member = enum { null, empty, any };
 
 pub const Placed = struct { index: *const segment.Segment, docs: []const u32 };
 
@@ -179,6 +184,12 @@ const Parser = struct {
                 }
                 self.token = .{ .string = out.items };
             },
+            // A name with spaces or signs in it.
+            '`' => {
+                const end = std.mem.indexOfScalarPos(u8, self.text, self.pos + 1, '`') orelse return error.InvalidFilter;
+                self.token = .{ .word = self.text[self.pos + 1 .. end] };
+                self.pos = end + 1;
+            },
             else => {
                 const start = self.pos;
                 while (self.pos < self.text.len and !std.ascii.isWhitespace(self.text[self.pos]) and
@@ -250,6 +261,15 @@ const Parser = struct {
             const box = std.ascii.eqlIgnoreCase(name, "geo_box");
             const polygon = std.ascii.eqlIgnoreCase(name, "geo_polygon");
             if (std.ascii.eqlIgnoreCase(name, "number")) return self.numbered();
+            for ([_][]const u8{ "is_null", "is_empty", "has_member" }, [_]Member{ .null, .empty, .any }) |known, what| {
+                if (!std.ascii.eqlIgnoreCase(name, known)) continue;
+                try self.advance();
+                if (self.token != .word) return error.InvalidFilter;
+                const column = self.token.word;
+                try self.advance();
+                try self.expect(.close);
+                return self.add(.{ .member = .{ .column = column, .what = what } });
+            }
             if (!radius and !box and !polygon) return error.InvalidFilter;
             try self.advance();
             if (self.token != .word) return error.InvalidFilter;
@@ -371,7 +391,6 @@ const Parser = struct {
     }
 };
 
-/// A filter tied to one segment.
 /// Those of `docs`, which have every word, where the words one after the other are the whole
 /// of one value. `words` holds each word's posting lists and `forward` the field's record of
 /// where its values end.
@@ -827,6 +846,19 @@ pub const Filter = struct {
             },
             .not => |inner| return put(arena, tests, .{ .not = try build(arena, tests, expr, inner, index) }),
             .exists => |name| return put(arena, tests, .{ .exists = try find(index, name) }),
+            .member => |it| {
+                const column = try find(index, it.column);
+                const lacking = index.lacking(it.column, column) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidFilter;
+                const docs = switch (it.what) {
+                    .null => lacking.nulls,
+                    .empty => lacking.empties,
+                    .any => lacking.named,
+                };
+                const known = try put(arena, tests, if (docs.len == 0) .none else .{ .docs = .{ .docs = docs } });
+                if (it.what != .any) return known;
+                const both = try arena.dupe(u32, &.{ try put(arena, tests, .{ .exists = column }), known });
+                return put(arena, tests, .{ .any_of = both });
+            },
             .has => |has| {
                 if (index.field(has.field) == null) return error.UnknownColumn;
                 const docs = index.matching(arena, has.text, .{

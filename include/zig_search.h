@@ -40,7 +40,8 @@ const char *zig_search_last_error_v1(void);
 
 /*
  * Opens an existing collection at `path`, or creates one if `schema_json` is non-NULL
- * and no collection exists there yet.
+ * and no collection exists there yet. A collection that is there keeps the schema it was
+ * created with, whatever `schema_json` says: see zig_search_schema_v1.
  *
  * `schema_json` shape:
  *   { "id": "id", "fields": ["title"], "columns": [{"name":"year","type":"int"}],

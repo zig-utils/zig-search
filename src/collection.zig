@@ -85,6 +85,9 @@ pub const Hit = struct {
     /// The document as it was put.
     document: []const u8,
     score: Score,
+    /// For whoever puts hits of a search by vector among others.
+    distance: ?f32 = null,
+    fused: ?f32 = null,
 };
 
 pub const Result = struct {
@@ -651,6 +654,11 @@ pub const Collection = struct {
     /// Held shared by whoever reads what searches see, and alone by the one thread that
     /// writes while it changes any of it. See `find`.
     guard: Io.RwLock = .init,
+    /// What was left out of documents that were put, for whoever writes to tell of: it is known
+    /// after `refresh`. See `Misfits`.
+    misfits: Misfits = .{},
+    /// How many wait to read. See `lockRead`.
+    waiting: std.atomic.Value(u32) = .init(0),
     /// Removals from segments on disk that searches have not been shown yet.
     pending: std.ArrayList(Pending) = .empty,
     /// Whether anything has changed since searches were last shown.
@@ -671,6 +679,41 @@ pub const Collection = struct {
     moves: std.ArrayList(Move) = .empty,
 
     const Pending = struct { disk: *Disk, doc: u32 };
+
+    /// Values that are not of the kind their column has, and vectors of another length than
+    /// theirs: the document is kept as it is, and is not found by them.
+    pub const Misfits = struct {
+        values: u64 = 0,
+        /// The first few: which document, and which column or vector of it.
+        some: [10]One = undefined,
+        count: usize = 0,
+        /// Fresh documents before this one have been looked at.
+        looked: usize = 0,
+
+        pub const One = struct { id: [64]u8, id_len: u8, column: []const u8 };
+
+        fn look(self: *Misfits, doc: usize, read: document.Read) void {
+            if (doc < self.looked) return;
+            self.looked = doc + 1;
+            if (read.mistyped == 0) return;
+            self.values += read.mistyped;
+            if (self.count == self.some.len) return;
+            var id = read.id orelse "";
+            id = id[0..@min(id.len, 64)];
+            // Not in the middle of a character.
+            while (id.len > 0 and !std.unicode.utf8ValidateSlice(id)) id.len -= 1;
+            const one = &self.some[self.count];
+            one.* = .{ .id = undefined, .id_len = @intCast(id.len), .column = read.misfit };
+            @memcpy(one.id[0..id.len], id);
+            self.count += 1;
+        }
+
+        /// Counts from here on.
+        pub fn forget(self: *Misfits) void {
+            self.values = 0;
+            self.count = 0;
+        }
+    };
 
     /// A merge on its own thread. It reads segments, which never change, and a copy of which
     /// documents were removed when it began; it writes two new files and touches nothing else.
@@ -932,7 +975,10 @@ pub const Collection = struct {
     pub fn check(self: *const Collection) !usize {
         var unknown: usize = 0;
         for (self.disks.items) |disk| {
-            if (disk.sum == 0) unknown += 1 else if (disk.sumOf() != disk.sum) return error.CorruptCollection;
+            if (disk.sum == 0) {
+                unknown += 1;
+                for (disk.segment.vectors) |*one| if (one.index.verify() == false) return error.CorruptCollection;
+            } else if (disk.sumOf() != disk.sum) return error.CorruptCollection;
         }
         return unknown;
     }
@@ -958,6 +1004,14 @@ pub const Collection = struct {
         if (self.lock) |file| file.close(self.io);
         self.dir.close(self.io);
         self.* = undefined;
+    }
+
+    /// Takes the guard to read. A batch that holds it sees that somebody waits: `Batch.giveWay`.
+    pub fn lockRead(self: *Collection) void {
+        if (self.guard.tryLockShared(self.io)) return;
+        _ = self.waiting.fetchAdd(1, .acq_rel);
+        self.guard.lockSharedUncancelable(self.io);
+        _ = self.waiting.fetchSub(1, .acq_rel);
     }
 
     /// Never waits for a write: while one is going on this is how things were before it.
@@ -1006,13 +1060,41 @@ pub const Collection = struct {
     }
 
     /// Holds `self.guard` across a sequence of `put` / `putValidated` calls to eliminate
-    /// per-document RwLock overhead during bulk imports.
+    /// per-document RwLock overhead during bulk imports. Searches do not wait for all of it:
+    /// now and then those that have come are let in.
     pub const Batch = struct {
         collection: *Collection,
         locked: bool = false,
+        /// When the guard was taken, and how many documents since that was looked at.
+        since: Io.Timestamp = .zero,
+        unasked: u32 = 0,
         /// How many more documents there may be: with none left only those that take the
         /// place of another are put, and the rest are `error.QuotaExceeded`.
         room: u64 = std.math.maxInt(u64),
+
+        /// How long searches may be kept waiting, about.
+        const hold_ns = 4 * std.time.ns_per_ms;
+
+        fn hold(self: *Batch) void {
+            const col = self.collection;
+            if (self.locked) {
+                self.unasked += 1;
+                if (self.unasked < 16) return;
+                self.unasked = 0;
+                if (col.waiting.load(.monotonic) == 0) return;
+                if (self.since.untilNow(col.io, .awake).toNanoseconds() < hold_ns) return;
+                self.end();
+                // The guard is anybody's now, and this thread would be the first to take it
+                // again: those that wait have to wake up. They are not waited for forever.
+                var turns: usize = 0;
+                while (turns < 100 and col.waiting.load(.acquire) > 0) : (turns += 1) {
+                    col.io.sleep(.fromMicroseconds(20), .awake) catch break;
+                }
+            }
+            col.guard.lockUncancelable(col.io);
+            self.locked = true;
+            self.since = .now(col.io, .awake);
+        }
 
         pub fn put(self: *Batch, json: []const u8) !void {
             const col = self.collection;
@@ -1034,10 +1116,7 @@ pub const Collection = struct {
             const wal_mark = col.log.pending.items.len;
             try col.log.append(.put, line);
             errdefer col.log.pending.items.len = wal_mark;
-            if (!self.locked) {
-                col.guard.lockUncancelable(col.io);
-                self.locked = true;
-            }
+            self.hold();
             const hash = idHash(id);
             try col.fresh.docs.ensureUnusedCapacity(col.allocator, 1);
             try col.fresh.id_hashes.ensureUnusedCapacity(col.allocator, 1);
@@ -1055,10 +1134,7 @@ pub const Collection = struct {
         pub fn putIfAbsent(self: *Batch, id: []const u8, line: []const u8) !bool {
             const col = self.collection;
             if (col.read_only) return error.ReadOnly;
-            if (!self.locked) {
-                col.guard.lockUncancelable(col.io);
-                self.locked = true;
-            }
+            self.hold();
             if (col.fresh.by_id.contains(id)) return false;
             const hash = idHash(id);
             if (col.disks.items.len > 0) {
@@ -1153,7 +1229,7 @@ pub const Collection = struct {
 
     /// The document with this id as it was put, or null.
     pub fn get(self: *Collection, arena: Allocator, id: []const u8) !?[]const u8 {
-        self.guard.lockSharedUncancelable(self.io);
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
         if (self.fresh.by_id.get(id)) |doc| return try arena.dupe(u8, self.fresh.docs.items[doc]);
         const hash = idHash(id);
@@ -1224,7 +1300,7 @@ pub const Collection = struct {
     /// `from` was given out, it is followed to where they went; `error.Moved` says that this
     /// is not known, as when the collection was opened again in between.
     pub fn page(self: *Collection, arena: Allocator, from: ?Cursor, limit: usize, max_bytes: usize) !Page {
-        self.guard.lockSharedUncancelable(self.io);
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
         const disks = self.disks.items;
         const fresh = &self.fresh;
@@ -1347,6 +1423,7 @@ pub const Collection = struct {
             defer scratch.deinit();
             while (try feed.next(scratch.allocator())) |item| {
                 const read = try document.read(scratch.allocator(), self.schema, item.json);
+                if (feed.fresh != null) self.misfits.look(feed.doc - 1, read);
                 _ = try builder.addFull(item.json, read.values, read.column_values, read.vector_values);
                 try hashes.append(allocator, item.hash orelse idHash(read.id orelse return error.CorruptCollection));
                 _ = scratch.reset(.retain_capacity);
@@ -1520,18 +1597,19 @@ pub const Collection = struct {
             self.guard.lockUncancelable(self.io);
             defer self.guard.unlock(self.io);
             defer self.publish();
-            power.remove(self.options.power, self.io, self.dir, old_name);
             const fresh = &self.fresh;
             _ = self.remember(.{ .fresh = self.wal_id }, @intCast(fresh.docs.items.len), if (fresh.deleted_count > 0) fresh.deleted.items else null, if (made) |disk| disk.id else null, 0);
             self.wal_id += 1;
             self.disks.deinit(self.allocator);
             self.disks = list;
             self.fresh.clear(self.allocator);
+            self.misfits.looked = 0;
             // Searches go from the fresh documents they had to the segment of all of them, and
             // are shown what was removed with what took its place.
             self.showRemoved();
             self.dirty = false;
         }
+        power.remove(self.options.power, self.io, self.dir, old_name);
         if (self.hasReadyMerge()) {
             if (self.log.commit(self.options.sync)) |_| {
                 self.takeUp(false) catch {};
@@ -1735,6 +1813,8 @@ pub const Collection = struct {
         // Only refresh if unrefreshed deletes target one of the segments being replaced;
         // otherwise avoid building a throwaway in-memory fresh segment during bulk ingestion.
         const replaced = self.disks.items[start..][0..len];
+        const gone = try self.allocator.dupe(*Disk, replaced);
+        defer self.allocator.free(gone);
         var needs_refresh = false;
         for (self.pending.items) |item| {
             for (replaced) |disk| {
@@ -1748,19 +1828,24 @@ pub const Collection = struct {
         if (needs_refresh) try self.refresh();
         try self.writeManifest(list.items, self.wal_id);
 
-        self.guard.lockUncancelable(self.io);
-        defer self.guard.unlock(self.io);
-        defer self.publish();
-        if (made) |disk| disk.show();
-        var first: u32 = 0;
-        for (self.disks.items[start..][0..len], removed) |disk, bits| {
+        {
+            self.guard.lockUncancelable(self.io);
+            defer self.guard.unlock(self.io);
+            defer self.publish();
+            if (made) |disk| disk.show();
+            var first: u32 = 0;
+            for (gone, removed) |disk, bits| {
+                first += self.remember(.{ .disk = disk.id }, disk.segment.doc_count, bits, if (made) |one| one.id else null, first);
+            }
+            self.disks.deinit(self.allocator);
+            self.disks = list;
+        }
+        // No search has them any more, and none waits while large files are let go of.
+        for (gone) |disk| {
             const id = disk.id;
-            first += self.remember(.{ .disk = id }, disk.segment.doc_count, bits, if (made) |one| one.id else null, first);
             disk.close(self.allocator, self.io);
             self.removeFiles(id);
         }
-        self.disks.deinit(self.allocator);
-        self.disks = list;
     }
 
     // ---- The manifest ----
@@ -1781,10 +1866,7 @@ pub const Collection = struct {
             try putText(allocator, &out, spec.name);
             try out.append(allocator, @backingInt(spec.kind));
         }
-        const text_flags: u8 = (@as(u8, @backingInt(self.schema.text.split)) & 0x03) |
-            ((@as(u8, @backingInt(self.schema.text.stem)) & 0x1F) << 2) |
-            (if (self.schema.text.cjk_bigrams) @as(u8, 0x80) else 0);
-        try out.append(allocator, text_flags);
+        try out.append(allocator, self.schema.text.flags());
         try putText(allocator, &out, self.schema.text.separators);
         try putText(allocator, &out, self.schema.text.index_symbols);
         try putInt(allocator, &out, u32, @intCast(disks.len));
@@ -1844,13 +1926,10 @@ pub const Collection = struct {
         }
         if (pos >= bytes.len) return error.CorruptCollection;
         const text_flags = bytes[pos];
-        const split = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "split"), text_flags & 0x03) orelse return error.CorruptCollection;
-        const stem = std.enums.fromInt(@FieldType(@FieldType(Schema, "text"), "stem"), (text_flags >> 2) & 0x1F) orelse return error.CorruptCollection;
-        const cjk_bigrams = (text_flags & 0x80) != 0;
         pos += 1;
         const separators = try a.dupe(u8, try takeText(bytes, &pos));
         const index_symbols = try a.dupe(u8, try takeText(bytes, &pos));
-        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = .{ .split = split, .separators = separators, .index_symbols = index_symbols, .stem = stem, .cjk_bigrams = cjk_bigrams } };
+        self.schema = .{ .id = id, .fields = fields, .columns = specs, .text = analysis.Config.fromFlags(text_flags, separators, index_symbols) orelse return error.CorruptCollection };
         const count = try takeInt(bytes, &pos, u32);
         for (0..count) |_| {
             const disk_id = try takeInt(bytes, &pos, u64);
@@ -1926,8 +2005,9 @@ pub const Collection = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         // Removed ones too, so that a document's number is its place among the fresh ones.
-        for (self.fresh.docs.items[from..to]) |json| {
+        for (self.fresh.docs.items[from..to], from..) |json, doc| {
             const read = try document.read(scratch.allocator(), self.schema, json);
+            self.misfits.look(doc, read);
             _ = try builder.addFull(json, read.values, read.column_values, read.vector_values);
             _ = scratch.reset(.retain_capacity);
         }
@@ -2041,24 +2121,23 @@ pub const Collection = struct {
     /// Explains how the live document with `id` matches `text` across segments (or null if
     /// missing or unmatched). Uses corpus-wide DF/N when BM25 is enabled.
     pub fn explain(self: *Collection, arena: Allocator, text: []const u8, id: []const u8, options: segment_mod.SearchOptions) !?segment_mod.DocExplain {
-        self.guard.lockSharedUncancelable(self.io);
+        if (!options.parse_syntax or !options.parse_phrases) return self.explainOne(arena, text, id, options);
+        // Of the ways a query with OR can match, the one the document is ranked by.
+        var best: ?segment_mod.DocExplain = null;
+        for (try segment_mod.splitOrClauses(arena, text)) |clause| {
+            const one = try self.explainOne(arena, clause, id, options) orelse continue;
+            if (best == null or one.score_key < best.?.score_key) best = one;
+        }
+        return best;
+    }
+
+    fn explainOne(self: *Collection, arena: Allocator, text: []const u8, id: []const u8, options: segment_mod.SearchOptions) !?segment_mod.DocExplain {
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
         const views = try self.collectViews(arena);
         var opts = options;
         if (views.items.len > 1 and opts.bm25 and opts.corpus_docs == 0) {
-            var total_live: u64 = 0;
-            for (views.items) |v| total_live += v.segment.doc_count - v.deleted.count;
-            opts.corpus_docs = total_live;
-            var corpus_dfs: ?[]u64 = null;
-            for (views.items) |v| {
-                const seg_dfs = (try v.segment.wordDocFreqs(arena, text, opts)) orelse continue;
-                if (corpus_dfs == null) {
-                    corpus_dfs = try arena.alloc(u64, seg_dfs.len);
-                    @memset(corpus_dfs.?, 0);
-                }
-                for (corpus_dfs.?, seg_dfs) |*acc, d| acc.* += d;
-            }
-            if (corpus_dfs) |dfs| opts.corpus_dfs = dfs;
+            opts = try acrossSegments(arena, views.items, text, opts);
         }
         // Check newest views first so replaced documents resolve to their latest live version.
         var vi = views.items.len;
@@ -2198,67 +2277,53 @@ pub const Collection = struct {
                 }
             }
         }
-        self.guard.lockSharedUncancelable(self.io);
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
-        var views: std.ArrayList(View) = .empty;
+        var views = try self.collectViews(arena);
         var total_docs: u64 = 0;
-        for (self.disks.items) |disk| {
-            const seen_live = disk.segment.doc_count - disk.seen_count;
-            total_docs += seen_live;
-            if (seen_live == 0) continue;
-            try views.append(arena, .{ .segment = &disk.segment, .deleted = .{ .bits = disk.seen, .count = disk.seen_count } });
-        }
-        const fresh = &self.fresh;
-        for (fresh.parts.items) |*part| {
-            if (part.docs > part.seen_deleted) {
-                total_docs += part.docs - part.seen_deleted;
-                try views.append(arena, .{ .segment = &part.segment, .deleted = .{ .bits = fresh.seen.items, .count = part.seen_deleted, .offset = @intCast(part.first) } });
-            }
-        }
-        if (fresh.tail) |*tail| {
-            if (fresh.tail_docs > fresh.seen_tail) {
-                total_docs += fresh.tail_docs - fresh.seen_tail;
-                try views.append(arena, .{ .segment = tail, .deleted = .{ .bits = fresh.seen.items, .count = fresh.seen_tail, .offset = @intCast(fresh.parts_docs) } });
-            }
-        }
+        for (views.items) |view| total_docs += view.segment.doc_count - view.deleted.count;
         if (options.filter) |expr| options.filter = try self.placeIds(arena, views.items, expr);
-        if (options.only) |ids| {
-            // Every document is taken as removed but these, where they are not removed already.
-            var kept: std.ArrayList(View) = .empty;
-            for (views.items) |view| {
-                const bits = try arena.alloc(u64, (view.deleted.offset + view.segment.doc_count + 63) / 64);
-                @memset(bits, std.math.maxInt(u64));
-                var narrowed = View{ .segment = view.segment, .deleted = .{ .bits = bits, .count = view.segment.doc_count, .offset = view.deleted.offset } };
-                for (ids) |id| {
-                    const doc = try self.docIn(arena, view, id) orelse continue;
-                    const at = doc + view.deleted.offset;
-                    if (view.deleted.has(doc) or bits[at / 64] >> @intCast(at % 64) & 1 == 0) continue;
-                    bits[at / 64] &= ~(@as(u64, 1) << @intCast(at % 64));
-                    narrowed.deleted.count -= 1;
-                }
-                if (narrowed.deleted.count < view.segment.doc_count) try kept.append(arena, narrowed);
-            }
-            views = kept;
+        try self.narrow(arena, &views, options.only, options.without);
+        if (views.items.len == 0) return self.findNothing(arena, text, options, total_docs);
+        var result = try findIn(arena, views.items, text, options);
+        result.total_docs = total_docs;
+        return result;
+    }
+
+    /// The answer when there is no document to look at: the same mistakes are told of as when
+    /// there are some.
+    fn findNothing(self: *Collection, arena: Allocator, text: []const u8, options: query.Options, total_docs: u64) !Result {
+        const empty = Result{ .hits = &.{}, .found = 0, .found_exact = true, .total_docs = total_docs };
+        if (options.filter == null and options.sort.len == 0 and options.facets.len == 0 and !query.hasGroup(options) and options.search.fields.len == 0) return empty;
+        var builder = try segment_mod.Builder.init(self.allocator, self.schema.fields, self.schema.text);
+        defer builder.deinit();
+        try builder.setColumns(self.schema.columns);
+        const bytes = try builder.finish();
+        defer self.allocator.free(bytes);
+        var none = try Segment.init(self.allocator, bytes);
+        defer none.deinit(self.allocator);
+        var asked = options;
+        // Those by id are of places in segments there are none of.
+        if (options.filter) |expr| {
+            const nodes = try arena.dupe(filter_mod.Node, expr.nodes);
+            const placed = try arena.alloc(filter_mod.Placed, 1);
+            placed[0] = .{ .index = &none, .docs = &.{} };
+            for (nodes) |*node| if (node.* == .placed) {
+                node.* = .{ .placed = placed };
+            };
+            asked.filter = .{ .nodes = nodes, .root = expr.root };
         }
-        if (options.without.len > 0) {
-            for (views.items) |*view| {
-                var bits: ?[]u64 = null;
-                for (options.without) |id| {
-                    const doc = try self.docIn(arena, view.*, id) orelse continue;
-                    if (view.deleted.has(doc)) continue;
-                    const at = doc + view.deleted.offset;
-                    if (bits == null) {
-                        bits = try arena.alloc(u64, @max(view.deleted.bits.len, (view.deleted.offset + view.segment.doc_count + 63) / 64));
-                        @memset(bits.?, 0);
-                        @memcpy(bits.?[0..view.deleted.bits.len], view.deleted.bits);
-                        view.deleted.bits = bits.?;
-                    }
-                    bits.?[at / 64] |= @as(u64, 1) << @intCast(at % 64);
-                    view.deleted.count += 1;
-                }
-            }
-        }
-        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true, .total_docs = total_docs };
+        asked.deadline = null;
+        asked.deleted = null;
+        const facets = (try query.run(arena, &none, text, asked)).facets;
+        // Names in them are those that were asked for, but values would be of `none`.
+        for (facets) |facet| std.debug.assert(facet.values.len == 0);
+        var out = empty;
+        out.facets = facets;
+        return out;
+    }
+
+    fn findIn(arena: Allocator, views: []const View, text: []const u8, options: query.Options) !Result {
         const page_end = options.offset +| options.limit;
         var partial = false;
         var timed = options;
@@ -2269,8 +2334,8 @@ pub const Collection = struct {
         }
         // Single-segment fast path: bypass `staged()` + `gather()` completely.
         // `query.run` already handles stages, offsets, limits, sorting, grouping, and facets in one pass.
-        if (views.items.len == 1) {
-            const view = views.items[0];
+        if (views.len == 1) {
+            const view = views[0];
             timed.deleted = view.deleted;
             const qr = try query.run(arena, view.segment, text, timed);
             if (timed.search.stop != null and stop.hit) partial = true;
@@ -2287,15 +2352,13 @@ pub const Collection = struct {
                 .found_groups = qr.found_groups,
                 .facets = qr.facets,
                 .partial = partial,
-                .total_docs = total_docs,
             };
         }
-        const results = try staged(arena, views.items, text, timed, page_end, &partial);
-        var result = try gather(arena, views.items, results, timed, page_end);
+        const results = try staged(arena, views, text, timed, page_end, &partial);
+        var result = try gather(arena, views, results, timed, page_end);
         // A step that was cut short has not seen every match.
         if (timed.search.stop != null and stop.hit) partial = true;
         result.partial = partial;
-        result.total_docs = total_docs;
         if (partial) result.found_exact = false;
         return result;
     }
@@ -2314,6 +2377,13 @@ pub const Collection = struct {
         /// As those of `query.Options`.
         only: ?[]const []const u8 = null,
         without: []const []const u8 = &.{},
+        /// Nothing farther than this many is found, whatever page is asked for.
+        most: usize = std.math.maxInt(usize),
+        /// Of what is found, which is the nearest and not all that there are.
+        facets: []const query.FacetRequest = &.{},
+        group_by_fields: []const []const u8 = &.{},
+        group_limit: usize = 1,
+        group_missing_values: bool = false,
         deadline: ?query.Deadline = null,
     };
 
@@ -2322,7 +2392,88 @@ pub const Collection = struct {
         found: usize,
         found_exact: bool = true,
         partial: bool = false,
+        /// As those of `Result`.
+        groups: []const query.Group = &.{},
+        found_groups: usize = 0,
+        facets: []const query.Facet = &.{},
     };
+
+    /// A document that a search by vector found, with others or without.
+    const Pooled = struct { view: u32, doc: u32 };
+
+    /// The facets of just these documents.
+    fn facetsOf(arena: Allocator, views: []const View, pool: []const Pooled, requests: []const query.FacetRequest) ![]const query.Facet {
+        if (requests.len == 0) return &.{};
+        const only = try arena.alloc(View, views.len);
+        for (views, only) |view, *slot| {
+            const bits = try arena.alloc(u64, (@as(usize, view.segment.doc_count) + 63) / 64);
+            @memset(bits, std.math.maxInt(u64));
+            slot.* = .{ .segment = view.segment, .deleted = .{ .bits = bits, .count = view.segment.doc_count } };
+        }
+        for (pool) |one| {
+            const deleted = &only[one.view].deleted;
+            const bits: []u64 = @constCast(deleted.bits);
+            bits[one.doc / 64] &= ~(@as(u64, 1) << @intCast(one.doc % 64));
+            deleted.count -= 1;
+        }
+        return (try findIn(arena, only, "", .{ .facets = requests, .count = true, .limit = 0 })).facets;
+    }
+
+    const Paged = struct { places: []const usize, groups: []const query.Group = &.{}, found_groups: usize = 0 };
+
+    /// Which of the documents, best first, are on the page: with groups, a page of those.
+    fn pageOf(arena: Allocator, views: []const View, pool: []const Pooled, fields: []const []const u8, group_limit: usize, missing_together: bool, offset: usize, limit: usize) !Paged {
+        const Members = struct { places: std.ArrayList(usize) = .empty, total: usize = 0 };
+        var places: std.ArrayList(usize) = .empty;
+        if (fields.len == 0) {
+            for (@min(offset, pool.len)..@min(offset +| limit, pool.len)) |place| try places.append(arena, place);
+            return .{ .places = places.items };
+        }
+        const cols = try arena.alloc(*const columns.Column, views.len * fields.len);
+        for (views, 0..) |view, at| {
+            for (fields, 0..) |name, field| {
+                const col = view.segment.column(name) orelse return error.UnknownColumn;
+                if (col.kind == .geo) return error.WrongType;
+                cols[at * fields.len + field] = col;
+            }
+        }
+        var groups: std.ArrayList(Members) = .empty;
+        var by_value: std.StringHashMapUnmanaged(usize) = .empty;
+        var bufs: [2]std.ArrayList(u8) = @splat(.empty);
+        for (pool, 0..) |one, place| {
+            const key = try groupKeyOf(arena, &bufs, cols[one.view * fields.len ..][0..fields.len], one.doc);
+            const alone = key.len == 0 and !missing_together;
+            const entry = if (alone) null else try by_value.getOrPut(arena, key);
+            const at = if (entry) |have| if (have.found_existing) have.value_ptr.* else null else null;
+            if (at == null) {
+                if (entry) |new| {
+                    new.key_ptr.* = try arena.dupe(u8, key);
+                    new.value_ptr.* = groups.items.len;
+                }
+                try groups.append(arena, .{});
+            }
+            const members = &groups.items[at orelse groups.items.len - 1];
+            members.total += 1;
+            if (members.places.items.len < group_limit) try members.places.append(arena, place);
+        }
+        const first = @min(offset, groups.items.len);
+        const shown = groups.items[first..@min(offset +| limit, groups.items.len)];
+        const out = try arena.alloc(query.Group, shown.len);
+        for (shown, out) |members, *slot| {
+            slot.* = .{ .first = places.items.len, .len = members.places.items.len, .total = members.total };
+            try places.appendSlice(arena, members.places.items);
+        }
+        return .{ .places = places.items, .groups = out, .found_groups = groups.items.len };
+    }
+
+    /// Whether there is such a field of vectors, and this is one for it.
+    fn checkVector(self: *const Collection, field: []const u8, values: []const f32) !void {
+        for (self.schema.vectors) |spec| {
+            if (!std.mem.eql(u8, spec.name, field)) continue;
+            return if (spec.dims != values.len) error.DimensionMismatch;
+        }
+        return error.UnknownColumn;
+    }
 
     fn collectViews(self: *Collection, arena: Allocator) !std.ArrayList(View) {
         var views: std.ArrayList(View) = .empty;
@@ -2421,6 +2572,22 @@ pub const Collection = struct {
         const Gate = struct {
             deleted: query.Deleted,
             compiled: ?filter_mod.Filter,
+            docs: u32,
+
+            /// All of a filter at once costs less than asking it about each document.
+            fn whole(context: *const anyopaque, a: Allocator) Allocator.Error!?[]const u64 {
+                const g: *const @This() = @ptrCast(@alignCast(context));
+                const f = if (g.compiled) |*f| f else return null;
+                const allow = f.allow();
+                const bits: []u64 = if (try f.bits(a, g.docs, null)) |made| made.bits else if (allow.required_exact) bits: {
+                    const made = try segment_mod.exactBits(a, g.docs, allow, null);
+                    break :bits @constCast(made.bits);
+                } else return null;
+                if (g.deleted.count > 0) for (0..g.docs) |doc| {
+                    if (g.deleted.has(@intCast(doc))) bits[doc / 64] &= ~(@as(u64, 1) << @intCast(doc % 64));
+                };
+                return bits;
+            }
 
             fn passes(context: *const anyopaque, doc: u32) bool {
                 const g: *const @This() = @ptrCast(@alignCast(context));
@@ -2439,11 +2606,11 @@ pub const Collection = struct {
                 try filter_mod.Filter.init(arena, expr, view.segment)
             else
                 null;
-            const gate = Gate{ .deleted = view.deleted, .compiled = compiled };
+            const gate = Gate{ .deleted = view.deleted, .compiled = compiled, .docs = view.segment.doc_count };
             const need_gate = view.deleted.count > 0 or compiled != null;
             const hits = try vidx.search(arena, query_vec, want, .{
                 .ef = ef,
-                .allow = if (need_gate) .{ .context = &gate, .passes = Gate.passes } else null,
+                .allow = if (need_gate) .{ .context = &gate, .passes = Gate.passes, .whole = Gate.whole } else null,
                 .max_distance = max_distance,
                 .stop = stop,
             });
@@ -2462,12 +2629,16 @@ pub const Collection = struct {
     /// Searches a dense vector field across every live segment (disk + fresh), applying
     /// deleted bitmaps and optional column filters (`filter.Expr`).
     pub fn vectorFind(self: *Collection, arena: Allocator, field: []const u8, query_vec: []const f32, options: VectorSearchOptions) !VectorResult {
-        self.guard.lockSharedUncancelable(self.io);
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
 
+        try self.checkVector(field, query_vec);
         var views = try self.collectViews(arena);
         try self.narrow(arena, &views, options.only, options.without);
-        if (views.items.len == 0 or options.k == 0) return .{ .hits = &.{}, .found = 0, .found_exact = true, .partial = false };
+        if (views.items.len == 0 or options.k == 0) {
+            const nothing = try self.findNothing(arena, "", .{ .filter = options.filter, .facets = options.facets, .group_by_fields = options.group_by_fields }, 0);
+            return .{ .hits = &.{}, .found = 0, .facets = nothing.facets };
+        }
 
         var vstop: vector.Stop = undefined;
         const stop_ptr: ?*vector.Stop = if (options.deadline) |d| blk: {
@@ -2475,26 +2646,36 @@ pub const Collection = struct {
             break :blk &vstop;
         } else null;
 
-        const want = options.offset +| options.k;
+        const page_end = options.offset +| options.k;
+        const want = if (options.most == std.math.maxInt(usize)) page_end else @max(page_end, options.most);
         const filter: ?filter_mod.Expr = if (options.filter) |expr| try self.placeIds(arena, views.items, expr) else null;
-        const depth = depthFor(want);
-        const raw = try vectorFindRaw(arena, views.items, field, query_vec, filter, depth, options.ef, options.max_distance, stop_ptr);
+        // Of groups a page has more documents than it shows.
+        const depth = depthFor(if (options.group_by_fields.len > 0) want *| 4 else want);
+        const near = try vectorFindRaw(arena, views.items, field, query_vec, filter, depth, options.ef, options.max_distance, stop_ptr);
+        const raw = near[0..@min(near.len, options.most)];
         const partial = if (stop_ptr) |s| s.hit else false;
-
-        const total = raw.len;
-        const start = @min(options.offset, total);
-        const end = @min(start +| options.k, total);
-        const slice = raw[start..end];
+        const pool = try arena.alloc(Pooled, raw.len);
+        for (pool, raw) |*slot, one| slot.* = .{ .view = one.view, .doc = one.doc };
+        const paged = try pageOf(arena, views.items, pool, options.group_by_fields, options.group_limit, options.group_missing_values, options.offset, options.k);
 
         // Decompress only the final returned page, with per-segment LZ4 block caching.
         const caches = try arena.alloc(Segment.DocCache, views.items.len);
         @memset(caches, .{});
-        const out = try arena.alloc(VectorHit, slice.len);
-        for (out, slice) |*slot, h| {
+        const out = try arena.alloc(VectorHit, paged.places.len);
+        for (out, paged.places) |*slot, place| {
+            const h = raw[place];
             const doc_bytes = try views.items[h.view].segment.documentOwned(arena, h.doc, &caches[h.view]);
             slot.* = .{ .document = doc_bytes, .distance = h.distance };
         }
-        return .{ .hits = out, .found = total, .found_exact = !partial and total < depth, .partial = partial };
+        return .{
+            .hits = out,
+            .found = raw.len,
+            .found_exact = !partial and raw.len < depth,
+            .partial = partial,
+            .groups = paged.groups,
+            .found_groups = paged.found_groups,
+            .facets = try facetsOf(arena, views.items, pool, options.facets),
+        };
     }
 
     pub const HybridOptions = struct {
@@ -2511,35 +2692,115 @@ pub const Collection = struct {
         found: usize,
         found_exact: bool = true,
         partial: bool = false,
+        /// As those of `Result`.
+        groups: []const query.Group = &.{},
+        found_groups: usize = 0,
+        /// Of what the two searches found, each up to `candidates`.
+        facets: []const query.Facet = &.{},
     };
 
     /// Hybrid search: combines lexical search and filtered kNN via Reciprocal Rank Fusion.
     /// Fuses directly on `(view_idx, doc_id)` before decompressing stored JSON documents,
     /// so only the final `limit` winners are LZ4-decompressed.
     pub fn hybridFind(self: *Collection, arena: Allocator, text: []const u8, field: []const u8, query_vec: []const f32, options: HybridOptions) !HybridResult {
-        self.guard.lockSharedUncancelable(self.io);
+        self.lockRead();
         defer self.guard.unlockShared(self.io);
 
+        try self.checkVector(field, query_vec);
         var views = try self.collectViews(arena);
         try self.narrow(arena, &views, options.query.only, options.query.without);
-        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0 };
+        if (views.items.len == 0) return .{ .hits = &.{}, .found = 0, .facets = (try self.findNothing(arena, text, options.query, 0)).facets };
+        var single_group: [1][]const u8 = undefined;
+        const group_fields = query.groupFields(options.query, &single_group);
 
-        // As many as are asked for while the page is among them, and twice that as often as it
-        // is not: pages read one after another are cut from the same list.
         const page_end = options.query.offset +| options.query.limit;
-        var pool = @max(options.candidates, 1);
-        while (pool < page_end) pool *|= 2;
-        var partial = false;
-
         var vstop: vector.Stop = undefined;
         const vstop_ptr: ?*vector.Stop = if (options.query.deadline) |d| blk: {
             vstop = .{ .context = d.context, .expired = d.expired };
             break :blk &vstop;
         } else null;
-
-        // 1. Vector leg (raw `(view, doc, distance)`, zero LZ4 decompression).
         const filter: ?filter_mod.Expr = if (options.query.filter) |expr| try self.placeIds(arena, views.items, expr) else null;
-        const vec_raw = try vectorFindRaw(arena, views.items, field, query_vec, filter, pool, options.ef, options.max_distance, vstop_ptr);
+        var has_words = false;
+        if (text.len > 0) {
+            var tbuf: [analysis.max_token_len]u8 = undefined;
+            var tok = analysis.Tokenizer.init(text, self.schema.text);
+            has_words = tok.next(&tbuf) != null;
+        }
+
+        // As many of each search as are asked for, and while the page is not among them, twice
+        // as many. What was there already keeps its place, though a longer list would give it
+        // another: pages read one after another are cut from the same list.
+        var entries: std.ArrayList(RawFused) = .empty;
+        var placed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var pool = @max(options.candidates, 1);
+        var partial = false;
+        var exact = false;
+        var both: []Pooled = &.{};
+        var paged: Paged = undefined;
+        while (true) : (pool *|= 2) {
+            const more = try fuse(arena, views.items, if (has_words) text else "", field, query_vec, filter, pool, options, vstop_ptr);
+            for (more.entries) |one| {
+                const known = try placed.getOrPut(arena, (@as(u64, one.view) << 32) | one.doc);
+                if (!known.found_existing) try entries.append(arena, one);
+            }
+            partial = partial or more.partial;
+            exact = !partial and more.exact;
+            both = try arena.alloc(Pooled, entries.items.len);
+            for (both, entries.items) |*slot, one| slot.* = .{ .view = one.view, .doc = one.doc };
+            paged = try pageOf(arena, views.items, both, group_fields, options.query.group_limit, options.query.group_missing_values, options.query.offset, options.query.limit);
+            const reached = if (group_fields.len > 0) paged.found_groups else entries.items.len;
+            if (exact or partial or reached >= page_end) break;
+        }
+
+        // Only now LZ4-decompress the final `limit` winning documents!
+        const caches = try arena.alloc(Segment.DocCache, views.items.len);
+        @memset(caches, .{});
+        const out = try arena.alloc(vector.FusedEntry, paged.places.len);
+        for (out, paged.places) |*slot, place| {
+            const w = entries.items[place];
+            const doc_bytes = try views.items[w.view].segment.documentOwned(arena, w.doc, &caches[w.view]);
+            const id = (try document.idOf(arena, self.schema, doc_bytes)) orelse "";
+            slot.* = .{
+                .id = id,
+                .document = doc_bytes,
+                .score = w.score,
+                .vector_distance = w.vector_distance,
+                .lexical_rank = w.lexical_rank,
+                .vector_rank = w.vector_rank,
+            };
+        }
+        return .{
+            .hits = out,
+            .found = entries.items.len,
+            .found_exact = exact,
+            .partial = partial,
+            .groups = paged.groups,
+            .found_groups = paged.found_groups,
+            .facets = try facetsOf(arena, views.items, both, options.query.facets),
+        };
+    }
+
+    const RawFused = struct {
+        view: u32,
+        doc: u32,
+        score: f32,
+        vector_distance: ?f32 = null,
+        lexical_rank: ?usize = null,
+        vector_rank: ?usize = null,
+    };
+
+    const Fused = struct {
+        entries: []const RawFused,
+        /// Whether both searches found less than was asked for, and so all there is.
+        exact: bool,
+        partial: bool,
+    };
+
+    /// The `pool` best of a search by vector and as many of one by words, as one list.
+    fn fuse(arena: Allocator, views: []const View, text: []const u8, field: []const u8, query_vec: []const f32, filter: ?filter_mod.Expr, pool: usize, options: HybridOptions, vstop_ptr: ?*vector.Stop) !Fused {
+        var partial = false;
+        // 1. Vector leg (raw `(view, doc, distance)`, zero LZ4 decompression).
+        const vec_raw = try vectorFindRaw(arena, views, field, query_vec, filter, pool, options.ef, options.max_distance, vstop_ptr);
         if (vstop_ptr) |s| if (s.hit) {
             partial = true;
         };
@@ -2548,13 +2809,7 @@ pub const Collection = struct {
         // 2. Lexical leg (raw `(view, doc)`, zero LZ4 decompression).
         const LexDoc = struct { view: u32, doc: u32 };
         var lex_docs: std.ArrayList(LexDoc) = .empty;
-        var has_lex_tokens = false;
         if (text.len > 0) {
-            var tbuf: [analysis.max_token_len]u8 = undefined;
-            var tok = analysis.Tokenizer.init(text, self.schema.text);
-            has_lex_tokens = tok.next(&tbuf) != null;
-        }
-        if (has_lex_tokens) {
             var lex_opts = options.query;
             lex_opts.filter = filter;
             lex_opts.offset = 0;
@@ -2568,17 +2823,17 @@ pub const Collection = struct {
                 stop = .{ .context = deadline.context, .expired = deadline.expired };
                 lex_opts.search.stop = &stop;
             }
-            if (views.items.len == 1) {
-                lex_opts.deleted = views.items[0].deleted;
-                const qr = try query.run(arena, views.items[0].segment, text, lex_opts);
+            if (views.len == 1) {
+                lex_opts.deleted = views[0].deleted;
+                const qr = try query.run(arena, views[0].segment, text, lex_opts);
                 if (lex_opts.search.stop != null and stop.hit) partial = true;
                 try lex_docs.ensureTotalCapacity(arena, qr.docs.len);
                 for (qr.docs) |doc| lex_docs.appendAssumeCapacity(.{ .view = 0, .doc = doc });
             } else {
                 var lex_partial = false;
-                const results = try staged(arena, views.items, text, lex_opts, pool, &lex_partial);
+                const results = try staged(arena, views, text, lex_opts, pool, &lex_partial);
                 if (lex_partial or (lex_opts.search.stop != null and stop.hit)) partial = true;
-                const cands = try gatherCandidates(arena, views.items, results, lex_opts);
+                const cands = try gatherCandidates(arena, views, results, lex_opts);
                 const take = @min(pool, cands.len);
                 try lex_docs.ensureTotalCapacity(arena, take);
                 for (cands[0..take]) |c| lex_docs.appendAssumeCapacity(.{ .view = c.view, .doc = c.doc });
@@ -2605,14 +2860,6 @@ pub const Collection = struct {
             vec_norm = try vector.normalizeScores(arena, vec_scores, options.fusion.method);
         }
 
-        const RawFused = struct {
-            view: u32,
-            doc: u32,
-            score: f32,
-            vector_distance: ?f32 = null,
-            lexical_rank: ?usize = null,
-            vector_rank: ?usize = null,
-        };
         const est_cap = lex_docs.items.len + vec_slice.len;
         var by_key: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         var entries: std.ArrayList(RawFused) = .empty;
@@ -2673,29 +2920,11 @@ pub const Collection = struct {
             }
         }.better);
 
-        const total = entries.items.len;
-        const start = @min(options.query.offset, total);
-        const end = @min(start +| options.query.limit, total);
-        const winners = entries.items[start..end];
-
-        // 4. Only now LZ4-decompress the final `limit` winning documents!
-        const caches = try arena.alloc(Segment.DocCache, views.items.len);
-        @memset(caches, .{});
-        const out = try arena.alloc(vector.FusedEntry, winners.len);
-        for (out, winners) |*slot, w| {
-            const doc_bytes = try views.items[w.view].segment.documentOwned(arena, w.doc, &caches[w.view]);
-            const id = (try document.idOf(arena, self.schema, doc_bytes)) orelse "";
-            slot.* = .{
-                .id = id,
-                .document = doc_bytes,
-                .score = w.score,
-                .vector_distance = w.vector_distance,
-                .lexical_rank = w.lexical_rank,
-                .vector_rank = w.vector_rank,
-            };
-        }
-        const exact = !partial and vec_raw.len < pool and lex_docs.items.len < pool;
-        return .{ .hits = out, .found = total, .found_exact = exact, .partial = partial };
+        return .{
+            .entries = entries.items,
+            .exact = !partial and vec_raw.len < pool and lex_docs.items.len < pool,
+            .partial = partial,
+        };
     }
 };
 
@@ -2908,27 +3137,31 @@ fn planAlternative(arena: Allocator, views: []const View, qtext: []const u8, opt
     return .{ .way = pway, .promote_infix = true };
 }
 
+/// The same search with how rare each word is counted over all of them, as one segment of all
+/// the documents would count it: those that are removed are in its lists, and count until they
+/// are gone.
+fn acrossSegments(arena: Allocator, views: []const View, text: []const u8, options: segment_mod.SearchOptions) !segment_mod.SearchOptions {
+    var out = options;
+    const segments = try arena.alloc(*const Segment, views.len);
+    var total: u64 = 0;
+    for (views, segments) |view, *slot| {
+        slot.* = view.segment;
+        total += view.segment.doc_count;
+    }
+    out.corpus_dfs = try segment_mod.corpusDfs(arena, segments, text, options) orelse return options;
+    out.corpus_docs = @max(total, 1);
+    return out;
+}
+
 /// Does for all segments together what a search of one segment does for itself: the query as
 /// typed if enough match, else every way; and if nothing has every word, without one of them,
 /// and then with fewer and fewer from the start.
 fn staged(arena: Allocator, views: []const View, text: []const u8, base_options: query.Options, page_end: usize, partial: *bool) ![]query.Result {
     var options = base_options;
-    var corpus_dfs_buf: []u64 = &.{};
+    var corpus_dfs_buf: []const u64 = &.{};
     if (options.search.bm25 and options.alternatives.len == 0 and views.len > 1) {
-        var total_docs: u64 = 0;
-        for (views) |view| total_docs += view.segment.doc_count - view.deleted.count;
-        if (try views[0].segment.wordDocFreqs(arena, text, options.search)) |dfs| {
-            for (views[1..]) |view| {
-                if (try view.segment.wordDocFreqs(arena, text, options.search)) |more| {
-                    if (more.len == dfs.len) {
-                        for (dfs, more) |*acc, m| acc.* += m;
-                    }
-                }
-            }
-            corpus_dfs_buf = dfs;
-            options.search.corpus_docs = @max(total_docs, 1);
-            options.search.corpus_dfs = dfs;
-        }
+        options.search = try acrossSegments(arena, views, text, options.search);
+        corpus_dfs_buf = options.search.corpus_dfs;
     }
     if (options.alternatives.len > 0) {
         var no_drop = options;
@@ -2962,14 +3195,16 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, base_options:
     if (n == 1 or !options.search.drop_words or outline.has_phrases) return results;
     if (late(options, partial)) return results;
 
-    const ways = try arena.alloc(segment_mod.Way, n);
-    for (ways, 0..) |*slot, left_out| {
-        var rest = false;
-        for (typos, 0..) |flag, i| rest = rest or (flag and i != left_out);
-        slot.* = try wayFor(arena, views, text, options, .{ .without = left_out }, rest, enough);
+    if (options.search.drop_any) {
+        const ways = try arena.alloc(segment_mod.Way, n);
+        for (ways, 0..) |*slot, left_out| {
+            var rest = false;
+            for (typos, 0..) |flag, i| rest = rest or (flag and i != left_out);
+            slot.* = try wayFor(arena, views, text, options, .{ .without = left_out }, rest, enough);
+        }
+        results = try runAll(arena, views, text, options, .{ .part = .one_out, .ways = ways }, page_end);
+        if (anyFound(results)) return results;
     }
-    results = try runAll(arena, views, text, options, .{ .part = .one_out, .ways = ways }, page_end);
-    if (anyFound(results)) return results;
 
     var drop_order: ?[]usize = null;
     if (options.search.bm25 and n > 2 and corpus_dfs_buf.len == n) {
@@ -2988,7 +3223,7 @@ fn staged(arena: Allocator, views: []const View, text: []const u8, base_options:
         drop_order = idx;
     }
 
-    var kept = n - 1;
+    var kept = if (options.search.drop_any) n - 1 else n;
     while (kept > 1) {
         if (late(options, partial)) return results;
         kept -= 1;
@@ -3028,6 +3263,7 @@ const ResolvedSort = struct {
 fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, score: Score, rules: [5]segment_mod.Rule) Key {
     switch (rs.by) {
         .relevance => return .{ .number = score.keyBy(rules) },
+        .relevance_by => |count| return .{ .number = score.keyByFirst(rules, count) },
         .column => |it| {
             const col = column.?;
             if (!col.has(doc)) return .{ .missing = true };
@@ -3053,6 +3289,7 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
             const key = columns.floatKey(columns.metresFrom(rs.lat1_rad, rs.cos_lat1, rs.lng1_deg, point));
             return .{ .number = if (it.descending) columns.invertSortKey(.float, key) else key };
         },
+        .cases => |it| return .{ .number = it.key(doc) },
     }
 }
 
@@ -3103,10 +3340,14 @@ fn gatherCandidates(arena: Allocator, views: []const View, results: []const quer
         if (result.docs.len == 0) continue;
         for (view_cols, sorts) |*cslot, by| {
             cslot.* = switch (by) {
-                .relevance => null,
+                .relevance, .relevance_by, .cases => null,
                 .column => |it| view.segment.column(it.name),
                 .distance => |it| view.segment.column(it.column),
             };
+        }
+        // The filters in an order are of one segment.
+        for (resolved, try query.SortBy.prepared(arena, sorts, view.segment, options.filter_lists)) |*slot, by| {
+            if (by == .cases) slot.by = by;
         }
         for (result.docs, result.scores) |doc, score| {
             const keys = all_keys[cursor * sorts.len ..][0..sorts.len];
@@ -3119,6 +3360,21 @@ fn gatherCandidates(arena: Allocator, views: []const View, results: []const quer
     }
     std.sort.pdq(Candidate, candidates, options.newest_first, Candidate.before);
     return candidates;
+}
+
+/// What a document is grouped by, in the first of `bufs`; empty when it has no value.
+fn groupKeyOf(arena: Allocator, bufs: *[2]std.ArrayList(u8), cols: []const *const columns.Column, doc: u32) ![]const u8 {
+    if (cols.len == 1) return groupKeyInto(arena, &bufs[0], cols[0], doc);
+    bufs[0].clearRetainingCapacity();
+    var any_present = false;
+    for (cols) |col| {
+        const part = try groupKeyInto(arena, &bufs[1], col, doc);
+        if (part.len > 0) any_present = true;
+        const plen: u32 = @intCast(part.len);
+        try bufs[0].appendSlice(arena, std.mem.asBytes(&plen));
+        try bufs[0].appendSlice(arena, part);
+    }
+    return if (any_present) bufs[0].items else &.{};
 }
 
 /// Puts the answers of the segments together into one.
@@ -3210,25 +3466,10 @@ fn gather(arena: Allocator, views: []const View, results: []const query.Result, 
             const Members = struct { all: std.ArrayList(Candidate) = .empty, total: usize = 0 };
             var groups: std.ArrayList(Members) = .empty;
             var by_value: std.StringHashMapUnmanaged(u32) = .empty;
-            var key_buf: std.ArrayList(u8) = .empty;
-            var part_buf: std.ArrayList(u8) = .empty;
+            var bufs: [2]std.ArrayList(u8) = @splat(.empty);
             for (candidates) |candidate| {
                 const view_cols = group_cols[candidate.view * gfields.len ..][0..gfields.len];
-                var key: []const u8 = &.{};
-                if (gfields.len == 1) {
-                    key = try groupKeyInto(arena, &key_buf, view_cols[0], candidate.doc);
-                } else {
-                    key_buf.clearRetainingCapacity();
-                    var any_present = false;
-                    for (view_cols) |col| {
-                        const part = try groupKeyInto(arena, &part_buf, col, candidate.doc);
-                        if (part.len > 0) any_present = true;
-                        const plen: u32 = @intCast(part.len);
-                        try key_buf.appendSlice(arena, std.mem.asBytes(&plen));
-                        try key_buf.appendSlice(arena, part);
-                    }
-                    key = if (any_present) key_buf.items else &.{};
-                }
+                const key = try groupKeyOf(arena, &bufs, view_cols, candidate.doc);
                 const doc_id_key: u64 = (@as(u64, candidate.view) << 32) | candidate.doc;
                 const extra = extra_by_doc.get(doc_id_key) orelse 0;
                 if (key.len == 0 and !options.group_missing_values) {
@@ -4816,5 +5057,204 @@ test "a sort by distance is from a place there is, by either name for its longit
         }
         // So far off that the place is nowhere in particular, and still an answer.
         _ = try collection.find(arena, "", .{ .sort = &.{.{ .distance = .{ .column = "at", .from = .{ 55, 1e300 } } }} });
+    }
+}
+
+test "whoever reads is let in while a batch goes on" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var collection = try Collection.create(std.testing.allocator, io, tmp.dir, "c", .{ .id = "id", .fields = &.{"name"} }, .{ .sync = false });
+    defer collection.close();
+    try collection.put("{\"id\":\"first\",\"name\":\"main street\"}");
+    try collection.commit();
+    try collection.refresh();
+
+    const Reader = struct {
+        collection: *Collection,
+        asked: std.atomic.Value(bool) = .init(false),
+        found: std.atomic.Value(u32) = .init(0),
+
+        fn read(self: *@This()) void {
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            self.asked.store(true, .release);
+            const result = self.collection.find(arena_state.allocator(), "street", .{}) catch return;
+            self.found.store(@intCast(1 + result.hits.len), .release);
+        }
+    };
+    var reader = Reader{ .collection = &collection };
+    var batch = collection.beginBatch();
+    defer batch.end();
+    try batch.put("{\"id\":\"0\",\"name\":\"other street\"}");
+    try std.testing.expect(batch.locked);
+    const thread = try std.Thread.spawn(.{}, Reader.read, .{&reader});
+    defer thread.join();
+    // The batch never ends by itself: without room made for it the search would not be done.
+    var buf: [64]u8 = undefined;
+    var n: usize = 1;
+    while (reader.found.load(.acquire) == 0) : (n += 1) {
+        try std.testing.expect(n < 20_000_000);
+        try batch.put(try std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\",\"name\":\"other street\"}}", .{n % 1000}));
+    }
+    // It saw what was shown last, and nothing of the batch.
+    try std.testing.expectEqual(@as(u32, 2), reader.found.load(.acquire));
+}
+
+test "vector and hybrid searches count values and group what they find" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var collection = try Collection.create(std.testing.allocator, io, tmp.dir, "c", .{
+        .id = "id",
+        .fields = &.{"name"},
+        .columns = &.{ .{ .name = "kind", .kind = .keyword }, .{ .name = "n", .kind = .int }, .{ .name = "at", .kind = .geo } },
+        .vectors = &.{.{ .name = "e", .dims = 2, .metric = .l2, .quantization = .f32 }},
+    }, .{ .sync = false, .auto_merge = false });
+    defer collection.close();
+    // In no document yet: what makes no sense is refused all the same.
+    try std.testing.expectError(error.UnknownColumn, collection.find(arena, "", .{ .facets = &.{.{ .column = "none" }} }));
+    try std.testing.expectError(error.UnknownColumn, collection.find(arena, "", .{ .group_by = "none" }));
+    try std.testing.expectError(error.UnknownColumn, collection.find(arena, "", .{ .sort = &.{.{ .column = .{ .name = "none" } }} }));
+    try std.testing.expectError(error.UnknownColumn, collection.vectorFind(arena, "none", &.{ 1, 1 }, .{}));
+    try std.testing.expectError(error.DimensionMismatch, collection.vectorFind(arena, "e", &.{ 1, 1, 1 }, .{}));
+    try std.testing.expectError(error.DimensionMismatch, collection.hybridFind(arena, "a", "e", &.{1}, .{}));
+    try std.testing.expectEqual(@as(usize, 1), (try collection.find(arena, "", .{ .facets = &.{.{ .column = "kind" }} })).facets.len);
+
+    for (0..40) |n| {
+        if (n == 15 or n == 30) try collection.flush();
+        // Two of three kinds in turn, and every fifth of none.
+        const kind = if (n % 5 == 4) "" else if (n % 2 == 0) ",\"kind\":\"even\"" else ",\"kind\":\"odd\"";
+        try collection.put(try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\",\"name\":\"street {d}\"{s},\"n\":{d},\"e\":[{d},0]}}", .{ n, n, kind, n % 3, n }));
+    }
+    try collection.commit();
+    try collection.refresh();
+
+    // The nearest to 0 are 0, 1, 2 and so on, whatever segment they are in.
+    const near = try collection.vectorFind(arena, "e", &.{ 0, 0 }, .{ .k = 3, .max_distance = 81.5, .facets = &.{.{ .column = "kind" }}, .group_by_fields = &.{"kind"}, .group_limit = 2 });
+    try std.testing.expectEqual(@as(usize, 10), near.found);
+    try std.testing.expectEqual(@as(usize, 2), near.facets[0].values.len);
+    for (near.facets[0].values) |value| try std.testing.expectEqual(@as(u64, 4), value.count);
+    // Even, odd, and 4 and 9 each by itself.
+    try std.testing.expectEqual(@as(usize, 4), near.found_groups);
+    try std.testing.expectEqual(@as(usize, 3), near.groups.len);
+    try std.testing.expectEqual(@as(usize, 4), near.groups[0].total);
+    for ([_][]const u8{ "0", "2", "1", "3", "4" }, near.hits) |want, hit| try std.testing.expectEqualStrings(want, (try document.idOf(arena, collection.schema, hit.document)).?);
+    const next = try collection.vectorFind(arena, "e", &.{ 0, 0 }, .{ .k = 3, .offset = 3, .max_distance = 81.5, .group_by_fields = &.{"kind"}, .group_limit = 2 });
+    try std.testing.expectEqual(@as(usize, 1), next.groups.len);
+    try std.testing.expectEqualStrings("9", (try document.idOf(arena, collection.schema, next.hits[0].document)).?);
+    const two = try collection.vectorFind(arena, "e", &.{ 0, 0 }, .{ .k = 50, .group_by_fields = &.{ "kind", "n" }, .group_limit = 1 });
+    try std.testing.expect(two.found_groups > 6);
+    try std.testing.expectError(error.WrongType, collection.vectorFind(arena, "e", &.{ 0, 0 }, .{ .group_by_fields = &.{"at"} }));
+    try std.testing.expectError(error.UnknownColumn, collection.vectorFind(arena, "e", &.{ 0, 0 }, .{ .facets = &.{.{ .column = "none" }} }));
+
+    const both = try collection.hybridFind(arena, "street", "e", &.{ 0, 0 }, .{ .query = .{ .limit = 2, .facets = &.{ .{ .column = "kind" }, .{ .column = "n" } }, .group_by = "kind", .group_limit = 3 } });
+    try std.testing.expectEqual(@as(usize, 40), both.found);
+    try std.testing.expectEqual(@as(usize, 2), both.groups.len);
+    try std.testing.expectEqual(@as(usize, 6), both.hits.len);
+    var counted: u64 = 0;
+    for (both.facets[0].values) |value| counted += value.count;
+    try std.testing.expectEqual(@as(u64, 32), counted);
+    try std.testing.expectEqual(@as(usize, 3), both.facets[1].values.len);
+}
+
+test "pages of a hybrid search hold every document once, and rarity does not depend on segments" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schema = document.Schema{
+        .id = "id",
+        .fields = &.{ "name", "body" },
+        .vectors = &.{.{ .name = "e", .dims = 2, .metric = .l2, .quantization = .f32 }},
+    };
+    var apart = try Collection.create(std.testing.allocator, io, tmp.dir, "apart", schema, .{ .sync = false, .auto_merge = false });
+    defer apart.close();
+    var whole = try Collection.create(std.testing.allocator, io, tmp.dir, "whole", schema, .{ .sync = false, .auto_merge = false });
+    defer whole.close();
+    const count = 400;
+    for (0..count) |n| {
+        if (n % 90 == 89) try apart.flush();
+        // Near by vector is far by words: how the two are weighed changes with every depth.
+        const json = try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\",\"name\":\"red {s}\",\"body\":\"{s} {s}\",\"e\":[{d},0]}}", .{
+            n, if (n % 7 == 0) "street" else "road", if (n % 11 == 0) "lamp" else "tree", if (n < 90) "street" else "house", (n * 37) % count,
+        });
+        try apart.put(json);
+        try whole.put(json);
+    }
+    inline for (.{ &apart, &whole }) |one| {
+        try one.commit();
+        try one.refresh();
+    }
+    try whole.flush();
+
+    for ([_]vector.FusionMethod{ .rrf, .linear_minmax, .dbsf }) |method| {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var offset: usize = 0;
+        while (offset < count) : (offset += 30) {
+            const got = try apart.hybridFind(arena, "red", "e", &.{ 0, 0 }, .{ .candidates = 40, .fusion = .{ .method = method }, .query = .{ .limit = 30, .offset = offset } });
+            try std.testing.expectEqual(@min(30, count - offset), got.hits.len);
+            for (got.hits) |hit| try std.testing.expect(!(try seen.getOrPut(arena, hit.id)).found_existing);
+        }
+        try std.testing.expectEqual(@as(usize, count), seen.count());
+    }
+
+    for ([_][]const u8{ "red street lamp", "street", "tre", "lamp road" }) |text| {
+        for ([_][]const u8{ "0", "77", "154", "300" }) |id| {
+            const a = try apart.explain(arena, text, id, .{ .bm25 = true });
+            const b = try whole.explain(arena, text, id, .{ .bm25 = true });
+            try std.testing.expectEqual(b == null, a == null);
+            if (a) |one| try std.testing.expectApproxEqAbs(b.?.bm25_total, one.bm25_total, 0.0001);
+        }
+        const a = try apart.find(arena, text, .{ .limit = 50, .search = .{ .bm25 = true } });
+        const b = try whole.find(arena, text, .{ .limit = 50, .search = .{ .bm25 = true } });
+        for (a.hits, b.hits) |x, y| try std.testing.expectEqualStrings(y.document, x.document);
+    }
+}
+
+test "an order by which filter a document passes, and the ones without a value first" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var collection = try Collection.create(std.testing.allocator, io, tmp.dir, "c", .{
+        .id = "id",
+        .fields = &.{"name"},
+        .columns = &.{ .{ .name = "kind", .kind = .keyword }, .{ .name = "n", .kind = .int } },
+    }, .{ .sync = false, .auto_merge = false });
+    defer collection.close();
+    for (0..12) |n| {
+        if (n == 5 or n == 9) try collection.flush();
+        const number = if (n % 4 == 3) "" else try std.fmt.allocPrint(arena, ",\"n\":{d}", .{20 - n});
+        try collection.put(try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\",\"name\":\"lamp\",\"kind\":\"{s}\"{s}}}", .{ n, ([_][]const u8{ "a", "b", "c" })[n % 3], number }));
+    }
+    try collection.commit();
+    try collection.refresh();
+    const by_kind = query.SortBy{ .cases = .{ .descending = true, .list = &.{
+        .{ .when = try filter_mod.parse(arena, "kind = b", null), .number = 5 },
+        .{ .when = try filter_mod.parse(arena, "kind = c OR kind = b", null), .number = 2 },
+    } } };
+    const by_n = query.SortBy{ .column = .{ .name = "n" } };
+    const first = try query.SortBy.missingFirst(arena, "n");
+    for ([_][]const u8{ "", "lamp" }) |text| {
+        for ([_]struct { []const query.SortBy, []const []const u8 }{
+            .{ &.{by_kind}, &.{ "1", "4", "7", "10", "2", "5", "8", "11", "0", "3", "6", "9" } },
+            .{ &.{ by_kind, by_n }, &.{ "10", "4", "1", "7", "8", "5", "2", "11", "9", "6", "0", "3" } },
+            .{ &.{ first, by_n }, &.{ "3", "7", "11", "10", "9", "8", "6", "5", "4", "2", "1", "0" } },
+        }) |case| {
+            for (1..13) |limit| {
+                const got = try collection.find(arena, text, .{ .sort = case[0], .limit = limit });
+                try std.testing.expectEqual(limit, got.hits.len);
+                for (got.hits, case[1][0..limit]) |hit, want| try std.testing.expectEqualStrings(want, (try document.idOf(arena, collection.schema, hit.document)).?);
+            }
+        }
+        try std.testing.expectError(error.UnknownColumn, collection.find(arena, text, .{ .sort = &.{try query.SortBy.missingFirst(arena, "none")} }));
     }
 }

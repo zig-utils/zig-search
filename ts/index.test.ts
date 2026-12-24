@@ -76,6 +76,18 @@ describe('zig-search Bun FFI binding', () => {
     expect(hyb.hits[0]?.document.id).toBe('3')
     expect(hyb.hits[0]?.hybrid_score).toBeGreaterThan(0)
 
+    // Facets and groups of a search by vector, and what there is no such thing as
+    const grouped = col.search<{ id: string }>({
+      vector: { field: 'emb', values: [0, 1, 0, 0] },
+      facets: ['author'],
+      group_by: 'author',
+      limit: 3,
+    })
+    expect(grouped.found_groups).toBe(2)
+    expect(grouped.hits.length).toBe(2)
+    expect(grouped.facets?.[0]?.values?.[0]).toEqual({ value: 'Tolkien', count: 2 })
+    expect(() => col.search({ q: 'x', vector: { field: 'emb', values: [1, 0, 0, 0] }, hybrid: { method: 'none' as any } })).toThrow()
+
     // BM25 + explain + schema + page
     const exp = col.search<{ id: string }>({ q: 'hobbit', bm25: true, explain: true })
     expect(exp.hits[0]?._explain?.bm25_total).toBeGreaterThan(0)
