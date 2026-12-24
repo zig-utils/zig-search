@@ -250,6 +250,8 @@ curl -X POST -H "$K" localhost:8108/v1/collections/streets/search \
   -d '{"q":"main st","limit":5,"filter":"country = dk","sort":"-population","facets":"country","count":true}'
 ```
 
+A search takes `q`, `fields` (which to search, with commas between), `prefix`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `limit`, `offset`, `count`, `bm25`, `infix`, `drop_words`, `split_join`, `explain` and `timeout_ms`; with a POST also `field_weights`, `vector` and `hybrid`.
+
 Key native server capabilities (full route table at the top of [src/server.zig](src/server.zig)):
 
 - **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits.
@@ -261,7 +263,7 @@ Key native server capabilities (full route table at the top of [src/server.zig](
 - **Names differ in more than their capitals:** `Books` is refused while there is a `books`, since on many drives both are one directory.
 - **Areas may cross the 180th meridian:** give a polygon longitudes that go on past it (`170` to `190`).
 - **CORS is off until it is asked for:** `serve --cors-origins 'https://app.example.com,https://admin.example.com'` (or `'*'`) says which origins a browser may read answers from. Without it no `Access-Control-Allow-Origin` is sent.
-- **What does not fit is said:** a query parameter there is no such thing as is a `400` that names it, and so is a query vector of the wrong length. A document's value that does not fit its column (`"many"` in an `int`) is left out of the column, not of the document, and the answer to the write counts and lists such values under `mistyped`.
+- **What does not fit is said:** a parameter of a search there is no such thing as, in the address or in the body, is a `400` that names it, and so is a query vector of the wrong length. A document's value that does not fit its column (`"many"` in an `int`) is left out of the column, not of the document, and the answer to the write counts and lists such values under `mistyped`.
 - **Searches go on during large imports:** a request of any size is taken in small parts with room for searches between them, and merges, their syncing and the closing of replaced files are the work of a thread of their own.
 - **Deadlines, pagination & observability:** `timeout_ms` returns `"partial": true` on timeout; `GET /v1/collections/streets/documents?limit=10000` streams full exports via `X-Next`; `GET /metrics` exposes Prometheus metrics.
 

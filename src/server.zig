@@ -2733,6 +2733,26 @@ pub const Call = struct {
         };
     }
 
+    /// As `body`, and a member there is no such thing as is refused by its name.
+    fn strictly(self: *Call, comptime T: type) !T {
+        if (self.req.body.len == 0) return error.InvalidBody;
+        var scanner = std.json.Scanner.initCompleteInput(self.arena, self.req.body);
+        var where = std.json.Diagnostics{};
+        scanner.enableDiagnostics(&where);
+        return std.json.parseFromTokenSourceLeaky(T, self.arena, &scanner, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnknownField => {
+                // The scanner stands behind the name.
+                const read = self.req.body[0..@min(@as(usize, @intCast(where.getByteOffset())), self.req.body.len)];
+                const end = std.mem.lastIndexOfScalar(u8, read, '"') orelse return error.InvalidBody;
+                const start = std.mem.lastIndexOfScalar(u8, read[0..end], '"') orelse return error.InvalidBody;
+                self.detail = try std.fmt.allocPrint(self.arena, "There is no parameter `{s}`.", .{read[start + 1 .. end]});
+                return error.InvalidParameter;
+            },
+            else => error.InvalidBody,
+        };
+    }
+
     // ---- Collections ----
 
     const NewColumn = struct { name: []const u8, type: []const u8 };
@@ -3586,9 +3606,13 @@ pub const Call = struct {
 
     const Asked = struct {
         q: []const u8 = "",
+        /// The fields to search, with commas between: all of them when there are none.
+        fields: ?[]const u8 = null,
         limit: usize = 10,
         offset: usize = 0,
         typos: u8 = 2,
+        /// Whether the last word may be the start of one.
+        prefix: bool = true,
         filter: ?[]const u8 = null,
         sort: ?[]const u8 = null,
         facets: ?[]const u8 = null,
@@ -3849,13 +3873,17 @@ pub const Call = struct {
     fn asked(self: *Call) !Asked {
         if (self.req.method == .POST) {
             if (try parseAskedFast(self.arena, self.req.body)) |fast| return fast;
-            return self.body(Asked);
+            return self.strictly(Asked);
         }
         var out = Asked{};
         for (self.req.query) |param| {
             const value = param.value;
             if (std.mem.eql(u8, param.key, "q")) {
                 out.q = value;
+            } else if (std.mem.eql(u8, param.key, "fields")) {
+                out.fields = value;
+            } else if (std.mem.eql(u8, param.key, "prefix")) {
+                out.prefix = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "limit")) {
                 out.limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidParameter;
             } else if (std.mem.eql(u8, param.key, "offset")) {
@@ -3922,6 +3950,13 @@ pub const Call = struct {
         } else .off;
         var options = search.query.Options{
             .search = .{
+                .fields = fields: {
+                    var fields: std.ArrayList([]const u8) = .empty;
+                    var parts = std.mem.tokenizeAny(u8, from.fields orelse "", ", ");
+                    while (parts.next()) |name| try fields.append(self.arena, name);
+                    break :fields fields.items;
+                },
+                .prefix = from.prefix,
                 .typos = from.typos,
                 .bm25 = from.bm25,
                 .infix = infix_mode,
@@ -4041,6 +4076,14 @@ pub const Call = struct {
             from.filter = if (also.len == 0) narrowed else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ narrowed, also });
         }
         var options = try self.optionsOf(from);
+        for (options.search.fields) |wanted| {
+            for (entry.collection.schema.fields) |known| {
+                if (std.mem.eql(u8, wanted, known)) break;
+            } else {
+                self.detail = try std.fmt.allocPrint(self.arena, "There is no field `{s}`.", .{wanted});
+                return error.InvalidParameter;
+            }
+        }
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
         var throttled = ThrottledDeadline{ .deadline = .{ .at_ns = started +| timeout *| std.time.ns_per_ms } };
         options.deadline = .{ .context = &throttled, .expired = ThrottledDeadline.expired };
@@ -6345,4 +6388,28 @@ test "values that do not fit their column are told of" {
     try entry.collection.flush();
     try b.ask(200, .POST, url, "{\"id\":\"6\",\"t\":\"a\",\"n\":[]}\n{\"id\":\"7\",\"t\":\"a\",\"n\":1.5}");
     try testing.expect(b.t.has("\"mistyped\"") and !b.t.has("\"id\":\"4\""));
+}
+
+test "a search says which fields, whether words may be unfinished, and nothing there is no name for" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/c", "{\"fields\":[\"t\",\"d\"]}");
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"t\":\"copper\",\"d\":\"lamp\"}\n{\"id\":\"2\",\"t\":\"lamp\",\"d\":\"wool\"}");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"q\":\"lamp\"}", "\"found\":2" },
+        .{ "{\"q\":\"lamp\",\"fields\":\"t\"}", "\"found\":1" },
+        .{ "{\"q\":\"lam\",\"fields\":\"t, d\"}", "\"found\":2" },
+        .{ "{\"q\":\"lam\",\"prefix\":false,\"typos\":0}", "\"found\":0" },
+    }) |case| {
+        try b.ask(200, .POST, "/v1/collections/c/search", case[0]);
+        try std.testing.expect(b.t.has(case[1]));
+    }
+    try b.ask(200, .GET, "/v1/collections/c/search?q=lam&prefix=false&typos=0", "");
+    try std.testing.expect(b.t.has("\"found\":0"));
+    try b.ask(400, .POST, "/v1/collections/c/search", "{\"q\":\"lamp\",\"fliter\":\"x = 1\"}");
+    try std.testing.expect(b.t.has("There is no parameter `fliter`."));
+    try b.ask(400, .GET, "/v1/collections/c/search?q=lamp&fields=t,x", "");
+    try std.testing.expect(b.t.has("There is no field `x`."));
+    try b.ask(400, .POST, "/v1/collections/c/search", "{\"q\":");
 }

@@ -4614,6 +4614,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const bucketed = buckets != null and vector_query == null and q.len > 0 and sorts.items.len > 1 and group_fields.items.len == 0;
     if (bucketed) {
         options.sort = sorts.items[0..1];
+        options.newest_first = true;
         options.offset = 0;
         options.limit = @max(offset + limit, most_bucketed);
     }
