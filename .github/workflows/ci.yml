@@ -71,6 +71,55 @@ jobs:
           if [ "${{ matrix.cpu }}" = "x86-64-v3+sha" ] && ! grep -q ' sha_ni ' /proc/cpuinfo; then echo "runner lacks SHA-NI: built only"; exit 0; fi
           zig build test -Dtarget=${{ matrix.target }} -Dcpu=${{ matrix.mcpu }}
 
+  # Released for, and not tested on: that they build is seen here and not at the release.
+  targets:
+    name: Builds for ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-windows, x86_64-freebsd, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }}
+      - run: zig build lib -Doptimize=fast -Dtarget=${{ matrix.target }}
+
+  # The clients of the two engines whose APIs are spoken here, as Stacks uses them, against a
+  # running server. The commit is pinned, so that what changes there does not fail here.
+  compat:
+    name: Typesense and Meilisearch clients
+    runs-on: ubuntu-latest
+    env:
+      COMPAT_PORT: '8108'
+      COMPAT_KEY: local-compat-key
+      STACKS_DIR: ${{ github.workspace }}/stacks
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: stacksjs/stacks
+          ref: 4914a686a92b69f97dacc7c694bb04ac1db82ed0
+          path: stacks
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+      - run: zig build -Doptimize=safe
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: stacks
+      - name: Run both suites
+        run: |
+          for suite in typesense meilisearch; do
+            ZIG_SEARCH_ADMIN_KEY="$COMPAT_KEY" ./zig-out/bin/zig-search serve "$RUNNER_TEMP/$suite" --port "$COMPAT_PORT" --no-sync &
+            server=$!
+            for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$COMPAT_PORT/health" && break; sleep 0.2; done
+            NODE_PATH="$STACKS_DIR/node_modules:$STACKS_DIR/storage/framework/core/search-engine/node_modules" bun test "./compat/$suite"
+            kill $server; wait $server || true
+          done
+
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest

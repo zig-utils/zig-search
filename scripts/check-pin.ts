@@ -6,6 +6,7 @@ const found: Record<string, string | undefined> = {
   'build.zig.zon': read('build.zig.zon').match(/minimum_zig_version = "([^"]+)"/)?.[1],
   'deps.yaml': read('deps.yaml').match(/^\s*zig:\s*(\S+)/m)?.[1],
   '.github/workflows/ci.yml': read('.github/workflows/ci.yml').match(/ZIG_VERSION:\s*'?([^'\s]+)/)?.[1],
+  '.github/workflows/compare.yml': read('.github/workflows/compare.yml').match(/ZIG_VERSION:\s*'?([^'\s]+)/)?.[1],
   'Dockerfile': read('Dockerfile').match(/^ARG ZIG_VERSION=(\S+)/m)?.[1],
   'README.md': read('README.md').match(/Zig `([^`]+)`/)?.[1],
 }

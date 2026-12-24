@@ -45,6 +45,7 @@ jobs:
           build x86_64-macos           darwin-x64   lib libzig-search.dylib zig-search
           build aarch64-macos          darwin-arm64 lib libzig-search.dylib zig-search
           build x86_64-windows         windows-x64  bin zig-search.dll      zig-search.exe
+          build aarch64-windows        windows-arm64 bin zig-search.dll     zig-search.exe
           build x86_64-freebsd         freebsd-x64  lib libzig-search.so    zig-search
           ls -R prebuilt dist
 
@@ -72,12 +73,14 @@ jobs:
             dist/zig-search-darwin-x64.tar.gz
             dist/zig-search-darwin-arm64.tar.gz
             dist/zig-search-windows-x64.tar.gz
+            dist/zig-search-windows-arm64.tar.gz
             dist/zig-search-freebsd-x64.tar.gz
             dist/zig-search-lib-linux-x64.tar.gz
             dist/zig-search-lib-linux-arm64.tar.gz
             dist/zig-search-lib-darwin-x64.tar.gz
             dist/zig-search-lib-darwin-arm64.tar.gz
             dist/zig-search-lib-windows-x64.tar.gz
+            dist/zig-search-lib-windows-arm64.tar.gz
             dist/zig-search-lib-freebsd-x64.tar.gz
 
       - name: Publish the Zig package to the pantry registry
