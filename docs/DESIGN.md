@@ -173,6 +173,13 @@ An HNSW graph per segment with int8 (and optionally binary) quantization, memory
 - **Synonym sets, curation sets and presets** are kept per namespace in `typesense-extras.json` and held in memory as one value that never changes: a change builds another and exchanges them, and a search holds the one it started with. Synonyms reach the engine as a function from a word to the words that count as it (`SearchOptions.synonyms`), asked when a word's posting lists are looked up. Curation is done around the search: it is asked for enough from the start to fill the page without the hidden documents, and the pins are put in their places.
 - **Orders by chance and by a rounded distance.** `_rand(seed)` orders by a hash of the seed, the document's number and a salt taken from its segment, so nothing is kept or drawn. The distance of `exclude_radius` counts as none within the radius, and that of `precision` is rounded up to a multiple; the distance shown is the true one. Neither can be read in the order of a column.
 
+### The Meilisearch API
+
+`src/meilisearch.zig` answers Meilisearch's paths, with what an index was told and has found out about its fields beside it in `meilisearch.json`.
+
+- **Writes done after they are answered.** A field that is new makes the index again, which holds its writer for as long as it takes. When the index has more than `Options.rebuild_at_once` documents the request is put off before it has changed anything: it is written to `<namespace>/.meili-queue/<task>`, recorded as an `enqueued` task and answered. One thread does what was put off, a namespace's writes in the order of their tasks, by the same code that answers a request. While a namespace has any waiting, its other writes wait too, or a delete could overtake the document it deletes.
+- **Stopping in the middle.** The file goes only after the task's end is written down. At the start each file without an ended task is done, from its beginning if it had begun, which for every write but a swap comes to the same. A swap that had begun is recorded as failed, for doing it twice would undo it. A swap moves the first index to `.trade-<a>.<b>` meanwhile, so that a node that stopped between its renames finds both names there and gives back whichever has no index.
+
 ## Targets
 
 Measured against Typesense 30.2 on a 15.5 million document street index on 4 vCPUs:

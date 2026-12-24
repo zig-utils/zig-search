@@ -71,6 +71,10 @@ pub const Options = struct {
     write_wait_ms: u64 = 5000,
     /// Threads that do what changes something. With none, the worker that read it does.
     writers: usize = 4,
+    /// By the Meilisearch API, a field that is new or is now used another way makes the index
+    /// again. One of more documents than this is so after the request is answered, and what
+    /// is written after it waits its turn: see `meilisearch.Queue`.
+    rebuild_at_once: u64 = 10_000,
     /// Maximum number of queued write requests before returning 503 Busy.
     max_write_queue: usize = 1024,
     /// Optional CORS `Access-Control-Allow-Origin` policy: empty disables CORS, `"*"` allows
@@ -707,9 +711,9 @@ const ApiError = error{
     NotApplied,
 };
 
-const Failure = struct { status: u16, code: []const u8, message: []const u8 };
+pub const Failure = struct { status: u16, code: []const u8, message: []const u8 };
 
-fn failureOf(err: anyerror) Failure {
+pub fn failureOf(err: anyerror) Failure {
     return switch (err) {
         error.Unauthorized => .{ .status = 401, .code = "unauthorized", .message = "A key is needed: Authorization: Bearer <key>." },
         error.Forbidden => .{ .status = 403, .code = "forbidden", .message = "This key may not do that." },
@@ -1071,6 +1075,7 @@ pub const Node = struct {
     started_ns: u64,
     writers: Writers = .{},
     chores: Chores = .{},
+    meili_queue: meilisearch.Queue = .{},
     raft_lock: Io.Mutex = .init,
     raft_apply_lock: Io.Mutex = .init,
     raft_node: search.raft.Node,
@@ -1204,7 +1209,7 @@ pub const Node = struct {
             self.applyRaftCommitted();
             self.raft_thread = try std.Thread.spawn(.{}, raftLoop, .{self});
             self.raft_apply_thread = try std.Thread.spawn(.{}, raftApplyLoop, .{self});
-        }
+        } else meilisearch.Queue.goOn(self);
         return self;
     }
 
@@ -1256,6 +1261,7 @@ pub const Node = struct {
     pub fn close(self: *Node) void {
         self.stopRaft();
         self.stopWriters(self.writers.threads);
+        self.meili_queue.stop(self.gpa);
         self.chores.stop();
         typesense.flushAllAnalytics(self);
         self.gpa.free(self.writers.threads);
@@ -1316,6 +1322,7 @@ pub const Node = struct {
             entry.dropped.store(entry.aside != null, .release);
             entry.release();
         }
+        if (drop) self.meili_queue.forget(gpa, namespace.name);
         if (aside) |to| self.tidyDropped(to);
         namespace.collections.deinit(gpa);
         var damaged = namespace.damaged.keyIterator();
@@ -1365,6 +1372,7 @@ pub const Node = struct {
             var found = dir.iterate();
             while (found.next(self.io) catch null) |one| {
                 if (one.kind != .directory) dir.deleteFile(self.io, one.name) catch {};
+                if (std.mem.eql(u8, one.name, meilisearch.Queue.directory)) dir.deleteTree(self.io, one.name) catch {};
             }
         }
         self.dir.deleteDir(self.io, path) catch {};
@@ -3197,6 +3205,10 @@ pub const Call = struct {
     as_typesense: bool = false,
     /// Whether asking the same again is to give another answer, which is then not kept.
     never_same: bool = false,
+    /// For a request done after it was answered: who asked, as was made sure of then, and
+    /// the task it is.
+    granted: ?Access = null,
+    later: ?struct { task: u64, again: bool } = null,
     /// Whether the request came by the Meilisearch API, whose errors are written its way.
     as_meilisearch: bool = false,
     /// The key one search of a multi-search brings, in the place of the request's.
@@ -3482,6 +3494,7 @@ pub const Call = struct {
             }
         }
         var token = self.own_key orelse bearer_tok orelse api_key orelse ts_key;
+        if (self.granted != null) token = "";
         // Where no header can be set, Typesense's clients put it in the address.
         if (token == null and self.as_typesense) for (self.req.query) |one| {
             if (std.mem.eql(u8, one.key, typesense.key_param)) token = one.value;
@@ -3506,6 +3519,7 @@ pub const Call = struct {
     }
 
     fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, ns_header: ?[]const u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
+        if (self.granted) |access| return access;
         if (std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
             const namespace = ns_header orelse default_namespace;
             return .{ .root = true, .role = .admin, .namespace = if (dupe_slices and namespace.ptr != default_namespace.ptr) try self.arena.dupe(u8, namespace) else namespace, .collections = "*" };
@@ -3646,7 +3660,8 @@ pub const Call = struct {
             };
             if (room_for) |room| {
                 room.* = self.roomIn(namespace, resolved);
-                add(&namespace.bytes_in, self.req.body.len);
+                // One done later was counted when it came.
+                if (self.granted == null) add(&namespace.bytes_in, self.req.body.len);
             }
             if (extras_out) |slot| {
                 slot.* = if (namespace.extras) |all| all.retain() else null;

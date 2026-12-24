@@ -413,6 +413,7 @@ fn writeFile(node: *Node, path: []const u8, bytes: []const u8) !void {
 
 const rebuild_prefix = ".rebuild-";
 const aside_prefix = ".swap-aside-";
+const trade_prefix = ".trade-";
 
 /// Clears away what a change of schema left behind if the node stopped in the middle of it.
 /// Only recovers `.swap-aside-{seq}-{name}` directories created by schema rebuilds; dropped
@@ -426,7 +427,7 @@ pub fn tidy(node: *Node, dir: Io.Dir) !void {
     var entries = dir.iterate();
     while (try entries.next(node.io)) |found| {
         if (found.kind != .directory) continue;
-        if (std.mem.startsWith(u8, found.name, rebuild_prefix) or std.mem.startsWith(u8, found.name, aside_prefix)) {
+        if (std.mem.startsWith(u8, found.name, rebuild_prefix) or std.mem.startsWith(u8, found.name, aside_prefix) or std.mem.startsWith(u8, found.name, trade_prefix)) {
             try names.append(node.gpa, try node.gpa.dupe(u8, found.name));
         }
     }
@@ -441,6 +442,18 @@ pub fn tidy(node: *Node, dir: Io.Dir) !void {
                     dir.rename(name, dir, was, node.io) catch {};
                     continue;
                 }
+            }
+        } else if (std.mem.startsWith(u8, name, trade_prefix)) {
+            // `.trade-{a}.{b}`: what was `a`, as two indexes changed names. Where nothing is
+            // called `a` it is that again, and where nothing is called `b` it is to be that.
+            var both = std.mem.splitScalar(u8, name[trade_prefix.len..], '.');
+            const back = while (both.next()) |was| {
+                if (!server.validName(was)) continue;
+                if (dir.access(node.io, was, .{})) |_| {} else |_| break was;
+            } else null;
+            if (back) |was| {
+                dir.rename(name, dir, was, node.io) catch {};
+                continue;
             }
         }
         dir.deleteTree(node.io, name) catch {};

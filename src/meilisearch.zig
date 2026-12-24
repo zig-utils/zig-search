@@ -192,7 +192,7 @@ pub const Meta = struct {
 pub const Task = struct {
     uid: u64,
     index_uid: ?[]u8 = null,
-    status: []const u8, // "succeeded" | "failed" | "enqueued" | "canceled"
+    status: []const u8, // "enqueued" | "processing" | "succeeded" | "failed" | "canceled"
     kind: []const u8,
     details_json: []u8,
     error_code: ?[]u8 = null,
@@ -202,6 +202,13 @@ pub const Task = struct {
     started_at: i64,
     finished_at: i64,
     duration_ns: u64,
+    /// The task that canceled this one.
+    canceled_by: ?u64 = null,
+
+    /// Whether it is still to be done: see `Queue`.
+    fn open(self: *const Task) bool {
+        return eql(u8, self.status, "enqueued") or eql(u8, self.status, "processing");
+    }
 
     fn deinit(self: *Task, gpa: Allocator) void {
         if (self.index_uid) |s| gpa.free(s);
@@ -224,6 +231,8 @@ pub const Extras = struct {
     tasks: std.ArrayList(Task) = .empty,
     namespace: []u8 = &.{},
     wal_entries: usize = 0,
+    /// As the node opens: the writes that were put off and not done, for its `Queue`.
+    left: std.ArrayList(u64) = .empty,
 
     const max_tasks = 4096;
     const tasks_file = ".meili-tasks.json";
@@ -243,14 +252,33 @@ pub const Extras = struct {
         started_at: i64 = 0,
         finished_at: i64 = 0,
         duration_ns: u64 = 0,
+        canceled_by: ?u64 = null,
     };
 
-    fn appendSavedTask(self: *Extras, gpa: Allocator, st: SavedTask) !void {
-        if (self.tasks.items.len >= max_tasks) {
-            var old = self.tasks.orderedRemove(0);
-            old.deinit(gpa);
+    /// Where the task with this number is. Those asked about are mostly among the newest.
+    fn placeOf(self: *const Extras, uid: u64) ?usize {
+        var at = self.tasks.items.len;
+        while (at > 0) {
+            at -= 1;
+            if (self.tasks.items[at].uid == uid) return at;
         }
-        const status_lit: []const u8 = if (eql(u8, st.status, "failed")) "failed" else if (eql(u8, st.status, "canceled")) "canceled" else if (eql(u8, st.status, "enqueued")) "enqueued" else "succeeded";
+        return null;
+    }
+
+    /// Forgets the oldest task that is done, when there are as many as are kept.
+    fn makeRoom(self: *Extras, gpa: Allocator) void {
+        if (self.tasks.items.len < max_tasks) return;
+        for (self.tasks.items, 0..) |*t, at| if (!t.open()) {
+            var old = self.tasks.orderedRemove(at);
+            return old.deinit(gpa);
+        };
+    }
+
+    fn appendSavedTask(self: *Extras, gpa: Allocator, st: SavedTask) !void {
+        self.makeRoom(gpa);
+        const status_lit: []const u8 = for ([_][]const u8{ "failed", "canceled", "enqueued", "processing" }) |known| {
+            if (eql(u8, st.status, known)) break known;
+        } else "succeeded";
         const kind_lit: []const u8 = staticTaskKind(st.kind);
         const t = Task{
             .uid = st.uid,
@@ -265,8 +293,13 @@ pub const Extras = struct {
             .started_at = st.started_at,
             .finished_at = st.finished_at,
             .duration_ns = st.duration_ns,
+            .canceled_by = st.canceled_by,
         };
-        try self.tasks.append(gpa, t);
+        // What is said later of a task takes the place of what was said before.
+        if (self.placeOf(st.uid)) |at| {
+            self.tasks.items[at].deinit(gpa);
+            self.tasks.items[at] = t;
+        } else try self.tasks.append(gpa, t);
         if (st.uid >= self.next_uid) self.next_uid = st.uid + 1;
     }
 
@@ -314,7 +347,73 @@ pub const Extras = struct {
                 }
             } else |_| {}
         } else |_| {}
+        try self.findLeft(node, scratch.allocator());
         return self;
+    }
+
+    /// Which writes were put off and are not done, by the files kept of them.
+    fn findLeft(self: *Extras, node: *Node, arena: Allocator) !void {
+        const gpa = node.gpa;
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ self.namespace, Queue.directory });
+        if (node.dir.openDir(node.io, path, .{ .iterate = true })) |opened| {
+            var dir = opened;
+            defer dir.close(node.io);
+            var useless: std.ArrayList([]const u8) = .empty;
+            var files = dir.iterate();
+            while (try files.next(node.io)) |found| {
+                const name = try arena.dupe(u8, found.name);
+                const uid = std.fmt.parseInt(u64, name, 10) catch {
+                    try useless.append(arena, name);
+                    continue;
+                };
+                if (self.placeOf(uid)) |at| {
+                    if (!self.tasks.items[at].open()) {
+                        try useless.append(arena, name);
+                        continue;
+                    }
+                } else {
+                    // It was written down as a write, and the node stopped before it was as a task.
+                    const bytes = try dir.readFileAlloc(node.io, name, arena, .unlimited);
+                    const put = Queue.Put.parse(arena, bytes) catch {
+                        try useless.append(arena, name);
+                        continue;
+                    };
+                    try self.appendSavedTask(gpa, .{ .uid = uid, .index_uid = put.index, .status = "enqueued", .kind = put.kind, .enqueued_at = put.enqueued_at });
+                }
+                try self.left.append(gpa, uid);
+            }
+            for (useless.items) |name| dir.deleteFile(node.io, name) catch {};
+        } else |_| {}
+        std.sort.pdq(u64, self.left.items, {}, std.sort.asc(u64));
+        for (self.tasks.items) |*t| {
+            if (!t.open() or std.mem.indexOfScalar(u64, self.left.items, t.uid) != null) continue;
+            try self.closeTask(gpa, t, "{}", nowSeconds(node), 0, .{
+                .code = "internal",
+                .message = "What was asked for is not there any more.",
+                .err_type = "internal",
+            });
+        }
+    }
+
+    /// Says how a task ended.
+    fn closeTask(self: *Extras, gpa: Allocator, t: *Task, details: []const u8, now_s: i64, duration_ns: u64, failed: ?TaskError) !void {
+        _ = self;
+        const kept = try gpa.dupe(u8, details);
+        errdefer gpa.free(kept);
+        const code = if (failed) |e| try gpa.dupe(u8, e.code) else null;
+        errdefer if (code) |s| gpa.free(s);
+        const message = if (failed) |e| try gpa.dupe(u8, e.message) else null;
+        errdefer if (message) |s| gpa.free(s);
+        const err_type = if (failed) |e| try gpa.dupe(u8, e.err_type) else null;
+        gpa.free(t.details_json);
+        t.details_json = kept;
+        t.error_code = code;
+        t.error_message = message;
+        t.error_type = err_type;
+        t.status = if (failed != null) "failed" else "succeeded";
+        if (t.started_at == 0) t.started_at = now_s;
+        t.finished_at = now_s;
+        t.duration_ns = duration_ns;
     }
 
     fn serializeTaskJson(a: Allocator, buf: *std.ArrayList(u8), t: *const Task) !void {
@@ -334,12 +433,19 @@ pub const Extras = struct {
             try buf.appendSlice(a, ",\"error_type\":");
             try server.appendJsonString(a, buf, et);
         }
+        if (t.canceled_by) |by| try buf.print(a, ",\"canceled_by\":{d}", .{by});
         try buf.print(a, ",\"enqueued_at\":{d},\"started_at\":{d},\"finished_at\":{d},\"duration_ns\":{d}}}", .{
             t.enqueued_at, t.started_at, t.finished_at, t.duration_ns,
         });
     }
 
-    fn appendWalLocked(self: *Extras, node: *Node, t: *const Task) void {
+    /// Writes down what a task is now. `sure`: a power cut is not to undo it.
+    fn noteLocked(self: *Extras, node: *Node, t: *const Task, sure: bool) void {
+        if (self.wal_entries + 1 >= wal_compact_every) return self.saveLocked(node);
+        self.appendWalLocked(node, t, sure and node.options.sync);
+    }
+
+    fn appendWalLocked(self: *Extras, node: *Node, t: *const Task, sync: bool) void {
         if (self.namespace.len == 0) return;
         var path_buf: [256]u8 = undefined;
         const wal_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.namespace, tasks_wal }) catch return;
@@ -353,6 +459,7 @@ pub const Extras = struct {
         defer file.close(node.io);
         const end_pos = file.length(node.io) catch return;
         file.writePositionalAll(node.io, buf.items, end_pos) catch return;
+        if (sync) search.power.syncFile(node.io, file) catch {};
         self.wal_entries += 1;
     }
 
@@ -392,6 +499,7 @@ pub const Extras = struct {
     pub fn destroy(self: *Extras, gpa: Allocator) void {
         for (self.tasks.items) |*t| t.deinit(gpa);
         self.tasks.deinit(gpa);
+        self.left.deinit(gpa);
         if (self.namespace.len > 0) gpa.free(self.namespace);
         gpa.destroy(self);
     }
@@ -406,20 +514,34 @@ pub const Extras = struct {
         started_ns: u64,
         err_info: ?TaskError,
     ) !u64 {
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        const uid = self.numberLocked();
+        try self.recordLocked(node, uid, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+        return uid;
+    }
+
+    fn numberLocked(self: *Extras) u64 {
+        defer self.next_uid += 1;
+        return self.next_uid;
+    }
+
+    fn recordLocked(
+        self: *Extras,
+        node: *Node,
+        uid: u64,
+        index_uid: ?[]const u8,
+        kind: []const u8,
+        details_json: []const u8,
+        enqueued_at: i64,
+        started_ns: u64,
+        err_info: ?TaskError,
+    ) !void {
         const gpa = node.gpa;
         const now_s = nowSeconds(node);
         const now_ns = http.io.monotonicNs();
         const dur_ns = now_ns -| started_ns;
-
-        self.mutex.lockUncancelable(node.io);
-        defer self.mutex.unlock(node.io);
-        const uid = self.next_uid;
-        self.next_uid += 1;
-
-        if (self.tasks.items.len >= max_tasks) {
-            var old = self.tasks.orderedRemove(0);
-            old.deinit(gpa);
-        }
+        self.makeRoom(gpa);
 
         const task = Task{
             .uid = uid,
@@ -436,12 +558,452 @@ pub const Extras = struct {
             .duration_ns = dur_ns,
         };
         try self.tasks.append(gpa, task);
-        if (self.wal_entries + 1 >= wal_compact_every) {
-            self.saveLocked(node);
-        } else {
-            self.appendWalLocked(node, &self.tasks.items[self.tasks.items.len - 1]);
+        self.noteLocked(node, &self.tasks.items[self.tasks.items.len - 1], false);
+    }
+
+    /// Records a task that is still to be done.
+    fn enqueue(self: *Extras, node: *Node, uid: u64, put: Queue.Put) !void {
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        try self.appendSavedTask(node.gpa, .{ .uid = uid, .index_uid = put.index, .status = "enqueued", .kind = put.kind, .enqueued_at = put.enqueued_at });
+        // The newest, but for one that was numbered after this and written down before it.
+        var at = self.placeOf(uid).?;
+        while (at > 0 and self.tasks.items[at - 1].uid > uid) : (at -= 1) std.mem.swap(Task, &self.tasks.items[at - 1], &self.tasks.items[at]);
+        self.noteLocked(node, &self.tasks.items[at], false);
+    }
+
+    /// Says how a task that was put off went.
+    fn finish(self: *Extras, node: *Node, uid: u64, details: []const u8, started_ns: u64, failed: ?TaskError) !void {
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        const t = &self.tasks.items[self.placeOf(uid) orelse return];
+        if (!t.open()) return;
+        try self.closeTask(node.gpa, t, details, nowSeconds(node), http.io.monotonicNs() -| started_ns, failed);
+        self.noteLocked(node, t, true);
+    }
+
+    /// Whether something that was put off is being done to an index.
+    fn indexing(self: *Extras, node: *Node, uid: []const u8) bool {
+        if (node.meili_queue.count.load(.acquire) == 0) return false;
+        self.mutex.lockUncancelable(node.io);
+        defer self.mutex.unlock(node.io);
+        for (self.tasks.items) |*t| {
+            if (eql(u8, t.status, "processing") and t.index_uid != null and eql(u8, t.index_uid.?, uid)) return true;
         }
-        return uid;
+        return false;
+    }
+};
+
+// ---- Writes done after they are answered ----
+
+/// Meilisearch answers a write with a task and does it later. Here a write is done before it
+/// is answered, but for one that makes a large index again: it is put off, and so is every
+/// write to the same namespace that comes while one waits, so that they are done in the
+/// order they came in. One thread does them, for all namespaces.
+///
+/// Each is a file in the namespace, `.meili-queue/<task>`, from before it is answered until
+/// it is done: a node that stops goes on with them when it starts. One it was in the middle
+/// of is done again from its beginning, which for every write but a swap comes to the same.
+///
+/// Locks are taken in this order: the node's, that of a namespace's tasks, the queue's.
+pub const Queue = struct {
+    mutex: http.io.Mutex = .{},
+    changed: http.io.Condition = .{},
+    jobs: std.ArrayList(Job) = .empty,
+    /// How many there are, to be asked without the lock.
+    count: std.atomic.Value(usize) = .init(0),
+    thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// For tests: nothing is begun meanwhile.
+    paused: bool = false,
+
+    pub const directory = ".meili-queue";
+    /// Writes that may wait at once. One more is refused, to be tried again.
+    const most = 1000;
+
+    const Job = struct {
+        namespace: []u8,
+        task: u64,
+        running: bool = false,
+        /// Whether its namespace was dropped while it was done.
+        forgotten: bool = false,
+    };
+
+    /// A write as it is kept: this as JSON on the first line, and the body after it.
+    const Put = struct {
+        method: http.Method,
+        path: []const []const u8,
+        query: []const http.QueryParam = &.{},
+        content_type: []const u8 = "",
+        kind: []const u8,
+        index: ?[]const u8 = null,
+        enqueued_at: i64,
+        root: bool = false,
+        role: server.Role,
+        collections: []const u8,
+
+        fn parse(arena: Allocator, bytes: []const u8) !Put {
+            const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.InvalidBody;
+            return std.json.parseFromSliceLeaky(Put, arena, bytes[0..end], .{ .ignore_unknown_fields = true });
+        }
+    };
+
+    /// A request that is a task to Meilisearch.
+    const Asked = struct {
+        kind: []const u8,
+        index: ?[]const u8 = null,
+        /// What the key has to be for.
+        role: server.Role = .admin,
+
+        /// Null for one that is no task, and for one that is refused as it stands.
+        fn of(call: *Call, path: []const []const u8) ?Asked {
+            const method = call.req.method;
+            if (call.granted != null or method == .GET or method == .HEAD) return null;
+            const what = path[0];
+            if (path.len == 1 and method == .POST) {
+                if (eql(u8, what, "swap-indexes")) return .{ .kind = "indexSwap" };
+                if (eql(u8, what, "dumps")) return .{ .kind = "dumpCreation" };
+                if (eql(u8, what, "snapshots")) return .{ .kind = "snapshotCreation" };
+            }
+            if (!eql(u8, what, "indexes")) return null;
+            if (path.len == 1) {
+                if (method != .POST) return null;
+                const Body = struct { uid: []const u8 = "" };
+                const body = std.json.parseFromSliceLeaky(Body, call.arena, call.req.body, .{ .ignore_unknown_fields = true }) catch return null;
+                if (!server.validName(body.uid)) return null;
+                return .{ .kind = "indexCreation", .index = body.uid };
+            }
+            const uid = path[1];
+            if (!server.validName(uid)) return null;
+            if (path.len == 2) return switch (method) {
+                .PATCH => .{ .kind = "indexUpdate", .index = uid },
+                .DELETE => .{ .kind = "indexDeletion", .index = uid },
+                else => null,
+            };
+            if (eql(u8, path[2], "settings")) return if (path.len > 4) null else .{ .kind = "settingsUpdate", .index = uid };
+            if (!eql(u8, path[2], "documents")) return null;
+            const added = Asked{ .kind = "documentAdditionOrUpdate", .index = uid, .role = .write };
+            const deleted = Asked{ .kind = "documentDeletion", .index = uid, .role = .write };
+            if (path.len == 3) return switch (method) {
+                .POST, .PUT => added,
+                .DELETE => deleted,
+                else => null,
+            };
+            if (path.len != 4) return null;
+            if (method == .DELETE) return deleted;
+            if (method == .POST and (eql(u8, path[3], "delete") or eql(u8, path[3], "delete-batch"))) return deleted;
+            return null;
+        }
+    };
+
+    /// Whether a write has to wait for others. Refuses one its key is not for.
+    fn isWaitedFor(call: *Call, asked: Asked) !bool {
+        const self = &call.node.meili_queue;
+        if (self.count.load(.acquire) == 0) return false;
+        const node = call.node;
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const access = try call.accessLocked(null);
+        const namespace = node.namespaces.get(access.namespace) orelse return false;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.jobs.items) |job| {
+            if (job.forgotten or !eql(u8, job.namespace, namespace.name)) continue;
+            if (@backingInt(access.role) < @backingInt(asked.role)) return error.Forbidden;
+            if (asked.index) |uid| if (!server.allows(access.collections, uid)) return error.Forbidden;
+            server.add(&namespace.bytes_in, call.req.body.len);
+            return true;
+        }
+        return false;
+    }
+
+    /// Keeps a write for later, and answers it.
+    fn putOff(call: *Call, path: []const []const u8, asked: Asked) !void {
+        const node = call.node;
+        const io = node.io;
+        const self = &node.meili_queue;
+        if (self.count.load(.acquire) >= most) return refuse(call, error.Busy, "too_many_tasks", "{d} writes are waiting for an index that is being made again. Nothing was written: try again later.", .{most});
+        // Numbered in the order they come in, and written down without holding anyone up.
+        const access, const task = numbered: {
+            node.lock.lockUncancelable(io);
+            defer node.lock.unlock(io);
+            const access = try call.accessLocked(null);
+            const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+            const extras = try getExtras(node, namespace);
+            extras.mutex.lockUncancelable(io);
+            defer extras.mutex.unlock(io);
+            break :numbered .{ access, extras.numberLocked() };
+        };
+        const put = Put{
+            .method = call.req.method,
+            .path = path,
+            .query = call.req.query,
+            .content_type = call.req.header("Content-Type") orelse "",
+            .kind = asked.kind,
+            .index = asked.index,
+            .enqueued_at = nowSeconds(node),
+            .root = access.root,
+            .role = access.role,
+            .collections = access.collections,
+        };
+        {
+            const head = try std.json.Stringify.valueAlloc(call.arena, put, .{});
+            const bytes = try std.mem.concat(node.gpa, u8, &.{ head, "\n", call.req.body });
+            defer node.gpa.free(bytes);
+            var buf: [200]u8 = undefined;
+            const under = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ access.namespace, directory });
+            node.dir.createDir(io, under, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                // The namespace was dropped.
+                error.FileNotFound => return error.NotFound,
+                else => return err,
+            };
+            var name_buf: [240]u8 = undefined;
+            try writeFile(node, try std.fmt.bufPrint(&name_buf, "{s}/{d}", .{ under, task }), bytes);
+            if (node.options.sync) {
+                var dir = try node.dir.openDir(io, under, .{ .iterate = true });
+                defer dir.close(io);
+                search.power.syncDir(io, dir);
+            }
+        }
+        {
+            errdefer discard(node, access.namespace, task);
+            node.lock.lockSharedUncancelable(io);
+            defer node.lock.unlockShared(io);
+            const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+            const extras = namespace.meili orelse return error.NotFound;
+            // First as a task: what does it leaves alone what is none.
+            try extras.enqueue(node, task, put);
+            self.push(node, access.namespace, task) catch |err| {
+                extras.finish(node, task, "{}", http.io.monotonicNs(), .{ .code = "internal", .message = @errorName(err), .err_type = "internal" }) catch {};
+                return err;
+            };
+        }
+        self.changed.broadcast();
+        return writeEnqueuedTask(call, task, asked.index, asked.kind, put.enqueued_at);
+    }
+
+    /// Goes on with what was left when the node stopped. No request is answered yet.
+    pub fn goOn(node: *Node) void {
+        var namespaces = node.namespaces.valueIterator();
+        while (namespaces.next()) |slot| {
+            const extras = slot.*.meili orelse continue;
+            // One there is no memory for is there still at the next start.
+            for (extras.left.items) |task| node.meili_queue.push(node, slot.*.name, task) catch {};
+            extras.left.clearAndFree(node.gpa);
+        }
+        node.meili_queue.changed.broadcast();
+    }
+
+    fn push(self: *Queue, node: *Node, namespace: []const u8, task: u64) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.jobs.ensureUnusedCapacity(node.gpa, 1);
+        if (self.thread == null) self.thread = try std.Thread.spawn(.{}, work, .{node});
+        const name = try node.gpa.dupe(u8, namespace);
+        // Before those of its namespace that were numbered after it.
+        const at = for (self.jobs.items, 0..) |job, i| {
+            if (!job.running and !job.forgotten and job.task > task and eql(u8, job.namespace, namespace)) break i;
+        } else self.jobs.items.len;
+        self.jobs.insertAssumeCapacity(at, .{ .namespace = name, .task = task });
+        self.count.store(self.jobs.items.len, .release);
+    }
+
+    /// Takes one out that has not begun. False when it has, or is not there.
+    fn take(self: *Queue, gpa: Allocator, namespace: []const u8, task: u64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.jobs.items, 0..) |job, at| {
+            if (job.running or job.task != task or !eql(u8, job.namespace, namespace)) continue;
+            gpa.free(self.jobs.orderedRemove(at).namespace);
+            self.count.store(self.jobs.items.len, .release);
+            self.changed.broadcast();
+            return true;
+        }
+        return false;
+    }
+
+    /// Lets go of everything there is to do in a namespace that is dropped.
+    pub fn forget(self: *Queue, gpa: Allocator, namespace: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var at: usize = 0;
+        while (at < self.jobs.items.len) {
+            const job = &self.jobs.items[at];
+            if (!eql(u8, job.namespace, namespace)) {
+                at += 1;
+            } else if (job.running) {
+                job.forgotten = true;
+                at += 1;
+            } else gpa.free(self.jobs.orderedRemove(at).namespace);
+        }
+        self.count.store(self.jobs.items.len, .release);
+        self.changed.broadcast();
+    }
+
+    /// Waits until there is nothing left to do.
+    pub fn settle(self: *Queue) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.jobs.items.len > 0) self.changed.wait(&self.mutex);
+    }
+
+    /// What is not done is left for the next start.
+    pub fn stop(self: *Queue, gpa: Allocator) void {
+        self.mutex.lock();
+        self.stopping.store(true, .release);
+        self.mutex.unlock();
+        self.changed.broadcast();
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        for (self.jobs.items) |job| gpa.free(job.namespace);
+        self.jobs.deinit(gpa);
+        self.jobs = .empty;
+        self.count.store(0, .release);
+    }
+
+    fn work(node: *Node) void {
+        const self = &node.meili_queue;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (!self.stopping.load(.acquire)) {
+            if (self.jobs.items.len == 0 or self.paused) {
+                self.changed.wait(&self.mutex);
+                continue;
+            }
+            // The first stays the first while it is done.
+            self.jobs.items[0].running = true;
+            const namespace = self.jobs.items[0].namespace;
+            const task = self.jobs.items[0].task;
+            self.mutex.unlock();
+            const done = do(node, namespace, task);
+            self.mutex.lock();
+            self.jobs.items[0].running = false;
+            if (!done) return;
+            node.gpa.free(self.jobs.orderedRemove(0).namespace);
+            self.count.store(self.jobs.items.len, .release);
+            self.changed.broadcast();
+        }
+    }
+
+    fn isForgotten(self: *Queue) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.jobs.items[0].forgotten;
+    }
+
+    /// Removes the file of a write.
+    fn discard(node: *Node, namespace: []const u8, task: u64) void {
+        var buf: [240]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}/{d}", .{ namespace, directory, task }) catch return;
+        node.dir.deleteFile(node.io, path) catch {};
+    }
+
+    const State = enum { enqueued, processing };
+
+    /// Says that a task has begun, or that it has yet to. Null when it is not to be done:
+    /// nobody knows of it any more. Otherwise whether it had begun before.
+    fn mark(node: *Node, namespace_name: []const u8, task: u64, state: State) ?bool {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        if (node.meili_queue.isForgotten()) return null;
+        const extras = (node.namespaces.get(namespace_name) orelse return null).meili orelse return null;
+        extras.mutex.lockUncancelable(node.io);
+        defer extras.mutex.unlock(node.io);
+        const t = &extras.tasks.items[extras.placeOf(task) orelse return null];
+        if (!t.open()) return null;
+        const before = eql(u8, t.status, "processing");
+        t.status = @tagName(state);
+        t.started_at = if (state == .processing) nowSeconds(node) else 0;
+        extras.noteLocked(node, t, true);
+        return before;
+    }
+
+    /// Records how it went, unless what did it has.
+    fn close(node: *Node, namespace_name: []const u8, task: u64, started_ns: u64, failed: ?TaskError) void {
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        if (node.meili_queue.isForgotten()) return;
+        const extras = (node.namespaces.get(namespace_name) orelse return).meili orelse return;
+        extras.finish(node, task, "{}", started_ns, failed) catch {};
+        discard(node, namespace_name, task);
+    }
+
+    /// Does the first of the writes. False when the node stops first.
+    fn do(node: *Node, namespace: []const u8, task: u64) bool {
+        const self = &node.meili_queue;
+        const gpa = node.gpa;
+        const started_ns = http.io.monotonicNs();
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const again = mark(node, namespace, task, .processing) orelse return true;
+
+        const lost = TaskError{ .code = "internal", .message = "What was asked for could not be read again.", .err_type = "internal" };
+        const path = std.fmt.allocPrint(scratch.allocator(), "{s}/{s}/{d}", .{ namespace, directory, task }) catch return true;
+        const bytes = node.dir.readFileAlloc(node.io, path, scratch.allocator(), .unlimited) catch {
+            close(node, namespace, task, started_ns, lost);
+            return true;
+        };
+        const put = Put.parse(scratch.allocator(), bytes) catch {
+            close(node, namespace, task, started_ns, lost);
+            return true;
+        };
+        // To swap twice is to not swap.
+        if (again and eql(u8, put.kind, "indexSwap")) {
+            close(node, namespace, task, started_ns, .{
+                .code = "internal",
+                .message = "The node stopped as the indexes were swapped. See which of them is which before you swap them again.",
+                .err_type = "internal",
+            });
+            return true;
+        }
+        const headers = [_]http.Header{.{ .name = "Content-Type", .value = put.content_type }};
+        const req = http.Request{
+            .method = put.method,
+            .target = "/",
+            .path = "/",
+            .query = put.query,
+            .headers = &headers,
+            .body = bytes[std.mem.indexOfScalar(u8, bytes, '\n').? + 1 ..],
+            .keep_alive = false,
+        };
+        while (true) {
+            var arena = http.Arena.init(gpa, .{});
+            defer arena.deinit();
+            var res = http.Response{ .gpa = arena.allocator() };
+            var ctx = http.Ctx{ .worker_id = 0, .arena = &arena, .deadline = .none };
+            var call = Call{
+                .node = node,
+                .ctx = &ctx,
+                .req = &req,
+                .res = &res,
+                .arena = arena.allocator(),
+                .as_meilisearch = true,
+                .granted = .{ .root = put.root, .role = put.role, .namespace = namespace, .collections = put.collections },
+                .later = .{ .task = task, .again = again },
+            };
+            const failed: ?TaskError = if (dispatch(&call, put.path)) |_| null else |err| failed: {
+                const waits = err == error.Busy;
+                if (err == error.Stopping or (waits and self.stopping.load(.acquire))) {
+                    _ = mark(node, namespace, task, .enqueued);
+                    return false;
+                }
+                // Another write, by another API, has the index.
+                if (waits) {
+                    if (self.isForgotten()) return true;
+                    http.io.sleepMs(20);
+                    continue;
+                }
+                const why = server.failureOf(err);
+                break :failed .{
+                    .code = call.error_code orelse why.code,
+                    .message = call.detail orelse why.message,
+                    .err_type = if (why.status >= 500) "internal" else if (why.status == 401 or why.status == 403) "auth" else "invalid_request",
+                };
+            };
+            close(node, namespace, task, started_ns, failed);
+            return true;
+        }
     }
 };
 
@@ -483,7 +1045,13 @@ pub fn wantsKeys(call: *Call, rest: []const []const u8) bool {
     return false;
 }
 
-pub fn route(call: *Call, path: []const []const u8) !void {
+pub fn route(call: *Call, path: []const []const u8) anyerror!void {
+    const asked = Queue.Asked.of(call, path) orelse return dispatch(call, path);
+    if (try Queue.isWaitedFor(call, asked)) return Queue.putOff(call, path, asked);
+    return dispatch(call, path) catch |err| if (err == error.PutOff) Queue.putOff(call, path, asked) else err;
+}
+
+fn dispatch(call: *Call, path: []const []const u8) anyerror!void {
     const method = call.req.method;
     const what = path[0];
     if (eql(u8, what, "version") and path.len == 1) {
@@ -720,6 +1288,12 @@ fn writeTask(res: *http.Response, t: *const Task) !void {
     } else {
         try server.text(res, "null");
     }
+    if (t.canceled_by) |by| try server.print(res, ",\"canceledBy\":{d}", .{by});
+    if (t.open()) {
+        try server.print(res, ",\"duration\":null,\"enqueuedAt\":\"{s}\",\"startedAt\":", .{formatIso(&iso_enq, t.enqueued_at)});
+        if (t.started_at == 0) try server.text(res, "null") else try server.print(res, "\"{s}\"", .{formatIso(&iso_start, t.started_at)});
+        return server.text(res, ",\"finishedAt\":null}");
+    }
     const secs: f64 = @as(f64, @floatFromInt(t.duration_ns)) / 1_000_000_000.0;
     try server.print(res, ",\"duration\":\"PT{d:.6}S\",\"enqueuedAt\":\"{s}\",\"startedAt\":\"{s}\",\"finishedAt\":\"{s}\"}}", .{
         secs,
@@ -906,9 +1480,12 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
     // Only what the settings change: they do not say all of a collection made by another API.
     const was = try schemaOf(call.arena, try declaredOf(call.arena, entry));
     const schema = try entry.collection.schema.changed(call.arena, was, try schemaOf(call.arena, declared));
+    const same = sameSchema(schema, entry.collection.schema);
+    // Nothing has been changed so far: the whole request can be done again later.
+    if (!same and call.granted == null and entry.collection.stats().documents > node.options.rebuild_at_once) return error.PutOff;
     const meta = try Meta.create(node.gpa, json);
 
-    if (sameSchema(schema, entry.collection.schema)) {
+    if (same) {
         errdefer meta.destroy(node.gpa);
         try keep(node, entry.namespace, entry.name, json);
         meta.older = entry.ms.load(.acquire);
@@ -936,6 +1513,7 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
         defer scratch.deinit();
         var cursor: ?search.collection.Cursor = null;
         while (true) {
+            if (call.granted != null and node.meili_queue.stopping.load(.acquire)) return error.Stopping;
             _ = scratch.reset(.retain_capacity);
             const page = try entry.collection.page(scratch.allocator(), cursor, 10_000, 8 << 20);
             for (page.documents) |one| try made.put(one);
@@ -1061,7 +1639,7 @@ fn createIndex(call: *Call) !void {
         const details = try std.fmt.allocPrint(call.arena, "{{\"primaryKey\":{s}}}", .{
             if (body.primaryKey) |pk| try std.json.Stringify.valueAlloc(call.arena, pk, .{}) else "null",
         });
-        const task_uid = try extras.record(node, body.uid, "indexCreation", details, now_s, started_ns, .{
+        const task_uid = try recordIn(call, extras, body.uid, "indexCreation", details, now_s, started_ns, .{
             .code = "index_already_exists",
             .message = msg,
             .err_type = "invalid_request",
@@ -1076,7 +1654,7 @@ fn createIndex(call: *Call) !void {
     const details = try std.fmt.allocPrint(call.arena, "{{\"primaryKey\":{s}}}", .{
         if (body.primaryKey) |pk| try std.json.Stringify.valueAlloc(call.arena, pk, .{}) else "null",
     });
-    const task_uid = try extras.record(node, body.uid, "indexCreation", details, now_s, started_ns, null);
+    const task_uid = try recordIn(call, extras, body.uid, "indexCreation", details, now_s, started_ns, null);
     return writeEnqueuedTask(call, task_uid, body.uid, "indexCreation", now_s);
 }
 
@@ -1176,7 +1754,7 @@ fn deleteIndex(call: *Call, uid: []const u8) !void {
     try namespace.checkWhole(uid);
     const entry = namespace.collections.get(uid) orelse {
         const msg = try std.fmt.allocPrint(call.arena, "Index `{s}` not found.", .{uid});
-        const task_uid = try extras.record(node, uid, "indexDeletion", "{}", now_s, started_ns, .{
+        const task_uid = try recordIn(call, extras, uid, "indexDeletion", "{}", now_s, started_ns, .{
             .code = "index_not_found",
             .message = msg,
             .err_type = "invalid_request",
@@ -1200,7 +1778,7 @@ fn deleteIndex(call: *Call, uid: []const u8) !void {
     node.retireEntryLocked(entry);
 
     const details = try std.fmt.allocPrint(call.arena, "{{\"deletedDocuments\":{d}}}", .{deleted_docs});
-    const task_uid = try extras.record(node, uid, "indexDeletion", details, now_s, started_ns, null);
+    const task_uid = try recordIn(call, extras, uid, "indexDeletion", details, now_s, started_ns, null);
     return writeEnqueuedTask(call, task_uid, uid, "indexDeletion", now_s);
 }
 
@@ -1308,7 +1886,8 @@ fn swapIndexes(call: *Call) !void {
         var ns_dir = try node.dir.openDir(io, namespace.name, .{});
         defer ns_dir.close(io);
         var tmp_buf: [160]u8 = undefined;
-        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".swap-{s}", .{a_name});
+        // Both names are in it, for `typesense.tidy` to finish or undo half a swap.
+        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".trade-{s}.{s}", .{ a_name, b_name });
         ns_dir.deleteTree(io, tmp_name) catch {};
         if (a_entry != null and b_entry != null) {
             const new_a = try node.gpa.dupe(u8, b_name);
@@ -1356,7 +1935,7 @@ fn swapIndexes(call: *Call) !void {
     defer node.lock.unlock(io);
     const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
     const extras = try getExtras(node, namespace);
-    const task_uid = try extras.record(node, null, "indexSwap", details, now_s, started_ns, null);
+    const task_uid = try recordIn(call, extras, null, "indexSwap", details, now_s, started_ns, null);
     return writeEnqueuedTask(call, task_uid, null, "indexSwap", now_s);
 }
 
@@ -1381,7 +1960,7 @@ fn recordNsTask(
         const access = try call.accessLocked(null);
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
         if (namespace.meili) |extras| {
-            return extras.record(node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+            return recordIn(call, extras, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
         }
     }
     node.lock.lockUncancelable(node.io);
@@ -1389,7 +1968,29 @@ fn recordNsTask(
     const access = try call.accessLocked(null);
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
     const extras = try getExtras(node, namespace);
-    return extras.record(node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+    return recordIn(call, extras, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+}
+
+/// Records what was done as a task: a new one, or the one it was put off as.
+fn recordIn(
+    call: *Call,
+    extras: *Extras,
+    index_uid: ?[]const u8,
+    kind: []const u8,
+    details_json: []const u8,
+    enqueued_at: i64,
+    started_ns: u64,
+    err_info: ?TaskError,
+) !u64 {
+    const later = call.later orelse return extras.record(call.node, index_uid, kind, details_json, enqueued_at, started_ns, err_info);
+    var failed = err_info;
+    // Done before the node stopped, which was before it could say so.
+    if (later.again) if (err_info) |e| {
+        if (eql(u8, kind, "indexCreation") and eql(u8, e.code, "index_already_exists")) failed = null;
+        if (eql(u8, kind, "indexDeletion") and eql(u8, e.code, "index_not_found")) failed = null;
+    };
+    try extras.finish(call.node, later.task, details_json, started_ns, failed);
+    return later.task;
 }
 
 // ---- Stats ----
@@ -1439,7 +2040,7 @@ fn globalStats(call: *Call) !void {
         if (i > 0) try server.text(call.res, ",");
         try server.string(call.res, entry.name);
         const docs = entry.collection.stats().documents;
-        try server.print(call.res, ":{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":{{}}}}", .{docs});
+        try server.print(call.res, ":{{\"numberOfDocuments\":{d},\"isIndexing\":{},\"fieldDistribution\":{{}}}}", .{ docs, if (namespace.meili) |extras| extras.indexing(node, entry.name) else false });
     }
     try server.text(call.res, "}}");
 }
@@ -1488,7 +2089,14 @@ fn indexStats(call: *Call, uid: []const u8) !void {
     const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     const docs = entry.collection.stats().documents;
-    try server.print(call.res, "{{\"numberOfDocuments\":{d},\"isIndexing\":false,\"fieldDistribution\":", .{docs});
+    const indexing = busy: {
+        const node = call.node;
+        node.lock.lockSharedUncancelable(node.io);
+        defer node.lock.unlockShared(node.io);
+        const namespace = node.namespaces.get(entry.namespace) orelse break :busy false;
+        break :busy if (namespace.meili) |extras| extras.indexing(node, uid) else false;
+    };
+    try server.print(call.res, "{{\"numberOfDocuments\":{d},\"isIndexing\":{},\"fieldDistribution\":", .{ docs, indexing });
     try writeFieldDistribution(call.arena, call.res, entry);
     try server.text(call.res, "}");
 }
@@ -1501,7 +2109,7 @@ const TaskFilter = struct {
     statuses: ?[]const u8 = null,
     types: ?[]const u8 = null,
     indexes: ?[]const u8 = null,
-    canceled_by: bool = false,
+    canceled_by: ?[]const u8 = null,
     /// Before and after, for when a task was enqueued, started and finished.
     times: [6]?i64 = @splat(null),
     given: bool = false,
@@ -1533,8 +2141,7 @@ const TaskFilter = struct {
             } else if (eql(u8, one.key, "indexUids")) {
                 self.indexes = value;
             } else if (eql(u8, one.key, "canceledBy")) {
-                // No task here is canceled by another: each is done as it is asked for.
-                self.canceled_by = true;
+                self.canceled_by = value;
             } else for (time_names, &self.times) |name, *slot| {
                 if (!eql(u8, one.key, name)) continue;
                 slot.* = parseIso(value) orelse return refuse(call, error.InvalidParameter, "invalid_task_date", "`{s}` is not a date.", .{name});
@@ -1546,7 +2153,7 @@ const TaskFilter = struct {
     }
 
     fn passes(self: *const TaskFilter, task: *const Task) bool {
-        if (self.canceled_by) return false;
+        if (self.canceled_by) |list| if (task.canceled_by == null or !csvContainsU64(list, task.canceled_by.?)) return false;
         if (self.uids) |list| if (!eql(u8, list, "*") and !csvContainsU64(list, task.uid)) return false;
         if (self.statuses) |list| if (!csvContains(list, "*") and !csvContains(list, task.status)) return false;
         if (self.types) |list| if (!csvContains(list, "*") and !csvContains(list, task.kind)) return false;
@@ -1554,8 +2161,10 @@ const TaskFilter = struct {
             if (task.index_uid == null or !csvContains(list, task.index_uid.?)) return false;
         };
         for ([_]i64{ task.enqueued_at, task.started_at, task.finished_at }, 0..) |at, i| {
-            if (self.times[i * 2]) |before| if (at >= before) return false;
-            if (self.times[i * 2 + 1]) |after| if (at <= after) return false;
+            // Not started or not finished, which is before and after nothing.
+            const never = at == 0 and task.open();
+            if (self.times[i * 2]) |before| if (never or at >= before) return false;
+            if (self.times[i * 2 + 1]) |after| if (never or at <= after) return false;
         }
         return true;
     }
@@ -1643,7 +2252,7 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
                 const t = &ex.tasks.items[i];
                 // Of those the key may see, as when they are listed.
                 const seen = if (t.index_uid) |tuid| server.allows(access.collections, tuid) else server.allows(access.collections, "*");
-                const match = seen and filter.passes(t);
+                const match = seen and !t.open() and filter.passes(t);
                 if (match) {
                     var removed = ex.tasks.orderedRemove(i);
                     removed.deinit(node.gpa);
@@ -1663,7 +2272,30 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
         const filter = try TaskFilter.of(call, &.{});
         if (!filter.given) return refuse(call, error.InvalidParameter, "missing_task_filters", "Query parameters to filter the tasks to cancel are missing. `uids=*` is every task.", .{});
         const now_s = nowSeconds(node);
-        const uid = if (extras) |ex| try ex.record(node, null, "taskCancelation", "{\"matchedTasks\":0,\"canceledTasks\":0}", now_s, http.io.monotonicNs(), null) else 0;
+        const uid = if (extras) |ex| uid: {
+            const started_ns = http.io.monotonicNs();
+            ex.mutex.lockUncancelable(node.io);
+            defer ex.mutex.unlock(node.io);
+            const number = ex.numberLocked();
+            var matched: usize = 0;
+            var canceled: usize = 0;
+            for (ex.tasks.items) |*t| {
+                if (!t.open() or !seesTask(access, t) or !filter.passes(t)) continue;
+                matched += 1;
+                // What has begun is done to its end.
+                if (!node.meili_queue.take(node.gpa, namespace.name, t.uid)) continue;
+                canceled += 1;
+                t.status = "canceled";
+                t.canceled_by = number;
+                t.finished_at = now_s;
+                t.started_at = now_s;
+                ex.noteLocked(node, t, true);
+                Queue.discard(node, namespace.name, t.uid);
+            }
+            const details = try std.fmt.allocPrint(call.arena, "{{\"matchedTasks\":{d},\"canceledTasks\":{d}}}", .{ matched, canceled });
+            try ex.recordLocked(node, number, null, "taskCancelation", details, now_s, started_ns, null);
+            break :uid number;
+        } else 0;
         return writeEnqueuedTask(call, uid, null, "taskCancelation", now_s);
     }
     return error.MethodNotAllowed;
@@ -4977,7 +5609,7 @@ fn batchesRoute(call: *Call, rest: []const []const u8) !void {
             ex.mutex.lockUncancelable(node.io);
             defer ex.mutex.unlock(node.io);
             for (ex.tasks.items) |t| {
-                if (t.uid == wanted and seesTask(access, &t)) {
+                if (t.uid == wanted and seesTask(access, &t) and !eql(u8, t.status, "enqueued")) {
                     const dur_ms = t.duration_ns / std.time.ns_per_ms;
                     return server.print(call.res, "{{\"uid\":{d},\"details\":{s},\"stats\":{{\"totalNbTasks\":1,\"status\":{{\"{s}\":1}},\"types\":{{\"{s}\":1}}}},\"duration\":\"PT{d}.{d:0>3}S\"}}", .{
                         t.uid, t.details_json, t.status, t.kind, dur_ms / 1000, dur_ms % 1000,
@@ -4999,7 +5631,8 @@ fn batchesRoute(call: *Call, rest: []const []const u8) !void {
         while (idx > 0) {
             idx -= 1;
             const t = ex.tasks.items[idx];
-            if (!seesTask(access, &t)) continue;
+            // One that waits is in no batch yet.
+            if (!seesTask(access, &t) or eql(u8, t.status, "enqueued")) continue;
             total += 1;
             if (count >= limit) continue;
             if (count > 0) try server.text(call.res, ",");
@@ -6053,4 +6686,376 @@ fn settingCase(method: http.Method, path: []const u8, body: []const u8, parts: [
     try n.described(&kept);
     try n.described(parts);
     try n.reads(set);
+}
+
+/// A node on which every rebuild of an index with documents in it is put off, and where what
+/// is put off waits for as long as the test holds the index.
+const PutOffBench = struct {
+    b: server.Bench,
+
+    const options = server.Options{ .admin_key = "root-key", .sync = false, .rebuild_at_once = 0, .write_wait_ms = 5 };
+
+    fn init(self: *PutOffBench) !void {
+        self.b.tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer self.b.tmp.cleanup();
+        self.b.node = try Node.open(testing.allocator, testing.io, self.b.tmp.dir, "node", options);
+        self.b.t = server.Tester.init(self.b.node);
+    }
+
+    fn restart(self: *PutOffBench) !void {
+        self.b.t.deinit();
+        self.b.node.close();
+        self.b.node = try Node.open(testing.allocator, testing.io, self.b.tmp.dir, "node", options);
+        self.b.t = server.Tester.init(self.b.node);
+    }
+
+    fn entry(self: *PutOffBench, uid: []const u8) *Entry {
+        return self.b.node.namespaces.get("default").?.collections.get(uid).?;
+    }
+
+    fn hold(self: *PutOffBench, uid: []const u8) *Entry {
+        const held = self.entry(uid);
+        _ = held.refs.fetchAdd(1, .acq_rel);
+        held.writer.lockUncancelable(testing.io);
+        return held;
+    }
+
+    fn letGo(held: *Entry) void {
+        held.writer.unlock(testing.io);
+        held.release();
+    }
+
+    fn pause(self: *PutOffBench, paused: bool) void {
+        const queue = &self.b.node.meili_queue;
+        queue.mutex.lock();
+        queue.paused = paused;
+        queue.mutex.unlock();
+        queue.changed.broadcast();
+    }
+
+    /// Waits until a task has begun, which is then waiting for the index.
+    fn begun(self: *PutOffBench, task: u64) !void {
+        for (0..10_000) |_| {
+            try self.expectTask(task, &.{});
+            if (self.b.t.has("\"status\":\"processing\"")) return;
+            http.io.sleepMs(1);
+        }
+        return error.TestTimeout;
+    }
+
+    /// Asks for a write that is to be put off, and gives the number of its task.
+    fn later(self: *PutOffBench, method: http.Method, target: []const u8, body: []const u8) !u64 {
+        const before = self.b.node.meili_queue.count.load(.acquire);
+        try self.b.ask(202, method, target, body);
+        errdefer std.debug.print("{s}: {s}\n", .{ target, self.b.t.body });
+        try testing.expectEqual(before + 1, self.b.node.meili_queue.count.load(.acquire));
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const answer = try std.json.parseFromSliceLeaky(Value, arena.allocator(), self.b.t.body, .{});
+        try testing.expectEqualStrings("enqueued", answer.object.get("status").?.string);
+        return @intCast(answer.object.get("taskUid").?.integer);
+    }
+
+    fn expectTask(self: *PutOffBench, task: u64, said: []const []const u8) !void {
+        var buf: [40]u8 = undefined;
+        try self.b.ask(200, .GET, try std.fmt.bufPrint(&buf, "/tasks/{d}", .{task}), "");
+        for (said) |one| if (!self.b.t.has(one)) {
+            std.debug.print("no {s} in {s}\n", .{ one, self.b.t.body });
+            return error.TestUnexpectedResult;
+        };
+    }
+
+    fn files(self: *PutOffBench) !usize {
+        var dir = self.b.tmp.dir.openDir(testing.io, "node/default/.meili-queue", .{ .iterate = true }) catch return 0;
+        defer dir.close(testing.io);
+        var each = dir.iterate();
+        var count: usize = 0;
+        while (try each.next(testing.io)) |_| count += 1;
+        return count;
+    }
+};
+
+const three_books =
+    \\[{"id":1,"title":"Dune","year":1965},{"id":2,"title":"Emma","year":1815},{"id":3,"title":"Ulysses","year":1922}]
+;
+
+test "a write that makes a large index again is answered before it is done, and those after it wait their turn" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    try b.ask(202, .POST, "/indexes/books/documents", three_books);
+    try testing.expectEqual(@as(usize, 0), b.node.meili_queue.count.load(.acquire));
+
+    p.pause(true);
+    // The filter needs a column, the document a new field.
+    const settings = try p.later(.PATCH, "/indexes/books/settings", "{\"filterableAttributes\":[\"year\",\"author\"]}");
+    const added = try p.later(.POST, "/indexes/books/documents", "[{\"id\":4,\"title\":\"Persuasion\",\"author\":\"Austen\",\"year\":1817}]");
+    const deleted = try p.later(.DELETE, "/indexes/books/documents/2", "");
+    const changed = try p.later(.PUT, "/indexes/books/documents", "[{\"id\":2,\"title\":\"Emma, again\"}]");
+    const other = try p.later(.POST, "/indexes", "{\"uid\":\"films\"}");
+    const swapped = try p.later(.POST, "/swap-indexes", "[{\"indexes\":[\"books\",\"films\"]}]");
+    const wrong = try p.later(.POST, "/indexes/none/documents/delete-batch", "[1]");
+    try testing.expectEqual(@as(usize, 7), b.node.meili_queue.count.load(.acquire));
+    try testing.expectEqual(@as(usize, 7), try p.files());
+    try p.expectTask(added, &.{ "\"status\":\"enqueued\"", "\"type\":\"documentAdditionOrUpdate\"", "\"indexUid\":\"books\"", "\"startedAt\":null", "\"finishedAt\":null", "\"duration\":null" });
+    try b.ask(200, .GET, "/tasks?statuses=enqueued,processing", "");
+    try testing.expect(b.t.has("\"total\":7"));
+    // It is searched as it was until then.
+    try b.ask(200, .POST, "/indexes/books/search", "{\"q\":\"emma\"}");
+    try testing.expect(b.t.has("\"title\":\"Emma\""));
+    // One that is no write is not put off, nor one that is refused as it stands.
+    try b.ask(400, .POST, "/indexes", "{");
+    try server.expectStatus(401, try b.t.call(.POST, "/indexes/books/documents", "no-key", "[]"), &b.t);
+
+    p.pause(false);
+    b.node.meili_queue.settle();
+    try testing.expectEqual(@as(usize, 0), try p.files());
+    for ([_]u64{ settings, added, deleted, changed, other, swapped }) |task| try p.expectTask(task, &.{ "\"status\":\"succeeded\"", "\"error\":null" });
+    try p.expectTask(added, &.{"\"indexedDocuments\":1"});
+    try p.expectTask(deleted, &.{"\"deletedDocuments\":1"});
+    try p.expectTask(wrong, &.{ "\"status\":\"failed\"", "\"code\":\"index_not_found\"" });
+    // In the order they came in: what was deleted was put again after that, and then the
+    // two indexes changed names.
+    try b.ask(200, .POST, "/indexes/films/search", "{\"filter\":\"author = Austen AND year = 1817\"}");
+    try testing.expect(b.t.has("Persuasion") and b.t.has("\"estimatedTotalHits\":1"));
+    try b.ask(200, .GET, "/indexes/films/documents/2", "");
+    try testing.expectEqualStrings("{\"id\":2,\"title\":\"Emma, again\"}", std.mem.trim(u8, b.t.body, "\n"));
+    try b.ask(200, .GET, "/indexes/books/stats", "");
+    try testing.expect(b.t.has("\"numberOfDocuments\":0"));
+    // With nothing waiting, a write is done before it is answered again.
+    try b.ask(202, .DELETE, "/indexes/films/documents/1", "");
+    try b.ask(404, .GET, "/indexes/films/documents/1", "");
+}
+
+test "what was put off is gone on with after a restart, but for half a swap" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    try b.ask(202, .POST, "/indexes/books/documents", three_books);
+    try b.ask(202, .POST, "/indexes", "{\"uid\":\"films\"}");
+    p.pause(true);
+    const first = try p.later(.POST, "/indexes/books/documents?primaryKey=id", "[{\"id\":4,\"author\":\"Austen\"}]");
+    const second = try p.later(.POST, "/indexes/books/documents/delete-batch", "[1]");
+    const swap = try p.later(.POST, "/swap-indexes", "[{\"indexes\":[\"books\",\"films\"]}]");
+    const last = try p.later(.DELETE, "/indexes/films", "");
+    p.pause(false);
+    b.node.meili_queue.settle();
+    for ([_]u64{ first, second, swap, last }) |task| try p.expectTask(task, &.{"\"status\":\"succeeded\""});
+
+    // The same as files, as a node that was killed leaves them: one not begun, one that was
+    // begun, a swap that was begun, and one of which there is no task.
+    const io = testing.io;
+    try b.ask(202, .POST, "/indexes/books/documents", three_books);
+    try b.ask(202, .POST, "/indexes", "{\"uid\":\"films\"}");
+    const extras = b.node.namespaces.get("default").?.meili.?;
+    const base = extras.next_uid;
+    const puts = [_]struct { Queue.Put, []const u8, []const u8 }{
+        .{ .{ .method = .POST, .path = &.{ "indexes", "books", "documents" }, .content_type = "application/json", .kind = "documentAdditionOrUpdate", .index = "books", .enqueued_at = 5, .role = .write, .collections = "*" }, "[{\"id\":4,\"title\":\"Nana\",\"author\":\"Zola\"}]", "enqueued" },
+        .{ .{ .method = .POST, .path = &.{"indexes"}, .kind = "indexCreation", .index = "films", .enqueued_at = 6, .role = .admin, .collections = "*" }, "{\"uid\":\"films\"}", "processing" },
+        .{ .{ .method = .POST, .path = &.{"swap-indexes"}, .kind = "indexSwap", .enqueued_at = 7, .role = .admin, .collections = "*" }, "[{\"indexes\":[\"books\",\"films\"]}]", "processing" },
+        .{ .{ .method = .DELETE, .path = &.{ "indexes", "books", "documents", "2" }, .kind = "documentDeletion", .index = "books", .enqueued_at = 8, .role = .write, .collections = "books" }, "", "" },
+        .{ .{ .method = .DELETE, .path = &.{ "indexes", "books", "documents", "3" }, .kind = "documentDeletion", .index = "books", .enqueued_at = 9, .role = .write, .collections = "films" }, "", "enqueued" },
+    };
+    try b.tmp.dir.createDirPath(io, "node/default/.meili-queue");
+    for (puts, 0..) |one, i| {
+        const uid = base + i;
+        const head = try std.json.Stringify.valueAlloc(testing.allocator, one[0], .{});
+        defer testing.allocator.free(head);
+        const bytes = try std.mem.concat(testing.allocator, u8, &.{ head, "\n", one[1] });
+        defer testing.allocator.free(bytes);
+        var buf: [80]u8 = undefined;
+        try b.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "node/default/.meili-queue/{d}", .{uid}), .data = bytes });
+        if (one[2].len == 0) continue;
+        extras.mutex.lockUncancelable(io);
+        defer extras.mutex.unlock(io);
+        try extras.appendSavedTask(testing.allocator, .{ .uid = uid, .index_uid = one[0].index, .status = one[2], .kind = one[0].kind, .enqueued_at = one[0].enqueued_at });
+        extras.noteLocked(b.node, &extras.tasks.items[extras.placeOf(uid).?], false);
+    }
+    // One that nothing is kept of, and half of a file.
+    {
+        extras.mutex.lockUncancelable(io);
+        defer extras.mutex.unlock(io);
+        try extras.appendSavedTask(testing.allocator, .{ .uid = base + 5, .status = "enqueued", .kind = "documentDeletion" });
+        extras.noteLocked(b.node, &extras.tasks.items[extras.placeOf(base + 5).?], false);
+    }
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "node/default/.meili-queue/99.tmp", .data = "{" });
+    try p.restart();
+    b.node.meili_queue.settle();
+    try testing.expectEqual(@as(usize, 0), try p.files());
+    try p.expectTask(base, &.{ "\"status\":\"succeeded\"", "\"enqueuedAt\":\"1970-01-01T00:00:05" });
+    try p.expectTask(base + 1, &.{"\"status\":\"succeeded\""});
+    try p.expectTask(base + 2, &.{ "\"status\":\"failed\"", "stopped as the indexes were swapped" });
+    try p.expectTask(base + 3, &.{ "\"status\":\"succeeded\"", "\"type\":\"documentDeletion\"" });
+    // The key it came with was for another index.
+    try p.expectTask(base + 4, &.{ "\"status\":\"failed\"", "\"type\":\"auth\"" });
+    try p.expectTask(base + 5, &.{"\"status\":\"failed\""});
+    try b.ask(200, .GET, "/indexes/books/documents/4", "");
+    try b.ask(404, .GET, "/indexes/books/documents/2", "");
+    try b.ask(200, .GET, "/indexes/books/documents/3", "");
+    try b.ask(202, .DELETE, "/indexes/films", "");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const next = try std.json.parseFromSliceLeaky(Value, arena.allocator(), b.t.body, .{});
+    try testing.expectEqual(@as(i64, @intCast(base + 6)), next.object.get("taskUid").?.integer);
+}
+
+test "a node that closes leaves what it was at for the next start" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    try b.ask(202, .POST, "/indexes/books/documents", three_books);
+    p.pause(true);
+    const first = try p.later(.POST, "/indexes/books/documents", "[{\"id\":4,\"author\":\"Austen\"}]");
+    const second = try p.later(.DELETE, "/indexes/books/documents/4", "");
+    const held = p.hold("books");
+    p.pause(false);
+    try p.begun(first);
+    // The one that does them is waiting for the index, and is told to stop.
+    b.node.meili_queue.stop(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), try p.files());
+    try p.expectTask(first, &.{ "\"status\":\"enqueued\"", "\"startedAt\":null" });
+    PutOffBench.letGo(held);
+    try p.restart();
+    b.node.meili_queue.settle();
+    for ([_]u64{ first, second }) |task| try p.expectTask(task, &.{"\"status\":\"succeeded\""});
+    try b.ask(404, .GET, "/indexes/books/documents/4", "");
+    try b.ask(200, .GET, "/indexes/books/documents/3", "");
+}
+
+test "what was put off can be canceled, and goes with its namespace" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    try b.ask(202, .POST, "/indexes/books/documents", three_books);
+    p.pause(true);
+    const first = try p.later(.POST, "/indexes/books/documents", "[{\"id\":4,\"author\":\"Austen\"}]");
+    const held = p.hold("books");
+    p.pause(false);
+    try p.begun(first);
+    try b.ask(200, .GET, "/indexes/books/stats", "");
+    try testing.expect(b.t.has("\"isIndexing\":true"));
+    const second = try p.later(.DELETE, "/indexes/books/documents/1", "");
+    const third = try p.later(.DELETE, "/indexes/books/documents/3", "");
+    // What is not done is not deleted.
+    try b.ask(202, .DELETE, "/tasks?statuses=enqueued,processing", "");
+    try p.expectTask(second, &.{"\"status\":\"enqueued\""});
+    var buf: [80]u8 = undefined;
+    try b.ask(202, .POST, try std.fmt.bufPrint(&buf, "/tasks/cancel?uids={d},{d}", .{ first, second }), "");
+    try b.ask(200, .GET, "/tasks?types=taskCancelation", "");
+    try testing.expect(b.t.has("\"matchedTasks\":2,\"canceledTasks\":1"));
+    try p.expectTask(second, &.{ "\"status\":\"canceled\"", "\"canceledBy\":" });
+    try b.ask(200, .GET, "/tasks?statuses=canceled", "");
+    try testing.expect(b.t.has("\"total\":1"));
+    try testing.expectEqual(@as(usize, 2), try p.files());
+    PutOffBench.letGo(held);
+    b.node.meili_queue.settle();
+    for ([_]u64{ first, third }) |task| try p.expectTask(task, &.{"\"status\":\"succeeded\""});
+    try b.ask(200, .GET, "/indexes/books/documents/1", "");
+    try b.ask(404, .GET, "/indexes/books/documents/3", "");
+
+    // One of a namespace that is dropped does nothing to the next of that name.
+    const auth = [_]http.Header{ .{ .name = "Authorization", .value = "Bearer root-key" }, .{ .name = "X-Namespace", .value = "t" } };
+    try b.ask(201, .PUT, "/v1/namespaces/t", "");
+    try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, three_books), &b.t);
+    p.pause(true);
+    try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, "[{\"id\":4,\"author\":\"Austen\"}]"), &b.t);
+    const theirs = b.node.namespaces.get("t").?.collections.get("books").?;
+    _ = theirs.refs.fetchAdd(1, .acq_rel);
+    theirs.writer.lockUncancelable(testing.io);
+    p.pause(false);
+    for (0..2) |_| try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, "[{\"id\":4,\"author\":\"Austen\"}]"), &b.t);
+    // Another namespace's writes do not wait for it.
+    try b.ask(202, .DELETE, "/indexes/books/documents/1", "");
+    try b.ask(404, .GET, "/indexes/books/documents/1", "");
+    try b.ask(200, .DELETE, "/v1/namespaces/t", "");
+    try b.ask(201, .PUT, "/v1/namespaces/t", "");
+    PutOffBench.letGo(theirs);
+    b.node.meili_queue.settle();
+    try server.expectStatus(200, try b.t.callWith(.GET, "/tasks", &auth, ""), &b.t);
+    try testing.expect(b.t.has("\"total\":0"));
+    try server.expectStatus(404, try b.t.callWith(.GET, "/indexes/books", &auth, ""), &b.t);
+}
+
+test "a node that stopped half way through a swap has both indexes when it starts" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    const io = testing.io;
+    for ([_]struct { [2][]const u8, []const u8, []const u8 }{
+        // After its first step: as it was. After its second: as it was to be.
+        .{ .{ "aside-x", "" }, "Dune", "Emma" },
+        .{ .{ "aside-x", "b" }, "Emma", "Dune" },
+    }) |case| {
+        for ([_][2][]const u8{ .{ "aside-x", "Dune" }, .{ "b", "Emma" } }) |one| {
+            var buf: [100]u8 = undefined;
+            var target: [60]u8 = undefined;
+            try b.ask(202, .POST, try std.fmt.bufPrint(&target, "/indexes/{s}/documents", .{one[0]}), try std.fmt.bufPrint(&buf, "[{{\"id\":1,\"title\":\"{s}\"}}]", .{one[1]}));
+        }
+        b.t.deinit();
+        b.node.close();
+        var dir = try b.tmp.dir.openDir(io, "node/default", .{});
+        defer dir.close(io);
+        try dir.rename("aside-x", dir, ".trade-aside-x.b", io);
+        if (case[0][1].len > 0) try dir.rename("b", dir, "aside-x", io);
+        b.node = try Node.open(testing.allocator, io, b.tmp.dir, "node", PutOffBench.options);
+        b.t = server.Tester.init(b.node);
+        try b.ask(200, .GET, "/indexes/aside-x/documents/1", "");
+        try testing.expect(b.t.has(case[1]));
+        try b.ask(200, .GET, "/indexes/b/documents/1", "");
+        try testing.expect(b.t.has(case[2]));
+        for ([_][]const u8{ "/indexes/aside-x", "/indexes/b" }) |one| try b.ask(202, .DELETE, one, "");
+    }
+}
+
+test "a rebuild that was put off keeps all of a collection made by the node's own API, and what was changed while it waited" {
+    const kind = "{\"name\":\"kind\",\"type\":\"keyword\"}";
+    const price = "{\"name\":\"price\",\"type\":\"int\"}";
+    const brand = "{\"name\":\"brand\",\"type\":\"keyword\"}";
+    for (std.enums.values(server.NativeBench.Set)) |set| for ([_]bool{ false, true }) |meanwhile| {
+        errdefer std.debug.print("set {s}, named while it waited: {}\n", .{ @tagName(set), meanwhile });
+        var n: server.NativeBench = undefined;
+        try n.init(true, if (meanwhile) .none else set);
+        defer n.deinit();
+        const queue = &n.b.node.meili_queue;
+        n.b.node.options.rebuild_at_once = 0;
+        queue.mutex.lock();
+        queue.paused = true;
+        queue.mutex.unlock();
+        const before = n.b.node.namespaces.get("default").?.collections.get("c").?;
+        try n.b.ask(202, .PATCH, "/indexes/c/settings", "{\"filterableAttributes\":[\"kind\",\"price\",\"brand\"]}");
+        try n.b.ask(202, .PUT, "/indexes/c/settings/searchable-attributes", "[\"title\",\"brand\"]");
+        try testing.expectEqual(@as(usize, 2), queue.count.load(.acquire));
+        try testing.expect(before == n.b.node.namespaces.get("default").?.collections.get("c").?);
+        if (meanwhile) switch (set) {
+            .none => {},
+            .synonyms => {
+                try n.b.ask(200, .PUT, "/synonym_sets/s", "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"lamp\",\"lantern\"]}]}");
+                try n.b.ask(200, .PATCH, "/collections/c", "{\"synonym_sets\":[\"s\"]}");
+            },
+            .curations => {
+                try n.b.ask(200, .PUT, "/curation_sets/s", "{\"items\":[{\"id\":\"r\",\"rule\":{\"query\":\"lamp\",\"match\":\"exact\"},\"replace_query\":\"lantern\"}]}");
+                try n.b.ask(200, .PATCH, "/collections/c", "{\"curation_sets\":[\"s\"]}");
+            },
+        };
+        queue.mutex.lock();
+        queue.paused = false;
+        queue.mutex.unlock();
+        queue.changed.broadcast();
+        queue.settle();
+        try n.b.ask(200, .GET, "/tasks?statuses=failed", "");
+        try testing.expect(n.b.t.has("\"total\":0"));
+        const parts = [_][]const u8{ "\"fields\":[\"title\",\"brand\"]", kind, price, brand };
+        try n.described(&server.NativeBench.kept);
+        try n.described(&parts);
+        try n.works(true, set);
+        try n.reopen();
+        try n.described(&server.NativeBench.kept);
+        try n.described(&parts);
+        try n.reads(set);
+    };
 }
