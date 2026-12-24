@@ -2258,7 +2258,23 @@ fn fuzzRaft(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterat
                 // Replicate AppendEntries from leader i to random peer j.
                 if (nodes[i].role == .leader) {
                     const j = (i + 1 + random.uintLessThan(usize, 2)) % 3;
-                    if (!partitioned[i] and !partitioned[j]) {
+                    if (!partitioned[i] and !partitioned[j] and nodes[i].needsSnapshot(j + 1)) {
+                        // Too far behind for the log: it is given the state after some entry.
+                        const at = nodes[i].last_applied;
+                        const rep = nodes[j].handleInstallSnapshot(.{
+                            .term = nodes[i].current_term,
+                            .leader_id = i + 1,
+                            .last_included_index = at,
+                            .last_included_term = nodes[i].termAt(at) orelse return error.FuzzRaftTermLost,
+                        });
+                        try nodes[j].save(io, dirs[j]);
+                        if (random.boolean()) nodes[i].handleSnapshotReply(j + 1, rep);
+                    } else if (!partitioned[i] and !partitioned[j]) {
+                        if (nodes[i].buildHeartbeat(j + 1)) |beat| {
+                            nodes[i].handleHeartbeatReply(j + 1, try nodes[j].handleAppendEntries(beat));
+                            try nodes[j].save(io, dirs[j]);
+                            if (nodes[i].role != .leader) continue;
+                        }
                         const ae = try nodes[i].buildAppendEntries(j + 1);
                         const rep = try nodes[j].handleAppendEntries(ae);
                         try nodes[j].save(io, dirs[j]);
@@ -2282,8 +2298,15 @@ fn fuzzRaft(allocator: std.mem.Allocator, io: std.Io, random: std.Random, iterat
                     try nodes[i].save(io, dirs[i]);
                 }
             } else {
-                // Crash-restart node i from raft.bin.
-                try nodes[i].save(io, dirs[i]);
+                // Crash-restart node i, now and then with half a write at the end of its log.
+                if (random.boolean()) try nodes[i].save(io, dirs[i]);
+                if (nodes[i].store.file) |file| if (random.boolean()) {
+                    var rubbish: [40]u8 = undefined;
+                    random.bytes(&rubbish);
+                    // As a frame begins.
+                    if (random.boolean()) rubbish[0..8].* = nodes[i].store.salt;
+                    try file.writePositionalAll(io, rubbish[0 .. 1 + random.uintLessThan(usize, rubbish.len)], nodes[i].store.end);
+                };
                 nodes[i].deinit();
                 nodes[i] = try raft.Node.init(allocator, .{ .node_id = i + 1, .peers = &specs });
                 try nodes[i].load(io, dirs[i]);

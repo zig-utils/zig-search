@@ -532,12 +532,31 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         std.debug.print("zig-search: set ZIG_SEARCH_ADMIN_KEY to the key that may do anything on this node\n", .{});
         return usageExit(out);
     }
-    const node = try server.Node.open(init.gpa, init.io, std.Io.Dir.cwd(), data orelse return usageExit(out), options);
+    if (options.raft.node_id != 0 and !options.sync) {
+        std.debug.print("zig-search: a node of a cluster syncs its writes: without that a power cut would leave it behind the others, and it would not know\n", .{});
+        std.process.exit(1);
+    }
+    if (options.raft.node_id == 0 and options.raft.peers.len > 0) {
+        std.debug.print("zig-search: --raft-peers needs --raft-node-id, which of them this node is\n", .{});
+        return usageExit(out);
+    }
+    const path = data orelse return usageExit(out);
+    const node = server.Node.open(init.gpa, init.io, std.Io.Dir.cwd(), path, options) catch |err| {
+        const why = switch (err) {
+            error.ClusterNode => "it is of a node of a cluster: start it with --raft-node-id and --raft-peers. To use what is in it by itself, remove its raft.* and raft-*.log files; it can then not go back",
+            error.NotEmptyForCluster => "it has data the other nodes know nothing of. Start a cluster on empty directories, and write the data to it",
+            error.OtherRaftNode => "it is of a node with another --raft-node-id",
+            error.CorruptRaftState => "what it keeps of the cluster is damaged. If the other nodes are well, take this one out with remove-peer, empty the directory, and add it again with add-peer",
+            else => return err,
+        };
+        std.debug.print("zig-search: {s}: {s}\n", .{ path, why });
+        std.process.exit(1);
+    };
     defer node.close();
     var listening = http.Server.init(init.gpa, .{
         .address = .{ .ip = ip, .port = port },
         .threads = threads,
-        .max_body_bytes = 32 * 1024 * 1024,
+        .max_body_bytes = search.raft.max_entry_bytes + 64 * 1024,
         .request_timeout_ms = 30_000,
     }, node.handler());
     try listening.start();

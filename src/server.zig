@@ -518,6 +518,8 @@ pub const Entry = struct {
     /// Immutable box for tear-free atomic reads of `name` across concurrent `swap-indexes` calls.
     /// Documents that requests now being answered may add. See `Call.roomIn`.
     reserved: std.atomic.Value(u64) = .init(0),
+    /// On a clustered node: a write is kept that searches do not see yet. See `Node.raftFinish`.
+    unsettled: std.atomic.Value(bool) = .init(false),
     name_box: std.atomic.Value(?*const NameBox) = .init(null),
     retired_boxes: std.ArrayList(*const NameBox) = .empty,
     /// Whether a merge that is done is about to be taken up. See `maybeTakeUpMerge`.
@@ -699,6 +701,10 @@ const ApiError = error{
     NotEmpty,
     Moved,
     Unavailable,
+    NotReplicated,
+    NoLeader,
+    Unconfirmed,
+    NotApplied,
 };
 
 const Failure = struct { status: u16, code: []const u8, message: []const u8 };
@@ -719,6 +725,11 @@ fn failureOf(err: anyerror) Failure {
         error.Moved => .{ .status = 410, .code = "moved", .message = "The collection's segments have changed since that page: start again without `after`." },
         error.Unavailable => .{ .status = 503, .code = "unavailable", .message = "This collection is on disk and could not be opened: the node said why when it started. Repair or restore it, or move its directory away, and start the node again." },
         error.Busy => .{ .status = 503, .code = "busy", .message = "Another write to this collection is still going on." },
+        error.NotReplicated => .{ .status = 501, .code = "not_replicated", .message = "This node is one of a cluster, and what is written by this API would not reach the others. Use the /v1 API, or a node by itself." },
+        error.NoLeader => .{ .status = 503, .code = "no_leader", .message = "The cluster has no leader that can be reached just now. Nothing was written: try again." },
+        error.LogFull => .{ .status = 503, .code = "busy", .message = "Too much is waiting to be applied. Nothing was written: try again later." },
+        error.Unconfirmed => .{ .status = 503, .code = "unconfirmed", .message = "It is not known whether this was written: most of the cluster did not say so in time. It may still be. To write it again does no harm." },
+        error.NotApplied => .{ .status = 500, .code = "not_applied", .message = "This node cannot do what the cluster's log says." },
         error.BodyTooLarge => .{ .status = 413, .code = "body_too_large", .message = "Payload too large." },
         error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
         error.InvalidSegment, error.CorruptCollection, error.CorruptLog => .{ .status = 500, .code = "corrupt", .message = "The collection cannot be read." },
@@ -1069,6 +1080,39 @@ pub const Node = struct {
     raft_leader_since_ns: Counter = .init(0),
     raft_applied_durable: Counter = .init(0),
     raft_thread: ?std.Thread = null,
+    raft_apply_thread: ?std.Thread = null,
+    raft_links: std.ArrayList(*Link) = .empty,
+    /// Each goes up when there is news: entries to send, a new commit index to tell of or to
+    /// apply up to, and entries that were applied.
+    raft_news: std.atomic.Value(u32) = .init(0),
+    raft_beat: std.atomic.Value(u32) = .init(0),
+    raft_commit: std.atomic.Value(u32) = .init(0),
+    raft_done: std.atomic.Value(u32) = .init(0),
+    /// Where how far the log was applied is kept. For the one that applies.
+    raft_applied: ?search.raft.Applied = null,
+    /// Why the next entry could not be applied, as `@intFromError`, or 0. See `raftBroken`.
+    raft_stall: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
+    raft_retry_ns: u64 = 0,
+    /// Set when this node has lost some of what it had, until it has been sent it again.
+    raft_resync: std.atomic.Value(bool) = .init(false),
+    /// `raft.resync` is on disk, and so this outlasts a stop. For the one that applies.
+    raft_marked: bool = false,
+    /// `node.json` is behind what was applied.
+    raft_state_unsaved: bool = false,
+    raft_said_unsaved: bool = false,
+    /// Collections whose last write is kept and not yet shown to searches.
+    raft_unsettled: std.atomic.Value(u32) = .init(0),
+    raft_wait_lock: Io.Mutex = .init,
+    raft_waiters: std.ArrayList(*Waiter) = .empty,
+    /// The manifest of the shipment under `ship_dir`, or nothing.
+    raft_ship_lock: Io.Mutex = .init,
+    raft_ship: []const u8 = "",
+    raft_ship_index: Counter = .init(0),
+    raft_ship_used_ns: Counter = .init(0),
+    raft_incoming_lock: Io.Mutex = .init,
+    raft_incoming: ?Incoming = null,
+    // Locks are taken in this order: `raft_ship_lock` or `raft_incoming_lock`,
+    // `raft_apply_lock`, `lock`, an entry's writer, `raft_lock`, `raft_wait_lock`.
     aside_seq: Counter = .init(0),
     /// Held to give out room for documents. See `Call.roomIn`.
     quota: Io.Mutex = .init,
@@ -1099,13 +1143,16 @@ pub const Node = struct {
         self.options.admin_key = "";
         self.raft_last_contact_ns.store(self.started_ns, .monotonic);
         errdefer self.free();
-        if (self.raft_node.enabled()) {
-            try self.raft_node.load(io, dir);
-        }
 
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
+        if (self.raft_node.enabled()) {
+            try self.raftOpen(arena);
+        } else if (search.raft.Node.isThere(io, dir)) {
+            // What it took on by itself the others would never have.
+            return error.ClusterNode;
+        }
         const bytes: ?[]u8 = dir.readFileAlloc(io, state_name, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
@@ -1119,30 +1166,7 @@ pub const Node = struct {
             }
             for (gone.items) |name| dir.deleteTree(io, name) catch {};
         }
-        if (bytes) |json| {
-            const saved = std.json.parseFromSliceLeaky(Saved, arena, json, .{ .ignore_unknown_fields = true }) catch return error.CorruptNode;
-            for (saved.namespaces) |from| {
-                if (!validName(from.name)) return error.CorruptNode;
-                const namespace = try self.addNamespace(from.name);
-                namespace.max_collections = from.max_collections;
-                namespace.max_documents = from.max_documents;
-                namespace.searches_per_second = from.searches_per_second;
-                try self.openCollections(namespace);
-                for (from.aliases) |alias| {
-                    if (!validName(alias.alias)) continue;
-                    if (!namespace.collections.contains(alias.collection) and !namespace.damaged.contains(alias.collection)) continue;
-                    try self.setAlias(namespace, alias.alias, alias.collection);
-                }
-            }
-            for (saved.keys) |from| {
-                var hash: [32]u8 = undefined;
-                _ = std.fmt.hexToBytes(&hash, from.hash) catch return error.CorruptNode;
-                const role = std.meta.stringToEnum(Role, from.role) orelse return error.CorruptNode;
-                const key = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
-                try key.also(from.expires, from.secret, from.actions);
-                if (from.is_meili) try key.alsoMeili(from.name, from.created_at, from.updated_at);
-            }
-        }
+        if (bytes) |json| try self.loadState(arena, json);
         if (!self.namespaces.contains(default_namespace)) {
             const namespace = try self.addNamespace(default_namespace);
             try self.openCollections(namespace);
@@ -1169,12 +1193,54 @@ pub const Node = struct {
             self.writers.threads = threads;
         }
         if (self.raft_node.enabled()) {
-            self.applyRaftCommitted();
-            if (self.raft_node.remotePeerCount() > 0) {
-                self.raft_thread = try std.Thread.spawn(.{}, raftLoop, .{self});
+            errdefer {
+                self.stopRaft();
+                self.stopWriters(self.writers.threads);
+                self.chores.stop();
+                gpa.free(self.writers.threads);
+                gpa.free(self.writers.active_lanes);
             }
+            try self.raftOpened();
+            self.applyRaftCommitted();
+            self.raft_thread = try std.Thread.spawn(.{}, raftLoop, .{self});
+            self.raft_apply_thread = try std.Thread.spawn(.{}, raftApplyLoop, .{self});
         }
         return self;
+    }
+
+    fn stopRaft(self: *Node) void {
+        self.raft_stopping.store(true, .release);
+        for ([_]*std.atomic.Value(u32){ &self.raft_news, &self.raft_beat, &self.raft_commit, &self.raft_done }) |word| poke(word);
+        for ([_]*?std.Thread{ &self.raft_thread, &self.raft_apply_thread }) |slot| {
+            if (slot.*) |thread| thread.join();
+            slot.* = null;
+        }
+    }
+
+    /// Opens the namespaces, aliases and keys that `writeState` wrote. There are none yet.
+    fn loadState(self: *Node, arena: Allocator, json: []const u8) !void {
+        const saved = std.json.parseFromSliceLeaky(Saved, arena, json, .{ .ignore_unknown_fields = true }) catch return error.CorruptNode;
+        for (saved.namespaces) |from| {
+            if (!validName(from.name)) return error.CorruptNode;
+            const namespace = try self.addNamespace(from.name);
+            namespace.max_collections = from.max_collections;
+            namespace.max_documents = from.max_documents;
+            namespace.searches_per_second = from.searches_per_second;
+            try self.openCollections(namespace);
+            for (from.aliases) |alias| {
+                if (!validName(alias.alias)) continue;
+                if (!namespace.collections.contains(alias.collection) and !namespace.damaged.contains(alias.collection)) continue;
+                try self.setAlias(namespace, alias.alias, alias.collection);
+            }
+        }
+        for (saved.keys) |from| {
+            var hash: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&hash, from.hash) catch return error.CorruptNode;
+            const role = std.meta.stringToEnum(Role, from.role) orelse return error.CorruptNode;
+            const key = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
+            try key.also(from.expires, from.secret, from.actions);
+            if (from.is_meili) try key.alsoMeili(from.name, from.created_at, from.updated_at);
+        }
     }
 
     fn stopWriters(self: *Node, threads: []std.Thread) void {
@@ -1188,11 +1254,7 @@ pub const Node = struct {
     /// Closes every collection. No request may be running: the server is stopped first, and
     /// that waits for what the writers still owe.
     pub fn close(self: *Node) void {
-        self.raft_stopping.store(true, .release);
-        if (self.raft_thread) |t| {
-            t.join();
-            self.raft_thread = null;
-        }
+        self.stopRaft();
         self.stopWriters(self.writers.threads);
         self.chores.stop();
         typesense.flushAllAnalytics(self);
@@ -1213,6 +1275,10 @@ pub const Node = struct {
         while (keys.next()) |slot| freeKey(gpa, slot.*);
         self.keys.deinit(gpa);
         if (self.raft_auth.len > 0) gpa.free(self.raft_auth);
+        if (self.raft_applied) |*applied| applied.close();
+        self.raftForgetIncoming();
+        gpa.free(self.raft_ship);
+        self.raft_waiters.deinit(gpa);
         self.raft_node.deinit();
     }
 
@@ -1375,26 +1441,21 @@ pub const Node = struct {
     /// collection name, so an in-flight reader dropping the last ref later cannot delete a
     /// newly created collection with the same name. Caller holds `self.lock` exclusively.
     pub fn retireEntryLocked(self: *Node, entry: *Entry) void {
-        if (entry.aside == null) {
-            const seq = self.aside_seq.fetchAdd(1, .monotonic) + 1;
-            var src_buf: [256]u8 = undefined;
-            var dst_buf: [288]u8 = undefined;
-            if (std.fmt.bufPrint(&src_buf, "{s}/{s}", .{ entry.namespace, entry.name })) |src| {
-                if (std.fmt.bufPrint(&dst_buf, "{s}/.drop-{s}-{d}", .{ entry.namespace, entry.name, seq })) |dst| {
-                    if (self.gpa.dupe(u8, dst)) |owned| {
-                        self.dir.rename(src, self.dir, dst, self.io) catch {
-                            self.gpa.free(owned);
-                            entry.dropped.store(true, .release);
-                            entry.release();
-                            return;
-                        };
-                        entry.aside = owned;
-                    } else |_| {}
-                } else |_| {}
-            } else |_| {}
-        }
+        self.setAside(entry) catch {};
         entry.dropped.store(true, .release);
         entry.release();
+    }
+
+    /// Moves the directory of an entry that is to be dropped, so that no start finds it.
+    fn setAside(self: *Node, entry: *Entry) !void {
+        if (entry.aside != null) return;
+        const seq = self.aside_seq.fetchAdd(1, .monotonic) + 1;
+        var buf: [256]u8 = undefined;
+        const from = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ entry.namespace, entry.name });
+        const to = try std.fmt.allocPrint(self.gpa, "{s}/.drop-{s}-{d}", .{ entry.namespace, entry.name, seq });
+        errdefer self.gpa.free(to);
+        try self.dir.rename(from, self.dir, to, self.io);
+        entry.aside = to;
     }
 
     pub fn addEntry(self: *Node, namespace: *Namespace, name: []const u8, collection: Collection) !*Entry {
@@ -1464,6 +1525,13 @@ pub const Node = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         var res: http.Response = .{ .gpa = scratch.allocator() };
+        try self.writeState(&res);
+        try self.writeStateFile(res.body.items);
+    }
+
+    fn writeState(self: *Node, out: *http.Response) !void {
+        var res = out.*;
+        defer out.* = res;
         try text(&res, "{\"namespaces\":[");
         var first = true;
         var namespaces = self.namespaces.valueIterator();
@@ -1517,7 +1585,9 @@ pub const Node = struct {
             try text(&res, "}");
         }
         try text(&res, "]}\n");
+    }
 
+    fn writeStateFile(self: *Node, bytes: []const u8) !void {
         const io = self.io;
         {
             const file = try self.dir.createFile(io, state_tmp, .{ .permissions = if (comptime @import("builtin").os.tag != .windows) .fromMode(0o600) else .default_file });
@@ -1525,7 +1595,7 @@ pub const Node = struct {
             if (comptime @import("builtin").os.tag != .windows) {
                 file.setPermissions(io, .fromMode(0o600)) catch {};
             }
-            try file.writePositionalAll(io, res.body.items, 0);
+            try file.writePositionalAll(io, bytes, 0);
             try search.power.syncFile(io, file);
         }
         try self.dir.rename(state_tmp, self.dir, state_name, io);
@@ -1541,7 +1611,8 @@ pub const Node = struct {
 
     /// Whether a request changes something, and so may wait for a drive or for its turn.
     fn changes(req: *const http.Request) bool {
-        if (std.mem.startsWith(u8, req.path, "/v1/raft/")) return false;
+        // Taking in all that another node has may take a while; the rest must not wait its turn.
+        if (std.mem.startsWith(u8, req.path, "/v1/raft/")) return std.mem.startsWith(u8, req.path, "/v1/raft/snapshot");
         return switch (req.method) {
             .GET, .HEAD, .OPTIONS => false,
             else => !std.mem.endsWith(u8, req.path, "/search") and
@@ -1859,7 +1930,7 @@ pub const Node = struct {
 
         var raw: std.ArrayList(u8) = .empty;
         var chunk: [8192]u8 = undefined;
-        while (raw.items.len < 8 * 1024 * 1024) {
+        while (raw.items.len < 64 * 1024 * 1024) {
             const n = stream.read(&chunk) catch break;
             if (n == 0) break;
             try raw.appendSlice(arena, chunk[0..n]);
@@ -1871,11 +1942,52 @@ pub const Node = struct {
         const after_sp1 = status_line[sp1 + 1 ..];
         const sp2 = std.mem.indexOfScalar(u8, after_sp1, ' ') orelse after_sp1.len;
         const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return error.InvalidResponse;
-        return .{ .status = status, .body = raw.items[head_end + 4 ..] };
+        const body_got = raw.items[head_end + 4 ..];
+        // Half an answer is none.
+        var lines = std.mem.splitSequence(u8, raw.items[0..head_end], "\r\n");
+        while (lines.next()) |line| {
+            const at = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(line[0..at], "Content-Length")) continue;
+            const said = std.fmt.parseInt(usize, std.mem.trim(u8, line[at + 1 ..], " "), 10) catch return error.InvalidResponse;
+            if (body_got.len < said) return error.InvalidResponse;
+        }
+        return .{ .status = status, .body = body_got };
     }
 
+    /// Posts one message to a peer, with time enough for what is in it.
+    fn raftPost(self: *Node, arena: Allocator, addr: http.Address, target: []const u8, content_type: []const u8, body: []const u8, least_ms: u32) ![]const u8 {
+        const auth = try std.fmt.allocPrint(arena, "Bearer {s}", .{self.raft_auth});
+        const timeout_ms: u32 = @intCast(@min(least_ms + body.len / 4000, 600_000));
+        const resp = try httpExchange(arena, addr, "POST", target, auth, null, content_type, body, timeout_ms);
+        return switch (resp.status) {
+            200 => resp.body,
+            401, 403 => error.PeerHasOtherKey,
+            413 => error.PeerTakesLess,
+            503 => error.PeerBusy,
+            else => error.PeerRefused,
+        };
+    }
+
+    fn poke(word: *std.atomic.Value(u32)) void {
+        _ = word.fetchAdd(1, .acq_rel);
+        http.io.wakeAtomic(word);
+    }
+
+    /// Why this node can neither lead nor go on applying the log, if it cannot.
+    fn raftBroken(self: *const Node) ?anyerror {
+        const stall = self.raft_stall.load(.acquire);
+        if (stall != 0) return @errorFromInt(stall);
+        if (self.raft_resync.load(.acquire)) return error.CorruptCollection;
+        return null;
+    }
+
+    fn raftSay(event: []const u8, err: ?anyerror, index: u64) void {
+        if (@import("builtin").is_test) return;
+        std.debug.print("{{\"level\":\"error\",\"event\":\"{s}\",\"error\":\"{s}\",\"index\":{d}}}\n", .{ event, if (err) |e| @errorName(e) else "", index });
+    }
+
+    /// Calls elections, gives up leading when it has to, and keeps a sender for each peer.
     fn raftLoop(self: *Node) void {
-        var last_hb_ns: u64 = 0;
         var seed_bytes: [8]u8 = undefined;
         self.io.randomSecure(&seed_bytes) catch {
             std.mem.writeInt(u64, &seed_bytes, http.io.monotonicNs() ^ (self.raft_node.node_id *% 0x9e3779b97f4a7c15), .little);
@@ -1885,43 +1997,26 @@ pub const Node = struct {
         var last_jitter_term: u64 = std.math.maxInt(u64);
         while (!self.raft_stopping.load(.acquire)) {
             const now = http.io.monotonicNs();
+            const broken = self.raftBroken() != null;
             var role: search.raft.Role = .follower;
             var term: u64 = 0;
             var election_ms: u64 = 300;
-            var heartbeat_ms: u64 = 100;
-            var needs_replicate = false;
-            var should_compact = false;
-            var compact_to: u64 = 0;
             {
                 self.raft_lock.lockUncancelable(self.io);
                 defer self.raft_lock.unlock(self.io);
-                role = self.raft_node.role;
                 term = self.raft_node.current_term;
                 election_ms = @max(@as(u64, 60), self.raft_node.election_timeout_ms);
-                heartbeat_ms = @max(@as(u64, 20), self.raft_node.heartbeat_interval_ms);
-                // CheckQuorum: if leader has not heard from a quorum within 2*election_ms (after grace window), step down.
-                if (role == .leader and self.raft_node.quorumSize() > 1) {
+                if (self.raft_node.role == .leader and self.raft_node.quorumSize() > 1) {
+                    // One that cannot apply what it is given lets another lead.
+                    if (broken) self.raft_node.stepDownForTransfer();
+                    // CheckQuorum: a leader that has not heard from a quorum within 2*election_ms (after a grace window) steps down.
                     const lease_ns = election_ms * 2 * std.time.ns_per_ms;
-                    if (now -| self.raft_leader_since_ns.load(.monotonic) > lease_ns) {
-                        if (!self.raft_node.checkQuorum(now, lease_ns)) {
-                            role = .follower;
-                        }
-                    }
+                    if (now -| self.raft_leader_since_ns.load(.monotonic) > lease_ns) _ = self.raft_node.checkQuorum(now, lease_ns);
                 }
-                needs_replicate = (role == .leader) and
-                    (self.raft_node.commit_index < self.raft_node.lastLogIndex() or
-                        (now -| last_hb_ns) >= heartbeat_ms * std.time.ns_per_ms);
-                const durable = self.raft_applied_durable.load(.acquire);
-                // Keep a 64-entry safety buffer before compacting, and NEVER compact past applied_durable.
-                if (durable > self.raft_node.base_index + 320) {
-                    should_compact = true;
-                    compact_to = durable - 64;
-                }
+                role = self.raft_node.role;
             }
-            if (needs_replicate) {
-                last_hb_ns = now;
-                self.raftReplicateRound();
-            } else if (role != .leader) {
+            self.raftTendLinks();
+            if (role != .leader and !broken) {
                 if (term != last_jitter_term) {
                     cur_jitter_ms = prng.random().uintLessThan(u64, election_ms);
                     last_jitter_term = term;
@@ -1934,15 +2029,14 @@ pub const Node = struct {
                     self.raftRunElection();
                 }
             }
-            if (should_compact) {
-                self.raft_lock.lockUncancelable(self.io);
-                self.raft_node.compact(compact_to);
-                self.raft_node.save(self.io, self.dir) catch {};
-                self.raft_lock.unlock(self.io);
-            }
-            self.applyRaftCommitted();
             http.io.sleepMs(20);
         }
+        for (self.raft_links.items) |link| {
+            link.thread.join();
+            self.gpa.destroy(link);
+        }
+        self.raft_links.deinit(self.gpa);
+        self.raft_links = .empty;
     }
 
     fn raftRunElection(self: *Node) void {
@@ -1961,13 +2055,12 @@ pub const Node = struct {
             pre_vote = self.raft_node.startPreVote();
             quorum = self.raft_node.quorumSize();
             for (self.raft_node.peers.items) |p| {
-                if (p.id == self.raft_node.node_id) continue;
+                if (p.id == self.raft_node.node_id or p.is_learner) continue;
                 if (parsePeerUrl(p.url)) |addr| {
                     targets.append(a, .{ .id = p.id, .addr = addr }) catch continue;
                 }
             }
         }
-        const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{self.raft_auth}) catch return;
 
         // Phase 1: Pre-Vote probe (never increments cluster terms when partitioned).
         const pv_body = std.fmt.allocPrint(a, "{{\"term\":{d},\"candidate_id\":{d},\"last_log_index\":{d},\"last_log_term\":{d},\"pre_vote\":true}}", .{
@@ -1977,9 +2070,8 @@ pub const Node = struct {
         var pre_grants: usize = 1;
         for (targets.items) |t| {
             if (self.raft_stopping.load(.acquire)) return;
-            const resp = httpExchange(a, t.addr, "POST", "/v1/raft/vote", auth_hdr, null, "application/json", pv_body, 250) catch continue;
-            if (resp.status != 200) continue;
-            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
+            const answer_body = self.raftPost(a, t.addr, "/v1/raft/vote", "application/json", pv_body, 250) catch continue;
+            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, answer_body, .{ .ignore_unknown_fields = true }) catch continue;
             if (parsed.vote_granted) pre_grants += 1;
         }
         if (pre_grants < quorum) return;
@@ -1991,267 +2083,1098 @@ pub const Node = struct {
             defer self.raft_lock.unlock(self.io);
             if (self.raft_node.role == .leader) return;
             req_vote = self.raft_node.startElection();
-            self.raft_node.save(self.io, self.dir) catch {};
+            self.raft_node.save(self.io, self.dir) catch |err| {
+                // Its own vote is a vote: one it may forget is not asked on.
+                self.raft_node.stepDownForTransfer();
+                return raftSay("raft_not_saved", err, 0);
+            };
+            // The only one with a vote.
+            if (self.raft_node.role == .leader) return self.raftLeads();
         }
         const rv_body = std.fmt.allocPrint(a, "{{\"term\":{d},\"candidate_id\":{d},\"last_log_index\":{d},\"last_log_term\":{d},\"pre_vote\":false}}", .{
             req_vote.term, req_vote.candidate_id, req_vote.last_log_index, req_vote.last_log_term,
         }) catch return;
-        var won = false;
         for (targets.items) |t| {
             if (self.raft_stopping.load(.acquire)) return;
-            const resp = httpExchange(a, t.addr, "POST", "/v1/raft/vote", auth_hdr, null, "application/json", rv_body, 250) catch continue;
-            if (resp.status != 200) continue;
-            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
+            const answer_body = self.raftPost(a, t.addr, "/v1/raft/vote", "application/json", rv_body, 250) catch continue;
+            const parsed = std.json.parseFromSliceLeaky(VoteJson, a, answer_body, .{ .ignore_unknown_fields = true }) catch continue;
             self.raft_lock.lockUncancelable(self.io);
-            const became = self.raft_node.handleVoteReply(t.id, .{ .term = parsed.term, .vote_granted = parsed.vote_granted });
-            self.raft_lock.unlock(self.io);
-            if (became) {
-                won = true;
-                break;
-            }
-        }
-        if (won) {
-            // Raft Section 5.4.2: append a no-op entry in the new term so prior-term entries commit promptly.
-            self.raft_leader_since_ns.store(http.io.monotonicNs(), .monotonic);
-            self.raft_lock.lockUncancelable(self.io);
-            if (self.raft_node.role == .leader) {
-                _ = self.raft_node.propose(.noop, "", "", "") catch {};
-                self.raft_node.save(self.io, self.dir) catch {};
-            }
-            self.raft_lock.unlock(self.io);
-            self.raftReplicateRound();
+            defer self.raft_lock.unlock(self.io);
+            if (!self.raft_node.handleVoteReply(t.id, .{ .term = parsed.term, .vote_granted = parsed.vote_granted })) continue;
+            return self.raftLeads();
         }
     }
 
-    fn raftReplicateRound(self: *Node) void {
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const a = scratch.allocator();
+    /// Begins to lead. The lock is held.
+    fn raftLeads(self: *Node) void {
+        self.raft_leader_since_ns.store(http.io.monotonicNs(), .monotonic);
+        // Raft Section 5.4.2: append a no-op entry in the new term so prior-term entries commit promptly.
+        self.raftAppendLocked(.noop, "", "", "") catch |err| {
+            self.raft_node.stepDownForTransfer();
+            return raftSay("raft_not_saved", err, 0);
+        };
+        poke(&self.raft_beat);
+    }
 
-        const RpcTask = struct { id: u64, addr: http.Address, path: []const u8, body: []const u8, is_snapshot: bool };
-        var tasks: std.ArrayList(RpcTask) = .empty;
+    /// Whether there is no other node, and so none that could send this one what it lost.
+    fn raftAlone(self: *Node) bool {
+        self.raft_lock.lockUncancelable(self.io);
+        defer self.raft_lock.unlock(self.io);
+        return self.raft_node.remotePeerCount() == 0;
+    }
+
+    /// Adds an entry to the leader's log and to its disk, or to neither. The lock is held.
+    fn raftAppendLocked(self: *Node, kind: search.raft.CommandKind, ns_name: []const u8, col_name: []const u8, payload: []const u8) !void {
+        const index = try self.raft_node.propose(kind, ns_name, col_name, payload);
+        self.raft_node.save(self.io, self.dir) catch |err| {
+            self.raft_node.takeBack(index);
+            return err;
+        };
+        poke(&self.raft_news);
+        if (self.raft_node.commit_index >= index) poke(&self.raft_commit);
+    }
+
+    // -- One thread sends a peer the log and another tells it that there is a leader, so that a
+    // large write on its way to a slow peer does not look like a leader that is gone, and a
+    // peer that does not answer holds up no other.
+
+    const Link = struct { node: *Node, peer: u64, beats: bool, thread: std.Thread = undefined, gone: std.atomic.Value(bool) = .init(false) };
+
+    /// Starts the threads of peers that have none, and clears away those of peers that are gone.
+    fn raftTendLinks(self: *Node) void {
+        var i: usize = 0;
+        while (i < self.raft_links.items.len) {
+            const link = self.raft_links.items[i];
+            if (!link.gone.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            link.thread.join();
+            self.gpa.destroy(link);
+            _ = self.raft_links.swapRemove(i);
+        }
+        var ids: [64]u64 = undefined;
+        var count: usize = 0;
         {
             self.raft_lock.lockUncancelable(self.io);
             defer self.raft_lock.unlock(self.io);
-            if (self.raft_node.role != .leader) return;
             for (self.raft_node.peers.items) |p| {
-                if (p.id == self.raft_node.node_id) continue;
-                const addr = parsePeerUrl(p.url) orelse continue;
-                if (self.raft_node.needsSnapshot(p.id)) {
-                    const snap_body = std.fmt.allocPrint(a, "{{\"term\":{d},\"leader_id\":{d},\"last_included_index\":{d},\"last_included_term\":{d}}}", .{
-                        self.raft_node.current_term, self.raft_node.node_id, self.raft_node.base_index, self.raft_node.base_term,
-                    }) catch continue;
-                    tasks.append(a, .{ .id = p.id, .addr = addr, .path = "/v1/raft/snapshot", .body = snap_body, .is_snapshot = true }) catch continue;
-                    continue;
-                }
-                const ae = self.raft_node.buildAppendEntries(p.id) catch continue;
-                var body_buf: std.ArrayList(u8) = .empty;
-                body_buf.print(a, "{{\"term\":{d},\"leader_id\":{d},\"prev_log_index\":{d},\"prev_log_term\":{d},\"leader_commit\":{d},\"entries\":[", .{
-                    ae.term, ae.leader_id, ae.prev_log_index, ae.prev_log_term, ae.leader_commit,
-                }) catch continue;
-                // Cap batch per RPC at 64 entries so a lagging follower catches up in bounded frames.
-                const limit = @min(ae.entries.len, 64);
-                for (ae.entries[0..limit], 0..) |e, i| {
-                    if (i > 0) body_buf.append(a, ',') catch continue;
-                    body_buf.print(a, "{{\"term\":{d},\"index\":{d},\"kind\":\"{s}\",\"namespace\":", .{ e.term, e.index, @tagName(e.kind) }) catch continue;
-                    appendJsonString(a, &body_buf, e.namespace) catch continue;
-                    body_buf.appendSlice(a, ",\"collection\":") catch continue;
-                    appendJsonString(a, &body_buf, e.collection) catch continue;
-                    body_buf.appendSlice(a, ",\"payload\":") catch continue;
-                    appendJsonString(a, &body_buf, e.payload) catch continue;
-                    body_buf.append(a, '}') catch continue;
-                }
-                body_buf.appendSlice(a, "]}") catch continue;
-                tasks.append(a, .{ .id = p.id, .addr = addr, .path = "/v1/raft/append", .body = body_buf.items, .is_snapshot = false }) catch continue;
+                if (p.id == self.raft_node.node_id or count == ids.len) continue;
+                ids[count] = p.id;
+                count += 1;
             }
         }
-
-        const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{self.raft_auth}) catch return;
-        const AppendJson = struct { term: u64, success: bool, match_index: u64 = 0, conflict_index: u64 = 0 };
-        var advanced = false;
-        for (tasks.items) |task| {
-            if (self.raft_stopping.load(.acquire)) return;
-            const resp = httpExchange(a, task.addr, "POST", task.path, auth_hdr, null, "application/json", task.body, 500) catch continue;
-            if (resp.status != 200) continue;
-            const parsed = std.json.parseFromSliceLeaky(AppendJson, a, resp.body, .{ .ignore_unknown_fields = true }) catch continue;
-            const ack_ns = http.io.monotonicNs();
-            self.raft_lock.lockUncancelable(self.io);
-            self.raft_node.recordPeerAck(task.id, ack_ns);
-            if (task.is_snapshot) {
-                self.raft_node.handleSnapshotReply(task.id, .{
-                    .term = parsed.term,
-                    .success = parsed.success,
-                    .match_index = parsed.match_index,
-                });
-            } else {
-                const prev_commit = self.raft_node.commit_index;
-                self.raft_node.handleAppendReply(task.id, .{
-                    .term = parsed.term,
-                    .success = parsed.success,
-                    .match_index = parsed.match_index,
-                    .conflict_index = parsed.conflict_index,
-                });
-                if (self.raft_node.commit_index > prev_commit) {
-                    advanced = true;
-                    self.raft_node.save(self.io, self.dir) catch {};
-                }
-            }
-            self.raft_lock.unlock(self.io);
-        }
-        if (advanced) self.applyRaftCommitted();
+        for (ids[0..count]) |id| for ([_]bool{ false, true }) |beats| {
+            const there = for (self.raft_links.items) |link| {
+                if (link.peer == id and link.beats == beats) break true;
+            } else false;
+            if (there) continue;
+            self.raft_links.ensureUnusedCapacity(self.gpa, 1) catch return;
+            const link = self.gpa.create(Link) catch return;
+            link.* = .{ .node = self, .peer = id, .beats = beats };
+            link.thread = std.Thread.spawn(.{}, raftLink, .{link}) catch {
+                self.gpa.destroy(link);
+                return;
+            };
+            self.raft_links.appendAssumeCapacity(link);
+        };
     }
 
-    /// Applies any newly committed Raft log entries deterministically and in strict log order
-    /// to local storage, serialized by `raft_apply_lock` so concurrent threads can never apply
-    /// out of order or compact ahead of durable application.
+    const Sent = enum { more, idle, failed, gone };
+
+    fn raftLink(link: *Link) void {
+        defer link.gone.store(true, .release);
+        const self = link.node;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const word = if (link.beats) &self.raft_beat else &self.raft_news;
+        while (!self.raft_stopping.load(.acquire)) {
+            _ = scratch.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
+            const seen = word.load(.acquire);
+            const sent = if (link.beats) self.raftSendBeat(scratch.allocator(), link.peer) else self.raftSendLog(scratch.allocator(), link.peer);
+            switch (sent) {
+                .gone => return,
+                .more => {},
+                .idle => http.io.waitAtomic(word, seen, .fromNowMs(if (link.beats) @max(20, self.raft_node.heartbeat_interval_ms) else 250)),
+                .failed => http.io.sleepMs(if (link.beats) 50 else 100),
+            }
+        }
+    }
+
+    fn raftTrouble(self: *Node, id: u64, err: anyerror) Sent {
+        self.raft_lock.lockUncancelable(self.io);
+        defer self.raft_lock.unlock(self.io);
+        const p = self.raft_node.peer(id) orelse return .gone;
+        // Said once, and not again until it is something else.
+        if ((p.trouble == null or p.trouble.? != err) and err != error.ConnectionRefused and err != error.ConnectionTimedOut) raftSay("raft_peer_failed", err, id);
+        p.trouble = err;
+        return .failed;
+    }
+
+    const AppendJson = struct { term: u64, success: bool, match_index: u64 = 0, conflict_index: u64 = 0, applied: u64 = 0, resync: bool = false };
+
+    /// Takes in what a peer answered to something sent at `sent_ns`.
+    fn raftHeard(self: *Node, id: u64, beat: bool, sent_ns: u64, json: AppendJson) void {
+        const reply = search.raft.AppendEntriesReply{
+            .term = json.term,
+            .success = json.success,
+            .match_index = json.match_index,
+            .conflict_index = json.conflict_index,
+            .applied = json.applied,
+            .resync = json.resync,
+        };
+        self.raft_lock.lockUncancelable(self.io);
+        defer self.raft_lock.unlock(self.io);
+        const before = self.raft_node.commit_index;
+        self.raft_node.recordPeerAck(id, sent_ns);
+        if (beat) self.raft_node.handleHeartbeatReply(id, reply) else self.raft_node.handleAppendReply(id, reply);
+        if (!beat) if (self.raft_node.peer(id)) |p| {
+            p.trouble = null;
+        };
+        if (reply.term > self.raft_node.store.term) self.raft_node.save(self.io, self.dir) catch |err| raftSay("raft_not_saved", err, 0);
+        if (beat and (reply.resync or !reply.success)) poke(&self.raft_news);
+        if (self.raft_node.commit_index > before) {
+            poke(&self.raft_commit);
+            poke(&self.raft_beat);
+        }
+    }
+
+    fn raftSendBeat(self: *Node, a: Allocator, id: u64) Sent {
+        var addr: http.Address = undefined;
+        var body: []const u8 = undefined;
+        var wait_ms: u32 = 0;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            const p = self.raft_node.peer(id) orelse return .gone;
+            const args = self.raft_node.buildHeartbeat(id) orelse return .idle;
+            addr = parsePeerUrl(p.url) orelse return .idle;
+            body = search.raft.encodeAppend(a, args) catch return .failed;
+            wait_ms = @max(250, self.raft_node.election_timeout_ms);
+        }
+        const sent_ns = http.io.monotonicNs();
+        const got = self.raftPost(a, addr, "/v1/raft/append", octets, body, wait_ms) catch return .failed;
+        const json = std.json.parseFromSliceLeaky(AppendJson, a, got, .{ .ignore_unknown_fields = true }) catch return .failed;
+        self.raftHeard(id, true, sent_ns, json);
+        return .idle;
+    }
+
+    const octets = "application/octet-stream";
+
+    fn raftSendLog(self: *Node, a: Allocator, id: u64) Sent {
+        var addr: http.Address = undefined;
+        var body: []const u8 = "";
+        var term: u64 = 0;
+        var all_from: ?u64 = null;
+        {
+            self.raft_lock.lockUncancelable(self.io);
+            defer self.raft_lock.unlock(self.io);
+            const node = &self.raft_node;
+            const p = node.peer(id) orelse return .gone;
+            if (node.role != .leader) return .idle;
+            addr = parsePeerUrl(p.url) orelse {
+                p.trouble = error.InvalidPeerUrl;
+                return .idle;
+            };
+            term = node.current_term;
+            if (node.needsSnapshot(id)) {
+                // Nothing is got ready for a peer that is not there: the log is kept from the
+                // shipment on, and would grow for as long as it is away.
+                if (p.last_ack_ns == 0 or http.io.monotonicNs() -| p.last_ack_ns > 2 * std.time.ns_per_s) return .failed;
+                all_from = @max(node.base_index, if (p.resync) p.applied else 0);
+            } else {
+                if (p.match_index == node.lastLogIndex()) return .idle;
+                var args = node.buildAppendEntries(id) catch return .idle;
+                args.entries = search.raft.Node.oneMessage(args.entries, 64, 1024 * 1024);
+                body = search.raft.encodeAppend(a, args) catch return .failed;
+            }
+        }
+        if (all_from) |at_least| {
+            self.raftShip(a, addr, id, term, at_least) catch |err| return self.raftTrouble(id, err);
+            return .more;
+        }
+        const sent_ns = http.io.monotonicNs();
+        const got = self.raftPost(a, addr, "/v1/raft/append", octets, body, 2000) catch |err| return self.raftTrouble(id, err);
+        const json = std.json.parseFromSliceLeaky(AppendJson, a, got, .{ .ignore_unknown_fields = true }) catch |err| return self.raftTrouble(id, err);
+        self.raftHeard(id, false, sent_ns, json);
+        return .more;
+    }
+
+    // -- A peer that is further behind than the log reaches, or that has lost what it had, is
+    // sent the files of every collection as they were after one entry, and what `node.json`
+    // said then. It puts them together aside, and takes them up when it has all of them.
+
+    const ship_dir = ".raft-snapshot";
+    const incoming_dir = ".raft-incoming";
+    const incoming_part = incoming_dir ++ "/manifest.part";
+    const incoming_whole = incoming_dir ++ "/manifest.json";
+    const resync_name = "raft.resync";
+    const ship_part = 4 * 1024 * 1024;
+    const ship_kept_ns = 60 * std.time.ns_per_s;
+
+    const ShippedFile = struct { path: []const u8, size: u64, sha256: []const u8 };
+    const Shipment = struct { index: u64, term: u64, state: []const u8, files: []const ShippedFile };
+    const ShipJson = struct { term: u64, success: bool, done: bool = false, match_index: u64 = 0 };
+
+    /// The manifest of a shipment that holds at least the entry at `at_least`: the last one
+    /// made, or a new one.
+    fn raftShipment(self: *Node, a: Allocator, at_least: u64) ![]const u8 {
+        const io = self.io;
+        self.raft_ship_lock.lockUncancelable(io);
+        defer self.raft_ship_lock.unlock(io);
+        if (self.raft_ship.len > 0 and self.raft_ship_index.load(.acquire) >= at_least) return a.dupe(u8, self.raft_ship);
+        self.raftUnship();
+
+        var state: http.Response = .{ .gpa = a };
+        var files: std.ArrayList(ShippedFile) = .empty;
+        var made = Shipment{ .index = 0, .term = 0, .state = "", .files = &.{} };
+        {
+            // Nothing is applied meanwhile: what is taken is the state after one entry.
+            self.raft_apply_lock.lockUncancelable(io);
+            defer self.raft_apply_lock.unlock(io);
+            if (self.raftBroken()) |err| return err;
+            {
+                self.raft_lock.lockUncancelable(io);
+                defer self.raft_lock.unlock(io);
+                made.index = self.raft_node.last_applied;
+                made.term = self.raft_node.termAt(made.index) orelse return error.NotAppliedYet;
+            }
+            if (made.index < at_least) return error.NotAppliedYet;
+            var entries: std.ArrayList(*Entry) = .empty;
+            defer for (entries.items) |entry| entry.release();
+            {
+                self.lock.lockSharedUncancelable(io);
+                defer self.lock.unlockShared(io);
+                try self.writeState(&state);
+                var all = self.namespaces.valueIterator();
+                while (all.next()) |ns| {
+                    if (ns.*.damaged.count() > 0) return error.Unavailable;
+                    var each = ns.*.collections.valueIterator();
+                    while (each.next()) |slot| {
+                        try entries.append(a, slot.*);
+                        _ = slot.*.refs.fetchAdd(1, .acq_rel);
+                    }
+                }
+            }
+            for (entries.items) |entry| {
+                entry.writer.lockUncancelable(io);
+                defer entry.writer.unlock(io);
+                const under = try std.fmt.allocPrint(a, "{s}/{s}", .{ entry.namespace, entry.name });
+                const names = try search.snapshot.capture(a, io, &entry.collection, self.dir, try std.fmt.allocPrint(a, ship_dir ++ "/{s}", .{under}));
+                for (names) |name| try files.append(a, .{ .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ under, name }), .size = 0, .sha256 = "" });
+            }
+            // From now on the log is kept from here.
+            self.raft_ship_used_ns.store(http.io.monotonicNs(), .monotonic);
+            self.raft_ship_index.store(made.index, .release);
+        }
+        errdefer self.raftUnship();
+        for (files.items) |*file| {
+            if (self.raft_stopping.load(.acquire)) return error.Stopping;
+            const hash = try search.snapshot.hashFile(io, self.dir, try std.fmt.allocPrint(a, ship_dir ++ "/{s}", .{file.path}));
+            file.size = hash.size;
+            file.sha256 = try a.dupe(u8, &std.fmt.bytesToHex(hash.sha256, .lower));
+        }
+        made.state = state.body.items;
+        made.files = files.items;
+        const manifest = try std.json.Stringify.valueAlloc(a, made, .{});
+        self.raft_ship = try self.gpa.dupe(u8, manifest);
+        return manifest;
+    }
+
+    /// Lets go of the shipment. Its lock is held.
+    fn raftUnship(self: *Node) void {
+        self.gpa.free(self.raft_ship);
+        self.raft_ship = "";
+        self.raft_ship_index.store(0, .release);
+        self.dir.deleteTree(self.io, ship_dir) catch {};
+    }
+
+    fn raftShip(self: *Node, a: Allocator, addr: http.Address, id: u64, term: u64, at_least: u64) !void {
+        const manifest = try self.raftShipment(a, at_least);
+        const ship = try std.json.parseFromSliceLeaky(Shipment, a, manifest, .{});
+        const who = try std.fmt.allocPrint(a, "term={d}&leader={d}&index={d}", .{ term, self.raft_node.node_id, ship.index });
+        const has_it = self.raftShipPost(a, addr, id, try std.fmt.allocPrint(a, "/v1/raft/snapshot?{s}", .{who}), manifest, 30_000) catch |err| {
+            // Not kept for one that is gone.
+            if (err == error.ConnectionRefused or err == error.ConnectionTimedOut) self.raft_ship_used_ns.store(0, .monotonic);
+            return err;
+        };
+        if (has_it) return;
+
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const buf = try a.alloc(u8, ship_part);
+        for (ship.files, 0..) |one, number| {
+            const file = try self.dir.openFile(self.io, try std.fmt.allocPrint(a, ship_dir ++ "/{s}", .{one.path}), .{});
+            defer file.close(self.io);
+            var offset: u64 = 0;
+            while (true) {
+                _ = scratch.reset(.retain_capacity);
+                const n = try file.readPositionalAll(self.io, buf[0..@intCast(@min(buf.len, one.size - offset))], offset);
+                const target = try std.fmt.allocPrint(scratch.allocator(), "/v1/raft/snapshot-part?{s}&file={d}&offset={d}", .{ who, number, offset });
+                _ = try self.raftShipPost(scratch.allocator(), addr, id, target, buf[0..n], 30_000);
+                offset += n;
+                if (offset >= one.size) break;
+                if (n == 0) return error.EndOfStream;
+            }
+        }
+        if (!try self.raftShipPost(a, addr, id, try std.fmt.allocPrint(a, "/v1/raft/snapshot-done?{s}", .{who}), "", 60_000)) return error.PeerRefused;
+    }
+
+    /// Whether the peer now has what the shipment holds.
+    fn raftShipPost(self: *Node, a: Allocator, addr: http.Address, id: u64, target: []const u8, body: []const u8, wait_ms: u32) !bool {
+        if (self.raft_stopping.load(.acquire)) return error.Stopping;
+        const sent_ns = http.io.monotonicNs();
+        const got = try self.raftPost(a, addr, target, octets, body, wait_ms);
+        self.raft_ship_used_ns.store(http.io.monotonicNs(), .monotonic);
+        const json = try std.json.parseFromSliceLeaky(ShipJson, a, got, .{ .ignore_unknown_fields = true });
+        self.raft_lock.lockUncancelable(self.io);
+        defer self.raft_lock.unlock(self.io);
+        self.raft_node.recordPeerAck(id, sent_ns);
+        if (json.done or json.term > self.raft_node.current_term) {
+            self.raft_node.handleSnapshotReply(id, .{ .term = json.term, .success = json.success, .match_index = json.match_index });
+            if (self.raft_node.peer(id)) |p| p.trouble = null;
+            try self.raft_node.save(self.io, self.dir);
+        }
+        if (self.raft_node.role != .leader) return error.NotLeader;
+        if (!json.success) return error.PeerRefused;
+        return json.done;
+    }
+
+    /// What of a shipment has come in.
+    const Incoming = struct {
+        arena: std.heap.ArenaAllocator,
+        ship: Shipment,
+        whole: []bool,
+    };
+
+    fn raftForgetIncoming(self: *Node) void {
+        if (self.raft_incoming) |*incoming| incoming.arena.deinit();
+        self.raft_incoming = null;
+    }
+
+    fn shippedPath(path: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        for (0..2) |_| if (!validName(parts.next() orelse return false)) return false;
+        const name = parts.next() orelse return false;
+        if (parts.next() != null) return false;
+        return Call.isReplicationFile(name) or std.mem.eql(u8, name, "typesense.json") or std.mem.eql(u8, name, "meilisearch.json");
+    }
+
+    /// Makes ready for a shipment. True when there is nothing in it that is not here.
+    fn raftOffered(self: *Node, manifest: []const u8, index: u64) !bool {
+        self.raftForgetIncoming();
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const ship = std.json.parseFromSliceLeaky(Shipment, a, try a.dupe(u8, manifest), .{}) catch return error.InvalidBody;
+        if (ship.index != index) return error.InvalidParameter;
+        if (!self.raft_resync.load(.acquire) and self.raft_applied_durable.load(.acquire) >= index) {
+            arena.deinit();
+            return true;
+        }
+        for (ship.files) |file| if (!shippedPath(file.path) or file.sha256.len != 64) return error.InvalidBody;
+        try self.dir.deleteTree(self.io, incoming_dir);
+        for (ship.files) |file| try self.dir.createDirPath(self.io, try std.fmt.allocPrint(a, incoming_dir ++ "/{s}", .{std.fs.path.dirname(file.path).?}));
+        try self.dir.createDirPath(self.io, incoming_dir);
+        {
+            // It has the hashes of the keys in it.
+            const file = try search.raft.createPrivate(self.io, self.dir, incoming_part);
+            defer file.close(self.io);
+            try file.writePositionalAll(self.io, manifest, 0);
+            try search.power.syncFile(self.io, file);
+        }
+        const whole = try a.alloc(bool, ship.files.len);
+        @memset(whole, false);
+        self.raft_incoming = .{ .arena = arena, .ship = ship, .whole = whole };
+        return false;
+    }
+
+    fn raftTakePart(self: *Node, index: u64, number: usize, offset: u64, bytes: []const u8) !void {
+        const incoming = if (self.raft_incoming) |*it| it else return error.NotFound;
+        if (incoming.ship.index != index or number >= incoming.ship.files.len) return error.NotFound;
+        const one = incoming.ship.files[number];
+        if (offset > one.size or bytes.len > one.size - offset) return error.InvalidParameter;
+        var buf: [320]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, incoming_dir ++ "/{s}", .{one.path});
+        const file = try self.dir.createFile(self.io, path, .{ .read = true, .truncate = offset == 0 });
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, bytes, offset);
+        if (offset + bytes.len < one.size) return;
+        try search.power.syncFile(self.io, file);
+        const hash = try search.snapshot.hashFile(self.io, self.dir, path);
+        if (hash.size != one.size or !std.mem.eql(u8, &std.fmt.bytesToHex(hash.sha256, .lower), one.sha256)) return error.InvalidBody;
+        incoming.whole[number] = true;
+    }
+
+    /// Takes up a shipment that has come in whole, in the place of all this node had.
+    fn raftTakeUp(self: *Node, index: u64) !void {
+        const io = self.io;
+        const incoming = if (self.raft_incoming) |*it| it else return error.NotFound;
+        if (incoming.ship.index != index) return error.NotFound;
+        for (incoming.whole) |whole| if (!whole) return error.NotFound;
+        defer self.raftForgetIncoming();
+        const a = incoming.arena.allocator();
+        const ship = incoming.ship;
+
+        self.raft_apply_lock.lockUncancelable(io);
+        defer self.raft_apply_lock.unlock(io);
+        // Until it is done nothing is applied, and a node that is stopped in the middle goes
+        // on with it when it starts: once the manifest has this name, all of it is there. The
+        // manifest goes when another shipment comes, so there has to be a mark besides it
+        // before anything here is taken away.
+        try self.raftMark();
+        self.raft_resync.store(true, .release);
+        try self.dir.rename(incoming_part, self.dir, incoming_whole, io);
+        self.syncPath(incoming_dir);
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            var names: std.ArrayList([]const u8) = .empty;
+            var all = self.namespaces.keyIterator();
+            while (all.next()) |name| try names.append(a, try a.dupe(u8, name.*));
+            var hashes: std.ArrayList([32]u8) = .empty;
+            var each = self.keys.keyIterator();
+            while (each.next()) |hash| try hashes.append(a, hash.*);
+            for (hashes.items) |hash| self.removeKey(hash);
+            for (names.items) |name| self.freeNamespace(self.namespaces.fetchRemove(name).?.value, true);
+            try self.raftPlace(a, ship, names.items);
+            try self.loadState(a, ship.state);
+            var there = self.namespaces.valueIterator();
+            while (there.next()) |ns| if (ns.*.damaged.count() > 0) return error.CorruptCollection;
+        }
+        {
+            self.raft_lock.lockUncancelable(io);
+            defer self.raft_lock.unlock(io);
+            self.raft_node.adoptSnapshot(ship.index, ship.term);
+            // It may have been further, and lost what it had.
+            self.raft_node.last_applied = ship.index;
+            try self.raft_node.save(io, self.dir);
+        }
+        try self.raft_applied.?.reset(ship.index);
+        self.raft_applied_durable.store(ship.index, .release);
+        self.raft_state_unsaved = false;
+        self.dir.deleteFile(io, incoming_whole) catch {};
+        self.raftUnmark();
+        search.power.syncDir(io, self.dir);
+        self.dir.deleteTree(io, incoming_dir) catch {};
+        self.raft_stall.store(0, .release);
+        self.raft_unsettled.store(0, .release);
+        self.raft_resync.store(false, .release);
+        self.raftResolve(ship.index, null, .lost);
+        poke(&self.raft_commit);
+    }
+
+    /// Puts the files of a shipment where they belong, and nothing else is left there. What
+    /// came in stays as it is, so that this can be done again.
+    fn raftPlace(self: *Node, a: Allocator, ship: Shipment, before: []const []const u8) !void {
+        const io = self.io;
+        for (before) |name| try self.dir.deleteTree(io, name);
+        const saved = std.json.parseFromSliceLeaky(Saved, a, ship.state, .{ .ignore_unknown_fields = true }) catch return error.InvalidBody;
+        for (saved.namespaces) |ns| {
+            if (!validName(ns.name)) return error.InvalidBody;
+            try self.dir.deleteTree(io, ns.name);
+            try self.dir.createDirPath(io, ns.name);
+        }
+        for (ship.files) |file| {
+            const from = try std.fmt.allocPrint(a, incoming_dir ++ "/{s}", .{file.path});
+            const under = std.fs.path.dirname(file.path).?;
+            try self.dir.createDirPath(io, under);
+            // What is never written again can be the same file; the rest must be its own.
+            if (std.mem.endsWith(u8, file.path, ".zseg") or std.mem.endsWith(u8, file.path, ".ids"))
+                try search.snapshot.linkOrCopy(io, self.dir, from, self.dir, file.path, true)
+            else
+                _ = try search.snapshot.copyFile(io, self.dir, from, self.dir, file.path, true);
+        }
+        for (ship.files) |file| if (std.mem.endsWith(u8, file.path, "/MANIFEST")) self.syncPath(std.fs.path.dirname(file.path).?);
+        for (saved.namespaces) |ns| self.syncPath(ns.name);
+        try self.writeStateFile(ship.state);
+    }
+
+    fn syncPath(self: *Node, path: []const u8) void {
+        var dir = self.dir.openDir(self.io, path, .{}) catch return;
+        defer dir.close(self.io);
+        search.power.syncDir(self.io, dir);
+    }
+
+    /// Notes that this node has lost some of what it had, for as long as it takes to be sent
+    /// all of it again, and over restarts: if that cannot be written down now, it is tried
+    /// again by `applyRaftCommitted`.
+    fn raftNeedAll(self: *Node) void {
+        // By itself it goes on with what is left, as a node of no cluster does.
+        if (self.raftAlone()) return;
+        self.raft_resync.store(true, .release);
+        self.raftMark() catch |err| raftSay("raft_resync_not_noted", err, 0);
+    }
+
+    /// Writes down that what is here is not to be relied on.
+    fn raftMark(self: *Node) !void {
+        if (self.raft_marked) return;
+        const file = try self.dir.createFile(self.io, resync_name, .{});
+        defer file.close(self.io);
+        try search.power.syncFile(self.io, file);
+        search.power.syncDir(self.io, self.dir);
+        self.raft_marked = true;
+    }
+
+    /// The other way about. If the file stays, all is sent once more after a restart.
+    fn raftUnmark(self: *Node) void {
+        self.raft_marked = false;
+        self.dir.deleteFile(self.io, resync_name) catch {};
+    }
+
+    /// Reads what this node kept of the cluster, before anything else of it is read.
+    fn raftOpen(self: *Node, a: Allocator) !void {
+        const io = self.io;
+        const node = &self.raft_node;
+        try node.load(io, self.dir);
+        if (node.cut_bytes > 0) raftSay("raft_log_cut", null, node.lastLogIndex());
+        self.dir.deleteTree(io, ship_dir) catch {};
+        switch (node.found) {
+            // What there is of `raft.applied` is seen to when it is known that this is a new node.
+            .nothing => return,
+            .legacy => {
+                raftSay("raft_state_of_earlier_version", null, node.lastLogIndex());
+                self.raft_applied = try search.raft.Applied.create(io, self.dir, node.base_index);
+                try node.save(io, self.dir);
+            },
+            .state => self.raft_applied = try search.raft.Applied.open(io, self.dir) orelse return error.CorruptRaftState,
+        }
+        self.dir.deleteFile(io, search.raft.legacy_name) catch {};
+        if (self.dir.readFileAlloc(io, incoming_whole, a, .unlimited)) |manifest| {
+            const ship = std.json.parseFromSliceLeaky(Shipment, a, manifest, .{}) catch return error.CorruptRaftState;
+            if (ship.index >= node.base_index) {
+                const before: []const u8 = self.dir.readFileAlloc(io, state_name, a, .unlimited) catch "{}";
+                const saved = std.json.parseFromSliceLeaky(Saved, a, before, .{ .ignore_unknown_fields = true }) catch return error.CorruptNode;
+                var names: std.ArrayList([]const u8) = .empty;
+                for (saved.namespaces) |ns| if (validName(ns.name)) try names.append(a, ns.name);
+                try self.raftPlace(a, ship, names.items);
+                node.adoptSnapshot(ship.index, ship.term);
+                try node.save(io, self.dir);
+                try self.raft_applied.?.reset(ship.index);
+                self.raftUnmark();
+            }
+            self.dir.deleteFile(io, incoming_whole) catch {};
+            search.power.syncDir(io, self.dir);
+        } else |err| if (err != error.FileNotFound) return err;
+        self.dir.deleteTree(io, incoming_dir) catch {};
+
+        const applied = self.raft_applied.?.index;
+        if (applied < node.base_index or applied > node.lastLogIndex()) return error.CorruptRaftState;
+        node.last_applied = applied;
+        node.commit_index = @max(node.commit_index, applied);
+        self.raft_applied_durable.store(applied, .release);
+        if (self.dir.access(io, resync_name, .{})) |_| {
+            self.raft_marked = true;
+            self.raft_resync.store(true, .release);
+        } else |err| if (err != error.FileNotFound) return err;
+    }
+
+    /// Goes on from `raftOpen` when the collections are open.
+    fn raftOpened(self: *Node) !void {
+        var damaged = false;
+        var empty = self.keys.count() == 0;
+        var all = self.namespaces.valueIterator();
+        while (all.next()) |slot| {
+            const ns = slot.*;
+            if (ns.damaged.count() > 0) damaged = true;
+            if (ns.collections.count() + ns.damaged.count() + ns.aliases.count() > 0 or ns.extras != null) empty = false;
+            if (!std.mem.eql(u8, ns.name, default_namespace) or ns.max_collections + ns.max_documents + ns.searches_per_second > 0) empty = false;
+            // Whole records are kept after damage to a log, and those in it are lost.
+            var each = ns.collections.valueIterator();
+            while (each.next()) |entry| if (entry.*.collection.log_damage > 0) {
+                damaged = true;
+            };
+        }
+        if (self.raft_node.found == .nothing) {
+            // The other nodes know nothing of it, and would never be told.
+            if (!empty) return error.NotEmptyForCluster;
+            self.raft_applied = try search.raft.Applied.create(self.io, self.dir, 0);
+            try self.raft_node.save(self.io, self.dir);
+        }
+        if (damaged) self.raftNeedAll();
+    }
+
+    // -- Applying the log --
+
+    /// What came of a write that was replicated: the same on every node.
+    pub const Outcome = struct {
+        /// Why it was not done, when it was refused.
+        err: ?anyerror = null,
+        detail: ?[]const u8 = null,
+        /// There was none of that name before.
+        made: bool = false,
+        put: u64 = 0,
+        failed: u64 = 0,
+        refused: u64 = 0,
+        notes: []const u8 = "",
+        mistyped: []const u8 = "",
+        /// It is done and kept, and searches of this node do not see it yet, for this reason.
+        trouble: ?anyerror = null,
+    };
+
+    /// Someone who waits to hear what came of an entry.
+    const Waiter = struct {
+        index: u64,
+        term: u64,
+        arena: Allocator,
+        state: State = .waiting,
+
+        const State = union(enum) {
+            waiting,
+            done: Outcome,
+            /// This node could not do it. It goes on trying.
+            stuck: anyerror,
+            /// Another entry took its place, or it is not known.
+            lost,
+        };
+    };
+
+    /// Tells who waits for the entry at `index`. With no term, for that or an earlier one.
+    fn raftResolve(self: *Node, index: u64, term: ?u64, state: Waiter.State) void {
+        {
+            self.raft_wait_lock.lockUncancelable(self.io);
+            defer self.raft_wait_lock.unlock(self.io);
+            for (self.raft_waiters.items) |waiter| {
+                if (if (term == null) waiter.index > index else waiter.index != index) continue;
+                if (waiter.state == .done) continue;
+                waiter.state = if (term != null and waiter.term != term.?) .lost else state;
+                switch (waiter.state) {
+                    .done => |*outcome| {
+                        outcome.notes = waiter.arena.dupe(u8, outcome.notes) catch "";
+                        outcome.mistyped = waiter.arena.dupe(u8, outcome.mistyped) catch "";
+                        if (outcome.detail) |detail| outcome.detail = waiter.arena.dupe(u8, detail) catch null;
+                    },
+                    else => {},
+                }
+            }
+        }
+        poke(&self.raft_done);
+    }
+
+    /// Waits for what comes of an entry and stops waiting for it, until `deadline`.
+    fn raftAwait(self: *Node, waiter: *Waiter, deadline: http.io.Deadline) Waiter.State {
+        while (true) {
+            const seen = self.raft_done.load(.acquire);
+            {
+                self.raft_wait_lock.lockUncancelable(self.io);
+                defer self.raft_wait_lock.unlock(self.io);
+                if (waiter.state != .waiting or deadline.expired()) {
+                    for (self.raft_waiters.items, 0..) |one, i| if (one == waiter) {
+                        _ = self.raft_waiters.swapRemove(i);
+                        break;
+                    };
+                    return waiter.state;
+                }
+            }
+            http.io.waitAtomic(&self.raft_done, seen, .min(deadline, .fromNowMs(250)));
+        }
+    }
+
+    fn raftApplyLoop(self: *Node) void {
+        var settled_ns: u64 = 0;
+        while (!self.raft_stopping.load(.acquire)) {
+            const seen = self.raft_commit.load(.acquire);
+            self.applyRaftCommitted();
+            const now = http.io.monotonicNs();
+            if (now -| settled_ns > std.time.ns_per_s) {
+                settled_ns = now;
+                self.raftSettle();
+                self.raftDropShipment(now);
+            }
+            self.raftCompact(now);
+            http.io.waitAtomic(&self.raft_commit, seen, .fromNowMs(100));
+        }
+    }
+
+    /// Applies committed entries in the order of the log, each once. One that the request is
+    /// to blame for is refused, on every node alike, and is done with. One that this node is
+    /// to blame for is not passed over: it is tried again until it is done, nothing after it
+    /// is applied, and the node says so to all who ask it.
     fn applyRaftCommitted(self: *Node) void {
         self.raft_apply_lock.lockUncancelable(self.io);
         defer self.raft_apply_lock.unlock(self.io);
+        if (self.raft_resync.load(.acquire)) {
+            // Said when it first failed.
+            self.raftMark() catch {};
+            return;
+        }
+        if (self.raft_stall.load(.acquire) != 0 and http.io.monotonicNs() < self.raft_retry_ns) return;
 
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const a = scratch.allocator();
-
-        const Cloned = struct {
-            index: u64,
-            kind: search.raft.CommandKind,
-            namespace: []const u8,
-            collection: []const u8,
-            payload: []const u8,
-        };
-        var batch: std.ArrayList(Cloned) = .empty;
-        {
-            self.raft_lock.lockUncancelable(self.io);
-            defer self.raft_lock.unlock(self.io);
-            const committed = self.raft_node.takeCommitted();
-            if (committed.len == 0) return;
-            for (committed) |e| {
-                batch.append(a, .{
-                    .index = e.index,
-                    .kind = e.kind,
-                    .namespace = a.dupe(u8, e.namespace) catch continue,
-                    .collection = a.dupe(u8, e.collection) catch continue,
-                    .payload = a.dupe(u8, e.payload) catch continue,
-                }) catch continue;
+        while (!self.raft_stopping.load(.acquire)) {
+            const entry = blk: {
+                self.raft_lock.lockUncancelable(self.io);
+                defer self.raft_lock.unlock(self.io);
+                break :blk self.raft_node.nextCommitted() orelse return;
+            };
+            _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+            const outcome = self.applyRaftEntry(scratch.allocator(), entry) catch |err| blk: {
+                if (err == error.Unavailable and self.raftAlone()) break :blk refused(err);
+                return self.raftStuck(entry, err);
+            };
+            self.raft_applied.?.write(entry.index, self.options.sync) catch |err| return self.raftStuck(entry, err);
+            {
+                self.raft_lock.lockUncancelable(self.io);
+                defer self.raft_lock.unlock(self.io);
+                self.raft_node.markApplied(entry.index);
             }
+            self.raft_applied_durable.store(entry.index, .release);
+            self.raft_stall.store(0, .release);
+            self.raftResolve(entry.index, entry.term, .{ .done = outcome });
         }
-        var last_done: u64 = self.raft_applied_durable.load(.monotonic);
-        for (batch.items) |cmd| {
-            self.applyRaftCommand(a, cmd.kind, cmd.namespace, cmd.collection, cmd.payload);
-            if (cmd.index > last_done) last_done = cmd.index;
-        }
-        self.raft_applied_durable.store(last_done, .release);
     }
 
-    fn applyRaftCommand(self: *Node, arena: Allocator, kind: search.raft.CommandKind, ns_name: []const u8, col_name: []const u8, payload: []const u8) void {
+    fn raftStuck(self: *Node, entry: search.raft.LogEntry, err: anyerror) void {
+        if (self.raft_stall.swap(@intFromError(err), .acq_rel) != @intFromError(err)) raftSay("raft_apply_failed", err, entry.index);
+        self.raft_retry_ns = http.io.monotonicNs() + 250 * std.time.ns_per_ms;
+        switch (err) {
+            // Trying again does not mend these.
+            error.InvalidSegment, error.CorruptCollection, error.CorruptLog, error.Unavailable => self.raftNeedAll(),
+            else => {},
+        }
+        self.raftResolve(entry.index, entry.term, .{ .stuck = err });
+    }
+
+    fn raftCompact(self: *Node, now: u64) void {
+        self.raft_lock.lockUncancelable(self.io);
+        defer self.raft_lock.unlock(self.io);
+        if (self.raft_node.compactTarget()) |wanted| {
+            // A peer that is being sent a shipment goes on from there.
+            const shipped = self.raft_ship_index.load(.acquire);
+            const in_use = shipped != 0 and now -| self.raft_ship_used_ns.load(.monotonic) < ship_kept_ns;
+            const target = if (in_use and self.raft_node.logBytes() < self.raft_node.limits.log_full_bytes) @min(wanted, shipped) else wanted;
+            self.raft_node.compact(target);
+        }
+        if (self.raft_node.save(self.io, self.dir)) |_| {
+            self.raft_said_unsaved = false;
+        } else |err| if (!self.raft_said_unsaved) {
+            self.raft_said_unsaved = true;
+            raftSay("raft_not_saved", err, self.raft_node.lastLogIndex());
+        }
+    }
+
+    /// Lets go of a shipment that no peer has asked for in a while: it keeps files on disk
+    /// that merges have done away with.
+    fn raftDropShipment(self: *Node, now: u64) void {
+        if (self.raft_ship_index.load(.acquire) == 0 or now -| self.raft_ship_used_ns.load(.monotonic) < ship_kept_ns) return;
+        if (!self.raft_ship_lock.tryLock()) return;
+        defer self.raft_ship_lock.unlock(self.io);
+        self.raftUnship();
+    }
+
+    /// Tries again to show searches what is kept and could not be shown before.
+    fn raftSettle(self: *Node) void {
+        if (self.raft_unsettled.load(.acquire) == 0) return;
+        self.raft_apply_lock.lockUncancelable(self.io);
+        defer self.raft_apply_lock.unlock(self.io);
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        var left: u32 = 0;
+        var all = self.namespaces.valueIterator();
+        while (all.next()) |ns| {
+            var each = ns.*.collections.valueIterator();
+            while (each.next()) |slot| {
+                const entry = slot.*;
+                if (!entry.unsettled.load(.acquire)) continue;
+                if (entry.writer.tryLock()) {
+                    defer entry.writer.unlock(self.io);
+                    _ = self.raftFinish(entry) catch {};
+                    add(&entry.generation, 1);
+                }
+                if (entry.unsettled.load(.acquire)) left += 1;
+            }
+        }
+        self.raft_unsettled.store(left, .release);
+    }
+
+    /// Commits what was changed in a collection. Fails when it is not kept. When it is, and
+    /// only writing out a segment or showing it to searches went wrong, that is said and seen
+    /// to later: to do the write again would not help. The entry's writer is held.
+    fn raftFinish(self: *Node, entry: *Entry) !?anyerror {
+        const wrong: anyerror = blk: {
+            entry.collection.commit() catch |err| {
+                if (entry.collection.read_only or entry.collection.log.dirty()) return err;
+                break :blk err;
+            };
+            entry.collection.refresh() catch |err| break :blk err;
+            entry.unsettled.store(false, .release);
+            return null;
+        };
+        if (!entry.unsettled.swap(true, .acq_rel)) {
+            _ = self.raft_unsettled.fetchAdd(1, .acq_rel);
+            raftSay("raft_not_shown", wrong, 0);
+        }
+        return wrong;
+    }
+
+    fn refused(err: anyerror) Outcome {
+        return .{ .err = err };
+    }
+
+    /// Does what an entry says. An error is of this node, and what every node would say of the
+    /// request is in the outcome. Doing it a second time leaves things as the first did: a
+    /// node that stops before it has noted that it was done does it again.
+    fn applyRaftEntry(self: *Node, arena: Allocator, e: search.raft.LogEntry) !Outcome {
         const io = self.io;
-        switch (kind) {
-            .noop => {},
+        if (self.raft_state_unsaved) {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            try self.raftSaveState();
+        }
+        switch (e.kind) {
+            .noop => return .{},
+            .upsert_doc, .delete_doc => {
+                var room: u64 = std.math.maxInt(u64);
+                const entry = blk: {
+                    self.lock.lockSharedUncancelable(io);
+                    defer self.lock.unlockShared(io);
+                    const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                    const entry = ns.resolve(e.collection) orelse {
+                        try ns.checkWhole(e.collection);
+                        return refused(error.NotFound);
+                    };
+                    if (ns.max_documents != 0) room = ns.max_documents -| ns.documents();
+                    _ = entry.refs.fetchAdd(1, .acq_rel);
+                    break :blk entry;
+                };
+                defer entry.release();
+                entry.writer.lockUncancelable(io);
+                defer entry.writer.unlock(io);
+                defer add(&entry.generation, 1);
+                if (e.kind == .delete_doc) {
+                    const there = try entry.collection.delete(e.payload);
+                    const trouble = try self.raftFinish(entry);
+                    return if (there) .{ .trouble = trouble } else refused(error.NotFound);
+                }
+                const put = try putLines(arena, entry, e.payload, room, true);
+                const trouble = try self.raftFinish(entry);
+                return .{ .put = put.put, .failed = put.failed, .refused = put.refused, .notes = put.notes, .mistyped = try mistypedOf(arena, entry), .trouble = trouble };
+            },
+            else => {},
+        }
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        switch (e.kind) {
+            .noop, .upsert_doc, .delete_doc => unreachable,
             .create_collection => {
-                const new = std.json.parseFromSliceLeaky(Call.NewCollection, arena, payload, .{ .ignore_unknown_fields = true }) catch return;
-                const specs = arena.alloc(search.columns.Spec, new.columns.len) catch return;
-                for (specs, new.columns) |*spec, column| {
-                    const col_kind = std.meta.stringToEnum(search.columns.Kind, column.type) orelse return;
-                    spec.* = .{ .name = column.name, .kind = col_kind };
-                }
-                const vec_specs = arena.alloc(search.vector.Spec, new.vectors.len) catch return;
-                for (vec_specs, new.vectors) |*vspec, v| {
-                    const metric = std.meta.stringToEnum(search.vector.Metric, v.metric) orelse return;
-                    const quant = std.meta.stringToEnum(search.vector.Quantization, v.quantization) orelse return;
-                    vspec.* = .{ .name = v.name, .dims = v.dims, .metric = metric, .quantization = quant, .m = v.m, .ef_construction = v.ef_construction };
-                    vspec.validate() catch return;
-                }
-                const split = std.meta.stringToEnum(search.analysis.Split, new.text.split) orelse return;
-                const stem = search.stemmer.Language.parse(new.text.stem) orelse return;
-                const schema = search.collection.Schema{
-                    .id = new.id,
-                    .fields = new.fields,
-                    .columns = specs,
-                    .vectors = vec_specs,
-                    .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem, .cjk_bigrams = new.text.cjk_bigrams },
+                var detail: ?[]const u8 = null;
+                const new = parsePayload(Call.NewCollection, arena, e.payload) catch |err| return ofPayload(err);
+                const schema = Call.schemaOf(arena, new, &detail) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return .{ .err = err, .detail = detail },
                 };
-                self.lock.lockUncancelable(io);
-                defer self.lock.unlock(io);
-                const namespace = self.namespaces.get(ns_name) orelse (self.addNamespace(ns_name) catch return);
-                if (namespace.collections.contains(col_name) or namespace.damaged.contains(col_name) or namespace.clash(col_name) != null) return;
-                var dir = self.dir.openDir(io, namespace.name, .{}) catch return;
-                defer dir.close(io);
-                dir.deleteTree(io, col_name) catch {};
-                var collection = Collection.create(self.gpa, io, dir, col_name, schema, .{ .sync = self.options.sync }) catch return;
-                _ = self.addEntry(namespace, col_name, collection) catch {
-                    collection.close();
-                    return;
-                };
+                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                if (!validName(e.collection)) return refused(error.InvalidName);
+                try ns.checkWhole(e.collection);
+                if (ns.collections.contains(e.collection) or ns.aliases.contains(e.collection)) return refused(error.Exists);
+                if (ns.clash(e.collection)) |other| return .{ .err = error.Exists, .detail = try std.fmt.allocPrint(arena, "There is a collection `{s}`, and a name must differ in more than its capitals.", .{other}) };
+                if (ns.max_collections != 0 and ns.collections.count() >= ns.max_collections) return refused(error.QuotaExceeded);
+                try self.makeCollection(ns, e.collection, schema);
+                return .{ .made = true };
             },
             .drop_collection => {
-                self.lock.lockUncancelable(io);
-                defer self.lock.unlock(io);
-                const namespace = self.namespaces.get(ns_name) orelse return;
-                const removed = namespace.collections.fetchRemove(col_name) orelse return;
-                self.retireEntryLocked(removed.value);
-            },
-            .upsert_doc => {
-                const entry = blk: {
-                    self.lock.lockSharedUncancelable(io);
-                    defer self.lock.unlockShared(io);
-                    const ns = self.namespaces.get(ns_name) orelse return;
-                    const resolved = ns.resolve(col_name) orelse return;
-                    _ = resolved.refs.fetchAdd(1, .acq_rel);
-                    break :blk resolved;
-                };
-                defer entry.release();
-                entry.writer.lockUncancelable(io);
-                defer entry.writer.unlock(io);
-                if (entry.dropped.load(.acquire)) return;
-                var batch = entry.collection.beginBatch();
-                defer batch.end();
-                var lines = std.mem.splitScalar(u8, payload, '\n');
-                while (lines.next()) |raw| {
-                    const line = std.mem.trim(u8, raw, " \t\r");
-                    if (line.len == 0) continue;
-                    batch.put(line) catch {};
-                }
-                batch.end();
-                entry.collection.commit() catch {};
-                entry.collection.refresh() catch {};
-                add(&entry.generation, 1);
-            },
-            .delete_doc => {
-                const entry = blk: {
-                    self.lock.lockSharedUncancelable(io);
-                    defer self.lock.unlockShared(io);
-                    const ns = self.namespaces.get(ns_name) orelse return;
-                    const resolved = ns.resolve(col_name) orelse return;
-                    _ = resolved.refs.fetchAdd(1, .acq_rel);
-                    break :blk resolved;
-                };
-                defer entry.release();
-                entry.writer.lockUncancelable(io);
-                defer entry.writer.unlock(io);
-                if (entry.dropped.load(.acquire)) return;
-                _ = entry.collection.delete(payload) catch {};
-                entry.collection.commit() catch {};
-                entry.collection.refresh() catch {};
-                add(&entry.generation, 1);
+                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                try ns.checkWhole(e.collection);
+                if (!ns.collections.contains(e.collection)) return refused(error.NotFound);
+                // First, so that no start in between finds them pointing at nothing.
+                if (try self.dropAliasesTo(arena, ns, e.collection)) try self.raftSaveState();
+                // Were it left under its name, it would be back after a restart, here only.
+                try self.setAside(ns.collections.get(e.collection).?);
+                self.retireEntryLocked(ns.collections.fetchRemove(e.collection).?.value);
+                if (self.options.sync) self.syncPath(ns.name);
+                return .{};
             },
             .set_alias => {
-                self.lock.lockUncancelable(io);
-                defer self.lock.unlock(io);
-                const ns = self.namespaces.get(ns_name) orelse return;
-                self.setAlias(ns, col_name, payload) catch return;
-                self.save() catch {};
+                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                if (!validName(e.collection)) return refused(error.InvalidName);
+                if (ns.collections.contains(e.collection)) return refused(error.Exists);
+                try ns.checkWhole(e.collection);
+                try ns.checkWhole(e.payload);
+                if (!ns.collections.contains(e.payload)) return refused(error.NotFound);
+                try self.setAlias(ns, e.collection, e.payload);
+                try self.raftSaveState();
+                return .{};
             },
             .delete_alias => {
-                self.lock.lockUncancelable(io);
-                defer self.lock.unlock(io);
-                const ns = self.namespaces.get(ns_name) orelse return;
-                if (ns.aliases.fetchRemove(col_name)) |pair| {
-                    self.gpa.free(pair.key);
-                    self.gpa.free(pair.value);
-                    self.save() catch {};
+                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                const pair = ns.aliases.fetchRemove(e.collection) orelse return refused(error.NotFound);
+                self.gpa.free(pair.key);
+                self.gpa.free(pair.value);
+                try self.raftSaveState();
+                return .{};
+            },
+            .put_namespace => {
+                const new = parsePayload(Call.NewNamespace, arena, e.payload) catch |err| return ofPayload(err);
+                if (!validName(e.namespace)) return refused(error.InvalidName);
+                const made = !self.namespaces.contains(e.namespace);
+                if (made) {
+                    var others = self.namespaces.keyIterator();
+                    while (others.next()) |other| if (clashes(e.namespace, other.*)) {
+                        return .{ .err = error.Exists, .detail = try std.fmt.allocPrint(arena, "There is a namespace `{s}`, and a name must differ in more than its capitals.", .{other.*}) };
+                    };
                 }
+                const ns = self.namespaces.get(e.namespace) orelse try self.addNamespace(e.namespace);
+                ns.max_collections = new.max_collections;
+                ns.max_documents = new.max_documents;
+                ns.searches_per_second = new.searches_per_second;
+                try self.raftSaveState();
+                return .{ .made = made };
+            },
+            .drop_namespace => {
+                if (std.mem.eql(u8, e.namespace, default_namespace)) return refused(error.Forbidden);
+                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                if (ns.damaged.count() > 0) return error.Unavailable;
+                try self.dropNamespaceLocked(arena, e.namespace);
+                try self.raftSaveState();
+                return .{};
+            },
+            .put_key => {
+                const new = parsePayload(NewClusterKey, arena, e.payload) catch |err| return ofPayload(err);
+                const role = std.meta.stringToEnum(Role, new.role) orelse return refused(error.InvalidBody);
+                var hash: [32]u8 = undefined;
+                if (new.hash.len != 64 or new.id.len == 0) return refused(error.InvalidBody);
+                _ = std.fmt.hexToBytes(&hash, new.hash) catch return refused(error.InvalidBody);
+                if (!self.namespaces.contains(new.namespace)) return refused(error.NotFound);
+                if (!self.keys.contains(hash)) {
+                    if (self.keys_by_id.contains(new.id)) return refused(error.Exists);
+                    _ = try self.addKey(new.id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
+                }
+                try self.raftSaveState();
+                return .{ .made = true };
+            },
+            .drop_key => {
+                const key = self.keys_by_id.get(e.collection) orelse return refused(error.NotFound);
+                self.removeKey(key.hash);
+                try self.raftSaveState();
+                return .{};
             },
         }
+    }
+
+    const NewClusterKey = struct { id: []const u8, hash: []const u8, namespace: []const u8, role: []const u8, collections: []const u8, searches_per_second: u32 = 0, description: []const u8 = "" };
+
+    fn parsePayload(comptime T: type, arena: Allocator, payload: []const u8) error{ OutOfMemory, InvalidBody }!T {
+        return std.json.parseFromSliceLeaky(T, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidBody,
+        };
+    }
+
+    fn ofPayload(err: error{ OutOfMemory, InvalidBody }) error{OutOfMemory}!Outcome {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidBody => refused(error.InvalidBody),
+        };
+    }
+
+    /// Writes down the namespaces, aliases and keys. If that fails it is done before the next
+    /// entry is applied, whatever that is.
+    fn raftSaveState(self: *Node) !void {
+        self.raft_state_unsaved = true;
+        try self.save();
+        self.raft_state_unsaved = false;
+    }
+
+    // -- What the API does with or without other nodes. The lock is held alone. --
+
+    fn makeCollection(self: *Node, ns: *Namespace, name: []const u8, schema: search.collection.Schema) !void {
+        const io = self.io;
+        var dir = try self.dir.openDir(io, ns.name, .{});
+        defer dir.close(io);
+        // What a dropped collection of this name may have left, if it was still being read.
+        dir.deleteTree(io, name) catch {};
+        var collection = try Collection.create(self.gpa, io, dir, name, schema, .{ .sync = self.options.sync });
+        errdefer {
+            collection.close();
+            dir.deleteTree(io, name) catch {};
+        }
+        _ = try self.addEntry(ns, name, collection);
+    }
+
+    /// Whether there were any.
+    fn dropAliasesTo(self: *Node, arena: Allocator, ns: *Namespace, name: []const u8) !bool {
+        var gone: std.ArrayList([]const u8) = .empty;
+        var all = ns.aliases.iterator();
+        while (all.next()) |alias| {
+            if (std.mem.eql(u8, alias.value_ptr.*, name)) try gone.append(arena, alias.key_ptr.*);
+        }
+        for (gone.items) |alias| {
+            const pair = ns.aliases.fetchRemove(alias).?;
+            self.gpa.free(pair.key);
+            self.gpa.free(pair.value);
+        }
+        return gone.items.len > 0;
+    }
+
+    /// Its keys go with it, and its collections. What is left is to be saved.
+    fn dropNamespaceLocked(self: *Node, arena: Allocator, name: []const u8) !void {
+        var gone: std.ArrayList([32]u8) = .empty;
+        var all = self.keys.valueIterator();
+        while (all.next()) |slot| {
+            if (std.mem.eql(u8, slot.*.namespace, name)) try gone.append(arena, slot.*.hash);
+        }
+        for (gone.items) |hash| self.removeKey(hash);
+        self.freeNamespace(self.namespaces.fetchRemove(name).?.value, true);
+    }
+
+    const Put = struct { put: u64 = 0, failed: u64 = 0, refused: u64 = 0, notes: []const u8 = "", mistyped: []const u8 = "" };
+
+    /// Of the documents put last, those that are kept and cannot be found by one of their
+    /// values. Known when they have been refreshed. The entry's writer is held.
+    fn mistypedOf(arena: Allocator, entry: *Entry) ![]const u8 {
+        const misfits = &entry.collection.misfits;
+        if (misfits.values == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, ",\"mistyped\":{{\"values\":{d},\"in\":[", .{misfits.values});
+        for (misfits.some[0..misfits.count], 0..) |*one, at| {
+            if (at > 0) try out.append(arena, ',');
+            try out.print(arena, "{{\"id\":{s},\"field\":{s}}}", .{
+                try std.json.Stringify.valueAlloc(arena, @as([]const u8, one.id[0..one.id_len]), .{}),
+                try std.json.Stringify.valueAlloc(arena, one.column, .{}),
+            });
+        }
+        try out.appendSlice(arena, "]}");
+        return out.items;
+    }
+
+    /// Puts documents, one a line, and says of each that could not be put why. With `strict`
+    /// it gives up at a failure that is not the document's own. The entry's writer is held.
+    fn putLines(arena: Allocator, entry: *Entry, body: []const u8, room: u64, strict: bool) !Put {
+        var out = Put{};
+        var notes: std.ArrayList(u8) = .empty;
+        entry.collection.misfits.forget();
+        var batch = entry.collection.beginBatch();
+        batch.room = room;
+        defer batch.end();
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        var number: usize = 0;
+        while (lines.next()) |raw| {
+            number += 1;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            const err = if (batch.put(line)) |_| {
+                out.put += 1;
+                continue;
+            } else |err| err;
+            switch (err) {
+                error.OutOfMemory => return err,
+                error.QuotaExceeded => {
+                    out.refused += 1;
+                    continue;
+                },
+                // Of the document alone, and so the same wherever it is put.
+                error.NoId, error.NotAnObject, error.TooDeep, error.RecordTooLong => {},
+                else => if (strict) return err,
+            }
+            out.failed += 1;
+            if (out.failed <= 20) {
+                if (notes.items.len > 0) try notes.append(arena, ',');
+                try notes.print(arena, "{{\"line\":{d},\"error\":\"{s}\"}}", .{ number, @errorName(err) });
+            }
+        }
+        out.notes = notes.items;
+        return out;
     }
 };
 
@@ -2354,20 +3277,35 @@ pub const Call = struct {
                         self.res.status = 503;
                         return text(self.res, "{\"ready\":false,\"reason\":\"no_raft_leader\"}\n");
                     }
+                    const reason: ?[]const u8 = if (self.node.raft_resync.load(.acquire))
+                        "raft_resync"
+                    else if (self.node.raft_stall.load(.acquire) != 0)
+                        "raft_apply_failed"
+                    else if (self.node.raft_unsettled.load(.acquire) != 0)
+                        "raft_not_shown"
+                    else
+                        null;
+                    if (reason) |it| {
+                        self.res.status = 503;
+                        return print(self.res, "{{\"ready\":false,\"reason\":\"{s}\"}}\n", .{it});
+                    }
                 }
                 return text(self.res, "{\"ready\":true}\n");
             }
             if (path.len == 1 and std.mem.eql(u8, path[0], "metrics")) return self.metrics();
             if (path.len >= 1 and std.mem.eql(u8, path[0], "keys") and meilisearch.wantsKeys(self, path[1..])) {
                 self.as_meilisearch = true;
+                try self.onlyHere();
                 return meilisearch.route(self, path);
             }
             if (path.len >= 1 and meilisearch.handles(path[0])) {
                 self.as_meilisearch = true;
+                try self.onlyHere();
                 return meilisearch.route(self, path);
             }
             if (path.len >= 1 and typesense.handles(path[0])) {
                 self.as_typesense = true;
+                try self.onlyHere();
                 return typesense.route(self, path);
             }
             return error.NotFound;
@@ -2427,6 +3365,11 @@ pub const Call = struct {
             else => error.MethodNotAllowed,
         };
         return error.NotFound;
+    }
+
+    /// Refuses a write that only this node would know of, when there are others.
+    fn onlyHere(self: *Call) !void {
+        if (self.node.raft_node.enabled() and Node.changes(self.req)) return error.NotReplicated;
     }
 
     /// The actions of which a key made for certain ones must have one, for a request: the
@@ -2779,14 +3722,13 @@ pub const Call = struct {
         return error.Exists;
     }
 
-    fn createCollection(self: *Call, name: []const u8) !void {
-        if (!validName(name)) return error.InvalidName;
-        const new = try self.body(NewCollection);
+    /// The schema a request for a new collection describes, or why it is none.
+    fn schemaOf(arena: Allocator, new: NewCollection, detail: *?[]const u8) !search.collection.Schema {
         if (new.fields.len == 0 or new.id.len == 0) return error.InvalidBody;
-        const specs = try self.arena.alloc(search.columns.Spec, new.columns.len);
+        const specs = try arena.alloc(search.columns.Spec, new.columns.len);
         for (specs, new.columns, 0..) |*spec, column, at| {
             const kind = std.meta.stringToEnum(search.columns.Kind, column.type) orelse {
-                self.detail = "A column's type is one of int, float, keyword and geo.";
+                detail.* = "A column's type is one of int, float, keyword and geo.";
                 return error.InvalidBody;
             };
             for (new.columns[0..at]) |earlier| {
@@ -2795,7 +3737,7 @@ pub const Call = struct {
             if (column.name.len == 0) return error.InvalidBody;
             spec.* = .{ .name = column.name, .kind = kind };
         }
-        const vec_specs = try self.arena.alloc(search.vector.Spec, new.vectors.len);
+        const vec_specs = try arena.alloc(search.vector.Spec, new.vectors.len);
         for (vec_specs, new.vectors, 0..) |*vspec, v, at| {
             if (v.name.len == 0 or v.dims == 0) return error.InvalidBody;
             for (new.vectors[0..at]) |earlier| {
@@ -2822,6 +3764,13 @@ pub const Call = struct {
             .vectors = vec_specs,
             .text = .{ .split = split, .separators = new.text.separators, .index_symbols = new.text.symbols, .stem = stem, .cjk_bigrams = new.text.cjk_bigrams },
         };
+        try schema.checkNames();
+        return schema;
+    }
+
+    fn createCollection(self: *Call, name: []const u8) !void {
+        if (!validName(name)) return error.InvalidName;
+        const schema = try schemaOf(self.arena, try self.body(NewCollection), &self.detail);
 
         const node = self.node;
         const io = node.io;
@@ -2833,9 +3782,9 @@ pub const Call = struct {
                 if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
                 break :blk access.namespace;
             };
-            switch (try self.raftForwardOrPropose(.create_collection, ns_name, name, self.req.body)) {
+            switch (try self.replicate(.create_collection, ns_name, name, self.req.body)) {
                 .forwarded => return,
-                .committed => {
+                .applied => {
                     self.res.status = 201;
                     try text(self.res, "{\"name\":");
                     try string(self.res, name);
@@ -2855,16 +3804,7 @@ pub const Call = struct {
         if (namespace.collections.contains(name) or namespace.aliases.contains(name)) return error.Exists;
         try self.checkCase(namespace, name);
         if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
-        var dir = try node.dir.openDir(io, namespace.name, .{});
-        defer dir.close(io);
-        // What a dropped collection of this name may have left, if it was still being read.
-        dir.deleteTree(io, name) catch {};
-        var collection = try Collection.create(node.gpa, io, dir, name, schema, .{ .sync = node.options.sync });
-        errdefer {
-            collection.close();
-            dir.deleteTree(io, name) catch {};
-        }
-        _ = try node.addEntry(namespace, name, collection);
+        try node.makeCollection(namespace, name, schema);
         self.res.status = 201;
         try text(self.res, "{\"name\":");
         try string(self.res, name);
@@ -2918,42 +3858,52 @@ pub const Call = struct {
 
     // ---- Multi-Writer Raft Consensus (/v1/raft/*) ----
 
-    const RaftOutcome = enum { standalone, forwarded, committed };
+    const RaftOutcome = union(enum) {
+        /// This node is by itself: the caller does what is to be done.
+        standalone,
+        /// The leader was asked, and has answered.
+        forwarded,
+        /// Most of the cluster has it, and this node has done it.
+        applied: Node.Outcome,
+    };
 
-    /// When Raft consensus is enabled on this node:
-    /// - Followers transparently forward the HTTP write to the current leader and copy its response.
-    /// - The leader appends to its Raft log, replicates until a quorum commits, and applies locally.
-    fn raftForwardOrPropose(
-        self: *Call,
-        kind: search.raft.CommandKind,
-        ns_name: []const u8,
-        col_name: []const u8,
-        payload: []const u8,
-    ) !RaftOutcome {
+    /// On a node of a cluster, has a write done by all of it: a follower passes the request on
+    /// to the leader and copies its answer, and the leader puts it in the log, waits until most
+    /// nodes have it, and until it has been applied here. What the outcome says went wrong is
+    /// an error, as when a node by itself does the write.
+    fn replicate(self: *Call, kind: search.raft.CommandKind, ns_name: []const u8, col_name: []const u8, payload: []const u8) !RaftOutcome {
         const node = self.node;
         if (!node.raft_node.enabled()) return .standalone;
         const io = node.io;
+        const deadline = http.io.Deadline.fromNowMs(node.options.write_wait_ms);
 
-        var target_idx: u64 = 0;
-        var quorum: usize = 1;
+        var waiter = Node.Waiter{ .index = 0, .term = 0, .arena = self.arena };
         var forward_url: ?[]const u8 = null;
         {
             node.raft_lock.lockUncancelable(io);
             defer node.raft_lock.unlock(io);
             if (node.raft_node.role == .leader) {
-                target_idx = try node.raft_node.propose(kind, ns_name, col_name, payload);
-                try node.raft_node.save(io, node.dir);
-                quorum = node.raft_node.quorumSize();
+                if (node.raftBroken()) |err| return self.notApplied(err, "Nothing was written.");
+                node.raft_wait_lock.lockUncancelable(io);
+                defer node.raft_wait_lock.unlock(io);
+                try node.raft_waiters.ensureUnusedCapacity(node.gpa, 1);
+                node.raftAppendLocked(kind, ns_name, col_name, payload) catch |err| {
+                    if (err == error.BodyTooLarge) self.detail = try std.fmt.allocPrint(self.arena, "One write to a cluster is at most {d} bytes: send it in parts.", .{node.raft_node.limits.max_entry_bytes});
+                    return err;
+                };
+                waiter.index = node.raft_node.lastLogIndex();
+                waiter.term = node.raft_node.current_term;
+                node.raft_waiters.appendAssumeCapacity(&waiter);
             } else {
-                const lurl = node.raft_node.leaderUrl() orelse return error.Busy;
+                const lurl = node.raft_node.leaderUrl() orelse return error.NoLeader;
                 forward_url = try self.arena.dupe(u8, lurl);
             }
         }
 
         if (forward_url) |lurl| {
             // Prevent infinite forwarding loops when leadership shifts mid-flight.
-            if (self.req.header("X-Raft-Forwarded") != null) return error.Busy;
-            const addr = Node.parsePeerUrl(lurl) orelse return error.Busy;
+            if (self.req.header("X-Raft-Forwarded") != null) return error.NoLeader;
+            const addr = Node.parsePeerUrl(lurl) orelse return error.NoLeader;
             const ah = self.authHeaders();
             const auth_hdr = if (ah.token) |tok|
                 try std.fmt.allocPrint(self.arena, "Bearer {s}", .{tok})
@@ -2969,33 +3919,138 @@ pub const Call = struct {
                 ah.namespace,
                 ct,
                 self.req.body,
-                @intCast(@min(node.options.write_wait_ms, 30_000)),
+                // Longer than the leader waits, so that it is the one to say what came of it.
+                @intCast(@min(node.options.write_wait_ms + 2000 + self.req.body.len / 4000, 600_000)),
                 true,
-            ) catch return error.Busy;
+            ) catch |err| return switch (err) {
+                error.ConnectionRefused, error.ConnectionTimedOut => error.NoLeader,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Unconfirmed,
+            };
             self.res.status = resp.status;
             try text(self.res, resp.body);
             return .forwarded;
         }
 
-        if (quorum > 1) {
-            const deadline = http.io.Deadline.fromNowMs(node.options.write_wait_ms);
-            while (true) {
-                node.raftReplicateRound();
-                var committed = false;
-                var still_leader = false;
-                {
-                    node.raft_lock.lockUncancelable(io);
-                    defer node.raft_lock.unlock(io);
-                    committed = node.raft_node.commit_index >= target_idx;
-                    still_leader = node.raft_node.role == .leader;
+        switch (node.raftAwait(&waiter, deadline)) {
+            .waiting, .lost => return error.Unconfirmed,
+            .stuck => |err| return self.notApplied(err, "The write is in the cluster's log, and the other nodes may have done it."),
+            .done => |done| {
+                if (done.err) |err| {
+                    self.detail = done.detail;
+                    return err;
                 }
-                if (committed) break;
-                if (!still_leader or deadline.expired()) return error.Busy;
-                http.io.sleepMs(5);
-            }
+                if (done.trouble) |err| return self.notApplied(err, "The write is done and kept, but searches of this node do not see it yet.");
+                return .{ .applied = done };
+            },
         }
-        node.applyRaftCommitted();
-        return .committed;
+    }
+
+    fn notApplied(self: *Call, err: anyerror, what: []const u8) error{ NotApplied, OutOfMemory } {
+        self.detail = try std.fmt.allocPrint(self.arena, "This node cannot do what the cluster's log says: {s}. {s}", .{ @errorName(err), what });
+        return error.NotApplied;
+    }
+
+    /// Waits until this node has applied all that was committed before now, having made sure
+    /// that it still is the leader and so knows of all of it.
+    fn catchUp(self: *Call) !void {
+        const node = self.node;
+        const asked_ns = http.io.monotonicNs();
+        const deadline = http.io.Deadline.fromNowMs(node.options.write_wait_ms);
+        var upto: ?u64 = null;
+        Node.poke(&node.raft_beat);
+        while (true) {
+            {
+                node.raft_lock.lockUncancelable(node.io);
+                defer node.raft_lock.unlock(node.io);
+                const raft = &node.raft_node;
+                if (raft.role != .leader) {
+                    self.detail = "Only the leader answers with `consistency=linearizable`, and this node is not it. See /v1/raft/status.";
+                    return error.NoLeader;
+                }
+                // Before it has committed something of its own a leader does not know how far
+                // the one before it had come.
+                if (upto == null and (raft.quorumSize() == 1 or raft.termAt(raft.commit_index) == raft.current_term)) upto = raft.commit_index;
+                if (upto) |index| if (raft.heardSince(asked_ns) and node.raft_applied_durable.load(.acquire) >= index) return;
+            }
+            if (node.raftBroken()) |err| return self.notApplied(err, "");
+            if (deadline.expired()) return error.Unconfirmed;
+            http.io.sleepMs(2);
+        }
+    }
+
+    fn raftStatus(self: *Call) !void {
+        const node = self.node;
+        const res = self.res;
+        node.raft_lock.lockUncancelable(node.io);
+        defer node.raft_lock.unlock(node.io);
+        const st = node.raft_node.status();
+        try print(res, "{{\"enabled\":{},\"node_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":", .{
+            st.enabled, st.node_id, @tagName(st.role), st.term,
+        });
+        if (st.leader_id) |lid| try print(res, "{d}", .{lid}) else try text(res, "null");
+        try text(res, ",\"leader_url\":");
+        if (st.leader_url) |lurl| try string(res, lurl) else try text(res, "null");
+        try print(res, ",\"commit_index\":{d},\"last_applied\":{d},\"base_index\":{d},\"log_len\":{d},\"quorum_size\":{d},\"peer_count\":{d},\"resync\":{},\"error\":", .{
+            st.commit_index, st.last_applied, st.base_index, st.log_len, st.quorum_size, st.peer_count, node.raft_resync.load(.acquire),
+        });
+        if (node.raftBroken()) |err| try print(res, "\"{s}\"", .{@errorName(err)}) else try text(res, "null");
+        // Only the leader knows how the others are.
+        if (st.role == .leader) {
+            try text(res, ",\"peers\":[");
+            var first = true;
+            for (node.raft_node.peers.items) |p| {
+                if (p.id == st.node_id) continue;
+                if (!first) try text(res, ",");
+                first = false;
+                const now = http.io.monotonicNs();
+                try print(res, "{{\"id\":{d},\"learner\":{},\"match_index\":{d},\"applied\":{d},\"resync\":{},\"answered_ms_ago\":", .{ p.id, p.is_learner, p.match_index, p.applied, p.resync });
+                if (p.last_ack_ns == 0) try text(res, "null") else try print(res, "{d}", .{(now -| p.last_ack_ns) / std.time.ns_per_ms});
+                if (p.trouble) |err| try print(res, ",\"error\":\"{s}\"}}", .{@errorName(err)}) else try text(res, ",\"error\":null}");
+            }
+            try text(res, "]");
+        }
+        try text(res, "}\n");
+    }
+
+    fn numberOf(self: *Call, name: []const u8) !u64 {
+        for (self.req.query) |one| {
+            if (std.mem.eql(u8, one.key, name)) return std.fmt.parseInt(u64, one.value, 10) catch error.InvalidParameter;
+        }
+        return error.InvalidParameter;
+    }
+
+    /// One of the messages a node that is far behind is sent. See `Node.raftShip`.
+    fn raftSnapshot(self: *Call, action: []const u8) !void {
+        const node = self.node;
+        const io = node.io;
+        const term = try self.numberOf("term");
+        const index = try self.numberOf("index");
+        // One at a time: the last may still be at work when its sender has given up on it.
+        if (!node.raft_incoming_lock.tryLock()) return error.Busy;
+        defer node.raft_incoming_lock.unlock(io);
+        {
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
+            const heard = node.raft_node.hearLeader(term, try self.numberOf("leader"));
+            try node.raft_node.save(io, node.dir);
+            if (!heard) return print(self.res, "{{\"term\":{d},\"success\":false}}\n", .{node.raft_node.current_term});
+        }
+        node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
+        var done = false;
+        if (std.mem.eql(u8, action, "snapshot")) {
+            done = try node.raftOffered(self.req.body, index);
+        } else if (std.mem.eql(u8, action, "snapshot-part")) {
+            try node.raftTakePart(index, std.math.cast(usize, try self.numberOf("file")) orelse return error.InvalidParameter, try self.numberOf("offset"), self.req.body);
+        } else if (std.mem.eql(u8, action, "snapshot-done")) {
+            node.raftTakeUp(index) catch |err| {
+                Node.raftSay("raft_snapshot_failed", err, index);
+                return err;
+            };
+            done = true;
+        } else return error.NotFound;
+        node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
+        try print(self.res, "{{\"term\":{d},\"success\":true,\"done\":{},\"match_index\":{d}}}\n", .{ term, done, if (done) index else 0 });
     }
 
     fn raftRoutes(self: *Call, rest: []const []const u8) !void {
@@ -3011,19 +4066,7 @@ pub const Call = struct {
 
         if (std.mem.eql(u8, action, "status")) {
             if (self.req.method != .GET) return error.MethodNotAllowed;
-            node.raft_lock.lockUncancelable(io);
-            defer node.raft_lock.unlock(io);
-            const st = node.raft_node.status();
-            try print(self.res, "{{\"enabled\":{},\"node_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":", .{
-                st.enabled, st.node_id, @tagName(st.role), st.term,
-            });
-            if (st.leader_id) |lid| try print(self.res, "{d}", .{lid}) else try text(self.res, "null");
-            try text(self.res, ",\"leader_url\":");
-            if (st.leader_url) |lurl| try string(self.res, lurl) else try text(self.res, "null");
-            try print(self.res, ",\"commit_index\":{d},\"last_applied\":{d},\"base_index\":{d},\"log_len\":{d},\"quorum_size\":{d},\"peer_count\":{d}}}\n", .{
-                st.commit_index, st.last_applied, st.base_index, st.log_len, st.quorum_size, st.peer_count,
-            });
-            return;
+            return self.raftStatus();
         }
         if (self.req.method != .POST) return error.MethodNotAllowed;
         if (!node.raft_node.enabled()) return error.InvalidParameter;
@@ -3052,85 +4095,24 @@ pub const Call = struct {
             return;
         }
         if (std.mem.eql(u8, action, "append")) {
-            const EntryBody = struct {
-                term: u64,
-                index: u64,
-                kind: []const u8 = "upsert_doc",
-                namespace: []const u8 = default_namespace,
-                collection: []const u8 = "",
-                payload: []const u8 = "",
+            const args = search.raft.decodeAppend(self.arena, self.req.body) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidMessage => return error.InvalidBody,
             };
-            const Body = struct {
-                term: u64,
-                leader_id: u64,
-                prev_log_index: u64 = 0,
-                prev_log_term: u64 = 0,
-                leader_commit: u64 = 0,
-                entries: []const EntryBody = &.{},
-            };
-            const b = try self.body(Body);
-            const entries = try self.arena.alloc(search.raft.LogEntry, b.entries.len);
-            for (entries, b.entries) |*dst, src| {
-                const kind = std.meta.stringToEnum(search.raft.CommandKind, src.kind) orelse return error.InvalidBody;
-                dst.* = .{
-                    .term = src.term,
-                    .index = src.index,
-                    .kind = kind,
-                    .namespace = src.namespace,
-                    .collection = src.collection,
-                    .payload = src.payload,
-                };
-            }
-            const reply = blk: {
-                node.raft_lock.lockUncancelable(io);
-                defer node.raft_lock.unlock(io);
-                const r = try node.raft_node.handleAppendEntries(.{
-                    .term = b.term,
-                    .leader_id = b.leader_id,
-                    .prev_log_index = b.prev_log_index,
-                    .prev_log_term = b.prev_log_term,
-                    .entries = entries,
-                    .leader_commit = b.leader_commit,
-                });
-                if (r.success or b.term >= node.raft_node.current_term) {
-                    node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
-                }
-                // Only persist `raft.bin` when durable Raft state actually changed (zero disk writes on empty heartbeats).
-                if (r.state_changed) {
-                    try node.raft_node.save(io, node.dir);
-                }
-                break :blk r;
-            };
-            node.applyRaftCommitted();
-            try print(self.res, "{{\"term\":{d},\"success\":{},\"match_index\":{d},\"conflict_index\":{d}}}\n", .{
-                reply.term, reply.success, reply.match_index, reply.conflict_index,
+            node.raft_lock.lockUncancelable(io);
+            defer node.raft_lock.unlock(io);
+            const commit_before = node.raft_node.commit_index;
+            const reply = try node.raft_node.handleAppendEntries(args);
+            // Nothing is acknowledged that is not on disk, whichever message brought it.
+            try node.raft_node.save(io, node.dir);
+            if (args.term >= node.raft_node.current_term) node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
+            if (node.raft_node.commit_index > commit_before) Node.poke(&node.raft_commit);
+            try print(self.res, "{{\"term\":{d},\"success\":{},\"match_index\":{d},\"conflict_index\":{d},\"applied\":{d},\"resync\":{}}}\n", .{
+                reply.term, reply.success, reply.match_index, reply.conflict_index, node.raft_node.last_applied, node.raft_resync.load(.acquire),
             });
             return;
         }
-        if (std.mem.eql(u8, action, "snapshot")) {
-            const Body = struct { term: u64, leader_id: u64, last_included_index: u64, last_included_term: u64 };
-            const b = try self.body(Body);
-            const reply = blk: {
-                node.raft_lock.lockUncancelable(io);
-                defer node.raft_lock.unlock(io);
-                const r = node.raft_node.handleInstallSnapshot(.{
-                    .term = b.term,
-                    .leader_id = b.leader_id,
-                    .last_included_index = b.last_included_index,
-                    .last_included_term = b.last_included_term,
-                });
-                if (r.success) {
-                    node.raft_last_contact_ns.store(http.io.monotonicNs(), .monotonic);
-                    if (b.last_included_index > node.raft_applied_durable.load(.monotonic)) {
-                        node.raft_applied_durable.store(b.last_included_index, .release);
-                    }
-                }
-                if (r.state_changed) try node.raft_node.save(io, node.dir);
-                break :blk r;
-            };
-            try print(self.res, "{{\"term\":{d},\"success\":{},\"match_index\":{d}}}\n", .{ reply.term, reply.success, reply.match_index });
-            return;
-        }
+        if (std.mem.startsWith(u8, action, "snapshot")) return self.raftSnapshot(action);
         if (std.mem.eql(u8, action, "add-peer")) {
             const Body = struct { id: u64, url: []const u8, learner: bool = true };
             const b = try self.body(Body);
@@ -3186,7 +4168,7 @@ pub const Call = struct {
             const kind = std.meta.stringToEnum(search.raft.CommandKind, b.kind) orelse return error.InvalidBody;
             node.raft_lock.lockUncancelable(io);
             defer node.raft_lock.unlock(io);
-            const index = node.raft_node.propose(kind, b.namespace, b.collection, b.payload) catch |err| switch (err) {
+            node.raftAppendLocked(kind, b.namespace, b.collection, b.payload) catch |err| switch (err) {
                 error.NotLeader => {
                     self.res.status = 409;
                     try text(self.res, "{\"error\":\"not_leader\",\"leader_url\":");
@@ -3196,9 +4178,8 @@ pub const Call = struct {
                 },
                 else => return err,
             };
-            try node.raft_node.save(io, node.dir);
             try print(self.res, "{{\"index\":{d},\"term\":{d},\"commit_index\":{d},\"role\":\"{s}\"}}\n", .{
-                index, node.raft_node.current_term, node.raft_node.commit_index, @tagName(node.raft_node.role),
+                node.raft_node.lastLogIndex(), node.raft_node.current_term, node.raft_node.commit_index, @tagName(node.raft_node.role),
             });
             return;
         }
@@ -3384,9 +4365,9 @@ pub const Call = struct {
                 if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
                 break :blk access.namespace;
             };
-            switch (try self.raftForwardOrPropose(.drop_collection, ns_name, name, "")) {
+            switch (try self.replicate(.drop_collection, ns_name, name, "")) {
                 .forwarded => return,
-                .committed => {
+                .applied => {
                     try text(self.res, "{\"dropped\":true}\n");
                     return;
                 },
@@ -3402,17 +4383,7 @@ pub const Call = struct {
         const removed = namespace.collections.fetchRemove(name) orelse return error.NotFound;
         const entry = removed.value;
         // An alias for it goes with it.
-        var gone: std.ArrayList([]const u8) = .empty;
-        var all = namespace.aliases.iterator();
-        while (all.next()) |alias| {
-            if (std.mem.eql(u8, alias.value_ptr.*, name)) try gone.append(self.arena, alias.key_ptr.*);
-        }
-        for (gone.items) |alias| {
-            const pair = namespace.aliases.fetchRemove(alias).?;
-            node.gpa.free(pair.key);
-            node.gpa.free(pair.value);
-        }
-        if (gone.items.len > 0) node.save() catch {};
+        if (try node.dropAliasesTo(self.arena, namespace, name)) node.save() catch {};
         node.retireEntryLocked(entry);
         try text(self.res, "{\"dropped\":true}\n");
     }
@@ -3441,17 +4412,11 @@ pub const Call = struct {
                 if (access.role == .search or !allows(access.collections, name)) return error.Forbidden;
                 break :blk access.namespace;
             };
-            switch (try self.raftForwardOrPropose(.upsert_doc, ns_name, name, self.req.body)) {
+            switch (try self.replicate(.upsert_doc, ns_name, name, self.req.body)) {
                 .forwarded => return,
-                .committed => {
-                    var put_n: u64 = 0;
-                    var lines = std.mem.splitScalar(u8, self.req.body, '\n');
-                    while (lines.next()) |raw| {
-                        if (std.mem.trim(u8, raw, " \t\r").len > 0) put_n += 1;
-                    }
-                    self.counted(ns_name, put_n, 0);
-                    try print(self.res, "{{\"put\":{d},\"failed\":0,\"refused\":0,\"errors\":[]}}\n", .{put_n});
-                    return;
+                .applied => |done| {
+                    self.counted(ns_name, done.put, 0);
+                    return self.answerPut(.{ .put = done.put, .failed = done.failed, .refused = done.refused, .notes = done.notes, .mistyped = done.mistyped });
                 },
                 .standalone => {},
             }
@@ -3459,61 +4424,23 @@ pub const Call = struct {
         var room: u64 = 0;
         const entry = try self.enter(name, .write, &room);
         defer entry.release();
-        const res = self.res;
-        var put: u64 = 0;
-        var failed: u64 = 0;
-        var refused: u64 = 0;
-        var notes: std.ArrayList(u8) = .empty;
-        // What is kept and cannot be found by one of its values.
-        var mistyped: std.ArrayList(u8) = .empty;
-        {
+        const put = blk: {
             try self.lockWriter(entry);
             defer entry.writer.unlock(self.node.io);
-            entry.collection.misfits.forget();
-            var batch = entry.collection.beginBatch();
-            batch.room = room;
-            defer batch.end();
-            var lines = std.mem.splitScalar(u8, self.req.body, '\n');
-            var number: usize = 0;
-            while (lines.next()) |raw| {
-                number += 1;
-                const line = std.mem.trim(u8, raw, " \t\r");
-                if (line.len == 0) continue;
-                if (batch.put(line)) {
-                    put += 1;
-                } else |err| {
-                    if (err == error.OutOfMemory) return err;
-                    if (err == error.QuotaExceeded) {
-                        refused += 1;
-                        continue;
-                    }
-                    failed += 1;
-                    if (failed <= 20) {
-                        if (notes.items.len > 0) try notes.append(self.arena, ',');
-                        try notes.print(self.arena, "{{\"line\":{d},\"error\":\"{s}\"}}", .{ number, @errorName(err) });
-                    }
-                }
-            }
-            batch.end();
+            var put = try Node.putLines(self.arena, entry, self.req.body, room, false);
             try entry.collection.commit();
             try entry.collection.refresh();
             add(&entry.generation, 1);
-            const misfits = &entry.collection.misfits;
-            if (misfits.values > 0) {
-                try mistyped.print(self.arena, ",\"mistyped\":{{\"values\":{d},\"in\":[", .{misfits.values});
-                for (misfits.some[0..misfits.count], 0..) |*one, at| {
-                    if (at > 0) try mistyped.append(self.arena, ',');
-                    try mistyped.print(self.arena, "{{\"id\":{s},\"field\":{s}}}", .{
-                        try std.json.Stringify.valueAlloc(self.arena, @as([]const u8, one.id[0..one.id_len]), .{}),
-                        try std.json.Stringify.valueAlloc(self.arena, one.column, .{}),
-                    });
-                }
-                try mistyped.appendSlice(self.arena, "]}");
-            }
-        }
-        self.counted(entry.namespace, put, 0);
-        if (put == 0 and refused > 0) return error.QuotaExceeded;
-        try print(res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]{s}}}\n", .{ put, failed, refused, notes.items, mistyped.items });
+            put.mistyped = try Node.mistypedOf(self.arena, entry);
+            break :blk put;
+        };
+        self.counted(entry.namespace, put.put, 0);
+        try self.answerPut(put);
+    }
+
+    fn answerPut(self: *Call, put: Node.Put) !void {
+        if (put.put == 0 and put.refused > 0) return error.QuotaExceeded;
+        try print(self.res, "{{\"put\":{d},\"failed\":{d},\"refused\":{d},\"errors\":[{s}]{s}}}\n", .{ put.put, put.failed, put.refused, put.notes, put.mistyped });
     }
 
     /// Every document, a page at a time, one a line. `X-Next` is what to ask for after it.
@@ -3561,9 +4488,9 @@ pub const Call = struct {
                 if (access.role == .search or !allows(access.collections, name)) return error.Forbidden;
                 break :blk access.namespace;
             };
-            switch (try self.raftForwardOrPropose(.delete_doc, ns_name, name, id)) {
+            switch (try self.replicate(.delete_doc, ns_name, name, id)) {
                 .forwarded => return,
-                .committed => {
+                .applied => {
                     self.counted(ns_name, 0, 1);
                     try text(self.res, "{\"deleted\":true}\n");
                     return;
@@ -4028,21 +4955,7 @@ pub const Call = struct {
                 break;
             }
         }
-        if (linearizable and node.raft_node.enabled()) {
-            node.raft_lock.lockUncancelable(node.io);
-            const is_leader = node.raft_node.role == .leader;
-            const quorum = node.raft_node.quorumSize();
-            node.raft_lock.unlock(node.io);
-            if (!is_leader) return error.Busy;
-            if (quorum > 1) {
-                node.raftReplicateRound();
-                node.raft_lock.lockUncancelable(node.io);
-                const ok = node.raft_node.checkQuorum(http.io.monotonicNs(), @max(@as(u64, 60), node.raft_node.election_timeout_ms) * 2 * std.time.ns_per_ms);
-                node.raft_lock.unlock(node.io);
-                if (!ok) return error.Busy;
-            }
-            node.applyRaftCommitted();
-        }
+        if (linearizable and node.raft_node.enabled()) try self.catchUp();
 
         const entry = try self.enter(name, .search, null);
         defer entry.release();
@@ -4312,9 +5225,9 @@ pub const Call = struct {
             };
             const kind: search.raft.CommandKind = if (new != null) .set_alias else .delete_alias;
             const payload = if (new) |it| it.collection else "";
-            switch (try self.raftForwardOrPropose(kind, ns_name, name, payload)) {
+            switch (try self.replicate(kind, ns_name, name, payload)) {
                 .forwarded => return,
-                .committed => {
+                .applied => {
                     if (new) |it| {
                         try text(res, "{\"alias\":");
                         try string(res, name);
@@ -4400,6 +5313,28 @@ pub const Call = struct {
             .DELETE => null,
             else => return error.MethodNotAllowed,
         };
+        if (node.raft_node.enabled()) {
+            {
+                node.lock.lockSharedUncancelable(node.io);
+                defer node.lock.unlockShared(node.io);
+                try self.rootOnly();
+            }
+            if (!validName(name)) return if (new != null) error.InvalidName else error.NotFound;
+            const payload = if (new) |it| try std.json.Stringify.valueAlloc(self.arena, it, .{}) else "";
+            switch (try self.replicate(if (new != null) .put_namespace else .drop_namespace, name, "", payload)) {
+                .forwarded => return,
+                .applied => |done| {
+                    if (new == null) return text(res, "{\"dropped\":true}\n");
+                    if (done.made) res.status = 201;
+                    node.lock.lockSharedUncancelable(node.io);
+                    defer node.lock.unlockShared(node.io);
+                    // Another request may have dropped it since.
+                    try self.describeNamespace(node.namespaces.get(name) orelse return error.NotFound);
+                    return text(res, "\n");
+                },
+                .standalone => {},
+            }
+        }
         node.lock.lockUncancelable(node.io);
         defer node.lock.unlock(node.io);
         try self.rootOnly();
@@ -4427,15 +5362,8 @@ pub const Call = struct {
             self.detail = "It has a collection that could not be opened. Move that one's directory away and start the node again to drop the rest.";
             return error.NotEmpty;
         };
-        const removed = node.namespaces.fetchRemove(name) orelse return error.NotFound;
-        // Its keys go with it, and its collections.
-        var gone: std.ArrayList([32]u8) = .empty;
-        var all = node.keys.valueIterator();
-        while (all.next()) |slot| {
-            if (std.mem.eql(u8, slot.*.namespace, name)) try gone.append(self.arena, slot.*.hash);
-        }
-        for (gone.items) |hash| node.removeKey(hash);
-        node.freeNamespace(removed.value, true);
+        if (!node.namespaces.contains(name)) return error.NotFound;
+        try node.dropNamespaceLocked(self.arena, name);
         try node.save();
         try text(res, "{\"dropped\":true}\n");
     }
@@ -4491,6 +5419,35 @@ pub const Call = struct {
             Sha256.hash(secret, &hash, .{});
             const id = std.fmt.bytesToHex(hash[0..6].*, .lower);
 
+            if (node.raft_node.enabled()) {
+                {
+                    node.lock.lockSharedUncancelable(node.io);
+                    defer node.lock.unlockShared(node.io);
+                    try self.rootOnly();
+                }
+                const payload = try std.json.Stringify.valueAlloc(self.arena, Node.NewClusterKey{
+                    .id = &id,
+                    .hash = &std.fmt.bytesToHex(hash, .lower),
+                    .namespace = new.namespace,
+                    .role = new.role,
+                    .collections = new.collections,
+                    .searches_per_second = new.searches_per_second,
+                    .description = new.description,
+                }, .{});
+                switch (try self.replicate(.put_key, "", "", payload)) {
+                    .forwarded => return,
+                    .applied => {
+                        node.lock.lockSharedUncancelable(node.io);
+                        defer node.lock.unlockShared(node.io);
+                        res.status = 201;
+                        try self.describeKey(node.keys_by_id.get(&id) orelse return error.NotFound);
+                        try text(res, ",\"key\":");
+                        try string(res, secret);
+                        return text(res, "}\n");
+                    },
+                    .standalone => {},
+                }
+            }
             node.lock.lockUncancelable(node.io);
             defer node.lock.unlock(node.io);
             try self.rootOnly();
@@ -4507,6 +5464,18 @@ pub const Call = struct {
             return text(res, "}\n");
         }
         if (rest.len == 1 and method == .DELETE) {
+            if (node.raft_node.enabled()) {
+                {
+                    node.lock.lockSharedUncancelable(node.io);
+                    defer node.lock.unlockShared(node.io);
+                    try self.rootOnly();
+                }
+                switch (try self.replicate(.drop_key, "", rest[0], "")) {
+                    .forwarded => return,
+                    .applied => return text(res, "{\"dropped\":true}\n"),
+                    .standalone => {},
+                }
+            }
             node.lock.lockUncancelable(node.io);
             defer node.lock.unlock(node.io);
             try self.rootOnly();
@@ -4662,9 +5631,21 @@ pub const Call = struct {
         try print(res, "zig_search_search_seconds_bucket{{le=\"+Inf\"}} {d}\n", .{total});
         try print(res, "zig_search_search_seconds_sum {d}\nzig_search_search_seconds_count {d}\n", .{ @as(f64, @floatFromInt(m.totalSearchNs())) / std.time.ns_per_s, uncached_searches });
         if (node.raft_node.enabled()) {
-            node.raft_lock.lockUncancelable(node.io);
-            const st = node.raft_node.status();
-            node.raft_lock.unlock(node.io);
+            var behind: std.ArrayList(u8) = .empty;
+            const st = blk: {
+                node.raft_lock.lockUncancelable(node.io);
+                defer node.raft_lock.unlock(node.io);
+                const st = node.raft_node.status();
+                if (st.role == .leader) for (node.raft_node.peers.items) |peer| {
+                    if (peer.id == st.node_id) continue;
+                    try behind.print(self.arena, "zig_search_raft_peer_behind{{peer=\"{d}\"}} {d}\n", .{ peer.id, st.log_len -| peer.match_index });
+                };
+                break :blk st;
+            };
+            if (behind.items.len > 0) {
+                try text(res, "# HELP zig_search_raft_peer_behind Log entries a peer does not have yet, as its leader knows it.\n# TYPE zig_search_raft_peer_behind gauge\n");
+                try text(res, behind.items);
+            }
             const role_num: u8 = switch (st.role) {
                 .follower => 0,
                 .candidate => 1,
@@ -4689,8 +5670,11 @@ pub const Call = struct {
                 \\# HELP zig_search_raft_peers Total voting nodes in the Raft cluster.
                 \\# TYPE zig_search_raft_peers gauge
                 \\zig_search_raft_peers {d}
+                \\# HELP zig_search_raft_broken 1 when this node cannot apply the log or has lost data and waits to be sent it.
+                \\# TYPE zig_search_raft_broken gauge
+                \\zig_search_raft_broken {d}
                 \\
-            , .{ role_num, st.term, st.commit_index, node.raft_applied_durable.load(.acquire), st.base_index, st.peer_count });
+            , .{ role_num, st.term, st.commit_index, node.raft_applied_durable.load(.acquire), st.base_index, st.peer_count, @intFromBool(node.raftBroken() != null) });
         }
     }
 };
@@ -5771,6 +6755,477 @@ test "raft live 3-node loopback HTTP cluster elects leader, forwards follower wr
 
     const alias_put = try Node.httpExchange(a, http.Address.loopback(ports[fi]), "PUT", "/v1/aliases/lib", "Bearer cluster-root", null, "application/json", "{\"collection\":\"books\"}", 5000);
     try testing.expectEqual(@as(u16, 200), alias_put.status);
+}
+
+/// Three nodes that talk to each other over real sockets, any of which can be stopped and
+/// started again on what it left on disk.
+const TestCluster = struct {
+    const size = 3;
+    const admin = "cluster-root";
+    const dirs = [size][]const u8{ "node1", "node2", "node3" };
+
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    ports: [size]u16,
+    specs: [size]search.raft.PeerSpec,
+    nodes: [size]?*Node = @splat(null),
+    servers: [size]http.Server = undefined,
+    raft: search.raft.Config,
+    max_body: usize = 64 * 1024 * 1024,
+
+    fn create(raft: search.raft.Config) !*TestCluster {
+        const self = try testing.allocator.create(TestCluster);
+        errdefer testing.allocator.destroy(self);
+        self.* = .{ .tmp = testing.tmpDir(.{ .iterate = true }), .arena = .init(testing.allocator), .ports = undefined, .specs = undefined, .raft = raft };
+        var listeners: [size]http.io.Listener = undefined;
+        for (0..size) |i| {
+            listeners[i] = try http.io.Listener.listen(http.Address.loopback_any_port, .{});
+            self.ports[i] = try listeners[i].port();
+        }
+        for (listeners) |l| l.close();
+        for (0..size) |i| self.specs[i] = .{ .id = i + 1, .url = try std.fmt.allocPrint(self.arena.allocator(), "http://127.0.0.1:{d}", .{self.ports[i]}) };
+        return self;
+    }
+
+    fn destroy(self: *TestCluster) void {
+        for (0..size) |i| self.stop(i);
+        self.arena.deinit();
+        self.tmp.cleanup();
+        testing.allocator.destroy(self);
+    }
+
+    fn start(self: *TestCluster, i: usize) !void {
+        var raft = self.raft;
+        raft.node_id = i + 1;
+        raft.peers = &self.specs;
+        raft.election_timeout_ms = 1000;
+        raft.heartbeat_interval_ms = 40;
+        const node = try Node.open(testing.allocator, testing.io, self.tmp.dir, dirs[i], .{ .admin_key = admin, .sync = false, .writers = 2, .raft = raft });
+        errdefer node.close();
+        self.servers[i] = http.Server.init(testing.allocator, .{
+            .address = http.Address.loopback(self.ports[i]),
+            .threads = 2,
+            .max_body_bytes = self.max_body,
+            .request_timeout_ms = 10_000,
+        }, node.handler());
+        try self.servers[i].start();
+        self.nodes[i] = node;
+    }
+
+    fn startAll(self: *TestCluster) !void {
+        for (0..size) |i| try self.start(i);
+    }
+
+    fn stop(self: *TestCluster, i: usize) void {
+        const node = self.nodes[i] orelse return;
+        self.servers[i].stop();
+        node.close();
+        self.nodes[i] = null;
+    }
+
+    /// The node all that run take for the leader.
+    fn leader(self: *TestCluster) !usize {
+        const deadline = http.io.Deadline.fromNowMs(20_000);
+        while (!deadline.expired()) : (http.io.sleepMs(20)) {
+            var found: ?usize = null;
+            var agree = true;
+            for (self.nodes, 0..) |slot, i| if (slot) |node| {
+                node.raft_lock.lockUncancelable(testing.io);
+                defer node.raft_lock.unlock(testing.io);
+                if (node.raft_node.role == .leader) {
+                    if (found != null) agree = false;
+                    found = i;
+                }
+            };
+            const at = found orelse continue;
+            for (self.nodes) |slot| if (slot) |node| {
+                node.raft_lock.lockUncancelable(testing.io);
+                defer node.raft_lock.unlock(testing.io);
+                if (node.raft_node.leader_id != @as(u64, at + 1)) agree = false;
+            };
+            if (agree) return at;
+        }
+        return error.TestNoRaftLeader;
+    }
+
+    fn follower(self: *TestCluster) !usize {
+        const at = try self.leader();
+        for (self.nodes, 0..) |slot, i| if (slot != null and i != at) return i;
+        return error.TestNoRaftFollower;
+    }
+
+    /// Waits until a node's log no longer has the entry at `index`.
+    fn compactedPast(self: *TestCluster, i: usize, index: u64) !void {
+        const node = self.nodes[i].?;
+        const deadline = http.io.Deadline.fromNowMs(10_000);
+        while (!deadline.expired()) : (http.io.sleepMs(20)) {
+            node.raft_lock.lockUncancelable(testing.io);
+            defer node.raft_lock.unlock(testing.io);
+            if (node.raft_node.base_index >= index) return;
+        }
+        return error.TestNotCompacted;
+    }
+
+    /// The answer is good until the cluster is gone.
+    fn ask(self: *TestCluster, i: usize, method: []const u8, target: []const u8, body: []const u8) !Node.PeerResponse {
+        return Node.httpExchange(self.arena.allocator(), http.Address.loopback(self.ports[i]), method, target, "Bearer " ++ admin, null, "application/json", body, 10_000);
+    }
+
+    fn expect(self: *TestCluster, status: u16, i: usize, method: []const u8, target: []const u8, body: []const u8) ![]const u8 {
+        const got = try self.ask(i, method, target, body);
+        if (got.status != status) {
+            std.debug.print("{s} {s} on node {d}: {d}, not {d}: {s}\n", .{ method, target, i + 1, got.status, status, got.body[0..@min(got.body.len, 400)] });
+            return error.TestUnexpectedStatus;
+        }
+        return got.body;
+    }
+
+    /// The lines of an answer or the parts of a list in it, in one order whatever the node's.
+    fn sorted(self: *TestCluster, body: []const u8) ![]const u8 {
+        const a = self.arena.allocator();
+        var lines: std.ArrayList([]const u8) = .empty;
+        var split = std.mem.tokenizeAny(u8, body, "\n{}[]");
+        while (split.next()) |line| if (!std.mem.eql(u8, line, ",")) try lines.append(a, line);
+        std.mem.sort([]const u8, lines.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        return std.mem.join(a, "\n", lines.items);
+    }
+
+    /// Waits until every node that runs gives the same answer to each of `targets`.
+    fn expectEqual(self: *TestCluster, targets: []const []const u8) !void {
+        const deadline = http.io.Deadline.fromNowMs(20_000);
+        for (targets) |target| next: while (true) : (http.io.sleepMs(25)) {
+            var first: ?[]const u8 = null;
+            var same = true;
+            for (self.nodes, 0..) |slot, i| if (slot != null) {
+                const got = try self.ask(i, "GET", target, "");
+                const now = try std.fmt.allocPrint(self.arena.allocator(), "{d}\n{s}", .{ got.status, try self.sorted(got.body) });
+                if (first) |it| {
+                    if (!std.mem.eql(u8, it, now)) same = false;
+                } else first = now;
+            };
+            if (same) break :next;
+            if (deadline.expired()) {
+                for (self.nodes, 0..) |slot, i| if (slot != null) {
+                    const got = try self.ask(i, "GET", target, "");
+                    std.debug.print("{s} on node {d}: {d}, {d} bytes: {s}\n", .{ target, i + 1, got.status, got.body.len, got.body[0..@min(got.body.len, 300)] });
+                };
+                return error.TestNodesDiffer;
+            }
+        };
+    }
+};
+
+test "raft: a write that cannot be done is not said to be done" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const fi = try c.follower();
+    _ = try c.expect(404, li, "POST", "/v1/collections/none/documents", "{\"id\":\"1\"}\n");
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(409, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(404, fi, "DELETE", "/v1/collections/books/documents/9", "");
+    _ = try c.expect(404, li, "PUT", "/v1/aliases/lib", "{\"collection\":\"none\"}");
+    const some = try c.expect(200, fi, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\nnot a document\n{\"title\":\"no id\"}\n");
+    try testing.expect(std.mem.indexOf(u8, some, "\"put\":1,\"failed\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, some, "\"line\":2") != null);
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
+}
+
+test "raft: a write one node cannot do is not lost there" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const fi = try c.follower();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    try c.expectEqual(&.{"/v1/collections"});
+    const entry = c.nodes[fi].?.namespaces.get("default").?.collections.get("books").?;
+    // As a drive that went read-only.
+    entry.collection.read_only = true;
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\n");
+    http.io.sleepMs(500);
+    _ = try c.expect(503, fi, "GET", "/ready", "");
+    entry.collection.read_only = false;
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"2\",\"title\":\"Two\"}\n");
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
+    _ = try c.expect(200, fi, "GET", "/ready", "");
+}
+
+test "raft: a node that missed writes past compaction comes back equal" {
+    const c = try TestCluster.create(.{ .log_max_entries = 8, .log_keep_entries = 2 });
+    defer c.destroy();
+    try c.startAll();
+    var li = try c.leader();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(201, li, "PUT", "/v1/collections/gone", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"before\",\"title\":\"Before\"}\n");
+    try c.expectEqual(&.{ "/v1/collections", "/v1/collections/books/documents" });
+    const away = try c.follower();
+    c.stop(away);
+
+    li = try c.leader();
+    _ = try c.expect(201, li, "PUT", "/v1/namespaces/acme", "{\"max_documents\":3}");
+    const made = try c.expect(201, li, "POST", "/v1/keys", "{\"namespace\":\"acme\",\"role\":\"write\"}");
+    for (0..40) |n| {
+        const line = try std.fmt.allocPrint(c.arena.allocator(), "{{\"id\":\"{d}\",\"title\":\"Number {d}\"}}\n", .{ n, n });
+        _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", line);
+    }
+    _ = try c.expect(200, li, "DELETE", "/v1/collections/books/documents/before", "");
+    _ = try c.expect(200, li, "DELETE", "/v1/collections/gone", "");
+    _ = try c.expect(200, li, "PUT", "/v1/aliases/lib", "{\"collection\":\"books\"}");
+    try c.compactedPast(li, 30);
+
+    // It is sent the collections themselves, and then what is written while that goes on.
+    try c.start(away);
+    for (40..60) |n| {
+        const line = try std.fmt.allocPrint(c.arena.allocator(), "{{\"id\":\"{d}\",\"title\":\"Number {d}\"}}\n", .{ n, n });
+        _ = try c.expect(200, try c.leader(), "POST", "/v1/collections/books/documents", line);
+    }
+    const all = [_][]const u8{ "/v1/collections/books/documents?limit=10000", "/v1/collections/lib/search?q=number&limit=100", "/v1/aliases", "/v1/keys" };
+    try c.expectEqual(&all);
+    try testing.expectEqual(@as(usize, 60), std.mem.count(u8, try c.expect(200, away, "GET", all[0], ""), "\n"));
+    _ = try c.expect(404, away, "GET", "/v1/collections/gone", "");
+    _ = try c.expect(200, away, "GET", "/v1/namespaces/acme", "");
+    {
+        // A key that was made meanwhile is one there too.
+        const at = std.mem.indexOf(u8, made, "\"key\":\"").? + 7;
+        const key = made[at..][0..std.mem.indexOfScalar(u8, made[at..], '"').?];
+        const got = try Node.httpExchange(c.arena.allocator(), http.Address.loopback(c.ports[away]), "GET", "/v1/collections", try std.fmt.allocPrint(c.arena.allocator(), "Bearer {s}", .{key}), null, "", "", 5000);
+        try testing.expectEqual(@as(u16, 200), got.status);
+    }
+
+    // It is as good a node as the others now: it takes writes, and has all of it when it is
+    // started again.
+    _ = try c.expect(200, away, "POST", "/v1/collections/books/documents", "{\"id\":\"after\",\"title\":\"After\"}\n");
+    try c.expectEqual(&all);
+    for (0..TestCluster.size) |i| c.stop(i);
+    try c.startAll();
+    _ = try c.leader();
+    try c.expectEqual(&all);
+    try testing.expectEqual(@as(usize, 61), std.mem.count(u8, try c.expect(200, away, "GET", all[0], ""), "\n"));
+}
+
+test "raft: a node that was stopped as it took up what it was sent goes on with it" {
+    const c = try TestCluster.create(.{ .log_max_entries = 8, .log_keep_entries = 2 });
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const away = try c.follower();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    try c.expectEqual(&.{"/v1/collections"});
+    c.stop(away);
+    for (0..20) |n| {
+        const line = try std.fmt.allocPrint(c.arena.allocator(), "{{\"id\":\"{d}\",\"title\":\"Number {d}\"}}\n", .{ n, n });
+        _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", line);
+    }
+    const a = c.arena.allocator();
+    const manifest = try c.nodes[li].?.raftShipment(a, 1);
+    // All of it had come in, and some of the old was gone.
+    var from = try c.tmp.dir.openDir(testing.io, TestCluster.dirs[li], .{});
+    defer from.close(testing.io);
+    var to = try c.tmp.dir.openDir(testing.io, TestCluster.dirs[away], .{});
+    defer to.close(testing.io);
+    const ship = try std.json.parseFromSliceLeaky(Node.Shipment, a, manifest, .{});
+    try testing.expect(ship.files.len > 0);
+    for (ship.files) |file| {
+        try to.createDirPath(testing.io, try std.fmt.allocPrint(a, Node.incoming_dir ++ "/{s}", .{std.fs.path.dirname(file.path).?}));
+        _ = try search.snapshot.copyFile(testing.io, from, try std.fmt.allocPrint(a, Node.ship_dir ++ "/{s}", .{file.path}), to, try std.fmt.allocPrint(a, Node.incoming_dir ++ "/{s}", .{file.path}), false);
+    }
+    try to.writeFile(testing.io, .{ .sub_path = Node.incoming_whole, .data = manifest });
+    try to.deleteFile(testing.io, "default/books/MANIFEST");
+    try c.start(away);
+    try testing.expect(c.nodes[away].?.raft_node.base_index >= ship.index);
+    try testing.expect(c.nodes[away].?.namespaces.get("default").?.collections.contains("books"));
+    try c.expectEqual(&.{ "/v1/collections/books/documents", "/ready" });
+}
+
+test "raft: a node that lost some of what it had is sent it again" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const hurt = try c.follower();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\n");
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
+    c.stop(hurt);
+    {
+        var dir = try c.tmp.dir.openDir(testing.io, TestCluster.dirs[hurt], .{});
+        defer dir.close(testing.io);
+        try dir.writeFile(testing.io, .{ .sub_path = "default/books/MANIFEST", .data = "rubbish" });
+    }
+    try c.start(hurt);
+    // Nothing need be written for it to be seen to.
+    try c.expectEqual(&.{ "/v1/collections/books/documents", "/ready" });
+    _ = try c.expect(200, hurt, "GET", "/v1/collections/books/documents/1", "");
+}
+
+test "raft: a node takes up nothing until it has noted that it does" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const fi = try c.follower();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\n");
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
+    // The mark cannot be made, as when the disk is full, and it says that it needs all.
+    var dir = try c.tmp.dir.openDir(testing.io, TestCluster.dirs[fi], .{});
+    defer dir.close(testing.io);
+    try dir.createDirPath(testing.io, Node.resync_name);
+    c.nodes[fi].?.raftNeedAll();
+    // It was sent everything, and has refused to take it up.
+    const deadline = http.io.Deadline.fromNowMs(10_000);
+    while (true) : (http.io.sleepMs(20)) {
+        try testing.expect(!deadline.expired());
+        const node = c.nodes[li].?;
+        node.raft_lock.lockUncancelable(testing.io);
+        defer node.raft_lock.unlock(testing.io);
+        if (node.raft_node.peer(fi + 1).?.trouble) |err| if (err == error.PeerRefused) break;
+    }
+    _ = try c.expect(200, fi, "GET", "/v1/collections/books/documents/1", "");
+    try dir.access(testing.io, "default/books/MANIFEST", .{});
+    try testing.expectError(error.FileNotFound, dir.access(testing.io, Node.incoming_whole, .{}));
+    _ = try c.expect(503, fi, "GET", "/ready", "");
+
+    try dir.deleteDir(testing.io, Node.resync_name);
+    _ = try c.expect(200, try c.leader(), "POST", "/v1/collections/books/documents", "{\"id\":\"2\",\"title\":\"Two\"}\n");
+    try c.expectEqual(&.{ "/v1/collections/books/documents", "/ready" });
+    try testing.expectError(error.FileNotFound, dir.access(testing.io, Node.resync_name, .{}));
+}
+
+test "raft: a leader that cannot apply a write says so and lets another lead" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    const entry = c.nodes[li].?.namespaces.get("default").?.collections.get("books").?;
+    entry.collection.read_only = true;
+    const said = try c.expect(500, li, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\n");
+    try testing.expect(std.mem.indexOf(u8, said, "not_applied") != null);
+    _ = try c.expect(503, li, "GET", "/ready", "");
+    try testing.expect(std.mem.indexOf(u8, try c.expect(200, li, "GET", "/v1/raft/status", ""), "\"error\":\"ReadOnly\"") != null);
+    const deadline = http.io.Deadline.fromNowMs(10_000);
+    var next = try c.leader();
+    while (next == li and !deadline.expired()) : (next = try c.leader()) http.io.sleepMs(20);
+    try testing.expect(next != li);
+    _ = try c.expect(200, next, "POST", "/v1/collections/books/documents", "{\"id\":\"2\",\"title\":\"Two\"}\n");
+    _ = try c.expect(200, next, "GET", "/v1/collections/books/documents/1", "");
+    entry.collection.read_only = false;
+    try c.expectEqual(&.{ "/v1/collections/books/documents", "/ready" });
+}
+
+test "raft: a node is not started on data that is not its cluster's" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alone = Options{ .admin_key = "root-key", .sync = false, .writers = 0 };
+    var clustered = alone;
+    clustered.raft = .{ .node_id = 1 };
+    {
+        var node = try Node.open(testing.allocator, testing.io, tmp.dir, "alone", alone);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    }
+    try testing.expectError(error.NotEmptyForCluster, Node.open(testing.allocator, testing.io, tmp.dir, "alone", clustered));
+    for (0..2) |round| {
+        // One node is a cluster of its own, and has all it was given when it starts again.
+        var node = try Node.open(testing.allocator, testing.io, tmp.dir, "clustered", clustered);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(if (round == 0) 201 else 409, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+        try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", if (round == 0) "{\"id\":\"1\",\"name\":\"Main\"}" else "{\"id\":\"2\",\"name\":\"High\"}"), &t);
+        try expectStatus(200, try t.call(.GET, "/v1/collections/streets", "root-key", ""), &t);
+        try testing.expect(t.has(if (round == 0) "\"documents\":1" else "\"documents\":2"));
+    }
+    try testing.expectError(error.ClusterNode, Node.open(testing.allocator, testing.io, tmp.dir, "clustered", alone));
+    clustered.raft.node_id = 2;
+    try testing.expectError(error.OtherRaftNode, Node.open(testing.allocator, testing.io, tmp.dir, "clustered", clustered));
+}
+
+test "raft: writes by every API reach every node or are refused" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    try c.startAll();
+    const li = try c.leader();
+    const fi = try c.follower();
+    _ = try c.expect(201, fi, "PUT", "/v1/namespaces/acme", "{\"max_collections\":2}");
+    _ = try c.expect(201, fi, "POST", "/v1/keys", "{\"namespace\":\"acme\",\"role\":\"write\"}");
+    try c.expectEqual(&.{ "/v1/keys", "/v1/namespaces" });
+    _ = try c.expect(501, li, "POST", "/collections", "{\"name\":\"ts\",\"fields\":[{\"name\":\"a\",\"type\":\"string\"}]}");
+    _ = try c.expect(501, li, "POST", "/indexes", "{\"uid\":\"ms\"}");
+    _ = try c.expect(501, fi, "POST", "/keys", "{\"description\":\"k\",\"actions\":[\"*\"],\"collections\":[\"*\"]}");
+    _ = try c.expect(501, fi, "PUT", "/aliases/a", "{\"collection_name\":\"b\"}");
+    _ = try c.expect(200, fi, "GET", "/collections", "");
+    try c.expectEqual(&.{ "/v1/collections", "/v1/keys", "/v1/aliases" });
+
+    // Limits hold on every node alike, and what goes with a namespace goes from all.
+    const a = c.arena.allocator();
+    for ([_]u16{ 201, 201, 403 }, 0..) |want, n| {
+        const got = try Node.httpExchange(a, http.Address.loopback(c.ports[n]), "PUT", try std.fmt.allocPrint(a, "/v1/collections/c{d}", .{n}), "Bearer " ++ TestCluster.admin, "acme", "application/json", "{\"fields\":[\"t\"]}", 5000);
+        try testing.expectEqual(want, got.status);
+    }
+    _ = try c.expect(200, fi, "DELETE", "/v1/namespaces/acme", "");
+    try c.expectEqual(&.{ "/v1/keys", "/v1/namespaces" });
+    _ = try c.expect(404, fi, "GET", "/v1/namespaces/acme", "");
+}
+
+test "raft: no one write keeps the others from being replicated" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    c.max_body = 1024 * 1024;
+    c.raft.max_entry_bytes = c.max_body - 16 * 1024;
+    try c.startAll();
+    const li = try c.leader();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    // What no peer could be sent is not taken on.
+    const huge = try c.arena.allocator().alloc(u8, c.max_body);
+    @memset(huge, '\n');
+    _ = try c.expect(413, li, "POST", "/v1/collections/books/documents", huge);
+    // Rubbish in the log is refused by every node, and is passed over.
+    for ([_][]const u8{ "create_collection", "put_namespace", "put_key", "set_alias", "upsert_doc" }) |kind| {
+        _ = try c.expect(200, li, "POST", "/v1/raft/propose", try std.fmt.allocPrint(c.arena.allocator(), "{{\"kind\":\"{s}\",\"collection\":\"../x\",\"payload\":\"rubbish\"}}", .{kind}));
+    }
+    // Bytes that are not text, and a body that only just fits.
+    _ = try c.ask(li, "POST", "/v1/collections/books/documents", "{\"id\":\"x\",\"title\":\"\xff\xfe\"}\n");
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"1\",\"title\":\"One\"}\n");
+    const big = try c.arena.allocator().alloc(u8, 1000 * 1000);
+    @memset(big, '\n');
+    const doc = "{\"id\":\"2\",\"title\":\"Two\"}";
+    @memcpy(big[0..doc.len], doc);
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", big);
+    _ = try c.expect(200, li, "POST", "/v1/collections/books/documents", "{\"id\":\"3\",\"title\":\"Three\"}\n");
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
+}
+
+test "raft: a node that was away is sent large writes it missed, one message at a time" {
+    const c = try TestCluster.create(.{});
+    defer c.destroy();
+    c.max_body = 1024 * 1024;
+    c.raft.max_entry_bytes = c.max_body - 16 * 1024;
+    try c.startAll();
+    const li = try c.leader();
+    _ = try c.expect(201, li, "PUT", "/v1/collections/books", "{\"fields\":[\"title\"]}");
+    try c.expectEqual(&.{"/v1/collections"});
+    const away = try c.follower();
+    c.stop(away);
+    // Each fits in a message, and all of them do not.
+    for (0..5) |n| {
+        const body = try c.arena.allocator().alloc(u8, 400 * 1000);
+        @memset(body, '\n');
+        _ = try std.fmt.bufPrint(body, "{{\"id\":\"{d}\",\"title\":\"Large\"}}", .{n});
+        _ = try c.expect(200, try c.leader(), "POST", "/v1/collections/books/documents", body);
+    }
+    try c.start(away);
+    try c.expectEqual(&.{"/v1/collections/books/documents"});
 }
 
 const openapi_spec =

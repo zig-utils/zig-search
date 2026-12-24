@@ -32,7 +32,7 @@ pub const Info = struct {
     files: []const FileEntry,
 };
 
-fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !u64 {
+pub fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !u64 {
     const src = try src_dir.openFile(io, src_name, .{});
     defer src.close(io);
     const dst = try dst_dir.createFile(io, dst_name, .{});
@@ -49,7 +49,7 @@ fn copyFile(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_
     return offset;
 }
 
-fn linkOrCopy(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !void {
+pub fn linkOrCopy(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, dst_name: []const u8, sync: bool) !void {
     src_dir.hardLink(src_name, dst_dir, dst_name, io, .{}) catch |err| switch (err) {
         error.CrossDevice, error.OperationUnsupported => {
             _ = try copyFile(io, src_dir, src_name, dst_dir, dst_name, sync);
@@ -58,7 +58,7 @@ fn linkOrCopy(io: Io, src_dir: Io.Dir, src_name: []const u8, dst_dir: Io.Dir, ds
     };
 }
 
-const FileHash = struct { size: u64, sha256: [32]u8 };
+pub const FileHash = struct { size: u64, sha256: [32]u8 };
 
 fn hashOpenFile(io: Io, file: Io.File) !FileHash {
     var hasher = Sha256.init(.{});
@@ -75,7 +75,7 @@ fn hashOpenFile(io: Io, file: Io.File) !FileHash {
     return .{ .size = offset, .sha256 = out };
 }
 
-fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !FileHash {
+pub fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !FileHash {
     const file = try dir.openFile(io, name, .{});
     defer file.close(io);
     return hashOpenFile(io, file);
@@ -85,6 +85,24 @@ fn hashFile(io: Io, dir: Io.Dir, name: []const u8) !FileHash {
 /// Immutable segments are hard-linked (falling back to copy across filesystems); `MANIFEST`
 /// and the active WAL are copied so later mutations never affect the snapshot.
 pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, dest_path: []const u8) !Info {
+    const names = try capture(arena, io, col, dest_parent, dest_path);
+    var dst = try dest_parent.openDir(io, dest_path, .{});
+    defer dst.close(io);
+    const files = try arena.alloc(FileEntry, names.len);
+    for (files, names) |*file, name| {
+        const hash = try hashFile(io, dst, name);
+        file.* = .{ .name = name, .size = hash.size, .sha256 = hash.sha256 };
+    }
+    return .{
+        .wal_id = col.wal_id,
+        .next_segment = col.next_segment,
+        .files = files,
+    };
+}
+
+/// Puts the files of a snapshot in place without reading them through, so that the one that
+/// writes is not held up for longer than it has to be. Returns their names.
+pub fn capture(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, dest_path: []const u8) ![]const []const u8 {
     // One that is there is not written into: it may be of another collection.
     {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -97,35 +115,30 @@ pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, d
     var dst = try dest_parent.createDirPathOpen(io, dest_path, .{ .open_options = .{ .iterate = true } });
     defer dst.close(io);
 
-    var files: std.ArrayList(FileEntry) = .empty;
-    var name_buf: [64]u8 = undefined;
+    var names: std.ArrayList([]const u8) = .empty;
 
     // 1. Hard-link all live immutable segments (.zseg and .ids).
     const sync = col.options.sync;
     for (col.disks.items) |disk| {
-        const seg_name = try std.fmt.bufPrint(&name_buf, "{d}.zseg", .{disk.id});
+        const seg_name = try std.fmt.allocPrint(arena, "{d}.zseg", .{disk.id});
         try linkOrCopy(io, col.dir, seg_name, dst, seg_name, sync);
-        const seg_h = try hashFile(io, dst, seg_name);
-        try files.append(arena, .{ .name = try arena.dupe(u8, seg_name), .size = seg_h.size, .sha256 = seg_h.sha256 });
+        try names.append(arena, seg_name);
 
-        const ids_name = try std.fmt.bufPrint(&name_buf, "{d}.ids", .{disk.id});
+        const ids_name = try std.fmt.allocPrint(arena, "{d}.ids", .{disk.id});
         try linkOrCopy(io, col.dir, ids_name, dst, ids_name, sync);
-        const ids_h = try hashFile(io, dst, ids_name);
-        try files.append(arena, .{ .name = try arena.dupe(u8, ids_name), .size = ids_h.size, .sha256 = ids_h.sha256 });
+        try names.append(arena, ids_name);
     }
 
     // 2. Copy the empty WAL for the manifest's wal_id.
-    const wal_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{col.wal_id});
+    const wal_name = try std.fmt.allocPrint(arena, "wal-{d}.log", .{col.wal_id});
     _ = try copyFile(io, col.dir, wal_name, dst, wal_name, sync);
-    const wal_h = try hashFile(io, dst, wal_name);
-    try files.append(arena, .{ .name = try arena.dupe(u8, wal_name), .size = wal_h.size, .sha256 = wal_h.sha256 });
+    try names.append(arena, wal_name);
 
     // 3. Copy optional API sidecars if present.
     for ([_][]const u8{ "typesense.json", "meilisearch.json" }) |sidecar| {
         if (col.dir.access(io, sidecar, .{})) |_| {
             _ = try copyFile(io, col.dir, sidecar, dst, sidecar, sync);
-            const sh = try hashFile(io, dst, sidecar);
-            try files.append(arena, .{ .name = sidecar, .size = sh.size, .sha256 = sh.sha256 });
+            try names.append(arena, sidecar);
         } else |_| {}
     }
 
@@ -133,14 +146,8 @@ pub fn create(arena: Allocator, io: Io, col: *Collection, dest_parent: Io.Dir, d
     _ = try copyFile(io, col.dir, "MANIFEST", dst, "MANIFEST.tmp", sync);
     try dst.rename("MANIFEST.tmp", dst, "MANIFEST", io);
     if (sync) syncDir(io, dst);
-    const man_h = try hashFile(io, dst, "MANIFEST");
-    try files.append(arena, .{ .name = "MANIFEST", .size = man_h.size, .sha256 = man_h.sha256 });
-
-    return .{
-        .wal_id = col.wal_id,
-        .next_segment = col.next_segment,
-        .files = files.items,
-    };
+    try names.append(arena, "MANIFEST");
+    return names.items;
 }
 
 /// Lists the live files (segments, WAL, MANIFEST) of a flushed collection for S3 upload
