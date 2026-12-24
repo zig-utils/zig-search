@@ -57,6 +57,8 @@ pub const Options = struct {
     admin_key: []const u8,
     /// Whether a write waits for the drive before it is answered.
     sync: bool = true,
+    /// Read every segment through as the node starts, so that a damaged one is not served.
+    check: bool = false,
     /// Memory for answers kept to be given again, over all collections.
     cache_bytes: usize = 64 * 1024 * 1024,
     /// How long a search may take when it does not say, and at most.
@@ -169,6 +171,30 @@ pub const Key = struct {
         self.is_meili = true;
     }
 
+    /// Whether the key was made for `action`, by its name in the API it was made with. A key
+    /// of this node's own API has a role in place of actions.
+    pub fn has(self: *const Key, action: []const u8) bool {
+        if (self.actions.len == 0) return self.role == .admin;
+        var buf: [4096]u8 = undefined;
+        var room = std.heap.FixedBufferAllocator.init(&buf);
+        const list = std.json.parseFromSliceLeaky([]const []const u8, room.allocator(), self.actions, .{}) catch return false;
+        for (list) |one| if (takesIn(one, action)) return true;
+        return false;
+    }
+
+    /// Whether a key may make one with these actions: only of what it may do itself.
+    pub fn mayGive(self: *const Key, actions: []const []const u8) bool {
+        for (actions) |action| if (!self.has(action)) return false;
+        return true;
+    }
+
+    /// A key of the node's own API has no actions, and is asked for its role only.
+    fn hasAny(self: *const Key, wanted: []const []const u8) bool {
+        if (self.actions.len == 0 or wanted.len == 0) return true;
+        for (wanted) |one| if (self.has(one)) return true;
+        return false;
+    }
+
     pub fn setMeta(self: *Key, name: ?[]const u8, description: ?[]const u8, updated_at: i64) !void {
         const a = self.arena.allocator();
         if (name) |n| self.name = try a.dupe(u8, n);
@@ -176,6 +202,12 @@ pub const Key = struct {
         self.updated_at = updated_at;
     }
 };
+
+/// Whether an action a key has, `*`, `keys.*` or `keys:create`, is `action` or takes it in.
+fn takesIn(have: []const u8, action: []const u8) bool {
+    if (std.mem.endsWith(u8, have, "*")) return std.mem.startsWith(u8, action, have[0 .. have.len - 1]);
+    return std.mem.eql(u8, have, action);
+}
 
 pub fn allows(collections: []const u8, name: []const u8) bool {
     var parts = std.mem.tokenizeScalar(u8, collections, ',');
@@ -253,10 +285,21 @@ pub const Namespace = struct {
         if (self.aliases.get(name)) |target| if (self.damaged.contains(target)) return error.Unavailable;
     }
 
+    /// A collection that a new one called `name` would share its directory with, on a drive
+    /// that does not tell `Books` from `books`, as those of macOS and Windows do not. The
+    /// same is refused everywhere, so that a collection can be moved.
+    pub fn clash(self: *const Namespace, name: []const u8) ?[]const u8 {
+        var made = self.collections.keyIterator();
+        while (made.next()) |other| if (clashes(name, other.*)) return other.*;
+        var damaged = self.damaged.keyIterator();
+        while (damaged.next()) |other| if (clashes(name, other.*)) return other.*;
+        return null;
+    }
+
     pub fn documents(self: *const Namespace) u64 {
         var total: u64 = 0;
         var entries = self.collections.valueIterator();
-        while (entries.next()) |entry| total += entry.*.collection.stats().documents;
+        while (entries.next()) |entry| total += entry.*.collection.stats().documents + entry.*.reserved.load(.acquire);
         return total;
     }
 };
@@ -473,6 +516,8 @@ pub const Entry = struct {
     /// Retired `name` slices kept alive until the last reader releases this entry (prevents UAF on index swaps).
     retired_names: std.ArrayList([]const u8) = .empty,
     /// Immutable box for tear-free atomic reads of `name` across concurrent `swap-indexes` calls.
+    /// Documents that requests now being answered may add. See `Call.roomIn`.
+    reserved: std.atomic.Value(u64) = .init(0),
     name_box: std.atomic.Value(?*const NameBox) = .init(null),
     retired_boxes: std.ArrayList(*const NameBox) = .empty,
 
@@ -525,6 +570,10 @@ pub const Entry = struct {
             var buf: [200]u8 = undefined;
             if (self.aside) |path| {
                 node.dir.deleteTree(node.io, path) catch {};
+                // The last of a dropped namespace takes its directory along.
+                if (std.mem.startsWith(u8, path, ".drop-")) {
+                    if (std.mem.indexOfScalar(u8, path, '/')) |slash| node.dir.deleteDir(node.io, path[0..slash]) catch {};
+                }
             } else if (std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.namespace, self.name })) |path| {
                 node.dir.deleteTree(node.io, path) catch {};
             } else |_| {}
@@ -639,7 +688,7 @@ fn failureOf(err: anyerror) Failure {
         error.NotFound => .{ .status = 404, .code = "not_found", .message = "There is no such thing here." },
         error.MethodNotAllowed => .{ .status = 405, .code = "method_not_allowed", .message = "Not with this method." },
         error.Exists => .{ .status = 409, .code = "exists", .message = "There is one of that name already." },
-        error.NotEmpty => .{ .status = 409, .code = "not_empty", .message = "It still holds something." },
+        error.NotEmpty, error.DestinationNotEmpty => .{ .status = 409, .code = "not_empty", .message = "It still holds something." },
         error.InvalidName => .{ .status = 400, .code = "invalid_name", .message = "A name is 1 to 64 of a-z, A-Z, 0-9, _ and -." },
         error.InvalidBody => .{ .status = 400, .code = "invalid_body", .message = "The body is not the JSON that is asked for." },
         error.InvalidParameter => .{ .status = 400, .code = "invalid_parameter", .message = "A parameter makes no sense." },
@@ -651,9 +700,17 @@ fn failureOf(err: anyerror) Failure {
         error.BodyTooLarge => .{ .status = 413, .code = "body_too_large", .message = "Payload too large." },
         error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
         error.InvalidSegment, error.CorruptCollection, error.CorruptLog => .{ .status = 500, .code = "corrupt", .message = "The collection cannot be read." },
+        error.TooDeep => .{ .status = 400, .code = "bad_request", .message = "A document is nested too deep." },
+        // The node's trouble and not the request's: the same request may be tried again.
+        error.NoSpaceLeft, error.DiskQuota => .{ .status = 507, .code = "no_space", .message = "The node's disk is full." },
+        error.InputOutput, error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.Unexpected => .{ .status = 500, .code = "storage", .message = "The node could not read or write its files." },
         // What is left is what the engine says of a request it cannot make sense of.
         else => .{ .status = 400, .code = "bad_request", .message = @errorName(err) },
     };
+}
+
+fn clashes(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b) and !std.mem.eql(u8, a, b);
 }
 
 pub fn validName(name: []const u8) bool {
@@ -919,6 +976,8 @@ pub const Node = struct {
     raft_applied_durable: Counter = .init(0),
     raft_thread: ?std.Thread = null,
     aside_seq: Counter = .init(0),
+    /// Held to give out room for documents. See `Call.roomIn`.
+    quota: Io.Mutex = .init,
     req_seq: Counter = .init(0),
     draining: std.atomic.Value(bool) = .init(false),
 
@@ -957,6 +1016,15 @@ pub const Node = struct {
             error.FileNotFound => null,
             else => return err,
         };
+        // What was dropped while it was in use.
+        {
+            var gone: std.ArrayList([]const u8) = .empty;
+            var found = dir.iterate();
+            while (try found.next(io)) |one| {
+                if (one.kind == .directory and std.mem.startsWith(u8, one.name, ".drop-")) try gone.append(arena, try arena.dupe(u8, one.name));
+            }
+            for (gone.items) |name| dir.deleteTree(io, name) catch {};
+        }
         if (bytes) |json| {
             const saved = std.json.parseFromSliceLeaky(Saved, arena, json, .{ .ignore_unknown_fields = true }) catch return error.CorruptNode;
             for (saved.namespaces) |from| {
@@ -1059,11 +1127,33 @@ pub const Node = struct {
 
     fn freeNamespace(self: *Node, namespace: *Namespace, drop: bool) void {
         const gpa = self.gpa;
+        // Moved out of the way whole, with what else is in it: a request may still be at work
+        // in one of its collections when there is a new namespace of this name.
+        var aside_buf: [128]u8 = undefined;
+        const aside: ?[]const u8 = if (!drop) null else aside: {
+            const to = std.fmt.bufPrint(&aside_buf, ".drop-{s}-{d}", .{ namespace.name, self.aside_seq.fetchAdd(1, .monotonic) + 1 }) catch unreachable;
+            self.dir.deleteTree(self.io, to) catch {};
+            self.dir.rename(namespace.name, self.dir, to, self.io) catch break :aside null;
+            break :aside to;
+        };
         var entries = namespace.collections.valueIterator();
         while (entries.next()) |slot| {
-            if (drop) slot.*.dropped.store(true, .release);
-            slot.*.release();
+            const entry = slot.*;
+            if (!drop) {
+                entry.release();
+                continue;
+            }
+            const to = aside orelse {
+                self.retireEntryLocked(entry);
+                continue;
+            };
+            // Where the last to hold it finds it.
+            entry.aside = std.fmt.allocPrint(gpa, "{s}/{s}", .{ to, entry.name }) catch null;
+            // Left for the next start when there is no memory to say where it is.
+            entry.dropped.store(entry.aside != null, .release);
+            entry.release();
         }
+        if (aside) |to| self.tidyDropped(to);
         namespace.collections.deinit(gpa);
         var damaged = namespace.damaged.keyIterator();
         while (damaged.next()) |name| gpa.free(name.*);
@@ -1081,6 +1171,42 @@ pub const Node = struct {
         gpa.destroy(namespace);
     }
 
+    /// Copies a collection to `path`. An earlier copy there stays until the new one is whole.
+    /// The entry's writer is held.
+    pub fn snapshot(self: *Node, arena: Allocator, entry: *Entry, path: []const u8) !search.snapshot.Info {
+        const io = self.io;
+        const made = try std.fmt.allocPrint(arena, "{s}.new", .{path});
+        const before = try std.fmt.allocPrint(arena, "{s}.old", .{path});
+        self.dir.deleteTree(io, made) catch {};
+        errdefer self.dir.deleteTree(io, made) catch {};
+        const info = try search.snapshot.create(arena, io, &entry.collection, self.dir, made);
+        self.dir.deleteTree(io, before) catch {};
+        const had = if (self.dir.rename(path, self.dir, before, io)) |_| true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        self.dir.rename(made, self.dir, path, io) catch |err| {
+            if (had) self.dir.rename(before, self.dir, path, io) catch {};
+            return err;
+        };
+        self.dir.deleteTree(io, before) catch {};
+        return info;
+    }
+
+    /// Clears away what is left of a dropped namespace, but for the collections still in use:
+    /// those go when they are let go of, and the directory with the last.
+    fn tidyDropped(self: *Node, path: []const u8) void {
+        var dir = self.dir.openDir(self.io, path, .{ .iterate = true }) catch return;
+        {
+            defer dir.close(self.io);
+            var found = dir.iterate();
+            while (found.next(self.io) catch null) |one| {
+                if (one.kind != .directory) dir.deleteFile(self.io, one.name) catch {};
+            }
+        }
+        self.dir.deleteDir(self.io, path) catch {};
+    }
+
     fn addNamespace(self: *Node, name: []const u8) !*Namespace {
         const gpa = self.gpa;
         try self.namespaces.ensureUnusedCapacity(gpa, 1);
@@ -1093,8 +1219,9 @@ pub const Node = struct {
     }
 
     fn openCollection(self: *Node, dir: Io.Dir, name: []const u8) !Collection {
-        var collection = try Collection.open(self.gpa, self.io, dir, name, .{ .sync = self.options.sync });
+        var collection = try Collection.open(self.gpa, self.io, dir, name, .{ .sync = self.options.sync, .check = self.options.check });
         errdefer collection.close();
+        if (collection.log_damage > 0) std.debug.print("{{\"level\":\"error\",\"event\":\"log_damaged\",\"collection\":\"{s}\",\"lost_bytes\":{d},\"kept\":\"wal-{d}.log.damaged\"}}\n", .{ name, collection.log_damage, collection.wal_id });
         try collection.refresh();
         return collection;
     }
@@ -1466,6 +1593,7 @@ pub const Node = struct {
         }
 
         var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa };
+        defer call.letGo();
         call.route() catch |err| {
             const failure = failureOf(err);
             res.body.clearRetainingCapacity();
@@ -1948,7 +2076,7 @@ pub const Node = struct {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
                 const namespace = self.namespaces.get(ns_name) orelse (self.addNamespace(ns_name) catch return);
-                if (namespace.collections.contains(col_name) or namespace.damaged.contains(col_name)) return;
+                if (namespace.collections.contains(col_name) or namespace.damaged.contains(col_name) or namespace.clash(col_name) != null) return;
                 var dir = self.dir.openDir(io, namespace.name, .{}) catch return;
                 defer dir.close(io);
                 dir.deleteTree(io, col_name) catch {};
@@ -2041,10 +2169,16 @@ pub const Call = struct {
     detail: ?[]const u8 = null,
     /// What a scoped key adds to the request.
     scope: ?Scope = null,
+    /// See `wantsOf`.
+    wants: []const []const u8 = &.{},
+    /// Documents this request may come to add, which no other may count on. See `roomIn`.
+    held: ?struct { entry: *Entry, documents: u64 } = null,
     /// Whether the request came by the Typesense API, whose errors are written its way.
     as_typesense: bool = false,
     /// Whether the request came by the Meilisearch API, whose errors are written its way.
     as_meilisearch: bool = false,
+    /// The key one search of a multi-search brings, in the place of the request's.
+    own_key: ?[]const u8 = null,
     /// Optional machine-readable error code for Meilisearch responses.
     error_code: ?[]const u8 = null,
 
@@ -2074,6 +2208,26 @@ pub const Call = struct {
         try text(res, "}}\n");
     }
 
+    /// Undoes `%2F` and its like. A `+` is a plus: only in a query does it mean a space.
+    fn pathDecode(arena: Allocator, part: []const u8) ![]const u8 {
+        if (std.mem.indexOfScalar(u8, part, '%') == null) return part;
+        const made = try arena.alloc(u8, part.len);
+        var at: usize = 0;
+        var len: usize = 0;
+        while (at < part.len) : (len += 1) {
+            if (part[at] == '%' and part.len - at > 2) {
+                if (std.fmt.parseInt(u8, part[at + 1 ..][0..2], 16)) |byte| {
+                    made[len] = byte;
+                    at += 3;
+                    continue;
+                } else |_| {}
+            }
+            made[len] = part[at];
+            at += 1;
+        }
+        return made[0..len];
+    }
+
     fn route(self: *Call) !void {
         const req = self.req;
         var parts: [6][]const u8 = undefined;
@@ -2081,13 +2235,11 @@ pub const Call = struct {
         var split = std.mem.tokenizeScalar(u8, req.path, '/');
         while (split.next()) |part| {
             if (count == parts.len) return error.NotFound;
-            parts[count] = if (std.mem.indexOfAny(u8, part, "%+") == null)
-                part
-            else
-                try http.server.urlDecode(self.arena, part);
+            parts[count] = try pathDecode(self.arena, part);
             count += 1;
         }
         const path = parts[0..count];
+        self.wants = try wantsOf(self.arena, req, path);
         if (path.len >= 2 and std.mem.eql(u8, path[0], "v1")) {
             // Fast path for native `/v1/...` routes: skips Meilisearch & Typesense prefix scans.
         } else {
@@ -2180,6 +2332,84 @@ pub const Call = struct {
         return error.NotFound;
     }
 
+    /// The actions of which a key made for certain ones must have one, for a request: the
+    /// Typesense names, `documents:search`, and the Meilisearch ones, `documents.add`. What
+    /// is not known here takes a key for everything.
+    fn wantsOf(arena: Allocator, req: *const http.Request, whole: []const []const u8) ![]const []const u8 {
+        const eql = std.mem.eql;
+        const all = &[_][]const u8{"*"};
+        const nothing = &[_][]const u8{};
+        if (whole.len == 0) return all;
+        const native = whole.len >= 2 and eql(u8, whole[0], "v1");
+        const path = if (native) whole[1..] else whole;
+        const what = path[0];
+        const method = req.method;
+        const verb: []const u8 = switch (method) {
+            .GET, .HEAD => if (path.len > 1) "get" else "list",
+            .POST => "create",
+            .PUT => "upsert",
+            .PATCH => "update",
+            .DELETE => "delete",
+            else => return all,
+        };
+        if (eql(u8, what, "collections") or eql(u8, what, "indexes")) {
+            if (path.len <= 2 or eql(u8, path[2], "stats")) return switch (method) {
+                .GET, .HEAD => if (path.len > 2) &.{ "stats.get", "collections:get" } else if (path.len == 2) &.{ "collections:get", "indexes.get" } else &.{ "collections:list", "collections:get", "indexes.get" },
+                .POST, .PUT => &.{ "collections:create", "indexes.create" },
+                .PATCH => &.{ "collections:update", "indexes.update" },
+                else => &.{ "collections:delete", "indexes.delete" },
+            };
+            const sub = path[2];
+            if (eql(u8, sub, "search") or eql(u8, sub, "facet-search") or eql(u8, sub, "similar")) return &.{ "documents:search", "search" };
+            if (eql(u8, sub, "settings")) return if (method == .GET) &.{"settings.get"} else &.{"settings.update"};
+            if (!eql(u8, sub, "documents")) return all;
+            const last = if (path.len == 4) path[3] else "";
+            if (method == .DELETE or eql(u8, last, "delete-batch") or (method == .POST and eql(u8, last, "delete"))) return &.{ "documents:delete", "documents.delete" };
+            if (method == .GET and !native and eql(u8, what, "collections") and eql(u8, last, "search")) return &.{ "documents:search", "search" };
+            if (method == .GET and (path.len == 3 or eql(u8, last, "export"))) return &.{ "documents:export", "documents.get" };
+            if (eql(u8, last, "fetch")) return &.{ "documents:export", "documents.get" };
+            if (method == .GET) return &.{ "documents:get", "documents.get" };
+            if (native) return &.{ "documents:upsert", "documents:import", "documents.add" };
+            if (eql(u8, last, "import")) return &.{ "documents:import", "documents.add" };
+            if (method == .PATCH) return &.{ "documents:update", "documents.add" };
+            if (eql(u8, what, "indexes")) return &.{ "documents.add", "documents:upsert" };
+            for (req.query) |one| if (eql(u8, one.key, "action")) {
+                if (eql(u8, one.value, "upsert")) return &.{ "documents:upsert", "documents.add" };
+                if (eql(u8, one.value, "update")) return &.{ "documents:update", "documents.add" };
+                if (eql(u8, one.value, "emplace")) return &.{ "documents:emplace", "documents:upsert", "documents.add" };
+            };
+            return &.{ "documents:create", "documents.add" };
+        }
+        if (eql(u8, what, "multi_search") or eql(u8, what, "multi-search")) return &.{ "documents:search", "search" };
+        // Who asks is all that is asked of these.
+        if (eql(u8, what, "debug") or eql(u8, what, "health") or eql(u8, what, "ready") or eql(u8, what, "openapi.json")) return nothing;
+        if (eql(u8, what, "version")) return &.{ "version", "documents:search", "search" };
+        if (eql(u8, what, "stats")) return &.{"stats.get"};
+        if (eql(u8, what, "swap-indexes")) return &.{"indexes.swap"};
+        if (eql(u8, what, "dumps")) return &.{"dumps.create"};
+        if (eql(u8, what, "snapshots")) return &.{"snapshots.create"};
+        if (eql(u8, what, "batches")) return &.{"tasks.get"};
+        if (eql(u8, what, "tasks")) return switch (method) {
+            .GET => &.{"tasks.get"},
+            .POST => &.{"tasks.cancel"},
+            else => &.{"tasks.delete"},
+        };
+        if (eql(u8, what, "metrics") or eql(u8, what, "metrics.json")) return &.{ "metrics.json:list", "metrics.get" };
+        // The rest are lists of things with names, each with an action for what is done to it.
+        const made = try arena.alloc([]const u8, 6);
+        const older = if (eql(u8, what, "synonym_sets")) "synonyms" else if (eql(u8, what, "curation_sets")) "overrides" else what;
+        const also: []const u8 = switch (method) {
+            .GET, .HEAD => if (path.len > 1) "list" else "get",
+            .POST, .PUT => if (method == .POST) "upsert" else "create",
+            else => verb,
+        };
+        for ([_][2][]const u8{ .{ what, verb }, .{ what, also }, .{ older, verb }, .{ older, also } }, made[0..4]) |pair, *slot| {
+            slot.* = try std.fmt.allocPrint(arena, "{s}:{s}", .{ pair[0], pair[1] });
+        }
+        for ([_][]const u8{ verb, also }, made[4..]) |one, *slot| slot.* = try std.fmt.allocPrint(arena, "{s}.{s}", .{ what, one });
+        return made;
+    }
+
     fn hashApiKey(given: []const u8) [32]u8 {
         var h: [32]u8 = undefined;
         Sha256.hash(given, &h, .{});
@@ -2209,7 +2439,16 @@ pub const Call = struct {
                 ns = h.value;
             }
         }
-        return .{ .token = bearer_tok orelse api_key orelse ts_key, .namespace = ns };
+        var token = self.own_key orelse bearer_tok orelse api_key orelse ts_key;
+        // Where no header can be set, Typesense's clients put it in the address.
+        if (token == null and self.as_typesense) for (self.req.query) |one| {
+            if (std.mem.eql(u8, one.key, typesense.key_param)) token = one.value;
+        };
+        return .{ .token = token, .namespace = ns };
+    }
+
+    pub fn hasKey(self: *const Call) bool {
+        return self.authHeaders().token != null;
     }
 
     fn bearer(self: *const Call) ?[]const u8 {
@@ -2236,6 +2475,7 @@ pub const Call = struct {
             return error.Unauthorized;
         };
         if (key.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= key.expires) return error.Unauthorized;
+        if (!key.hasAny(self.wants)) return error.Forbidden;
         if (key_out) |slot| slot.* = key;
         return .{
             .root = false,
@@ -2275,6 +2515,33 @@ pub const Call = struct {
         self.scope = scope;
         if (key_out) |slot| slot.* = key;
         return .{ .root = false, .role = .search, .namespace = try self.arena.dupe(u8, key.namespace), .collections = try self.arena.dupe(u8, key.collections) };
+    }
+
+    /// How many documents the request may add to a collection of the namespace. They are kept
+    /// for it until it is answered, so that requests at one time do not each count on the
+    /// same ones. The node's lock is held, shared or alone.
+    pub fn roomIn(self: *Call, namespace: *const Namespace, entry: *Entry) u64 {
+        if (namespace.max_documents == 0) return std.math.maxInt(u64);
+        const node = self.node;
+        node.quota.lockUncancelable(node.io);
+        defer node.quota.unlock(node.io);
+        if (self.held) |held| if (held.entry == entry) return held.documents;
+        const left = namespace.max_documents -| namespace.documents();
+        // No body has more documents than this.
+        const room = @min(left, std.mem.count(u8, self.req.body, "{"));
+        if (room > 0 and self.held == null) {
+            _ = entry.reserved.fetchAdd(room, .acq_rel);
+            _ = entry.refs.fetchAdd(1, .acq_rel);
+            self.held = .{ .entry = entry, .documents = room };
+        }
+        return room;
+    }
+
+    fn letGo(self: *Call) void {
+        const held = self.held orelse return;
+        self.held = null;
+        _ = held.entry.reserved.fetchSub(held.documents, .acq_rel);
+        held.entry.release();
     }
 
     fn rootOnly(self: *Call) !void {
@@ -2336,8 +2603,7 @@ pub const Call = struct {
                 return error.NotFound;
             };
             if (room_for) |room| {
-                room.* = std.math.maxInt(u64);
-                if (namespace.max_documents != 0) room.* = namespace.max_documents -| namespace.documents();
+                room.* = self.roomIn(namespace, resolved);
                 add(&namespace.bytes_in, self.req.body.len);
             }
             if (extras_out) |slot| {
@@ -2389,6 +2655,12 @@ pub const Call = struct {
         vectors: []const NewVector = &.{},
         text: NewText = .{},
     };
+
+    pub fn checkCase(self: *Call, namespace: *const Namespace, name: []const u8) !void {
+        const other = namespace.clash(name) orelse return;
+        self.detail = try std.fmt.allocPrint(self.arena, "There is a collection `{s}`, and a name must differ in more than its capitals.", .{other});
+        return error.Exists;
+    }
 
     fn createCollection(self: *Call, name: []const u8) !void {
         if (!validName(name)) return error.InvalidName;
@@ -2464,6 +2736,7 @@ pub const Call = struct {
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
         try namespace.checkWhole(name);
         if (namespace.collections.contains(name) or namespace.aliases.contains(name)) return error.Exists;
+        try self.checkCase(namespace, name);
         if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
         var dir = try node.dir.openDir(io, namespace.name, .{});
         defer dir.close(io);
@@ -2862,8 +3135,9 @@ pub const Call = struct {
         if (entry.dropped.load(.acquire)) return error.NotFound;
 
         var rel_buf: [320]u8 = undefined;
-        const rel = try std.fmt.bufPrint(&rel_buf, ".snapshots/{s}/{s}", .{ entry.namespace, req_body.path });
-        const info = try search.snapshot.create(self.arena, self.node.io, &entry.collection, self.node.dir, rel);
+        // The collection's name is in it: two may each have a `daily`.
+        const rel = try std.fmt.bufPrint(&rel_buf, ".snapshots/{s}/{s}/{s}", .{ entry.namespace, req_body.path, entry.currentName() });
+        const info = try self.node.snapshot(self.arena, entry, rel);
         try text(self.res, "{\"path\":");
         try string(self.res, rel);
         try print(self.res, ",\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
@@ -2884,6 +3158,9 @@ pub const Call = struct {
         }
         const entry = try self.enter(name, .admin, null);
         defer entry.release();
+        // Between writes: the files change with one that is written out.
+        try self.lockWriter(entry);
+        defer entry.writer.unlock(self.node.io);
         const info = try search.snapshot.listFiles(self.arena, self.node.io, &entry.collection);
         try print(self.res, "{{\"wal_id\":{d},\"next_segment\":{d},\"files\":[", .{ info.wal_id, info.next_segment });
         for (info.files, 0..) |f, i| {
@@ -2922,13 +3199,28 @@ pub const Call = struct {
         const entry = try self.enter(name, .admin, null);
         defer entry.release();
         const max_bytes: usize = 64 * 1024 * 1024;
-        const bytes = entry.collection.dir.readFileAlloc(self.node.io, filename, self.arena, .limited(max_bytes)) catch |err| switch (err) {
+        var offset: u64 = 0;
+        var limit: ?usize = null;
+        for (self.req.query) |one| {
+            if (std.mem.eql(u8, one.key, "offset")) offset = std.fmt.parseInt(u64, one.value, 10) catch return error.InvalidParameter;
+            if (std.mem.eql(u8, one.key, "limit")) limit = std.fmt.parseInt(usize, one.value, 10) catch return error.InvalidParameter;
+        }
+        const file = entry.collection.dir.openFile(self.node.io, filename, .{}) catch |err| switch (err) {
             error.FileNotFound => return error.NotFound,
-            error.StreamTooLong => return error.BodyTooLarge,
             else => return err,
         };
+        defer file.close(self.node.io);
+        const size = (try file.stat(self.node.io)).size;
+        const left = size -| offset;
+        if (limit == null and left > max_bytes) {
+            self.detail = "The file is larger than one answer may be: ask for it in parts with `offset` and `limit`, up to 67108864 bytes each. `X-Size` is how large it is.";
+            return error.BodyTooLarge;
+        }
+        const bytes = try self.arena.alloc(u8, @intCast(@min(left, limit orelse max_bytes, max_bytes)));
+        const read = try file.readPositionalAll(self.node.io, bytes, offset);
         self.res.content_type = "application/octet-stream";
-        try text(self.res, bytes);
+        try self.res.addHeader(try std.fmt.allocPrint(self.arena, "X-Size: {d}", .{size}));
+        try text(self.res, bytes[0..read]);
     }
 
     fn listCollections(self: *Call) !void {
@@ -3059,6 +3351,7 @@ pub const Call = struct {
             try self.lockWriter(entry);
             defer entry.writer.unlock(self.node.io);
             var batch = entry.collection.beginBatch();
+            batch.room = room;
             defer batch.end();
             var lines = std.mem.splitScalar(u8, self.req.body, '\n');
             var number: usize = 0;
@@ -3066,14 +3359,14 @@ pub const Call = struct {
                 number += 1;
                 const line = std.mem.trim(u8, raw, " \t\r");
                 if (line.len == 0) continue;
-                if (put >= room) {
-                    refused += 1;
-                    continue;
-                }
                 if (batch.put(line)) {
                     put += 1;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
+                    if (err == error.QuotaExceeded) {
+                        refused += 1;
+                        continue;
+                    }
                     failed += 1;
                     if (failed <= 20) {
                         if (notes.items.len > 0) try notes.append(self.arena, ',');
@@ -3918,6 +4211,13 @@ pub const Call = struct {
         if (new) |it| {
             if (!validName(name)) return error.InvalidName;
             const made = !node.namespaces.contains(name);
+            if (made) {
+                var others = node.namespaces.keyIterator();
+                while (others.next()) |other| if (clashes(name, other.*)) {
+                    self.detail = try std.fmt.allocPrint(self.arena, "There is a namespace `{s}`, and a name must differ in more than its capitals.", .{other.*});
+                    return error.Exists;
+                };
+            }
             const namespace = node.namespaces.get(name) orelse try node.addNamespace(name);
             namespace.max_collections = it.max_collections;
             namespace.max_documents = it.max_documents;
@@ -3941,7 +4241,6 @@ pub const Call = struct {
         }
         for (gone.items) |hash| node.removeKey(hash);
         node.freeNamespace(removed.value, true);
-        node.dir.deleteDir(node.io, name) catch {};
         try node.save();
         try text(res, "{\"dropped\":true}\n");
     }
@@ -5590,7 +5889,7 @@ test "a collection that cannot be opened keeps no other from being served, and i
     }
 
     // Restored, it is there again, and the alias still leads to it.
-    try search.snapshot.restore(io, tmp.dir, "node/.snapshots/default/hurt", tmp.dir, "node/default/hurt");
+    try search.snapshot.restore(io, tmp.dir, "node/.snapshots/default/hurt/hurt", tmp.dir, "node/default/hurt");
     const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
     defer node.close();
     var t = Tester.init(node);
@@ -5628,4 +5927,174 @@ test "only the origins that are set are told they may read an answer" {
             if (case[1]) |line| try testing.expect(std.mem.indexOf(u8, got, line) != null);
         }
     }
+}
+
+/// A node in a directory of its own, for a test.
+pub const Bench = struct {
+    tmp: testing.TmpDir,
+    node: *Node,
+    t: Tester,
+
+    pub fn init(self: *Bench) !void {
+        self.tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer self.tmp.cleanup();
+        self.node = try Node.open(testing.allocator, testing.io, self.tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        self.t = Tester.init(self.node);
+    }
+
+    pub fn deinit(self: *Bench) void {
+        self.t.deinit();
+        self.node.close();
+        self.tmp.cleanup();
+    }
+
+    /// Asks with the node's key, for an answer of this status.
+    pub fn ask(self: *Bench, want: u16, method: http.Method, target: []const u8, body: []const u8) !void {
+        try expectStatus(want, try self.t.call(method, target, "root-key", body), &self.t);
+    }
+};
+
+test "names that differ in their capitals only are refused by every API" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/books", streets);
+    try b.ask(200, .POST, "/v1/collections/books/documents", "{\"id\":\"1\",\"name\":\"Main\"}");
+    try b.ask(409, .PUT, "/v1/collections/Books", streets);
+    try b.ask(409, .POST, "/collections", "{\"name\":\"BOOKS\",\"fields\":[{\"name\":\"t\",\"type\":\"string\"}]}");
+    try testing.expect(409 == try b.t.call(.POST, "/indexes", "root-key", "{\"uid\":\"bookS\"}"));
+    try b.ask(200, .GET, "/v1/collections/books/documents/1", "");
+    try b.ask(201, .PUT, "/v1/namespaces/acme", "");
+    try b.ask(409, .PUT, "/v1/namespaces/ACME", "");
+    try b.ask(200, .PUT, "/v1/namespaces/acme", "");
+}
+
+test "a dropped namespace leaves nothing to the next one of its name" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const io = testing.io;
+    const auth = [_]http.Header{ .{ .name = "Authorization", .value = "Bearer root-key" }, .{ .name = "X-Namespace", .value = "t" } };
+    try b.ask(201, .PUT, "/v1/namespaces/t", "");
+    try expectStatus(201, try b.t.callWith(.PUT, "/v1/collections/c", &auth, streets), &b.t);
+    try expectStatus(200, try b.t.callWith(.PUT, "/synonym_sets/s", &auth, "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"x\",\"y\"]}]}"), &b.t);
+    // Someone is still reading it.
+    const entry = b.node.namespaces.get("t").?.collections.get("c").?;
+    _ = entry.refs.fetchAdd(1, .acq_rel);
+    try b.ask(200, .DELETE, "/v1/namespaces/t", "");
+    try b.ask(201, .PUT, "/v1/namespaces/t", "");
+    try expectStatus(201, try b.t.callWith(.PUT, "/v1/collections/c", &auth, streets), &b.t);
+    try expectStatus(200, try b.t.callWith(.POST, "/v1/collections/c/documents", &auth, "{\"id\":\"1\",\"name\":\"mine\"}"), &b.t);
+    entry.release();
+    try b.tmp.dir.access(io, "node/t/c/MANIFEST", .{});
+    try testing.expectError(error.FileNotFound, b.tmp.dir.access(io, "node/t/typesense-extras.json", .{}));
+    var dir = try b.tmp.dir.openDir(io, "node", .{ .iterate = true });
+    defer dir.close(io);
+    var found = dir.iterate();
+    while (try found.next(io)) |one| try testing.expect(!std.mem.startsWith(u8, one.name, ".drop-"));
+}
+
+test "a key does what its actions say and nothing else, by every API" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const t = &b.t;
+    try b.ask(201, .PUT, "/v1/collections/c", streets);
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"name\":\"Main\"}\n{\"id\":\"2\",\"name\":\"Main\"}");
+    const Ask = struct { http.Method, []const u8, []const u8, u16 };
+    const Case = struct { key: []const u8, actions: []const u8, asks: []const Ask };
+    const one = "{\"id\":\"9\",\"name\":\"x\"}";
+    for ([_]Case{
+        .{ .key = "key-search-syn", .actions = "\"documents:search\",\"synonyms:list\"", .asks = &.{
+            .{ .GET, "/v1/collections/c/search?q=main", "", 200 },
+            .{ .GET, "/collections/c/documents/search?q=main&query_by=name", "", 200 },
+            .{ .GET, "/synonym_sets", "", 200 },
+            .{ .POST, "/keys", "{\"actions\":[\"*\"],\"collections\":[\"*\"],\"description\":\"\"}", 403 },
+            .{ .DELETE, "/v1/collections/c", "", 403 },
+            .{ .DELETE, "/collections/c", "", 403 },
+        } },
+        .{ .key = "key-create-only", .actions = "\"documents:create\"", .asks = &.{
+            .{ .POST, "/collections/c/documents", one, 201 },
+            .{ .POST, "/collections/c/documents?action=upsert", one, 403 },
+            .{ .GET, "/v1/collections/c/search?q=main", "", 403 },
+            .{ .GET, "/v1/collections/c/documents/1", "", 403 },
+            .{ .DELETE, "/v1/collections/c/documents/1", "", 403 },
+            .{ .DELETE, "/collections/c/documents/1", "", 403 },
+            .{ .DELETE, "/indexes/c/documents/1", "", 403 },
+        } },
+        .{ .key = "key-delete-only", .actions = "\"documents:delete\"", .asks = &.{
+            .{ .POST, "/collections/c/documents", one, 403 },
+            .{ .DELETE, "/collections/c/documents/1", "", 200 },
+        } },
+        .{ .key = "key-make-keys", .actions = "\"keys:create\",\"documents:search\"", .asks = &.{
+            .{ .POST, "/keys", "{\"actions\":[\"*\"],\"collections\":[\"*\"],\"description\":\"\"}", 403 },
+            .{ .POST, "/keys", "{\"actions\":[\"documents:search\"],\"collections\":[\"*\"],\"description\":\"\"}", 201 },
+            .{ .GET, "/v1/namespaces", "", 403 },
+        } },
+        .{ .key = "key-everything", .actions = "\"*\"", .asks = &.{
+            .{ .GET, "/v1/collections/c/documents/2", "", 200 },
+            .{ .DELETE, "/v1/collections/c/documents/2", "", 200 },
+            .{ .DELETE, "/v1/collections/c", "", 200 },
+        } },
+    }) |case| {
+        const made = try std.fmt.allocPrint(testing.allocator, "{{\"value\":\"{s}\",\"description\":\"\",\"actions\":[{s}],\"collections\":[\"*\"]}}", .{ case.key, case.actions });
+        defer testing.allocator.free(made);
+        try b.ask(201, .POST, "/keys", made);
+        for (case.asks) |ask| {
+            errdefer std.debug.print("{s}: {s} {s}\n", .{ case.actions, @tagName(ask[0]), ask[1] });
+            try expectStatus(ask[3], try t.call(ask[0], ask[1], case.key, ask[2]), t);
+        }
+    }
+}
+
+test "a namespace's limit counts documents, not lines" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const t = &b.t;
+    const auth = [_]http.Header{ .{ .name = "Authorization", .value = "Bearer root-key" }, .{ .name = "X-Namespace", .value = "t" } };
+    try b.ask(201, .PUT, "/v1/namespaces/t", "{\"max_documents\":3}");
+    try expectStatus(201, try t.callWith(.PUT, "/v1/collections/c", &auth, streets), t);
+    try expectStatus(200, try t.callWith(.POST, "/v1/collections/c/documents", &auth, "{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"1\"}\n{\"id\":\"2\"}\n{\"id\":\"3\"}\n{\"id\":\"4\"}\n"), t);
+    try testing.expect(t.has("\"put\":10,\"failed\":0,\"refused\":1"));
+    // At the limit one is still put in the place of another, by each API.
+    try expectStatus(200, try t.callWith(.POST, "/v1/collections/c/documents", &auth, "{\"id\":\"2\",\"name\":\"new\"}"), t);
+    try expectStatus(403, try t.callWith(.POST, "/v1/collections/c/documents", &auth, "{\"id\":\"5\"}"), t);
+    try expectStatus(201, try t.callWith(.POST, "/collections/c/documents?action=upsert", &auth, "{\"id\":\"3\",\"name\":\"new\"}"), t);
+    try expectStatus(403, try t.callWith(.POST, "/collections/c/documents?action=upsert", &auth, "{\"id\":\"6\",\"name\":\"new\"}"), t);
+    // Nothing stays kept for a request that is done.
+    try testing.expectEqual(@as(u64, 3), b.node.namespaces.get("t").?.documents());
+}
+
+test "a plus in a path is a plus" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/c", streets);
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"a b\"}\n{\"id\":\"a+b\"}");
+    try b.ask(200, .DELETE, "/v1/collections/c/documents/a+b", "");
+    try b.ask(200, .GET, "/v1/collections/c/documents/a%20b", "");
+    try b.ask(404, .GET, "/v1/collections/c/documents/a%2Bb", "");
+}
+
+test "snapshots of two collections by one name, and files in parts" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    for ([_][]const u8{ "a", "b" }) |name| {
+        var buf: [80]u8 = undefined;
+        try b.ask(201, .PUT, try std.fmt.bufPrint(&buf, "/v1/collections/{s}", .{name}), streets);
+        try b.ask(200, .POST, try std.fmt.bufPrint(&buf, "/v1/collections/{s}/documents", .{name}), "{\"id\":\"1\",\"name\":\"Main\"}");
+        // Taken again, it is in the place of the one before.
+        for (0..2) |_| try b.ask(200, .POST, try std.fmt.bufPrint(&buf, "/v1/collections/{s}/snapshot", .{name}), "{\"path\":\"daily\"}");
+        try b.tmp.dir.access(testing.io, try std.fmt.bufPrint(&buf, "node/.snapshots/default/daily/{s}/MANIFEST", .{name}), .{});
+    }
+    try b.ask(200, .GET, "/v1/collections/a/files/MANIFEST", "");
+    const whole = try testing.allocator.dupe(u8, b.t.body);
+    defer testing.allocator.free(whole);
+    try b.ask(200, .GET, "/v1/collections/a/files/MANIFEST?offset=5&limit=7", "");
+    try testing.expectEqualSlices(u8, whole[5..12], b.t.body);
+    try testing.expectEqual(whole.len, try std.fmt.parseInt(usize, b.t.header("X-Size").?, 10));
+    try b.ask(200, .GET, "/v1/collections/a/files/MANIFEST?offset=100000", "");
+    try testing.expectEqual(@as(usize, 0), b.t.body.len);
 }

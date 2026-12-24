@@ -128,9 +128,15 @@ pub const Declared = struct {
     embedders: []const Embedder = &.{},
     search_cutoff_ms: u64 = 0,
     discovered: []const DiscoveredField = &.{},
+    /// What was found inside the objects of documents, by path: `price.amount`. It says how
+    /// such an attribute is compared, and is no field of its own to be searched.
+    nested: []const DiscoveredField = &.{},
 
     fn discoveredKind(self: Declared, name: []const u8) ?FieldKind {
         for (self.discovered) |f| {
+            if (eql(u8, f.name, name)) return f.kind;
+        }
+        for (self.nested) |f| {
             if (eql(u8, f.name, name)) return f.kind;
         }
         return null;
@@ -617,6 +623,19 @@ fn parseIso(text: []const u8) ?i64 {
         if (text[13] != ':' or text[16] != ':') return null;
         min = std.fmt.parseInt(i64, text[14..16], 10) catch return null;
         sec = std.fmt.parseInt(i64, text[17..19], 10) catch return null;
+        // `+05:00` is five hours before the same time in UTC.
+        var at: usize = 19;
+        if (at < text.len and text[at] == '.') {
+            at += 1;
+            while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
+        }
+        const zone = text[at..];
+        if (zone.len == 6 and (zone[0] == '+' or zone[0] == '-') and zone[3] == ':') {
+            const hours = std.fmt.parseInt(u8, zone[1..3], 10) catch return null;
+            const minutes = std.fmt.parseInt(u8, zone[4..6], 10) catch return null;
+            const ahead = @as(i64, hours) * 60 + minutes;
+            min -= if (zone[0] == '+') ahead else -ahead;
+        } else if (zone.len != 0 and !std.ascii.eqlIgnoreCase(zone, "Z")) return null;
     }
     const y = if (month <= 2) year - 1 else year;
     const era = @divFloor(y, 400);
@@ -738,7 +757,7 @@ fn schemaOf(arena: Allocator, declared: Declared) !search.document.Schema {
     var fields: std.ArrayList([]const u8) = .empty;
     if (isStar(declared.searchable_attributes)) {
         for (declared.discovered) |d| {
-            if (d.kind == .geo) continue;
+            if (d.kind == .geo or eql(u8, d.name, "_vectors")) continue;
             try fields.append(arena, d.name);
         }
     } else {
@@ -1038,6 +1057,7 @@ fn createIndexLocked(arena: Allocator, node: *Node, namespace: *Namespace, uid: 
     errdefer if (!meta_given) meta.destroy(node.gpa);
 
     try namespace.checkWhole(uid);
+    if (namespace.clash(uid) != null) return error.Exists;
     var ns_dir = try node.dir.openDir(node.io, namespace.name, .{});
     defer ns_dir.close(node.io);
     var collection = try Collection.create(node.gpa, node.io, ns_dir, uid, schema, .{ .sync = node.options.sync });
@@ -1159,21 +1179,40 @@ fn swapIndexes(call: *Call) !void {
 
     // Verify admin auth and snapshot target namespace name before taking per-entry writer locks
     // (preserving global lock order: entry.writer -> node.lock).
+    var missing: ?[]const u8 = null;
     const ns_name = blk: {
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
-        for (pairs) |pair| for (pair.indexes) |uid| {
-            if (!server.allows(access.collections, uid)) return error.Forbidden;
-            try namespace.checkWhole(uid);
-        };
+        // Every pair is looked at before any is swapped: it is all of them or none.
+        var named: std.StringHashMapUnmanaged(void) = .empty;
+        for (pairs) |pair| {
+            if (pair.indexes.len != 2) return refuse(call, error.InvalidBody, "invalid_swap_indexes", "Each swap requires exactly two index uids.", .{});
+            for (pair.indexes, 0..) |uid, at| {
+                if (!server.validName(uid)) return error.InvalidName;
+                if (!server.allows(access.collections, uid)) return error.Forbidden;
+                try namespace.checkWhole(uid);
+                if ((try named.getOrPut(call.arena, uid)).found_existing) return refuse(call, error.InvalidParameter, "invalid_swap_duplicate_index_found", "Index `{s}` is in the swaps more than once.", .{uid});
+                // Only a rename may name an index that is not there, as what it is to be called.
+                if (missing == null and !(pair.rename and at == 1) and !namespace.collections.contains(uid)) missing = try call.arena.dupe(u8, uid);
+            }
+        }
         break :blk try call.arena.dupe(u8, access.namespace);
     };
 
+    const details = try std.fmt.allocPrint(call.arena, "{{\"swaps\":{s}}}", .{try std.json.Stringify.valueAlloc(call.arena, pairs, .{})});
+    if (missing) |uid| {
+        const task_uid = try recordNsTask(call, null, "indexSwap", details, now_s, started_ns, .{
+            .code = "index_not_found",
+            .message = try std.fmt.allocPrint(call.arena, "Index `{s}` not found.", .{uid}),
+            .err_type = "invalid_request",
+        });
+        return writeEnqueuedTask(call, task_uid, null, "indexSwap", now_s);
+    }
+
     for (pairs) |pair| {
-        if (pair.indexes.len != 2) return refuse(call, error.InvalidBody, "invalid_swap_indexes", "Each swap requires exactly two index uids.", .{});
         const a_name = pair.indexes[0];
         const b_name = pair.indexes[1];
         if (!server.validName(a_name) or !server.validName(b_name)) return error.InvalidName;
@@ -1280,7 +1319,7 @@ fn swapIndexes(call: *Call) !void {
     defer node.lock.unlock(io);
     const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
     const extras = try getExtras(node, namespace);
-    const task_uid = try extras.record(node, null, "indexSwap", "{}", now_s, started_ns, null);
+    const task_uid = try extras.record(node, null, "indexSwap", details, now_s, started_ns, null);
     return writeEnqueuedTask(call, task_uid, null, "indexSwap", now_s);
 }
 
@@ -1419,6 +1458,72 @@ fn indexStats(call: *Call, uid: []const u8) !void {
 
 // ---- Tasks ----
 
+/// Which tasks a request is about.
+const TaskFilter = struct {
+    uids: ?[]const u8 = null,
+    statuses: ?[]const u8 = null,
+    types: ?[]const u8 = null,
+    indexes: ?[]const u8 = null,
+    canceled_by: bool = false,
+    /// Before and after, for when a task was enqueued, started and finished.
+    times: [6]?i64 = @splat(null),
+    given: bool = false,
+
+    const time_names = [_][]const u8{ "beforeEnqueuedAt", "afterEnqueuedAt", "beforeStartedAt", "afterStartedAt", "beforeFinishedAt", "afterFinishedAt" };
+
+    /// Refuses what it does not know: a filter that was left out would let every task pass.
+    fn of(call: *Call, also: []const []const u8) !TaskFilter {
+        var self = TaskFilter{};
+        next: for (call.req.query) |one| {
+            for (also) |name| if (eql(u8, one.key, name)) continue :next;
+            const value = std.mem.trim(u8, one.value, " ");
+            if (eql(u8, one.key, "uids")) {
+                self.uids = value;
+                if (!eql(u8, value, "*")) {
+                    var parts = std.mem.tokenizeAny(u8, value, ", ");
+                    while (parts.next()) |part| _ = std.fmt.parseInt(u64, part, 10) catch return refuse(call, error.InvalidParameter, "invalid_task_uids", "`{s}` is not a task uid.", .{part});
+                }
+            } else if (eql(u8, one.key, "statuses")) {
+                self.statuses = value;
+                var parts = std.mem.tokenizeAny(u8, value, ", ");
+                while (parts.next()) |part| {
+                    for ([_][]const u8{ "enqueued", "processing", "succeeded", "failed", "canceled", "*" }) |known| {
+                        if (eql(u8, part, known)) break;
+                    } else return refuse(call, error.InvalidParameter, "invalid_task_statuses", "`{s}` is not a task status.", .{part});
+                }
+            } else if (eql(u8, one.key, "types")) {
+                self.types = value;
+            } else if (eql(u8, one.key, "indexUids")) {
+                self.indexes = value;
+            } else if (eql(u8, one.key, "canceledBy")) {
+                // No task here is canceled by another: each is done as it is asked for.
+                self.canceled_by = true;
+            } else for (time_names, &self.times) |name, *slot| {
+                if (!eql(u8, one.key, name)) continue;
+                slot.* = parseIso(value) orelse return refuse(call, error.InvalidParameter, "invalid_task_date", "`{s}` is not a date.", .{name});
+                break;
+            } else return refuse(call, error.InvalidParameter, "bad_request", "Unknown parameter `{s}`.", .{one.key});
+            self.given = true;
+        }
+        return self;
+    }
+
+    fn passes(self: *const TaskFilter, task: *const Task) bool {
+        if (self.canceled_by) return false;
+        if (self.uids) |list| if (!eql(u8, list, "*") and !csvContainsU64(list, task.uid)) return false;
+        if (self.statuses) |list| if (!csvContains(list, "*") and !csvContains(list, task.status)) return false;
+        if (self.types) |list| if (!csvContains(list, "*") and !csvContains(list, task.kind)) return false;
+        if (self.indexes) |list| if (!csvContains(list, "*")) {
+            if (task.index_uid == null or !csvContains(list, task.index_uid.?)) return false;
+        };
+        for ([_]i64{ task.enqueued_at, task.started_at, task.finished_at }, 0..) |at, i| {
+            if (self.times[i * 2]) |before| if (at >= before) return false;
+            if (self.times[i * 2 + 1]) |after| if (at <= after) return false;
+        }
+        return true;
+    }
+};
+
 fn tasksRoute(call: *Call, rest: []const []const u8) !void {
     const node = call.node;
     const method = call.req.method;
@@ -1432,10 +1537,7 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
         const limit = paramUsize(call, "limit", 20);
         const from_param = param(call, "from");
         const from_uid: ?u64 = if (from_param) |s| std.fmt.parseInt(u64, s, 10) catch null else null;
-        const filter_uids = param(call, "uids");
-        const filter_statuses = param(call, "statuses");
-        const filter_types = param(call, "types");
-        const filter_indexes = param(call, "indexUids");
+        const filter = try TaskFilter.of(call, &.{ "limit", "from", "reverse" });
 
         try server.text(call.res, "{\"results\":[");
         var matched: usize = 0;
@@ -1452,12 +1554,7 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
                     if (!server.allows(access.collections, tuid)) continue;
                 } else if (access.role != .admin and !server.allows(access.collections, "*")) continue;
                 if (from_uid) |f| if (t.uid > f) continue;
-                if (filter_uids) |list| if (!csvContainsU64(list, t.uid)) continue;
-                if (filter_statuses) |list| if (!csvContains(list, t.status)) continue;
-                if (filter_types) |list| if (!csvContains(list, t.kind)) continue;
-                if (filter_indexes) |list| {
-                    if (t.index_uid == null or !csvContains(list, t.index_uid.?)) continue;
-                }
+                if (!filter.passes(t)) continue;
                 matched += 1;
                 if (emitted < limit) {
                     if (emitted > 0) try server.text(call.res, ",");
@@ -1498,10 +1595,8 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
         if (access.role != .admin) return error.Forbidden;
         const now_s = nowSeconds(node);
         const started_ns = http.io.monotonicNs();
-        const filter_uids = param(call, "uids");
-        const filter_statuses = param(call, "statuses");
-        const filter_types = param(call, "types");
-        const filter_indexes = param(call, "indexUids");
+        const filter = try TaskFilter.of(call, &.{});
+        if (!filter.given) return refuse(call, error.InvalidParameter, "missing_task_filters", "Query parameters to filter the tasks to delete are missing. `uids=*` is every task.", .{});
         var deleted: usize = 0;
         if (extras) |ex| {
             ex.mutex.lockUncancelable(node.io);
@@ -1509,19 +1604,9 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
             var i: usize = 0;
             while (i < ex.tasks.items.len) {
                 const t = &ex.tasks.items[i];
-                var match = true;
-                if (filter_uids) |list| if (!csvContainsU64(list, t.uid)) {
-                    match = false;
-                };
-                if (filter_statuses) |list| if (!csvContains(list, t.status)) {
-                    match = false;
-                };
-                if (filter_types) |list| if (!csvContains(list, t.kind)) {
-                    match = false;
-                };
-                if (filter_indexes) |list| {
-                    if (t.index_uid == null or !csvContains(list, t.index_uid.?)) match = false;
-                }
+                // Of those the key may see, as when they are listed.
+                const seen = if (t.index_uid) |tuid| server.allows(access.collections, tuid) else server.allows(access.collections, "*");
+                const match = seen and filter.passes(t);
                 if (match) {
                     var removed = ex.tasks.orderedRemove(i);
                     removed.deinit(node.gpa);
@@ -1538,6 +1623,8 @@ fn tasksRoute(call: *Call, rest: []const []const u8) !void {
     }
     if (rest.len == 1 and eql(u8, rest[0], "cancel") and method == .POST) {
         if (access.role != .admin) return error.Forbidden;
+        const filter = try TaskFilter.of(call, &.{});
+        if (!filter.given) return refuse(call, error.InvalidParameter, "missing_task_filters", "Query parameters to filter the tasks to cancel are missing. `uids=*` is every task.", .{});
         const now_s = nowSeconds(node);
         const uid = if (extras) |ex| try ex.record(node, null, "taskCancelation", "{\"matchedTasks\":0,\"canceledTasks\":0}", now_s, http.io.monotonicNs(), null) else 0;
         return writeEnqueuedTask(call, uid, null, "taskCancelation", now_s);
@@ -1600,10 +1687,10 @@ fn inferFieldKind(val: Value, name: []const u8) ?FieldKind {
         .string, .number_string => .text,
         .array => |arr| blk: {
             for (arr.items) |item| {
-                if (item == .string) break :blk .text;
-                if (item == .integer) break :blk .int;
-                if (item == .float) break :blk .float;
+                if (item == .object) if (inferFieldKind(item, "") == .geo) break :blk .geo;
             }
+            // A column of numbers holds one for each document, so a list of them is kept as
+            // text: see `numberOp`.
             break :blk .text;
         },
         .object => |obj| if (obj.get("lat") != null and obj.get("lng") != null) .geo else .text,
@@ -1643,6 +1730,17 @@ fn docIdString(arena: Allocator, obj: std.json.ObjectMap, pk: []const u8) !?[]co
     };
 }
 
+/// How many of the documents would be more than there are, and not in the place of one.
+fn countNew(arena: Allocator, entry: *Entry, ids: []const []const u8) !u64 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var new: u64 = 0;
+    for (ids) |id| {
+        if ((try seen.getOrPut(arena, id)).found_existing) continue;
+        if (try entry.collection.get(arena, id) == null) new += 1;
+    }
+    return new;
+}
+
 fn ensureIndexForWrite(call: *Call, uid: []const u8, primary_key: ?[]const u8, room_for: *u64) !*Entry {
     return ensureIndexForUse(call, uid, .write, primary_key, room_for);
 }
@@ -1660,13 +1758,13 @@ fn ensureIndexForUse(call: *Call, uid: []const u8, use: server.Call.Use, primary
     if (access.role == .search or (use == .admin and access.role != .admin) or !server.allows(access.collections, uid)) return error.Forbidden;
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
     if (namespace.collections.get(uid)) |existing| {
-        if (namespace.max_documents != 0) room_for.* = namespace.max_documents -| namespace.documents() else room_for.* = std.math.maxInt(u64);
+        room_for.* = call.roomIn(namespace, existing);
         _ = existing.refs.fetchAdd(1, .acq_rel);
         return existing;
     }
     if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
     const entry = try createIndexLocked(call.arena, node, namespace, uid, primary_key, nowSeconds(node));
-    if (namespace.max_documents != 0) room_for.* = namespace.max_documents -| namespace.documents() else room_for.* = std.math.maxInt(u64);
+    room_for.* = call.roomIn(namespace, entry);
     _ = entry.refs.fetchAdd(1, .acq_rel);
     return entry;
 }
@@ -1676,9 +1774,69 @@ fn ensureIndexForUse(call: *Call, uid: []const u8, use: server.Call.Use, primary
 /// O(1) via a hash map, and checks primary key presence without building `std.json.Value` DOMs
 /// or re-serializing with `Stringify.valueAlloc`. Returns `null` on any edge case to fall back
 /// to the full DOM path.
+/// The kinds of what is inside the objects of documents, by path.
+const NestedKinds = struct {
+    arena: Allocator,
+    kinds: std.StringArrayHashMapUnmanaged(FieldKind) = .empty,
+    /// Where the reading is: `price.amount`.
+    path: std.ArrayList(u8) = .empty,
+    changed: bool = false,
+
+    /// Documents with more names than this inside them use names as values.
+    const most = 1000;
+
+    fn init(arena: Allocator, known: []const DiscoveredField) !NestedKinds {
+        var self = NestedKinds{ .arena = arena };
+        for (known) |one| try self.kinds.put(arena, one.name, one.kind);
+        return self;
+    }
+
+    fn found(self: *NestedKinds, kind: FieldKind) !void {
+        if (self.kinds.getPtr(self.path.items)) |have| {
+            const merged = mergeFieldKind(have.*, kind);
+            if (merged == have.*) return;
+            have.* = merged;
+        } else {
+            if (self.kinds.count() >= most) return;
+            try self.kinds.put(self.arena, try self.arena.dupe(u8, self.path.items), kind);
+        }
+        self.changed = true;
+    }
+
+    /// Reads the members of an object that is at `name`.
+    fn read(self: *NestedKinds, name: []const u8, object: std.json.ObjectMap, depth: usize) !void {
+        if (depth > 32) return;
+        const before = self.path.items.len;
+        defer self.path.shrinkRetainingCapacity(before);
+        if (before > 0) try self.path.append(self.arena, '.');
+        try self.path.appendSlice(self.arena, name);
+        var members = object.iterator();
+        while (members.next()) |member| {
+            if (member.value_ptr.* == .object) {
+                try self.read(member.key_ptr.*, member.value_ptr.object, depth + 1);
+                continue;
+            }
+            const kind = inferFieldKind(member.value_ptr.*, "") orelse continue;
+            const here = self.path.items.len;
+            defer self.path.shrinkRetainingCapacity(here);
+            try self.path.append(self.arena, '.');
+            try self.path.appendSlice(self.arena, member.key_ptr.*);
+            try self.found(kind);
+        }
+    }
+
+    fn list(self: *const NestedKinds) ![]const DiscoveredField {
+        const all = try self.arena.alloc(DiscoveredField, self.kinds.count());
+        for (all, self.kinds.keys(), self.kinds.values()) |*slot, name, kind| slot.* = .{ .name = name, .kind = kind };
+        return all;
+    }
+};
+
 const FastMeiliScan = struct {
     s: []const u8,
     pos: usize = 0,
+    /// Told of what is inside objects, when its `path` is where the reading is.
+    nested: ?*NestedKinds = null,
 
     inline fn ws(self: *FastMeiliScan) void {
         while (self.pos < self.s.len) : (self.pos += 1) {
@@ -1812,6 +1970,11 @@ const FastMeiliScan = struct {
 
     /// Skips a JSON value and returns its inferred `FieldKind` (or `null` for JSON null),
     /// or `error.Fallback` if invalid/too deep.
+    fn startsObject(self: *FastMeiliScan) bool {
+        self.ws();
+        return self.pos < self.s.len and self.s[self.pos] == '{';
+    }
+
     fn scanValueKind(self: *FastMeiliScan, name: []const u8, depth: u8) error{Fallback}!?FieldKind {
         if (depth > 32) return error.Fallback;
         self.ws();
@@ -1844,6 +2007,10 @@ const FastMeiliScan = struct {
                 if (self.take(']')) return if (eql(u8, name, "_geo")) .geo else .text;
                 var first_kind: ?FieldKind = null;
                 while (true) {
+                    // What is inside a list is read as one with the others: it has no path.
+                    const nested = self.nested;
+                    self.nested = null;
+                    defer self.nested = nested;
                     const elem_kind = try self.scanValueKind("", depth + 1);
                     if (first_kind == null and elem_kind != null and elem_kind.? != .bool) {
                         first_kind = elem_kind;
@@ -1853,7 +2020,7 @@ const FastMeiliScan = struct {
                     if (!self.take(',')) return error.Fallback;
                 }
                 if (eql(u8, name, "_geo")) return .geo;
-                return first_kind orelse .text;
+                return if (first_kind == .geo) .geo else .text;
             },
             '{' => {
                 self.pos += 1;
@@ -1870,7 +2037,15 @@ const FastMeiliScan = struct {
                     if (eql(u8, k, "lat")) has_lat = true else if (eql(u8, k, "lng")) has_lng = true;
                     self.ws();
                     if (!self.take(':')) return error.Fallback;
-                    _ = try self.scanValueKind("", depth + 1);
+                    if (self.nested) |nested| {
+                        const before = nested.path.items.len;
+                        defer nested.path.shrinkRetainingCapacity(before);
+                        nested.path.append(nested.arena, '.') catch return error.Fallback;
+                        nested.path.appendSlice(nested.arena, k) catch return error.Fallback;
+                        const object = self.startsObject();
+                        const kind = try self.scanValueKind("", depth + 1);
+                        if (kind) |known| if (!object) nested.found(known) catch return error.Fallback;
+                    } else _ = try self.scanValueKind("", depth + 1);
                     self.ws();
                     if (self.take('}')) break;
                     if (!self.take(',')) return error.Fallback;
@@ -1908,6 +2083,8 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
     var disc_idx: std.StringHashMapUnmanaged(usize) = .empty;
     try disc_idx.ensureTotalCapacity(a, @intCast(disc.items.len + 16));
     for (disc.items, 0..) |d, i| disc_idx.putAssumeCapacity(d.name, i);
+    var nested = try NestedKinds.init(a, dec.nested);
+    p.nested = &nested;
 
     const pk: []const u8 = dec.primary_key orelse pk_param orelse return false;
     if (dec.primary_key == null and pk_param != null) {
@@ -1941,6 +2118,8 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                         if (!p.take(':')) return false;
                         p.ws();
                         const val_start = p.pos;
+                        nested.path.clearRetainingCapacity();
+                        try nested.path.appendSlice(a, fname);
                         const fkind = p.scanValueKind(fname, 0) catch return false;
                         if (eql(u8, fname, pk)) {
                             // Must be non-empty string or integer.
@@ -1995,9 +2174,17 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
         return false;
     }
 
-    if (raw_docs.items.len > room) return error.QuotaExceeded;
+    if (raw_docs.items.len > room) {
+        const ids = try a.alloc([]const u8, raw_docs.items.len);
+        for (ids, raw_docs.items) |*slot, one| slot.* = one.id orelse try search.document.idOf(a, .{ .id = pk, .fields = &.{} }, one.json) orelse "";
+        if (try countNew(a, entry, ids) > room) return error.QuotaExceeded;
+    }
 
     dec.discovered = disc.items;
+    if (nested.changed) {
+        dec.nested = try nested.list();
+        changed_meta = true;
+    }
     dec.updated_at = now_s;
     if (changed_meta) {
         const next_entry = try applyDeclared(call, entry, dec);
@@ -2047,6 +2234,8 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
         if (try addDocumentsFast(call, uid, pk_param, started_ns, now_s)) return;
     }
 
+    // One deeper than a document: they come in a list.
+    if (search.document.nestedDeeper(call.req.body, search.document.max_depth + 1)) return refuse(call, error.InvalidBody, "malformed_payload", "A document is nested too deep.", .{});
     var docs_slice: []const Value = &.{};
     var single_buf: [1]Value = undefined;
     var ndjson_docs: std.ArrayList(Value) = .empty;
@@ -2115,11 +2304,13 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
     // Discover fields and types across incoming documents.
     var disc: std.ArrayList(DiscoveredField) = .empty;
     try disc.appendSlice(call.arena, dec.discovered);
+    var nested = try NestedKinds.init(call.arena, dec.nested);
     for (docs_slice) |doc| {
         if (doc != .object) continue;
         var it = doc.object.iterator();
         while (it.next()) |kv| {
             const fname = kv.key_ptr.*;
+            if (kv.value_ptr.* == .object) try nested.read(fname, kv.value_ptr.object, 0);
             const fkind = inferFieldKind(kv.value_ptr.*, fname) orelse continue;
             var found_idx: ?usize = null;
             for (disc.items, 0..) |existing, i| {
@@ -2141,6 +2332,10 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
         }
     }
     dec.discovered = disc.items;
+    if (nested.changed) {
+        dec.nested = try nested.list();
+        changed_meta = true;
+    }
     dec.updated_at = now_s;
 
     if (changed_meta) {
@@ -2170,40 +2365,42 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
             });
             return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
         };
-        if (doc_count >= room) return error.QuotaExceeded;
         valid_ids.appendAssumeCapacity(id);
         doc_count += 1;
     }
 
-    var indexed: u64 = 0;
-    var id_idx: usize = 0;
-    var batch = entry.collection.beginBatch();
-    defer batch.end();
+    if (doc_count > room and try countNew(call.arena, entry, valid_ids.items) > room) return error.QuotaExceeded;
+
+    // What each document comes to is made before the collection is held for writing: reading
+    // one waits for that. The same id twice in a request is laid over what the first made.
+    var finals: std.ArrayList([]const u8) = .empty;
+    try finals.ensureTotalCapacity(call.arena, valid_ids.items.len);
+    var laid: std.StringHashMapUnmanaged(Value) = .empty;
     for (docs_slice) |doc| {
         if (doc != .object) continue;
-        const id = valid_ids.items[id_idx];
-        id_idx += 1;
-
-        var final_json: []const u8 = undefined;
+        const id = valid_ids.items[finals.items.len];
+        var final = doc;
         if (partial_merge) {
-            if (try entry.collection.get(call.arena, id)) |existing_bytes| {
-                var merged_obj = std.json.parseFromSliceLeaky(Value, call.arena, existing_bytes, .{}) catch Value{ .object = .empty };
-                if (merged_obj == .object) {
-                    var it = doc.object.iterator();
-                    while (it.next()) |kv| {
-                        try merged_obj.object.put(call.arena, kv.key_ptr.*, kv.value_ptr.*);
-                    }
-                    final_json = try std.json.Stringify.valueAlloc(call.arena, merged_obj, .{});
-                } else {
-                    final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
-                }
-            } else {
-                final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
-            }
-        } else {
-            final_json = try std.json.Stringify.valueAlloc(call.arena, doc, .{});
+            const before: ?Value = laid.get(id) orelse if (try entry.collection.get(call.arena, id)) |bytes|
+                std.json.parseFromSliceLeaky(Value, call.arena, bytes, .{}) catch null
+            else
+                null;
+            if (before) |have| if (have == .object) {
+                var merged = have.object;
+                var it = doc.object.iterator();
+                while (it.next()) |kv| try merged.put(call.arena, kv.key_ptr.*, kv.value_ptr.*);
+                final = .{ .object = merged };
+            };
+            try laid.put(call.arena, id, final);
         }
-        try batch.put(final_json);
+        finals.appendAssumeCapacity(try std.json.Stringify.valueAlloc(call.arena, final, .{}));
+    }
+
+    var indexed: u64 = 0;
+    var batch = entry.collection.beginBatch();
+    defer batch.end();
+    for (finals.items) |json| {
+        try batch.put(json);
         indexed += 1;
     }
     batch.end();
@@ -2223,17 +2420,7 @@ fn projectDocument(arena: Allocator, raw: []const u8, fields: []const []const u8
     if (fields.len == 0 or isStar(fields)) return raw;
     const parsed = std.json.parseFromSliceLeaky(Value, arena, raw, .{}) catch return raw;
     if (parsed != .object) return raw;
-    var out: std.json.ObjectMap = .empty;
-    var it = parsed.object.iterator();
-    while (it.next()) |kv| {
-        for (fields) |f| {
-            if (eql(u8, f, kv.key_ptr.*) or eql(u8, f, "*")) {
-                try out.put(arena, kv.key_ptr.*, kv.value_ptr.*);
-                break;
-            }
-        }
-    }
-    return std.json.Stringify.valueAlloc(arena, Value{ .object = out }, .{});
+    return std.json.Stringify.valueAlloc(arena, Value{ .object = try search.document.shaped(arena, parsed.object, "", fields, &.{}) }, .{});
 }
 
 fn getDocument(call: *Call, uid: []const u8, id: []const u8) !void {
@@ -2556,14 +2743,22 @@ fn writeEmbedders(res: *http.Response, items: []const Embedder) !void {
     try server.text(res, "}");
 }
 
-fn parseEmbedders(arena: Allocator, val: Value) ![]const Embedder {
+/// The embedders there are, with those given in the place of any of the same name. One given
+/// as null goes, and so does every one when null is all that is given.
+fn parseEmbedders(call: *Call, have: []const Embedder, val: Value) ![]const Embedder {
+    const arena = call.arena;
     if (val == .null) return &.{};
     if (val != .object) return error.InvalidBody;
     var out: std.ArrayList(Embedder) = .empty;
+    for (have) |one| if (!val.object.contains(one.name)) try out.append(arena, one);
     var it = val.object.iterator();
     while (it.next()) |kv| {
         if (kv.value_ptr.* == .null) continue;
         if (kv.value_ptr.* != .object) return error.InvalidBody;
+        if (kv.value_ptr.object.get("source")) |source| {
+            // Nothing here makes vectors, and to take the setting would be to say so.
+            if (source != .string or !eql(u8, source.string, "userProvided")) return refuse(call, error.InvalidBody, "invalid_settings_embedders", "Embedder `{s}`: only the source `userProvided` is supported.", .{kv.key_ptr.*});
+        }
         const dims_v = kv.value_ptr.object.get("dimensions") orelse return error.InvalidBody;
         if (dims_v != .integer or dims_v.integer <= 0 or dims_v.integer > 65535) return error.InvalidBody;
         const metric: []const u8 = if (kv.value_ptr.object.get("metric")) |mv| (if (mv == .string) mv.string else "cosine") else "cosine";
@@ -2619,6 +2814,20 @@ fn parseStringList(arena: Allocator, val: Value, default_val: []const []const u8
         }
     }
     return out.items;
+}
+
+fn parseRankingRules(call: *Call, value: Value) ![]const []const u8 {
+    const rules = try parseStringList(call.arena, value, &default_ranking_rules);
+    for (rules) |rule| {
+        for (default_ranking_rules ++ [_][]const u8{ "attributeRank", "wordPosition" }) |known| {
+            if (eql(u8, rule, known)) break;
+        } else {
+            const colon = std.mem.lastIndexOfScalar(u8, rule, ':') orelse 0;
+            if (colon > 0 and (eql(u8, rule[colon..], ":asc") or eql(u8, rule[colon..], ":desc"))) continue;
+            return refuse(call, error.InvalidBody, "invalid_settings_ranking_rules", "`{s}` ranking rule is invalid. Valid ranking rules are words, typo, sort, proximity, attribute, exactness and custom ranking rules.", .{rule});
+        }
+    }
+    return rules;
 }
 
 fn parseSynonymsMap(arena: Allocator, val: Value) ![]const SynonymEntry {
@@ -2682,7 +2891,7 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
     if (obj.get("searchableAttributes")) |v| dec.searchable_attributes = try parseStringList(call.arena, v, &star_list);
     if (obj.get("filterableAttributes")) |v| dec.filterable_attributes = try parseStringList(call.arena, v, &.{});
     if (obj.get("sortableAttributes")) |v| dec.sortable_attributes = try parseStringList(call.arena, v, &.{});
-    if (obj.get("rankingRules")) |v| dec.ranking_rules = try parseStringList(call.arena, v, &default_ranking_rules);
+    if (obj.get("rankingRules")) |v| dec.ranking_rules = try parseRankingRules(call, v);
     if (obj.get("stopWords")) |v| dec.stop_words = try parseStringList(call.arena, v, &.{});
     if (obj.get("synonyms")) |v| dec.synonyms = try parseSynonymsMap(call.arena, v);
     if (obj.get("distinctAttribute")) |v| {
@@ -2707,7 +2916,7 @@ fn updateSettings(call: *Call, uid: []const u8) !void {
     if (obj.get("separatorTokens")) |v| dec.separator_tokens = try parseStringList(call.arena, v, &.{});
     if (obj.get("nonSeparatorTokens")) |v| dec.non_separator_tokens = try parseStringList(call.arena, v, &.{});
     if (obj.get("localizedAttributes")) |v| dec.localized_attributes = try parseLocalizedAttributes(call.arena, v);
-    if (obj.get("embedders")) |v| dec.embedders = try parseEmbedders(call.arena, v);
+    if (obj.get("embedders")) |v| dec.embedders = try parseEmbedders(call, dec.embedders, v);
     if (obj.get("searchCutoffMs")) |v| {
         if (v == .null) dec.search_cutoff_ms = 0 else if (v == .integer and v.integer >= 0) dec.search_cutoff_ms = @intCast(v.integer);
     }
@@ -2736,6 +2945,7 @@ fn resetSettings(call: *Call, uid: []const u8) !void {
         .created_at = cur.created_at,
         .updated_at = now_s,
         .discovered = cur.discovered,
+        .nested = cur.nested,
     };
     const next_entry = try applyDeclared(call, entry, dec);
     if (next_entry != entry) next_entry.release();
@@ -2788,7 +2998,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
     if (entry.dropped.load(.acquire)) return noIndex(call, uid, error.NotFound);
 
     var dec = try declaredOf(call.arena, entry);
-    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = try parseStringList(call.arena, val, &default_ranking_rules) else if (eql(u8, sub, "stop-words")) dec.stop_words = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "synonyms")) dec.synonyms = try parseSynonymsMap(call.arena, val) else if (eql(u8, sub, "distinct-attribute")) {
+    if (eql(u8, sub, "displayed-attributes")) dec.displayed_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "searchable-attributes")) dec.searchable_attributes = try parseStringList(call.arena, val, &star_list) else if (eql(u8, sub, "filterable-attributes")) dec.filterable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "sortable-attributes")) dec.sortable_attributes = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "ranking-rules")) dec.ranking_rules = try parseRankingRules(call, val) else if (eql(u8, sub, "stop-words")) dec.stop_words = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "synonyms")) dec.synonyms = try parseSynonymsMap(call.arena, val) else if (eql(u8, sub, "distinct-attribute")) {
         dec.distinct_attribute = if (val == .string) val.string else if (val == .null) null else return error.InvalidBody;
     } else if (eql(u8, sub, "typo-tolerance")) dec.typo_tolerance = try applyTypoTolerance(call.arena, dec.typo_tolerance, val) else if (eql(u8, sub, "faceting")) {
         if (val == .null) dec.faceting = .{} else if (val == .object) {
@@ -2802,7 +3012,7 @@ fn updateSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
                 if (m == .integer and m.integer > 0) dec.pagination.maxTotalHits = @intCast(m.integer);
             }
         } else return error.InvalidBody;
-    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val) else if (eql(u8, sub, "embedders")) dec.embedders = try parseEmbedders(call.arena, val) else if (eql(u8, sub, "search-cutoff-ms")) {
+    } else if (eql(u8, sub, "dictionary")) dec.dictionary = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "separator-tokens")) dec.separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "non-separator-tokens")) dec.non_separator_tokens = try parseStringList(call.arena, val, &.{}) else if (eql(u8, sub, "localized-attributes")) dec.localized_attributes = try parseLocalizedAttributes(call.arena, val) else if (eql(u8, sub, "embedders")) dec.embedders = try parseEmbedders(call, dec.embedders, val) else if (eql(u8, sub, "search-cutoff-ms")) {
         if (val == .null) dec.search_cutoff_ms = 0 else if (val == .integer and val.integer >= 0) dec.search_cutoff_ms = @intCast(val.integer) else return error.InvalidBody;
     } else return error.NotFound;
 
@@ -2954,8 +3164,8 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
             i += 1;
             continue;
         }
-        // Quoted string literal: copy verbatim.
-        if (c == '\'' or c == '"') {
+        // Quoted string literal: copy verbatim, unless it is the name of an attribute.
+        if ((c == '\'' or c == '"') and !quotedName(input, i)) {
             try out.append(a, c);
             i += 1;
             while (i < input.len) {
@@ -2977,9 +3187,18 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
         }
         // Read word token.
         const start = i;
-        while (i < input.len and !std.ascii.isWhitespace(input[i]) and
+        const named = c == '\'' or c == '"';
+        if (named) {
+            i = scanFilterLiteralEnd(input, i);
+        } else while (i < input.len and !std.ascii.isWhitespace(input[i]) and
             std.mem.indexOfScalar(u8, "()[],=!<>'\"", input[i]) == null) i += 1;
-        const word = input[start..i];
+        const word = if (named) input[start + 1 .. i - 1] else input[start..i];
+        // A name the filter has no word for: quoted there as it was here.
+        if (named) {
+            for (word) |byte| {
+                if (std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "()[],=!<>'\"\\", byte) != null) return refuse(call, error.InvalidParameter, "invalid_search_filter", "Attribute `{s}`: a name with spaces or signs in it cannot be filtered by.", .{word});
+            }
+        }
 
         // Geo functions
         if (std.ascii.eqlIgnoreCase(word, "_geoRadius")) {
@@ -3108,17 +3327,70 @@ fn translateFilterString(call: *Call, out: *std.ArrayList(u8), input: []const u8
                     const pos_hi = skipWs(input, after_low + maybe_to.len);
                     const hi = peekWord(input, pos_hi);
                     if (hi.len > 0) {
-                        try out.print(a, "({s} >= {s} AND {s} <= {s})", .{ word, next_word, word, hi });
+                        if (isKept(dec, word) and isNumber(next_word) and isNumber(hi)) {
+                            try out.print(a, "number({s}, {s}, {s})", .{ word, next_word, hi });
+                        } else try out.print(a, "({s} >= {s} AND {s} <= {s})", .{ word, next_word, word, hi });
                         i = pos_hi + hi.len;
                         continue;
                     }
                 }
             } else if (input[after_ws] == '=' or input[after_ws] == '!' or input[after_ws] == '<' or input[after_ws] == '>') {
                 try checkFilterable(call, dec, word);
+                var at = after_ws + 1;
+                if (at < input.len and input[at] == '=') at += 1;
+                const op = input[after_ws..at];
+                const from = skipWs(input, at);
+                const end = scanFilterLiteralEnd(input, from);
+                const given = input[from..end];
+                if (try numberOp(a, dec, word, op, given)) |made| {
+                    try out.appendSlice(a, made);
+                    i = end;
+                    continue;
+                }
             }
         }
         try out.appendSlice(a, word);
     }
+}
+
+/// Whether the quoted text at `at` is what is compared, and not what it is compared with.
+fn quotedName(input: []const u8, at: usize) bool {
+    const end = scanFilterLiteralEnd(input, at);
+    const next = skipWs(input, end);
+    if (next >= input.len) return false;
+    if (std.mem.indexOfScalar(u8, "=!<>", input[next]) != null) return true;
+    const word = peekWord(input, next);
+    for ([_][]const u8{ "IS", "IN", "NOT", "EXISTS", "CONTAINS", "STARTS" }) |known| {
+        if (std.ascii.eqlIgnoreCase(word, known)) return true;
+    }
+    return std.ascii.eqlIgnoreCase(peekWord(input, skipWs(input, next + word.len)), "TO");
+}
+
+fn isNumber(text: []const u8) bool {
+    const number = std.fmt.parseFloat(f64, text) catch return false;
+    return std.math.isFinite(number);
+}
+
+/// Whether an attribute is kept as text: lists of numbers are, and what is a number in one
+/// document and text in another.
+fn isKept(dec: Declared, name: []const u8) bool {
+    return (dec.discoveredKind(name) orelse .text) == .text and !eql(u8, name, "_geo");
+}
+
+/// A comparison with a number, written for how the attribute is kept. Null when it can stay
+/// as it was given.
+fn numberOp(arena: Allocator, dec: Declared, name: []const u8, op: []const u8, given: []const u8) !?[]const u8 {
+    if (given.len == 0) return null;
+    const quoted = given.len >= 2 and (given[0] == '"' or given[0] == '\'');
+    const inner = if (quoted) given[1 .. given.len - 1] else given;
+    if (!isNumber(inner)) return null;
+    const equal = eql(u8, op, "=") or eql(u8, op, "!=");
+    if (!isKept(dec, name)) {
+        // `id = "1"` is asked of a number too.
+        return if (quoted) try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ name, op, inner }) else null;
+    }
+    // `10` is found as it is written, and only what is greater or less needs the numbers.
+    return if (equal or quoted) null else try std.fmt.allocPrint(arena, "number({s}) {s} {s}", .{ name, op, inner });
 }
 
 fn checkFilterable(call: *Call, dec: Declared, field: []const u8) !void {
@@ -3199,6 +3471,9 @@ const SearchReq = struct {
     vector: ?[]const f32 = null,
     hybrid_ratio: ?f32 = null,
     hybrid_embedder: []const u8 = "default",
+    retrieve_vectors: bool = false,
+    /// Values of each facet, in place of what the index is set to.
+    facet_values: ?usize = null,
 };
 
 fn parseSearchReqFast(arena: Allocator, raw: []const u8) !?SearchReq {
@@ -3398,6 +3673,9 @@ fn parseSearchReq(call: *Call, obj: std.json.ObjectMap) !SearchReq {
     if (obj.get("highlightPostTag")) |v| if (v == .string) {
         r.highlight_post_tag = v.string;
     };
+    if (obj.get("retrieveVectors")) |v| if (v == .bool) {
+        r.retrieve_vectors = v.bool;
+    };
     if (obj.get("showMatchesPosition")) |v| if (v == .bool) {
         r.show_matches_position = v.bool;
     };
@@ -3441,11 +3719,14 @@ fn parseSearchReqFromQuery(call: *Call) !SearchReq {
     if (param(call, "hitsPerPage")) |v| r.hits_per_page = std.fmt.parseInt(usize, v, 10) catch null;
     if (param(call, "filter")) |v| r.filter = .{ .string = v };
     if (param(call, "facets")) |v| r.facets = try splitCsv(call.arena, v);
-    if (param(call, "sort")) |v| r.sort = try splitCsv(call.arena, v);
+    if (param(call, "sort")) |v| r.sort = try splitOutside(call.arena, v);
     if (param(call, "attributesToRetrieve")) |v| r.attributes_to_retrieve = try splitCsv(call.arena, v);
     if (param(call, "attributesToSearchOn")) |v| r.attributes_to_search_on = try splitCsv(call.arena, v);
     if (param(call, "attributesToHighlight")) |v| r.attributes_to_highlight = try splitCsv(call.arena, v);
     if (param(call, "attributesToCrop")) |v| r.attributes_to_crop = try splitCsv(call.arena, v);
+    r.crop_length = paramUsize(call, "cropLength", r.crop_length);
+    if (param(call, "cropMarker")) |v| r.crop_marker = v;
+    if (param(call, "retrieveVectors")) |v| r.retrieve_vectors = eql(u8, v, "true");
     if (param(call, "highlightPreTag")) |v| r.highlight_pre_tag = v;
     if (param(call, "highlightPostTag")) |v| r.highlight_post_tag = v;
     if (param(call, "distinct")) |v| r.distinct = v;
@@ -3455,6 +3736,24 @@ fn parseSearchReqFromQuery(call: *Call) !SearchReq {
     return r;
 }
 
+/// As `splitCsv`, but not at a comma between brackets: `_geoPoint(50.1,2.0):asc` is one.
+fn splitOutside(arena: Allocator, csv: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    var start: usize = 0;
+    for (csv, 0..) |c, at| switch (c) {
+        '(' => depth += 1,
+        ')' => depth -|= 1,
+        ',' => if (depth == 0) {
+            try out.append(arena, std.mem.trim(u8, csv[start..at], " "));
+            start = at + 1;
+        },
+        else => {},
+    };
+    try out.append(arena, std.mem.trim(u8, csv[start..], " "));
+    return out.items;
+}
+
 fn splitCsv(arena: Allocator, csv: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, csv, ',');
@@ -3462,13 +3761,64 @@ fn splitCsv(arena: Allocator, csv: []const u8) ![]const []const u8 {
     return out.items;
 }
 
+/// The synonyms as the words of the index are: folded, and cut to their stem.
 const SynonymLookup = struct {
     entries: []const SynonymEntry,
+
+    fn init(arena: Allocator, config: search.analysis.Config, given: []const SynonymEntry) !SynonymLookup {
+        var entries: std.ArrayList(SynonymEntry) = .empty;
+        for (given) |entry| {
+            const word = try oneToken(arena, config, entry.word) orelse continue;
+            var words: std.ArrayList([]const u8) = .empty;
+            for (entry.words) |other| {
+                if (try oneToken(arena, config, other)) |single| try words.append(arena, single);
+            }
+            if (words.items.len > 0) try entries.append(arena, .{ .word = word, .words = words.items });
+        }
+        return .{ .entries = entries.items };
+    }
+
+    fn oneToken(arena: Allocator, config: search.analysis.Config, text: []const u8) !?[]const u8 {
+        const all = try tokens(arena, config, text);
+        return if (all.len == 1) all[0].text else null;
+    }
+
+    const Token = struct { text: []const u8, start: usize, end: usize };
+
+    fn tokens(arena: Allocator, config: search.analysis.Config, text: []const u8) ![]const Token {
+        var all: std.ArrayList(Token) = .empty;
+        var buf: [search.analysis.max_token_len]u8 = undefined;
+        var words = search.analysis.Tokenizer.init(text, config);
+        while (words.next(&buf)) |word| try all.append(arena, .{ .text = try arena.dupe(u8, word.text), .start = word.start, .end = word.end });
+        return all.items;
+    }
+
+    /// The query with a synonym in the place of what it is one of, where either is more than
+    /// one word: `new york` for `ny`.
+    fn variants(arena: Allocator, config: search.analysis.Config, given: []const SynonymEntry, q: []const u8) ![]const []const u8 {
+        const most = 16;
+        const asked = try tokens(arena, config, q);
+        var all: std.ArrayList([]const u8) = .empty;
+        for (given) |entry| {
+            const of_entry = try tokens(arena, config, entry.word);
+            if (of_entry.len == 0 or of_entry.len > asked.len) continue;
+            for (0..asked.len - of_entry.len + 1) |at| {
+                for (of_entry, asked[at..][0..of_entry.len]) |a, b| {
+                    if (!eql(u8, a.text, b.text)) break;
+                } else for (entry.words) |other| {
+                    if (of_entry.len == 1 and (try tokens(arena, config, other)).len <= 1) continue;
+                    if (all.items.len == most) return all.items;
+                    try all.append(arena, try std.mem.concat(arena, u8, &.{ q[0..asked[at].start], other, q[asked[at + of_entry.len - 1].end..] }));
+                }
+            }
+        }
+        return all.items;
+    }
 
     fn of(context: *const anyopaque, word: []const u8) []const []const u8 {
         const self: *const @This() = @ptrCast(@alignCast(context));
         for (self.entries) |e| {
-            if (std.ascii.eqlIgnoreCase(e.word, word)) return e.words;
+            if (eql(u8, e.word, word)) return e.words;
         }
         return &.{};
     }
@@ -3497,7 +3847,7 @@ fn haversineMeters(lat1: f64, lng1: f64, lat2: f64, lng2: f64) i64 {
     const s2 = @sin(dlng / 2.0);
     const h = s1 * s1 + @cos(a_lat) * @cos(b_lat) * s2 * s2;
     const dist = 2.0 * r * std.math.asin(@sqrt(@min(1.0, h)));
-    return @intFromFloat(@round(dist));
+    return std.math.lossyCast(i64, @round(dist));
 }
 
 fn extractGeo(obj: std.json.ObjectMap) ?[2]f64 {
@@ -3623,7 +3973,134 @@ fn rankingScoreOf(score: search.segment.Score, has_query: bool) f64 {
     return @max(0.05, 1.0 - penalty);
 }
 
+/// The words of a query as the index has them, to be found again in a text.
+const Terms = struct {
+    config: search.analysis.Config = .{},
+    words: []const []const u8 = &.{},
+    /// The last word may be the start of one.
+    prefix: bool = false,
+    one_typo: usize = 5,
+    two_typos: usize = 9,
+
+    fn of(arena: Allocator, exec: SearchExecution) !Terms {
+        const all = try SynonymLookup.tokens(arena, exec.text, exec.effective_q);
+        const words = try arena.alloc([]const u8, all.len);
+        for (words, all) |*slot, token| slot.* = token.text;
+        const tolerance = exec.declared.typo_tolerance;
+        const never = std.math.maxInt(usize);
+        return .{
+            .config = exec.text,
+            .words = words,
+            .prefix = exec.effective_q.len > 0 and !std.ascii.isWhitespace(exec.effective_q[exec.effective_q.len - 1]),
+            .one_typo = if (tolerance.enabled) tolerance.minWordSizeForTypos.oneTypo else never,
+            .two_typos = if (tolerance.enabled) tolerance.minWordSizeForTypos.twoTypos else never,
+        };
+    }
+
+    fn has(self: *const Terms, word: []const u8) bool {
+        for (self.words, 0..) |term, at| {
+            if (eql(u8, term, word)) return true;
+            if (self.prefix and at + 1 == self.words.len and std.mem.startsWith(u8, word, term)) return true;
+            const chars = std.unicode.utf8CountCodepoints(term) catch term.len;
+            const most: usize = if (chars >= self.two_typos) 2 else if (chars >= self.one_typo) 1 else 0;
+            if (most > 0 and within(term, word, most)) return true;
+        }
+        return false;
+    }
+
+    /// Whether no more than `most` letters are put in, left out, changed or swapped.
+    fn within(a: []const u8, b: []const u8, most: usize) bool {
+        const longest = 64;
+        if (a.len > longest or b.len > longest or @max(a.len, b.len) - @min(a.len, b.len) > most * 4) return false;
+        var x: [longest]u21 = undefined;
+        var y: [longest]u21 = undefined;
+        const m = letters(a, &x) orelse return false;
+        const n = letters(b, &y) orelse return false;
+        var rows: [3][longest + 1]usize = undefined;
+        for (0..n + 1) |j| rows[0][j] = j;
+        for (1..m + 1) |i| {
+            const row = &rows[i % 3];
+            const above = &rows[(i + 2) % 3];
+            const before = &rows[(i + 1) % 3];
+            row[0] = i;
+            for (1..n + 1) |j| {
+                row[j] = @min(above[j] + 1, row[j - 1] + 1, above[j - 1] + @intFromBool(x[i - 1] != y[j - 1]));
+                if (i > 1 and j > 1 and x[i - 1] == y[j - 2] and x[i - 2] == y[j - 1]) row[j] = @min(row[j], before[j - 2] + 1);
+            }
+        }
+        return rows[m % 3][n] <= most;
+    }
+
+    fn letters(text: []const u8, out: *[64]u21) ?usize {
+        var all = (std.unicode.Utf8View.init(text) catch return null).iterator();
+        var n: usize = 0;
+        while (all.nextCodepoint()) |letter| : (n += 1) out[n] = letter;
+        return n;
+    }
+};
+
+/// Marks and cuts the texts of a document, however deep in it they are.
+const Marker = struct {
+    arena: Allocator,
+    req: SearchReq,
+    terms: Terms,
+
+    /// `title:20` is `title`, cut to 20 words.
+    fn cropName(asked: []const u8) []const u8 {
+        const colon = std.mem.lastIndexOfScalar(u8, asked, ':') orelse return asked;
+        _ = std.fmt.parseInt(usize, asked[colon + 1 ..], 10) catch return asked;
+        return asked[0..colon];
+    }
+
+    fn covers(asked: []const u8, path: []const u8) bool {
+        if (eql(u8, asked, "*") or eql(u8, asked, path)) return true;
+        return path.len > asked.len and path[asked.len] == '.' and std.mem.startsWith(u8, path, asked);
+    }
+
+    fn value(self: *const Marker, path: []const u8, given: Value, depth: usize) Allocator.Error!Value {
+        if (depth > search.document.max_depth) return given;
+        switch (given) {
+            .string => |text| {
+                var made = text;
+                for (self.req.attributes_to_crop) |asked| {
+                    const name = cropName(asked);
+                    if (!covers(name, path)) continue;
+                    const length = if (name.len < asked.len) std.fmt.parseInt(usize, asked[name.len + 1 ..], 10) catch self.req.crop_length else self.req.crop_length;
+                    made = try cropString(self.arena, made, self.terms, length, self.req.crop_marker);
+                    break;
+                }
+                for (self.req.attributes_to_highlight) |asked| {
+                    if (!covers(asked, path)) continue;
+                    made = try highlightString(self.arena, made, self.terms, self.req.highlight_pre_tag, self.req.highlight_post_tag, null);
+                    break;
+                }
+                return .{ .string = made };
+            },
+            .array => |items| {
+                var made = std.json.Array.init(self.arena);
+                for (items.items) |item| try made.append(try self.value(path, item, depth + 1));
+                return .{ .array = made };
+            },
+            .object => |object| {
+                var made: std.json.ObjectMap = .empty;
+                var members = object.iterator();
+                while (members.next()) |member| {
+                    const inner = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ path, member.key_ptr.* });
+                    try made.put(self.arena, member.key_ptr.*, try self.value(inner, member.value_ptr.*, depth + 1));
+                }
+                return .{ .object = made };
+            },
+            else => return given,
+        }
+    }
+};
+
 const SearchExecution = struct {
+    /// How the index reads text.
+    text: search.analysis.Config,
+    /// For a search by vector: how near each hit is, in the order of the hits.
+    nearness: ?[]const f64 = null,
+
     result: search.collection.Result,
     geo_point: ?[2]f64,
     declared: Declared,
@@ -3634,6 +4111,18 @@ const SearchExecution = struct {
     page: usize,
     hits_per_page: usize,
     elapsed_ms: u64,
+
+    fn scoreOf(self: *const SearchExecution, at: usize, hit: search.collection.Hit, req: SearchReq) f64 {
+        if (self.nearness) |all| return all[at];
+        return rankingScoreOf(hit.score, req.q.len > 0);
+    }
+
+    /// How many there are to page through: of one kind each when hits are made distinct.
+    fn total(self: *const SearchExecution, req: SearchReq) usize {
+        const distinct = req.distinct != null or self.declared.distinct_attribute != null;
+        const found = if (distinct and self.nearness == null) self.result.found_groups else self.result.found;
+        return @min(found, self.declared.pagination.maxTotalHits);
+    }
 };
 
 fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
@@ -3642,7 +4131,124 @@ fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?
     return executeSearchEntry(call, entry, uid, req, override_limit, override_offset);
 }
 
+/// A search by vector, or by vector and words together.
+fn executeVector(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, vector: []const f32, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
+    const started_ns = http.io.monotonicNs();
+    const a = call.arena;
+    const node = call.node;
+    const dec = try declaredOf(a, entry);
+    const filter = try searchFilterOf(call, req.filter, try tenantRuleFor(call, uid, entry.currentName()), dec);
+    const field = try std.fmt.allocPrint(a, "_vectors.{s}", .{req.hybrid_embedder});
+    const page = try Page.of(call, req, dec, override_limit, override_offset);
+    const cutoff_ms: u64 = if (dec.search_cutoff_ms > 0) @min(dec.search_cutoff_ms, node.options.max_search_timeout_ms) else node.options.search_timeout_ms;
+    var throttled = server.Call.ThrottledDeadline{ .deadline = .{ .at_ns = started_ns +| cutoff_ms *| std.time.ns_per_ms } };
+    const deadline: ?search.query.Deadline = if (cutoff_ms > 0) .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired } else null;
+
+    var hits: std.ArrayList(search.collection.Hit) = .empty;
+    var nearness: std.ArrayList(f64) = .empty;
+    var found: usize = 0;
+    var partial = false;
+    if (req.q.len > 0 or req.hybrid_ratio != null) {
+        const res = entry.collection.hybridFind(a, req.q, field, vector, .{
+            .query = .{
+                .search = .{ .fields = if (isStar(req.attributes_to_search_on)) &.{} else req.attributes_to_search_on },
+                .filter = filter,
+                .limit = page.limit,
+                .offset = page.offset,
+                .deadline = deadline,
+            },
+            .fusion = .{ .alpha = req.hybrid_ratio orelse 0.5 },
+        }) catch |err| return vectorTrouble(call, err);
+        for (res.hits) |hit| {
+            try hits.append(a, .{ .document = hit.document, .score = std.mem.zeroes(search.segment.Score) });
+            try nearness.append(a, hit.score);
+        }
+        found = res.found;
+        partial = res.partial;
+    } else {
+        const res = entry.collection.vectorFind(a, field, vector, .{
+            .filter = filter,
+            .k = page.limit,
+            .offset = page.offset,
+            .deadline = deadline,
+        }) catch |err| return vectorTrouble(call, err);
+        for (res.hits) |hit| {
+            try hits.append(a, .{ .document = hit.document, .score = std.mem.zeroes(search.segment.Score) });
+            try nearness.append(a, std.math.clamp(1.0 - @as(f64, hit.distance), 0.0, 1.0));
+        }
+        found = res.found;
+        partial = res.partial;
+    }
+    var facets: []const search.query.Facet = &.{};
+    if (req.facets.len > 0) {
+        // Nearness leaves no document out, so what is counted is all the filter passes.
+        const counted = entry.collection.find(a, "", .{ .filter = filter, .facets = try facetsOf(call, req, dec), .limit = 0, .count = true, .deadline = deadline }) catch |err| return vectorTrouble(call, err);
+        facets = counted.facets;
+        partial = partial or counted.partial;
+    }
+    const elapsed_ns = http.io.monotonicNs() -| started_ns;
+    node.metrics.searched(call.ctx.worker_id, elapsed_ns);
+    return .{
+        .text = entry.collection.schema.text,
+        .nearness = nearness.items,
+        .result = .{ .hits = hits.items, .found = found, .found_exact = !partial, .facets = facets, .partial = partial },
+        .geo_point = null,
+        .declared = dec,
+        .effective_q = req.q,
+        .limit = page.limit,
+        .offset = page.offset,
+        .numbered = page.numbered,
+        .page = page.page,
+        .hits_per_page = page.hits_per_page,
+        .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
+    };
+}
+
+fn vectorTrouble(call: *Call, err: anyerror) anyerror {
+    if (err == error.OutOfMemory) return err;
+    return refuse(call, error.InvalidParameter, "invalid_search_vector", "Vector search failed: {s}.", .{@errorName(err)});
+}
+
+/// Which of the hits are asked for.
+const Page = struct {
+    limit: usize,
+    offset: usize,
+    numbered: bool,
+    page: usize,
+    hits_per_page: usize,
+
+    fn of(call: *Call, req: SearchReq, dec: Declared, override_limit: ?usize, override_offset: ?usize) !Page {
+        const numbered = req.page != null or req.hits_per_page != null;
+        const hpp = req.hits_per_page orelse 20;
+        const page = req.page orelse 1;
+        const raw_limit = override_limit orelse if (numbered) hpp else req.limit;
+        const raw_offset = override_offset orelse if (numbered) (page -| 1) *| hpp else req.offset;
+        // Past the last hit there is to see, there is nothing: not the last page again.
+        const last = @min(call.node.options.max_offset, dec.pagination.maxTotalHits);
+        const offset = @min(raw_offset, last);
+        const limit = if (raw_offset > last) 0 else @min(raw_limit, call.node.options.max_limit, dec.pagination.maxTotalHits -| offset);
+        return .{ .limit = limit, .offset = offset, .numbered = numbered, .page = page, .hits_per_page = hpp };
+    }
+};
+
+fn facetsOf(call: *Call, req: SearchReq, dec: Declared) ![]const search.query.FacetRequest {
+    var facets: std.ArrayList(search.query.FacetRequest) = .empty;
+    const limit = req.facet_values orelse dec.faceting.maxValuesPerFacet;
+    for (req.facets) |name| {
+        if (eql(u8, name, "*")) {
+            for (dec.filterable_attributes) |one| {
+                if (eql(u8, one, "_geo") or eql(u8, one, "*")) continue;
+                try facets.append(call.arena, .{ .column = one, .limit = limit });
+            }
+        } else if (dec.isFilterable(name)) {
+            try facets.append(call.arena, .{ .column = name, .limit = limit });
+        } else return refuse(call, error.InvalidParameter, "invalid_search_facets", "Attribute `{s}` is not filterable, so it is no facet.", .{name});
+    }
+    return facets.items;
+}
+
 fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
+    if (req.vector) |vector| return executeVector(call, entry, uid, req, vector, override_limit, override_offset);
     const started_ns = http.io.monotonicNs();
     const tenant_filter = try tenantRuleFor(call, uid, entry.currentName());
 
@@ -3688,18 +4294,7 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         }
     }
 
-    // Facets.
-    var facets: std.ArrayList(search.query.FacetRequest) = .empty;
-    for (req.facets) |fname| {
-        if (eql(u8, fname, "*")) {
-            for (dec.filterable_attributes) |fa| {
-                if (eql(u8, fa, "_geo") or eql(u8, fa, "*")) continue;
-                try facets.append(call.arena, .{ .column = fa, .limit = dec.faceting.maxValuesPerFacet });
-            }
-        } else if (dec.isFilterable(fname)) {
-            try facets.append(call.arena, .{ .column = fname, .limit = dec.faceting.maxValuesPerFacet });
-        }
-    }
+    const facets = try facetsOf(call, req, dec);
 
     // Searchable fields restriction (`attributesToSearchOn`).
     var search_fields: []const []const u8 = &.{};
@@ -3708,17 +4303,11 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     }
 
     if (req.q.len > 4096) return refuse(call, error.InvalidParameter, "invalid_search_q", "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
-    const numbered = req.page != null or req.hits_per_page != null;
-    const hpp = req.hits_per_page orelse 20;
-    const page = req.page orelse 1;
-    const max_total = dec.pagination.maxTotalHits;
-    const raw_limit = override_limit orelse if (numbered) hpp else req.limit;
-    const raw_offset = override_offset orelse if (numbered) (page -| 1) *| hpp else req.offset;
-    const eff_limit = @min(raw_limit, @min(call.node.options.max_limit, max_total));
-    const eff_offset = @min(raw_offset, @min(call.node.options.max_offset, max_total));
+    const page = try Page.of(call, req, dec, override_limit, override_offset);
 
     const effective_q = try stripStopWords(call.arena, req.q, dec.stop_words);
-    const syn_ctx = SynonymLookup{ .entries = dec.synonyms };
+    const text_config = entry.collection.schema.text;
+    const syn_ctx = try SynonymLookup.init(call.arena, text_config, dec.synonyms);
 
     var typos_allowed: u8 = if (dec.typo_tolerance.enabled) 2 else 0;
     if (typos_allowed > 0 and dec.typo_tolerance.disableOnWords.len > 0 and effective_q.len > 0) {
@@ -3756,15 +4345,16 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
             .drop_words = !eql(u8, req.matching_strategy, "all"),
             .bm25 = eql(u8, req.matching_strategy, "frequency"),
             .rules = rule_info.rules,
-            .synonyms = if (dec.synonyms.len > 0) .{ .context = &syn_ctx, .of = SynonymLookup.of } else null,
+            .synonyms = if (syn_ctx.entries.len > 0) .{ .context = &syn_ctx, .of = SynonymLookup.of } else null,
         },
+        .alternatives = if (dec.synonyms.len > 0 and effective_q.len > 0) try SynonymLookup.variants(call.arena, text_config, dec.synonyms, effective_q) else &.{},
         .filter = filter_expr,
         .sort = sorts.items,
-        .facets = facets.items,
+        .facets = facets,
         .group_by = req.distinct orelse dec.distinct_attribute,
         .group_limit = 1,
-        .offset = eff_offset,
-        .limit = eff_limit,
+        .offset = page.offset,
+        .limit = page.limit,
         .count = true,
     };
 
@@ -3789,15 +4379,16 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
     const elapsed_ns = http.io.monotonicNs() -| started_ns;
     call.node.metrics.searched(call.ctx.worker_id, elapsed_ns);
     return .{
+        .text = text_config,
         .result = res,
         .geo_point = geo_point,
         .declared = dec,
         .effective_q = effective_q,
-        .limit = eff_limit,
-        .offset = eff_offset,
-        .numbered = numbered,
-        .page = page,
-        .hits_per_page = hpp,
+        .limit = page.limit,
+        .offset = page.offset,
+        .numbered = page.numbered,
+        .page = page.page,
+        .hits_per_page = page.hits_per_page,
         .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
     };
 }
@@ -3809,42 +4400,34 @@ fn containsAttr(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn highlightString(arena: Allocator, text: []const u8, terms: []const []const u8, pre: []const u8, post: []const u8, positions: ?*std.ArrayList([2]usize)) ![]const u8 {
-    if (terms.len == 0 or text.len == 0) return text;
+fn highlightString(arena: Allocator, text: []const u8, terms: Terms, pre: []const u8, post: []const u8, positions: ?*std.ArrayList([2]usize)) Allocator.Error![]const u8 {
+    if (terms.words.len == 0 or text.len == 0) return text;
     var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (!std.ascii.isAlphanumeric(text[i]) and text[i] < 0x80) {
-            try out.append(arena, text[i]);
-            i += 1;
-            continue;
+    var buf: [search.analysis.max_token_len]u8 = undefined;
+    var words = search.analysis.Tokenizer.init(text, terms.config);
+    var done: usize = 0;
+    // Tokens may lie over one another, as pairs of characters do: those are marked as one.
+    var mark: ?[2]usize = null;
+    while (true) {
+        const word = words.next(&buf);
+        if (word) |it| {
+            if (!terms.has(it.text)) continue;
+            if (mark) |*open| if (it.start < open[1]) {
+                open[1] = @max(open[1], it.end);
+                continue;
+            };
         }
-        const start = i;
-        while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] >= 0x80)) i += 1;
-        const tok = text[start..i];
-        var matched = false;
-        for (terms) |term| {
-            if (term.len > 0 and tok.len >= term.len and std.ascii.eqlIgnoreCase(tok[0..term.len], term)) {
-                matched = true;
-                break;
-            }
-        }
-        if (matched) {
-            if (positions) |pos| try pos.append(arena, .{ start, tok.len });
+        if (mark) |span| {
+            if (positions) |all| try all.append(arena, .{ span[0], span[1] - span[0] });
+            try out.appendSlice(arena, text[done..span[0]]);
             try out.appendSlice(arena, pre);
-            try out.appendSlice(arena, tok);
+            try out.appendSlice(arena, text[span[0]..span[1]]);
             try out.appendSlice(arena, post);
-        } else {
-            try out.appendSlice(arena, tok);
+            done = span[1];
         }
+        mark = if (word) |it| .{ it.start, it.end } else break;
     }
-    return out.items;
-}
-
-fn tokenizeQuery(arena: Allocator, q: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeAny(u8, q, " \t\r\n,.;:!?()[]{}\"'/-_");
-    while (it.next()) |w| try out.append(arena, w);
+    try out.appendSlice(arena, text[done..]);
     return out.items;
 }
 
@@ -3900,7 +4483,7 @@ fn extractGeoFast(raw: []const u8) ?[2]f64 {
     return null;
 }
 
-fn cropString(arena: Allocator, text: []const u8, terms: []const []const u8, crop_len: usize, marker: []const u8) ![]const u8 {
+fn cropString(arena: Allocator, text: []const u8, terms: Terms, crop_len: usize, marker: []const u8) Allocator.Error![]const u8 {
     if (text.len == 0 or crop_len == 0) return text;
     const WordSpan = struct { start: usize, end: usize };
     var words: std.ArrayList(WordSpan) = .empty;
@@ -3915,16 +4498,13 @@ fn cropString(arena: Allocator, text: []const u8, terms: []const []const u8, cro
     if (words.items.len <= crop_len) return text;
 
     var center: usize = 0;
-    if (terms.len > 0) {
-        find: for (words.items, 0..) |ws, wi| {
-            const w = text[ws.start..ws.end];
-            for (terms) |term| {
-                if (term.len > 0 and containsIgnoreCase(w, term)) {
-                    center = wi;
-                    break :find;
-                }
-            }
-        }
+    var buf: [search.analysis.max_token_len]u8 = undefined;
+    find: for (words.items, 0..) |ws, wi| {
+        var parts = search.analysis.Tokenizer.init(text[ws.start..ws.end], terms.config);
+        while (parts.next(&buf)) |part| if (terms.has(part.text)) {
+            center = wi;
+            break :find;
+        };
     }
     const half = crop_len / 2;
     var win_start = center -| half;
@@ -3939,14 +4519,15 @@ fn cropString(arena: Allocator, text: []const u8, terms: []const []const u8, cro
     return out.items;
 }
 
-fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: []const []const u8, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
+fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, req: SearchReq, exec: SearchExecution, terms: Terms, at: usize, fed_meta: ?struct { index_uid: []const u8, pos: usize, score: f64 }) !void {
     const a = call.arena;
     const use_disp = !isStar(exec.declared.displayed_attributes);
     const use_ret = !isStar(req.attributes_to_retrieve);
     // Zero-copy fast path when no projection, highlight, score, or federation metadata is needed.
     if (!use_disp and !use_ret and !req.show_ranking_score and
         req.attributes_to_highlight.len == 0 and req.attributes_to_crop.len == 0 and
-        !req.show_matches_position and fed_meta == null)
+        !req.show_matches_position and fed_meta == null and
+        (req.retrieve_vectors or std.mem.indexOf(u8, hit.document, "\"_vectors\"") == null))
     {
         if (exec.geo_point) |gp| {
             if (extractGeoFast(hit.document)) |doc_pt| {
@@ -3973,14 +4554,10 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
         return;
     }
 
-    var obj: std.json.ObjectMap = .empty;
-    var it = parsed.object.iterator();
-    while (it.next()) |kv| {
-        const k = kv.key_ptr.*;
-        if (use_disp and !containsAttr(exec.declared.displayed_attributes, k)) continue;
-        if (use_ret and !containsAttr(req.attributes_to_retrieve, k)) continue;
-        try obj.put(a, k, kv.value_ptr.*);
-    }
+    // What the index lets anyone see, and of that what was asked for.
+    var shown = if (use_disp) try search.document.shaped(a, parsed.object, "", exec.declared.displayed_attributes, &.{}) else parsed.object;
+    if (!req.retrieve_vectors) shown = try search.document.shaped(a, shown, "", &.{}, &.{"_vectors"});
+    var obj = if (use_ret) try search.document.shaped(a, shown, "", req.attributes_to_retrieve, &.{}) else try shown.clone(a);
 
     if (exec.geo_point) |gp| {
         if (extractGeo(parsed.object)) |doc_pt| {
@@ -3988,32 +4565,29 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
         }
     }
     if (req.show_ranking_score) {
-        try obj.put(a, "_rankingScore", .{ .float = rankingScoreOf(hit.score, req.q.len > 0) });
+        try obj.put(a, "_rankingScore", .{ .float = exec.scoreOf(at, hit, req) });
     }
     if (req.attributes_to_highlight.len > 0 or req.attributes_to_crop.len > 0) {
+        // What is marked or cut is in it, asked for or not.
+        var wanted: std.ArrayList([]const u8) = .empty;
+        if (use_ret) {
+            try wanted.appendSlice(a, req.attributes_to_retrieve);
+            for (req.attributes_to_highlight) |name| if (!eql(u8, name, "*")) try wanted.append(a, name);
+            for (req.attributes_to_crop) |name| if (!eql(u8, name, "*")) try wanted.append(a, Marker.cropName(name));
+        }
+        const of = if (use_ret) try search.document.shaped(a, shown, "", wanted.items, &.{}) else shown;
+        const marker = Marker{ .arena = a, .req = req, .terms = terms };
         var formatted: std.json.ObjectMap = .empty;
-        var fit = obj.iterator();
+        var fit = of.iterator();
         while (fit.next()) |kv| {
-            const k = kv.key_ptr.*;
-            if (std.mem.startsWith(u8, k, "_")) continue;
-            if (kv.value_ptr.* == .string) {
-                var val_str = kv.value_ptr.string;
-                if (req.attributes_to_crop.len > 0 and containsAttr(req.attributes_to_crop, k)) {
-                    val_str = try cropString(a, val_str, terms, req.crop_length, req.crop_marker);
-                }
-                if (req.attributes_to_highlight.len > 0 and containsAttr(req.attributes_to_highlight, k)) {
-                    val_str = try highlightString(a, val_str, terms, req.highlight_pre_tag, req.highlight_post_tag, null);
-                }
-                try formatted.put(a, k, .{ .string = val_str });
-            } else {
-                try formatted.put(a, k, kv.value_ptr.*);
-            }
+            if (std.mem.startsWith(u8, kv.key_ptr.*, "_")) continue;
+            try formatted.put(a, kv.key_ptr.*, try marker.value(kv.key_ptr.*, kv.value_ptr.*, 0));
         }
         try obj.put(a, "_formatted", .{ .object = formatted });
     }
     if (req.show_matches_position) {
         var matches: std.json.ObjectMap = .empty;
-        var mit = parsed.object.iterator();
+        var mit = shown.iterator();
         while (mit.next()) |kv| {
             if (kv.value_ptr.* != .string) continue;
             var pos_list: std.ArrayList([2]usize) = .empty;
@@ -4046,7 +4620,7 @@ fn writeHit(call: *Call, out: *std.ArrayList(u8), hit: search.collection.Hit, re
 fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const u8, req: SearchReq, exec: SearchExecution) !void {
     const a = call.arena;
     const need_terms = req.attributes_to_highlight.len > 0 or req.attributes_to_crop.len > 0 or req.show_matches_position;
-    const terms: []const []const u8 = if (need_terms) try tokenizeQuery(a, exec.effective_q) else &.{};
+    const terms: Terms = if (need_terms) try Terms.of(a, exec) else .{};
     try out.appendSlice(a, "{");
     if (index_uid) |u| {
         try out.appendSlice(a, "\"indexUid\":");
@@ -4056,14 +4630,14 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
     try out.appendSlice(a, "\"hits\":[");
     for (exec.result.hits, 0..) |hit, i| {
         if (i > 0) try out.append(a, ',');
-        try writeHit(call, out, hit, req, exec, terms, null);
+        try writeHit(call, out, hit, req, exec, terms, i, null);
     }
     try out.appendSlice(a, "],\"query\":");
     try server.appendJsonString(a, out, req.q);
     try out.appendSlice(a, ",\"processingTimeMs\":");
     try server.appendU64(a, out, exec.elapsed_ms);
     if (exec.numbered) {
-        const total = @min(exec.result.found, exec.declared.pagination.maxTotalHits);
+        const total = exec.total(req);
         const total_pages = if (exec.hits_per_page == 0) 0 else (total + exec.hits_per_page - 1) / exec.hits_per_page;
         try out.appendSlice(a, ",\"hitsPerPage\":");
         try server.appendU64(a, out, exec.hits_per_page);
@@ -4079,17 +4653,21 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
         try out.appendSlice(a, ",\"offset\":");
         try server.appendU64(a, out, exec.offset);
         try out.appendSlice(a, ",\"estimatedTotalHits\":");
-        try server.appendU64(a, out, exec.result.found);
+        try server.appendU64(a, out, exec.total(req));
     }
+    if (exec.nearness != null) try out.print(a, ",\"semanticHitCount\":{d}", .{exec.result.hits.len});
     if (req.facets.len > 0) {
         try out.appendSlice(a, ",\"facetDistribution\":{");
         for (exec.result.facets, 0..) |facet, fi| {
             if (fi > 0) try out.append(a, ',');
             try server.appendJsonString(a, out, facet.column);
             try out.appendSlice(a, ":{");
+            const yes_or_no = exec.declared.discoveredKind(facet.column) == .bool;
             for (facet.values, 0..) |fv, vi| {
                 if (vi > 0) try out.append(a, ',');
-                switch (fv.value) {
+                if (yes_or_no and fv.value == .int) {
+                    try out.appendSlice(a, if (fv.value.int == 0) "\"false\"" else "\"true\"");
+                } else switch (fv.value) {
                     .keyword => |s| try server.appendJsonString(a, out, s),
                     .int => |n| try out.print(a, "\"{d}\"", .{n}),
                     .float => |f| try out.print(a, "\"{d}\"", .{f}),
@@ -4103,7 +4681,7 @@ fn writeSearchResponse(call: *Call, out: *std.ArrayList(u8), index_uid: ?[]const
         var first_stat = true;
         for (exec.result.facets) |facet| {
             if (facet.stats) |st| {
-                if (st.count == 0) continue;
+                if (st.count == 0 or exec.declared.discoveredKind(facet.column) == .bool) continue;
                 if (!first_stat) try out.append(a, ',');
                 first_stat = false;
                 try server.appendJsonString(a, out, facet.column);
@@ -4143,82 +4721,6 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Search body must be a JSON object.", .{});
         break :blk try parseSearchReq(call, parsed.object);
     };
-    if (req.vector) |qvec| {
-        const started_ns = http.io.monotonicNs();
-        const dec = try declaredOf(call.arena, entry);
-        const tenant_filter = try tenantRuleFor(call, uid, entry.currentName());
-        const filter_expr = try searchFilterOf(call, req.filter, tenant_filter, dec);
-        const vfield = try std.fmt.allocPrint(call.arena, "_vectors.{s}", .{req.hybrid_embedder});
-        const eff_limit = @min(req.limit, @min(node.options.max_limit, dec.pagination.maxTotalHits));
-        const eff_offset = @min(req.offset, @min(node.options.max_offset, dec.pagination.maxTotalHits));
-        const cutoff_ms: u64 = if (dec.search_cutoff_ms > 0) @min(dec.search_cutoff_ms, node.options.max_search_timeout_ms) else node.options.search_timeout_ms;
-        var throttled = server.Call.ThrottledDeadline{ .deadline = .{ .at_ns = started_ns +| cutoff_ms *| std.time.ns_per_ms } };
-        const deadline: ?search.query.Deadline = if (cutoff_ms > 0) .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired } else null;
-
-        const out = &call.res.body;
-        const a = call.arena;
-        if (req.q.len > 0 or req.hybrid_ratio != null) {
-            const alpha = req.hybrid_ratio orelse 0.5;
-            const hres = entry.collection.hybridFind(a, req.q, vfield, qvec, .{
-                .query = .{ .filter = filter_expr, .limit = eff_limit, .offset = eff_offset, .deadline = deadline },
-                .candidates = @max(64, eff_offset +| eff_limit),
-                .fusion = .{ .alpha = alpha },
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return refuse(call, error.InvalidParameter, "invalid_search_vector", "Vector/hybrid search failed: {s}.", .{@errorName(err)}),
-            };
-            const elapsed_ns = http.io.monotonicNs() -| started_ns;
-            node.metrics.searched(call.ctx.worker_id, elapsed_ns);
-            try out.appendSlice(a, "{\"hits\":[");
-            for (hres.hits, 0..) |hit, i| {
-                if (i > 0) try out.append(a, ',');
-                const trimmed = std.mem.trimEnd(u8, hit.document, " \t\r\n");
-                if (req.show_ranking_score and trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}') {
-                    try out.appendSlice(a, trimmed[0 .. trimmed.len - 1]);
-                    try out.print(a, ",\"_rankingScore\":{d:.6}}}", .{hit.score});
-                } else {
-                    try out.appendSlice(a, hit.document);
-                }
-            }
-            try out.appendSlice(a, "],\"query\":");
-            try server.appendJsonString(a, out, req.q);
-            try out.print(a, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d},\"semanticHitCount\":{d}}}", .{
-                elapsed_ns / std.time.ns_per_ms, eff_limit, eff_offset, hres.found, hres.hits.len,
-            });
-            if (use_cache and !hres.partial) entry.cache.put(node, hash, question, generation, out.items);
-            return;
-        }
-        const vres = entry.collection.vectorFind(a, vfield, qvec, .{
-            .filter = filter_expr,
-            .k = eff_limit,
-            .offset = eff_offset,
-            .deadline = deadline,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return refuse(call, error.InvalidParameter, "invalid_search_vector", "Vector search failed: {s}.", .{@errorName(err)}),
-        };
-        const elapsed_ns = http.io.monotonicNs() -| started_ns;
-        node.metrics.searched(call.ctx.worker_id, elapsed_ns);
-        try out.appendSlice(a, "{\"hits\":[");
-        for (vres.hits, 0..) |hit, i| {
-            if (i > 0) try out.append(a, ',');
-            const trimmed = std.mem.trimEnd(u8, hit.document, " \t\r\n");
-            if (req.show_ranking_score and trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}') {
-                const sim: f32 = std.math.clamp(1.0 - hit.distance, 0.0, 1.0);
-                try out.appendSlice(a, trimmed[0 .. trimmed.len - 1]);
-                try out.print(a, ",\"_rankingScore\":{d:.6}}}", .{sim});
-            } else {
-                try out.appendSlice(a, hit.document);
-            }
-        }
-        try out.appendSlice(a, "],\"query\":");
-        try server.appendJsonString(a, out, req.q);
-        try out.print(a, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d},\"semanticHitCount\":{d}}}", .{
-            elapsed_ns / std.time.ns_per_ms, eff_limit, eff_offset, vres.found, vres.hits.len,
-        });
-        if (use_cache and !vres.partial) entry.cache.put(node, hash, question, generation, out.items);
-        return;
-    }
     const exec = try executeSearchEntry(call, entry, uid, req, null, null);
     var body_est: usize = 160;
     for (exec.result.hits) |hit| body_est += hit.document.len + 32;
@@ -4250,7 +4752,11 @@ fn facetSearch(call: *Call, uid: []const u8) !void {
     const facet_arr = [_][]const u8{facet_name};
     req.facets = &facet_arr;
     req.limit = 0;
+    // The one looked for may be far down the list: they are cut after they are told apart.
+    req.facet_values = 100_000;
     const exec = try executeSearch(call, uid, req, 0, 0);
+    const yes_or_no = exec.declared.discoveredKind(facet_name) == .bool;
+    var written: usize = 0;
 
     try server.text(call.res, "{\"facetHits\":[");
     var first = true;
@@ -4259,10 +4765,12 @@ fn facetSearch(call: *Call, uid: []const u8) !void {
         for (facet.values) |fv| {
             const label = switch (fv.value) {
                 .keyword => |s| s,
-                .int => |n| try std.fmt.allocPrint(call.arena, "{d}", .{n}),
+                .int => |n| if (yes_or_no) (if (n == 0) "false" else "true") else try std.fmt.allocPrint(call.arena, "{d}", .{n}),
                 .float => |f| try std.fmt.allocPrint(call.arena, "{d}", .{f}),
             };
             if (facet_q.len > 0 and !containsIgnoreCase(label, facet_q)) continue;
+            if (written == exec.declared.faceting.maxValuesPerFacet) break;
+            written += 1;
             if (!first) try server.text(call.res, ",");
             first = false;
             try server.text(call.res, "{\"value\":");
@@ -4354,6 +4862,12 @@ fn copyIndexesTo(call: *Call, ns_name: []const u8, path: []const u8) !void {
     }
 }
 
+/// Whether whoever asks may know of a task: what it says is of its index.
+fn seesTask(access: server.Access, task: *const Task) bool {
+    if (task.index_uid) |uid| return server.allows(access.collections, uid);
+    return access.role == .admin or server.allows(access.collections, "*");
+}
+
 fn batchesRoute(call: *Call, rest: []const []const u8) !void {
     if (call.req.method != .GET) return error.MethodNotAllowed;
     const node = call.node;
@@ -4368,7 +4882,7 @@ fn batchesRoute(call: *Call, rest: []const []const u8) !void {
             ex.mutex.lockUncancelable(node.io);
             defer ex.mutex.unlock(node.io);
             for (ex.tasks.items) |t| {
-                if (t.uid == wanted) {
+                if (t.uid == wanted and seesTask(access, &t)) {
                     const dur_ms = t.duration_ns / std.time.ns_per_ms;
                     return server.print(call.res, "{{\"uid\":{d},\"details\":{s},\"stats\":{{\"totalNbTasks\":1,\"status\":{{\"{s}\":1}},\"types\":{{\"{s}\":1}}}},\"duration\":\"PT{d}.{d:0>3}S\"}}", .{
                         t.uid, t.details_json, t.status, t.kind, dur_ms / 1000, dur_ms % 1000,
@@ -4386,11 +4900,13 @@ fn batchesRoute(call: *Call, rest: []const []const u8) !void {
     if (extras) |ex| {
         ex.mutex.lockUncancelable(node.io);
         defer ex.mutex.unlock(node.io);
-        total = ex.tasks.items.len;
         var idx = ex.tasks.items.len;
-        while (idx > 0 and count < limit) {
+        while (idx > 0) {
             idx -= 1;
             const t = ex.tasks.items[idx];
+            if (!seesTask(access, &t)) continue;
+            total += 1;
+            if (count >= limit) continue;
             if (count > 0) try server.text(call.res, ",");
             const dur_ms = t.duration_ns / std.time.ns_per_ms;
             try server.print(call.res, "{{\"uid\":{d},\"details\":{s},\"stats\":{{\"totalNbTasks\":1,\"status\":{{\"{s}\":1}},\"types\":{{\"{s}\":1}}}},\"duration\":\"PT{d}.{d:0>3}S\"}}", .{
@@ -4483,7 +4999,26 @@ fn similarSearch(call: *Call, uid: []const u8) !void {
     var emitted: usize = 0;
     var skipped: usize = 0;
     var total_other: usize = 0;
-    for (vres.hits) |hit| {
+    const shape = try parseSearchReq(call, parsed.object);
+    const exec = SearchExecution{
+        .text = entry.collection.schema.text,
+        .result = .{ .hits = &.{}, .found = 0, .found_exact = true },
+        .geo_point = null,
+        .declared = dec,
+        .effective_q = "",
+        .limit = limit,
+        .offset = offset,
+        .numbered = false,
+        .page = 1,
+        .hits_per_page = limit,
+        .elapsed_ms = elapsed_ms,
+        .nearness = blk: {
+            const all = try call.arena.alloc(f64, vres.hits.len);
+            for (all, vres.hits) |*slot, hit| slot.* = std.math.clamp(1.0 - @as(f64, hit.distance), 0.0, 1.0);
+            break :blk all;
+        },
+    };
+    for (vres.hits, 0..) |hit, at| {
         const hid = (try search.document.idOf(call.arena, entry.collection.schema, hit.document)) orelse "";
         if (eql(u8, hid, doc_id)) continue;
         total_other += 1;
@@ -4493,7 +5028,7 @@ fn similarSearch(call: *Call, uid: []const u8) !void {
         }
         if (emitted >= limit) continue;
         if (emitted > 0) try server.text(call.res, ",");
-        try server.text(call.res, hit.document);
+        try writeHit(call, &call.res.body, .{ .document = hit.document, .score = std.mem.zeroes(search.segment.Score) }, shape, exec, .{}, at, null);
         emitted += 1;
     }
     try server.text(call.res, "],\"id\":");
@@ -4557,7 +5092,7 @@ fn multiSearch(call: *Call) !void {
         index_uid: []const u8,
         query_pos: usize,
         hit_pos: usize,
-        terms: []const []const u8,
+        terms: Terms,
     };
     var merged: std.ArrayList(MergedHit) = .empty;
     var total_est: usize = 0;
@@ -4573,10 +5108,21 @@ fn multiSearch(call: *Call) !void {
         const req = try parseSearchReq(call, qval.object);
         const exec = try executeSearch(call, uid_val.string, req, fetch_limit, 0);
         total_est += exec.result.found;
-        const terms = try tokenizeQuery(call.arena, exec.effective_q);
+        const terms = try Terms.of(call.arena, exec);
+        const weight: f64 = weight: {
+            const given = qval.object.get("federationOptions") orelse break :weight 1;
+            if (given != .object) break :weight 1;
+            const number: f64 = switch (given.object.get("weight") orelse break :weight 1) {
+                .float => |f| f,
+                .integer => |n| @floatFromInt(n),
+                else => -1,
+            };
+            if (!(number >= 0)) return refuse(call, error.InvalidParameter, "invalid_multi_search_weight", "Parameter `weight` must be a number, and not below 0.", .{});
+            break :weight number;
+        };
         for (exec.result.hits, 0..) |hit, hit_idx| {
             try merged.append(call.arena, .{
-                .score = rankingScoreOf(hit.score, req.q.len > 0),
+                .score = exec.scoreOf(hit_idx, hit, req) * weight,
                 .hit = hit,
                 .req = req,
                 .exec = exec,
@@ -4596,6 +5142,20 @@ fn multiSearch(call: *Call) !void {
         }
     }.less);
 
+    // A document more than one query found is in the list once, where it is highest.
+    {
+        var had: std.StringHashMapUnmanaged(void) = .empty;
+        var kept: usize = 0;
+        for (merged.items) |item| {
+            const id = try search.document.idOf(call.arena, .{ .id = item.exec.declared.primary_key orelse "id", .fields = &.{} }, item.hit.document) orelse "";
+            if ((try had.getOrPut(call.arena, try std.fmt.allocPrint(call.arena, "{s}\x00{s}", .{ item.index_uid, id }))).found_existing) continue;
+            merged.items[kept] = item;
+            kept += 1;
+        }
+        total_est -|= merged.items.len - kept;
+        merged.items.len = kept;
+    }
+
     const start = @min(fed_offset, merged.items.len);
     const end = @min(start +| fed_limit, merged.items.len);
     const elapsed_ms = (http.io.monotonicNs() -| started_ns) / std.time.ns_per_ms;
@@ -4604,7 +5164,7 @@ fn multiSearch(call: *Call) !void {
     try out.appendSlice(call.arena, "{\"hits\":[");
     for (merged.items[start..end], 0..) |item, i| {
         if (i > 0) try out.append(call.arena, ',');
-        try writeHit(call, &out, item.hit, item.req, item.exec, item.terms, .{
+        try writeHit(call, &out, item.hit, item.req, item.exec, item.terms, item.hit_pos, .{
             .index_uid = item.index_uid,
             .pos = item.query_pos,
             .score = item.score,
@@ -4634,6 +5194,12 @@ fn roleOfActions(actions: []const []const u8) server.Role {
         return .admin;
     }
     return role;
+}
+
+/// Whether a key may make, see and change keys. Settings and indexes are an admin's too, but
+/// a key for those is not to make itself one for everything.
+fn maySeeKeys(key: ?*const server.Key, action: []const u8) bool {
+    return if (key) |it| it.has(action) else true;
 }
 
 fn describeKey(call: *Call, key: *const server.Key) !void {
@@ -4680,8 +5246,9 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
     if (method == .GET) {
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        var asking: ?*server.Key = null;
+        const access = try call.accessLocked(&asking);
+        if (!maySeeKeys(asking, "keys.get")) return error.Forbidden;
 
         if (rest.len == 1) {
             var target_hash: [32]u8 = undefined;
@@ -4755,8 +5322,10 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
 
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        var asking: ?*server.Key = null;
+        const access = try call.accessLocked(&asking);
+        if (!maySeeKeys(asking, "keys.create")) return error.Forbidden;
+        if (asking) |own| if (!own.mayGive(actions)) return refuse(call, error.Forbidden, "invalid_api_key", "A key cannot make one that may do what it may not do itself.", .{});
         if (!server.covers(access.collections, reach.items)) return refuse(call, error.Forbidden, "invalid_api_key", "A key cannot make one that reaches indexes it does not reach itself.", .{});
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         // Tenant tokens find their key by its uid, so a second one of the same would take them over.
@@ -4781,8 +5350,9 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
 
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        var asking: ?*server.Key = null;
+        const access = try call.accessLocked(&asking);
+        if (!maySeeKeys(asking, "keys.update")) return error.Forbidden;
         var target_hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(rest[0], &target_hash, .{});
         var it = node.keys.valueIterator();
@@ -4801,8 +5371,9 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
     if (method == .DELETE and rest.len == 1) {
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        var asking: ?*server.Key = null;
+        const access = try call.accessLocked(&asking);
+        if (!maySeeKeys(asking, "keys.delete")) return error.Forbidden;
         var target_hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(rest[0], &target_hash, .{});
         var found: ?[32]u8 = null;
@@ -4883,7 +5454,7 @@ pub fn tenantToken(call: *Call, given: []const u8, key_out: ?*?*server.Key) !ser
     if (pay_json.object.get("exp")) |exp_v| {
         const exp: i64 = switch (exp_v) {
             .integer => |n| n,
-            .float => |f| @intFromFloat(f),
+            .float => |f| std.math.lossyCast(i64, f),
             else => return error.Unauthorized,
         };
         if (now_s >= exp) return error.Unauthorized;
@@ -5195,4 +5766,102 @@ test "Meilisearch: a tenant's filter holds, an empty one deletes nothing, and a 
     try testing.expect(t.has("\"status\":\"failed\"") and t.has("films"));
     const failed = try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{});
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, try std.fmt.allocPrint(arena, "node/{s}", .{failed.object.get("details").?.object.get("path").?.string}), .{}));
+}
+
+/// Asks each search of an index and compares the ids of what is found, in their order.
+fn expectFound(b: *server.Bench, index: []const u8, cases: []const [2][]const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const target = try std.fmt.allocPrint(arena, "/indexes/{s}/search", .{index});
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case[0], b.t.body });
+        try b.ask(200, .POST, target, case[0]);
+        const answered = try std.json.parseFromSliceLeaky(Value, arena, b.t.body, .{});
+        var got: std.ArrayList(u8) = .empty;
+        for (answered.object.get("hits").?.array.items) |hit| try got.print(arena, "{d} ", .{hit.object.get("id").?.integer});
+        try testing.expectEqualStrings(case[1], got.items);
+    }
+}
+
+test "Meilisearch: fields inside others, lists of numbers, booleans, and pages past the end" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(202, .POST, "/indexes", "{\"uid\":\"m\",\"primaryKey\":\"id\"}");
+    try b.ask(202, .PATCH, "/indexes/m/settings", "{\"filterableAttributes\":[\"price.amount\",\"ok\",\"n\",\"sizes\"],\"sortableAttributes\":[\"n\"]}");
+    try b.ask(202, .POST, "/indexes/m/documents",
+        \\[{"id":1,"title":"thing","price":{"amount":1},"ok":true,"n":1,"sizes":[7,10]},
+        \\ {"id":2,"title":"thing","price":{"amount":9.99},"ok":false,"n":2,"sizes":[9]},
+        \\ {"id":3,"title":"thing","price":{"amount":12},"ok":true,"n":3}]
+    );
+    try expectFound(&b, "m", &.{
+        .{ "{\"filter\":\"price.amount > 5\"}", "2 3 " },
+        .{ "{\"filter\":\"price.amount = 9.99\"}", "2 " },
+        .{ "{\"filter\":\"sizes > 8\",\"sort\":[\"n:desc\"]}", "2 1 " },
+        .{ "{\"filter\":\"sizes = 7\"}", "1 " },
+        .{ "{\"filter\":\"\\\"ok\\\" = true AND 'n' = 3\"}", "3 " },
+        .{ "{\"offset\":10,\"limit\":2}", "" },
+        .{ "{\"page\":9,\"hitsPerPage\":2}", "" },
+    });
+    try b.ask(200, .POST, "/indexes/m/search", "{\"facets\":[\"ok\"]}");
+    try testing.expect(b.t.has("\"false\":1") and b.t.has("\"true\":2"));
+    // Several documents changed at once, one of them twice.
+    try b.ask(202, .PUT, "/indexes/m/documents", "[{\"id\":1,\"n\":10},{\"id\":2,\"n\":20},{\"id\":1,\"title\":\"other\"}]");
+    try b.ask(200, .GET, "/indexes/m/documents/1", "");
+    try testing.expect(b.t.has("\"n\":10") and b.t.has("\"title\":\"other\"") and b.t.has("\"amount\":1"));
+    // A rule that is none is refused before anything is changed.
+    try b.ask(400, .PATCH, "/indexes/m/settings", "{\"rankingRules\":[\"words\",\"bogus\"]}");
+    try testing.expect(b.t.has("invalid_settings_ranking_rules"));
+    try b.ask(400, .PUT, "/indexes/m/settings/ranking-rules", "[\"n:sideways\"]");
+    try b.ask(202, .PUT, "/indexes/m/settings/ranking-rules", "[\"words\",\"n:desc\"]");
+}
+
+test "Meilisearch: swaps are all made or none, and tasks are taken away only by a filter it knows" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    for ([_][]const u8{ "a", "b", "c" }) |uid| {
+        var buf: [80]u8 = undefined;
+        try b.ask(202, .POST, "/indexes", try std.fmt.bufPrint(&buf, "{{\"uid\":\"{s}\",\"primaryKey\":\"id\"}}", .{uid}));
+        try b.ask(202, .POST, try std.fmt.bufPrint(buf[40..], "/indexes/{s}/documents", .{uid}), try std.fmt.bufPrint(&buf, "[{{\"id\":1,\"in\":\"{s}\"}}]", .{uid}));
+    }
+    try b.ask(202, .POST, "/swap-indexes", "[{\"indexes\":[\"a\",\"b\"]},{\"indexes\":[\"c\",\"none\"]}]");
+    try b.ask(200, .GET, "/tasks?types=indexSwap", "");
+    try testing.expect(b.t.has("\"status\":\"failed\"") and b.t.has("index_not_found"));
+    try b.ask(200, .GET, "/indexes/a/documents/1", "");
+    try testing.expect(b.t.has("\"in\":\"a\""));
+    try b.ask(202, .POST, "/swap-indexes", "[{\"indexes\":[\"a\",\"b\"]}]");
+    try b.ask(200, .GET, "/indexes/a/documents/1", "");
+    try testing.expect(b.t.has("\"in\":\"b\""));
+
+    try b.ask(400, .DELETE, "/tasks", "");
+    try testing.expect(b.t.has("missing_task_filters"));
+    try b.ask(400, .DELETE, "/tasks?status=failed", "");
+    try b.ask(400, .POST, "/tasks/cancel", "");
+    try b.ask(200, .GET, "/tasks/0", "");
+    try b.ask(202, .DELETE, "/tasks?beforeEnqueuedAt=2001-01-01T00:00:00Z", "");
+    try b.ask(200, .GET, "/tasks/0", "");
+}
+
+test "Meilisearch: what is not displayed is shown by no way of asking" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(202, .POST, "/indexes", "{\"uid\":\"m\",\"primaryKey\":\"id\"}");
+    try b.ask(202, .PATCH, "/indexes/m/settings", "{\"displayedAttributes\":[\"id\",\"title\",\"user.name\"],\"embedders\":{\"e\":{\"source\":\"userProvided\",\"dimensions\":2}}}");
+    try b.ask(202, .POST, "/indexes/m/documents", "[{\"id\":1,\"title\":\"one\",\"user\":{\"name\":\"x\",\"email\":\"hidden\"},\"_vectors\":{\"e\":[1,0]}},{\"id\":2,\"title\":\"two\",\"user\":{\"name\":\"y\",\"email\":\"hidden\"},\"_vectors\":{\"e\":[0.9,0.1]}}]");
+    for ([_][2][]const u8{
+        .{ "/indexes/m/search", "{\"q\":\"hidden\",\"showMatchesPosition\":true}" },
+        .{ "/indexes/m/search", "{\"q\":\"one\",\"attributesToRetrieve\":[\"*\"],\"attributesToHighlight\":[\"*\"]}" },
+        .{ "/indexes/m/search", "{\"vector\":[1,0],\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":1}}" },
+        .{ "/indexes/m/search", "{\"q\":\"one\",\"vector\":[1,0],\"hybrid\":{\"embedder\":\"e\",\"semanticRatio\":0.5}}" },
+        .{ "/indexes/m/similar", "{\"id\":1,\"embedder\":\"e\"}" },
+        .{ "/multi-search", "{\"queries\":[{\"indexUid\":\"m\",\"q\":\"one\"}]}" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n{s}\n", .{ case[0], case[1], b.t.body });
+        try b.ask(200, .POST, case[0], case[1]);
+        try testing.expect(b.t.has("\"title\"") and b.t.has("\"name\""));
+        try testing.expect(!b.t.has("\"email\"") and !b.t.has("_vectors") and !b.t.has("user.email"));
+    }
 }

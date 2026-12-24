@@ -253,8 +253,11 @@ Key native server capabilities (full route table at the top of [src/server.zig](
 - **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits.
 - **Hashed API keys & offline scoped keys:** `POST /v1/keys` (`search`, `write`, `admin`); mint narrow filter/expiry tokens offline with `ZIG_SEARCH_KEY=<key> zig-search scope --filter 'tenant = 42' --expires-in 3600`.
 - **Atomic aliases & zero-downtime swaps:** `PUT /v1/aliases/live` with `{"collection":"streets-v2"}`.
-- **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"streets-01"}` writes `.snapshots/<namespace>/streets-01` in the data directory. With the server stopped, `zig-search restore <snapshot> <collection>` puts it in place of what is there, once it is seen to be whole.
-- **One damaged collection does not stop the rest:** a collection that cannot be opened is logged, answered with `503`, listed under `unavailable` in `GET /v1/collections`, and never written over.
+- **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"streets-01"}` writes `.snapshots/<namespace>/streets-01/<collection>` in the data directory, so one path can hold every collection of a namespace, and a snapshot taken again by the same path takes the place of the last once it is whole. With the server stopped, `zig-search restore <snapshot> <collection>` puts it in place of what is there, once it is seen to be whole.
+- **One damaged collection does not stop the rest:** a collection that cannot be opened is logged, answered with `503`, listed under `unavailable` in `GET /v1/collections`, and never written over. A write-ahead log with a damaged place in it keeps what comes after that place, and is kept as it was beside it (`wal-N.log.damaged`). `serve --check` compares every segment with the checksum it was written with before it is opened, as `verify` and `restore` always do.
+- **A key does what its actions say:** a key with `documents:create` cannot delete, one with `documents:search` cannot read the list of keys, and no key can make one that may do more than itself. That holds on the routes of all three APIs.
+- **Names differ in more than their capitals:** `Books` is refused while there is a `books`, since on many drives both are one directory.
+- **Areas may cross the 180th meridian:** give a polygon longitudes that go on past it (`170` to `190`).
 - **CORS is off until it is asked for:** `serve --cors-origins 'https://app.example.com,https://admin.example.com'` (or `'*'`) says which origins a browser may read answers from. Without it no `Access-Control-Allow-Origin` is sent.
 - **Deadlines, pagination & observability:** `timeout_ms` returns `"partial": true` on timeout; `GET /v1/collections/streets/documents?limit=10000` streams full exports via `X-Next`; `GET /metrics` exposes Prometheus metrics.
 
@@ -318,10 +321,10 @@ STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/types
 
 - `field:value` on a string matches its words in any order (reading the words' own posting lists directly when it is the sole filter on a `q=*` query); `field:=value` matches the whole value (same as Typesense 30.2).
 - Multi-word synonyms run up to 8 alternate wordings and merge pages; `found` may double-count beyond the requested page, facets count the first wording, and multi-word synonyms are skipped with `group_by`.
-- Curations apply the first matching rule (`exact`/`contains`, tags, effective window, pins/hides via `Options.without` so `found` stays exact, `filter_curated_hits`, `filter_by`, `sort_by`, `replace_query`, `remove_matched_tokens`); `{field}` placeholders are not evaluated.
+- Curations apply the first matching rule (`exact`/`contains`, tags, effective window, pins/hides via `Options.without` so `found` stays exact, `filter_curated_hits`, `filter_by`, `sort_by`, `replace_query`, `remove_matched_tokens`); a `contains` rule matches whole words.
 - A string field is kept a second time, as a column, only when it is declared `facet: true` or `sort: true`. On any other string `field:=value` and `field:!=value` are answered from the search index: the value's words, in order, as the whole of one value (so it does not mind case or accents, like the field's search). 665,385 streets with three such fields take 198 MB on disk against 235 MB with a column for each; `locality:=helsinki` (4,353 streets) takes 0.14 ms and `name:=liepu g` (839) 0.35 ms; the query mix filtered that way is 1.7 ms at the median and 5.7 ms at the 95th percentile. `q=*&filter_by=name:vej` (303,187 streets) takes 4.8 ms, down from 24 ms.
 - `text_match` preserves Typesense ordering semantics without mirroring Typesense's exact integer encoding.
-- Not implemented on Typesense routes: `union` searches, infix search, stemming/`locale`, nested object fields, multi-field `group_by`, analytics, and pre-v30 synonym/override routes.
+- Not implemented on Typesense routes: `_eval` and `_text_match(buckets:)` in `sort_by`, `missing_values`, facets and grouping of vector searches, `store: false`, `num_typos` and `prefix` for each field of `query_by`, and pre-v30 synonym/override routes.
 - Dropping a collection also drops aliases pointing to it. Keys created through the Typesense API are stored verbatim in `node.json` (as Typesense does) so client-signed scoped keys can be verified; native API keys are stored as SHA-256 hashes.
 
 </details>
@@ -382,7 +385,8 @@ bun test ts
 
 ## Known Limitations
 
-- **No built-in TLS or clustering yet:** place behind a reverse proxy for TLS; rate limits and namespaces are node-local. Segment-shipping snapshot primitives exist (`src/snapshot.zig`), while automated replica sync loops are still planned.
+- **No built-in TLS:** place behind a reverse proxy.
+- **Clustering is an experiment, not for data you need:** `serve --raft-node-id … --raft-peers …` replicates writes between nodes (`src/raft.zig`), but a node that fails to apply a write says nothing and falls out of step, and a write no node can take holds up the ones after it. Rate limits are of one node.
 - **Large-corpus validation:** tested heavily at 100k–2.66M documents, but not yet benchmarked on the full 15.5M street target in [docs/DESIGN.md](docs/DESIGN.md#targets).
 - **What still reads every match:** facets, exact counts, and column sorts where top-sorted docs lack the query terms go through all matching documents. Filters do not: any combination of `AND`, `OR`, `NOT`, `!=`, ranges and areas is put together from posting lists, and only values in the buckets a range or an area cuts through are looked at.
 - **Memory of merges:** `zig-search index --memory-mb` (512 by default) bounds what is held while documents are read. The merge at the end keeps one column, one term's posting list, or one vector field with its HNSW graph in memory at a time, which still grows with the number of documents.
@@ -400,6 +404,7 @@ bun test ts
 zig build                                    # library module and executable
 zig build -Doptimize=fast                    # optimized release binary
 zig build test                               # all Zig unit tests + C smoke test
+zig build test -Dtest-filter=snapshot        # only the tests with this in their name
 zig build test -Doptimize=safe               # same with ReleaseSafe checks
 zig build lib -Doptimize=fast                # static + shared C ABI libs & header
 zig build fuzz -Dfuzz-iterations=100000 -Dfuzz-seed=1

@@ -87,6 +87,12 @@ pub const Field = struct {
         return null;
     }
 
+    /// Whether its values are lists of numbers, which are kept as text.
+    fn isNumbers(self: Field) bool {
+        const t = self.type;
+        return std.mem.eql(u8, t, "int32[]") or std.mem.eql(u8, t, "int64[]") or std.mem.eql(u8, t, "float[]");
+    }
+
     fn isNumber(self: Field) bool {
         const t = self.type;
         return std.mem.eql(u8, t, "int32") or std.mem.eql(u8, t, "int64") or std.mem.eql(u8, t, "float");
@@ -254,8 +260,8 @@ fn flushBufferedHits(node: *Node, namespace_name: []const u8, items: []const Pen
             if (dest_entry.collection.get(sa, hit.norm_q) catch null) |existing| {
                 if (std.json.parseFromSliceLeaky(Value, sa, existing, .{}) catch null) |val| {
                     if (val == .object) if (val.object.get("count")) |cv| switch (cv) {
-                        .integer => |n| count = n + hit.delta,
-                        .float => |f| count = @as(i64, @intFromFloat(f)) + hit.delta,
+                        .integer => |n| count = n +| hit.delta,
+                        .float => |f| count = std.math.lossyCast(i64, f) +| hit.delta,
                         else => {},
                     };
                 }
@@ -633,6 +639,7 @@ fn createCollection(call: *Call) !void {
     if (namespace.collections.contains(name) or namespace.aliases.contains(name)) {
         return refuse(call, error.Exists, "A collection with name `{s}` already exists.", .{name});
     }
+    try call.checkCase(namespace, name);
     if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
     var dir = try node.dir.openDir(io, namespace.name, .{});
     defer dir.close(io);
@@ -692,6 +699,11 @@ fn describe(call: *Call, entry: *Entry) !void {
         try server.string(res, field.name);
         try out(call, ",\"optional\":{},\"sort\":{},\"stem\":{},\"store\":{},\"type\":", .{ field.optional, field.sort orelse (field.isNumber() or eql(u8, field.type, "bool") or eql(u8, field.type, "geopoint")), field.stem, field.store });
         try server.string(res, field.type);
+        if (field.num_dim > 0) {
+            const hnsw: HnswParams = field.hnsw_params orelse .{};
+            try out(call, ",\"num_dim\":{d},\"hnsw_params\":{{\"M\":{d},\"ef_construction\":{d}}},\"vec_dist\":", .{ field.num_dim, hnsw.M, hnsw.ef_construction });
+            try server.string(res, field.vec_dist);
+        }
         try server.text(res, "}");
     }
     try server.text(res, "],\"name\":");
@@ -722,14 +734,25 @@ fn listCollections(call: *Call) !void {
     defer node.lock.unlockShared(node.io);
     const access = try call.accessLocked(null);
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
-    try server.text(call.res, "[");
-    var first = true;
+    const paging = Params{ .base = call.req.query };
+    const limit = paging.number("limit", std.math.maxInt(usize)) catch return refuse(call, error.InvalidParameter, "Limit param should be unsigned integer.", .{});
+    const offset = paging.number("offset", 0) catch return refuse(call, error.InvalidParameter, "Offset param should be unsigned integer.", .{});
+    // In one order, or a page would not follow the one before it.
+    var listed: std.ArrayList(*Entry) = .empty;
     var entries = namespace.collections.valueIterator();
     while (entries.next()) |slot| {
-        if (!server.allows(access.collections, slot.*.name)) continue;
-        if (!first) try server.text(call.res, ",");
-        first = false;
-        try describe(call, slot.*);
+        if (server.allows(access.collections, slot.*.name)) try listed.append(call.arena, slot.*);
+    }
+    std.sort.pdq(*Entry, listed.items, {}, struct {
+        fn before(_: void, a: *Entry, b: *Entry) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.before);
+    const from = @min(offset, listed.items.len);
+    try server.text(call.res, "[");
+    for (listed.items[from..@min(from +| limit, listed.items.len)], 0..) |entry, at| {
+        if (at > 0) try server.text(call.res, ",");
+        try describe(call, entry);
     }
     try server.text(call.res, "]");
 }
@@ -793,12 +816,61 @@ fn fits(field_type: []const u8, value: Value) bool {
         return true;
     }
     if (eql(u8, t, "string")) return value == .string;
-    if (eql(u8, t, "int32") or eql(u8, t, "int64")) return value == .integer;
+    if (eql(u8, t, "int32")) return value == .integer and std.math.cast(i32, value.integer) != null;
+    if (eql(u8, t, "int64")) return value == .integer;
     if (eql(u8, t, "float")) return value == .float or value == .integer;
     if (eql(u8, t, "bool")) return value == .bool;
     if (eql(u8, t, "geopoint")) return value == .array and value.array.items.len == 2;
     if (eql(u8, t, "object")) return value == .object;
     return true;
+}
+
+/// What is done with a value of another type than its field was declared with.
+const Dirty = enum { coerce_or_reject, coerce_or_drop, drop, reject };
+
+fn dirtyOf(call: *Call) !Dirty {
+    const given = param(call, "dirty_values") orelse return .coerce_or_reject;
+    return std.meta.stringToEnum(Dirty, given) orelse
+        refuse(call, error.InvalidParameter, "Parameter `dirty_values` must be one of: coerce_or_reject, coerce_or_drop, drop, reject.", .{});
+}
+
+/// The value as one of `field_type`, when it can be read as one: `"1937"` for a number.
+fn coerced(arena: Allocator, field_type: []const u8, value: Value) Allocator.Error!?Value {
+    if (fits(field_type, value)) return value;
+    if (std.mem.endsWith(u8, field_type, "[]")) {
+        if (value != .array) return null;
+        var items = std.json.Array.init(arena);
+        for (value.array.items) |item| try items.append(try coerced(arena, field_type[0 .. field_type.len - 2], item) orelse return null);
+        return .{ .array = items };
+    }
+    if (eql(u8, field_type, "string")) return switch (value) {
+        .integer => |n| .{ .string = try std.fmt.allocPrint(arena, "{d}", .{n}) },
+        .float => |n| .{ .string = try std.fmt.allocPrint(arena, "{d}", .{n}) },
+        .number_string => |text| .{ .string = text },
+        .bool => |yes| .{ .string = if (yes) "true" else "false" },
+        else => null,
+    };
+    if (eql(u8, field_type, "int32") or eql(u8, field_type, "int64")) return switch (value) {
+        .string => |text| .{ .integer = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch return null },
+        // Doubles from here on are further apart than one.
+        .float => |n| if (@abs(n) < 9007199254740992) .{ .integer = @intFromFloat(n) } else null,
+        .bool => |yes| .{ .integer = @intFromBool(yes) },
+        else => null,
+    };
+    if (eql(u8, field_type, "float")) return switch (value) {
+        .string => |text| number: {
+            const n = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " ")) catch return null;
+            break :number if (std.math.isFinite(n)) .{ .float = n } else null;
+        },
+        .bool => |yes| .{ .float = if (yes) 1 else 0 },
+        else => null,
+    };
+    if (eql(u8, field_type, "bool")) return switch (value) {
+        .string => |text| if (std.ascii.eqlIgnoreCase(text, "true")) .{ .bool = true } else if (std.ascii.eqlIgnoreCase(text, "false")) .{ .bool = false } else null,
+        .integer => |n| if (n == 0 or n == 1) .{ .bool = n == 1 } else null,
+        else => null,
+    };
+    return null;
 }
 
 /// A document ready to be put, or why it cannot be.
@@ -1093,10 +1165,11 @@ fn readyFast(declared: Declared, line: []const u8) ?Ready {
 
 /// Checks a document against the declaration and gives it an id if it has none. With
 /// `update` or `emplace` it is laid over the document of that id, if there is one.
-fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, action: Action, fixed_id: ?[]const u8) !Ready {
+fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, action: Action, fixed_id: ?[]const u8, dirty: Dirty) !Ready {
     if (action == .upsert and fixed_id == null) {
         if (readyFast(declared, line)) |fast| return fast;
     }
+    if (search.document.nestedDeeper(line, search.document.max_depth)) return refusal(arena, 400, "Bad JSON: nested too deep.", .{});
     const parsed = std.json.parseFromSliceLeaky(Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refusal(arena, 400, "Bad JSON: not a properly formed document.", .{}),
@@ -1126,10 +1199,7 @@ fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, 
     if ((action == .update or action == .emplace) and existing != null) {
         // What is given is laid over what is there.
         const before = std.json.parseFromSliceLeaky(Value, arena, existing.?, .{}) catch return error.OutOfMemory;
-        var merged = before.object;
-        var members = object.iterator();
-        while (members.next()) |member| try merged.put(arena, member.key_ptr.*, member.value_ptr.*);
-        object = merged;
+        object = (try mergePatch(arena, before, .{ .object = object })).object;
         rewrite = true;
     }
     for (declared.fields) |field| {
@@ -1142,10 +1212,43 @@ fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, 
             if (field.optional) continue;
             return refusal(arena, 400, "Field `{s}` must be {s}.", .{ field.name, article(field.type) });
         }
-        if (!fits(field.type, value)) return refusal(arena, 400, "Field `{s}` must be {s}.", .{ field.name, article(field.type) });
+        if (fits(field.type, value)) continue;
+        // Only a member of the document itself is put right, not one inside another.
+        const slot = object.getPtr(field.name);
+        if (slot != null and (dirty == .coerce_or_reject or dirty == .coerce_or_drop)) {
+            if (try coerced(arena, field.type, value)) |right| {
+                slot.?.* = right;
+                rewrite = true;
+                continue;
+            }
+        }
+        if (slot != null and field.optional and (dirty == .coerce_or_drop or dirty == .drop)) {
+            _ = object.orderedRemove(field.name);
+            rewrite = true;
+            continue;
+        }
+        return refusal(arena, 400, "Field `{s}` must be {s}.", .{ field.name, article(field.type) });
     }
     const json = if (rewrite) try writeObject(arena, object, id) else line;
     return .{ .document = .{ .json = json, .id = id.? } };
+}
+
+/// A change laid over a value, as RFC 7386 has it: an object member by member, however deep,
+/// `null` taking a member away, and anything else in the place of what was there.
+fn mergePatch(arena: Allocator, before: Value, change: Value) Allocator.Error!Value {
+    if (change != .object) return change;
+    var merged: std.json.ObjectMap = if (before == .object) before.object else .empty;
+    var members = change.object.iterator();
+    while (members.next()) |member| {
+        const name = member.key_ptr.*;
+        if (member.value_ptr.* == .null) {
+            _ = merged.orderedRemove(name);
+            continue;
+        }
+        const laid = try mergePatch(arena, merged.get(name) orelse .null, member.value_ptr.*);
+        try merged.put(arena, name, laid);
+    }
+    return .{ .object = merged };
 }
 
 fn article(field_type: []const u8) []const u8 {
@@ -1310,7 +1413,7 @@ fn putDocument(call: *Call, name: []const u8) !void {
     const declared = try declaredOf(call.arena, entry);
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
-    const one = try ready(call.arena, entry, declared, std.mem.trim(u8, call.req.body, " \t\r\n"), action, null);
+    const one = try ready(call.arena, entry, declared, std.mem.trim(u8, call.req.body, " \t\r\n"), action, null, try dirtyOf(call));
     switch (one) {
         .refused => |why| {
             call.res.status = why.status;
@@ -1319,7 +1422,7 @@ fn putDocument(call: *Call, name: []const u8) !void {
             return server.text(call.res, "}");
         },
         .document => |doc| {
-            if (room == 0) return error.QuotaExceeded;
+            if (room == 0 and try entry.collection.get(call.arena, doc.id) == null) return error.QuotaExceeded;
             try entry.collection.put(doc.json);
             try entry.collection.commit();
             try entry.collection.refresh();
@@ -1338,7 +1441,7 @@ fn patchDocument(call: *Call, name: []const u8, id: []const u8) !void {
     const declared = try declaredOf(call.arena, entry);
     try call.lockWriter(entry);
     defer entry.writer.unlock(call.node.io);
-    const one = try ready(call.arena, entry, declared, std.mem.trim(u8, call.req.body, " \t\r\n"), .update, id);
+    const one = try ready(call.arena, entry, declared, std.mem.trim(u8, call.req.body, " \t\r\n"), .update, id, try dirtyOf(call));
     switch (one) {
         .refused => |why| {
             call.res.status = why.status;
@@ -1371,6 +1474,7 @@ fn patchMany(call: *Call, name: []const u8) !void {
         else => return refuse(call, error.InvalidBody, "Bad JSON.", .{}),
     };
     if (parsed_patch != .object) return refuse(call, error.InvalidBody, "Bad JSON.", .{});
+    const dirty = try dirtyOf(call);
 
     var updated: u64 = 0;
     {
@@ -1392,7 +1496,7 @@ fn patchMany(call: *Call, name: []const u8) !void {
         for (ids.items) |id| {
             _ = scratch.reset(.retain_capacity);
             const a = scratch.allocator();
-            const one = try ready(a, entry, declared, patch_body, .update, id);
+            const one = try ready(a, entry, declared, patch_body, .update, id, dirty);
             switch (one) {
                 .refused => |why| {
                     call.res.status = why.status;
@@ -1463,7 +1567,7 @@ fn operations(call: *Call, rest: []const []const u8) !void {
             if (entry.dropped.load(.acquire)) continue;
             var dst_buf: [320]u8 = undefined;
             const dst = try std.fmt.bufPrint(&dst_buf, ".snapshots/{s}/{s}/{s}", .{ ns_name, snap_name, cname });
-            _ = try search.snapshot.create(call.arena, io, &entry.collection, node.dir, dst);
+            _ = try node.snapshot(call.arena, entry, dst);
         }
         return server.text(call.res, "{\"success\":true}");
     }
@@ -1472,6 +1576,7 @@ fn operations(call: *Call, rest: []const []const u8) !void {
 
 fn importDocuments(call: *Call, name: []const u8) !void {
     const action = try actionOf(call);
+    const dirty = try dirtyOf(call);
     var room: u64 = 0;
     const entry = call.enter(name, .write, &room) catch |err| return noCollection(call, name, err);
     defer entry.release();
@@ -1485,8 +1590,10 @@ fn importDocuments(call: *Call, name: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(call.node.gpa);
         defer scratch.deinit();
         var batch = entry.collection.beginBatch();
+        batch.room = room;
         defer batch.end();
         const use_batch = action == .upsert;
+        const by_id = eql(u8, entry.collection.schema.id, "id");
         const fast_create = action == .create and !hasObjectField(declared);
         const scan_nested = hasObjectField(declared);
         const return_id = if (param(call, "return_id")) |v| eql(u8, v, "true") else false;
@@ -1500,7 +1607,7 @@ fn importDocuments(call: *Call, name: []const u8) !void {
             _ = scratch.reset(.retain_capacity);
             if (!first) try server.text(res, "\n");
             first = false;
-            if (put < room and fast_create) {
+            if (fast_create) {
                 if (readyFast(declared, line)) |fast| {
                     const doc = fast.document;
                     if (batch.putIfAbsent(doc.id, doc.json)) |inserted| {
@@ -1530,22 +1637,22 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                         continue;
                     } else |err| {
                         if (err == error.OutOfMemory) return err;
-                        try out(call, "{{\"code\":400,\"document\":", .{});
+                        const full = err == error.QuotaExceeded;
+                        try out(call, "{{\"code\":{d},\"document\":", .{@as(u16, if (full) 403 else 400)});
                         try server.string(res, line);
-                        try out(call, ",\"error\":\"{s}\",\"success\":false}}", .{@errorName(err)});
+                        try out(call, ",\"error\":\"{s}\",\"success\":false}}", .{if (full) "The namespace is at its limit." else @errorName(err)});
                         continue;
                     }
                 }
                 // Release held batch lock before slow `ready()` calls `collection.get()`.
                 batch.end();
             }
-            const one: Ready = if (put >= room)
-                .{ .refused = .{ .status = 403, .message = "The namespace is at its limit." } }
-            else
-                try ready(scratch.allocator(), entry, declared, line, action, null);
+            const one: Ready = try ready(scratch.allocator(), entry, declared, line, action, null, dirty);
             switch (one) {
                 .document => |doc| {
-                    const put_res = if (use_batch) batch.putValidated(doc.id, doc.json) else entry.collection.put(doc.json);
+                    const put_res = if (by_id) batch.putValidated(doc.id, doc.json) else batch.put(doc.json);
+                    // The next one may have to be read before it is laid over another.
+                    if (!use_batch) batch.end();
                     if (put_res) {
                         put += 1;
                         if (scan_nested) try nested_samples.append(call.arena, try call.arena.dupe(u8, doc.json));
@@ -1566,9 +1673,10 @@ fn importDocuments(call: *Call, name: []const u8) !void {
                         continue;
                     } else |err| {
                         if (err == error.OutOfMemory) return err;
-                        try out(call, "{{\"code\":400,\"document\":", .{});
+                        const full = err == error.QuotaExceeded;
+                        try out(call, "{{\"code\":{d},\"document\":", .{@as(u16, if (full) 403 else 400)});
                         try server.string(res, line);
-                        try out(call, ",\"error\":\"{s}\",\"success\":false}}", .{@errorName(err)});
+                        try out(call, ",\"error\":\"{s}\",\"success\":false}}", .{if (full) "The namespace is at its limit." else @errorName(err)});
                     }
                 },
                 .refused => |why| {
@@ -1640,10 +1748,13 @@ fn deleteMany(call: *Call, name: []const u8) !void {
             const a = scratch.allocator();
             const found = try entry.collection.find(a, "", .{ .filter = filter, .limit = 1000 });
             if (found.hits.len == 0) break;
+            const before = deleted;
             for (found.hits) |hit| {
-                const id = try idOf(a, hit.document) orelse continue;
+                // By the name the collection has for it, which need not be `id`.
+                const id = try search.document.idOf(a, entry.collection.schema, hit.document) orelse continue;
                 if (try entry.collection.delete(id)) deleted += 1;
             }
+            if (deleted == before) break;
             try entry.collection.commit();
             try entry.collection.refresh();
         }
@@ -1692,35 +1803,19 @@ const Shape = struct {
     include: []const u8 = "",
     exclude: []const u8 = "",
 
-    fn listed(list: []const u8, name: []const u8) bool {
-        var parts = std.mem.tokenizeAny(u8, list, ", ");
-        while (parts.next()) |part| {
-            if (eql(u8, part, name)) return true;
-            if (part.len > 1 and part[part.len - 1] == '*' and std.mem.startsWith(u8, name, part[0 .. part.len - 1])) return true;
-        }
-        return false;
-    }
-
     fn of(self: Shape, arena: Allocator, document: []const u8) ![]const u8 {
         if (self.include.len == 0 and self.exclude.len == 0) return document;
         const parsed = std.json.parseFromSliceLeaky(Value, arena, document, .{}) catch return document;
         if (parsed != .object) return document;
-        var buf: std.ArrayList(u8) = .empty;
-        try buf.append(arena, '{');
-        var first = true;
-        var members = parsed.object.iterator();
-        while (members.next()) |member| {
-            const name = member.key_ptr.*;
-            if (self.include.len > 0 and !listed(self.include, name)) continue;
-            if (listed(self.exclude, name)) continue;
-            if (!first) try buf.append(arena, ',');
-            first = false;
-            try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, name, .{}));
-            try buf.append(arena, ':');
-            try buf.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, member.value_ptr.*, .{}));
-        }
-        try buf.append(arena, '}');
-        return buf.items;
+        const left = try search.document.shaped(arena, parsed.object, "", try names(arena, self.include), try names(arena, self.exclude));
+        return std.json.Stringify.valueAlloc(arena, Value{ .object = left }, .{});
+    }
+
+    fn names(arena: Allocator, list: []const u8) ![]const []const u8 {
+        var out_list: std.ArrayList([]const u8) = .empty;
+        var parts = std.mem.tokenizeAny(u8, list, ", ");
+        while (parts.next()) |part| try out_list.append(arena, part);
+        return out_list.items;
     }
 };
 
@@ -1738,6 +1833,9 @@ const FieldChange = struct {
     locale: []const u8 = "",
     stem: bool = false,
     store: bool = true,
+    num_dim: u16 = 0,
+    vec_dist: []const u8 = "cosine",
+    hnsw_params: ?HnswParams = null,
 };
 
 const Patch = struct {
@@ -1793,7 +1891,7 @@ fn patchCollection(call: *Call, name: []const u8) !void {
             continue;
         }
         if (at != null) return refuse(call, error.InvalidBody, "Field `{s}` is already part of the schema: To change this field, drop it first before adding it back to the schema.", .{change.name});
-        try fields.append(call.arena, .{ .name = change.name, .type = change.type, .facet = change.facet, .optional = change.optional, .index = change.index, .sort = change.sort, .infix = change.infix, .locale = change.locale, .stem = change.stem, .store = change.store });
+        try fields.append(call.arena, .{ .name = change.name, .type = change.type, .facet = change.facet, .optional = change.optional, .index = change.index, .sort = change.sort, .infix = change.infix, .locale = change.locale, .stem = change.stem, .store = change.store, .num_dim = change.num_dim, .vec_dist = change.vec_dist, .hnsw_params = change.hnsw_params });
     }
     declared.fields = fields.items;
     if (patch.synonym_sets) |sets| declared.synonym_sets = sets;
@@ -1999,8 +2097,10 @@ fn keys(call: *Call, rest: []const []const u8) !void {
 
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
-        const access = try call.accessLocked(null);
+        var asking: ?*server.Key = null;
+        const access = try call.accessLocked(&asking);
         if (access.role != .admin) return error.Forbidden;
+        if (asking) |own| if (!own.mayGive(new.actions)) return refuse(call, error.Forbidden, "A key cannot make one that may do what it may not do itself.", .{});
         if (!server.covers(access.collections, reach.items)) return refuse(call, error.Forbidden, "A key cannot make one that reaches collections it does not reach itself.", .{});
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         if (node.keys.contains(hash)) return refuse(call, error.Exists, "A key with that value already exists.", .{});
@@ -2299,7 +2399,7 @@ pub const Extras = struct {
                     const ename = if (ev.object.get("name")) |v| (if (v == .string) v.string else "") else "";
                     const eweight: i64 = if (ev.object.get("weight")) |v| switch (v) {
                         .integer => |n| n,
-                        .float => |f| @intFromFloat(f),
+                        .float => |f| std.math.lossyCast(i64, f),
                         else => 1,
                     } else 1;
                     events.append(a, .{ .type = etype, .name = ename, .weight = eweight }) catch {};
@@ -2336,7 +2436,7 @@ pub const Extras = struct {
         }
         const weight: i64 = if (p.get("weight")) |v| switch (v) {
             .integer => |n| n,
-            .float => |f| @intFromFloat(f),
+            .float => |f| std.math.lossyCast(i64, f),
             else => 1,
         } else 1;
         const capture_search_requests: bool = if (p.get("capture_search_requests")) |v| (if (v == .bool) v.bool else true) else true;
@@ -2469,9 +2569,34 @@ const Same = struct {
     extras: *const Extras,
     sets: []const []const u8,
     arena: Allocator,
+    /// How the words of the collection are cut: the query's are by the time they get here.
+    stem: search.stemmer.Language = .none,
+
+    fn cut(self: *const Same, word: []const u8) ![]const u8 {
+        const own = try self.arena.dupe(u8, word);
+        return own[0..search.stemmer.stemInPlace(self.stem, own, own.len)];
+    }
+
+    /// The words that mean the same as any that is cut to `word`, cut themselves.
+    fn ofStem(self: *const Same, word: []const u8) ![]const []const u8 {
+        var found: std.ArrayList([]const u8) = .empty;
+        for (self.sets) |name| {
+            const words = self.extras.words.get(name) orelse continue;
+            var all = words.iterator();
+            while (all.next()) |one| {
+                if (!eql(u8, try self.cut(one.key_ptr.*), word)) continue;
+                for (one.value_ptr.*) |other| {
+                    const short = try self.cut(other);
+                    if (!eql(u8, short, word)) try found.append(self.arena, short);
+                }
+            }
+        }
+        return found.items;
+    }
 
     fn of(context: *const anyopaque, word: []const u8) []const []const u8 {
         const self: *const Same = @ptrCast(@alignCast(context));
+        if (self.stem != .none) return self.ofStem(word) catch &.{};
         var found: []const []const u8 = &.{};
         for (self.sets) |name| {
             const words = self.extras.words.get(name) orelse continue;
@@ -2825,15 +2950,17 @@ const Translator = struct {
         const name = self.text[start..self.at];
         if (name.len == 0 or !self.starts(":")) return error.Invalid;
         self.at += 1;
-        const field = self.declared.field(name) orelse return self.fail("Could not find a filter field named `{s}` in the schema.", .{name});
-        const searched_only = field.isText() and field.kind() == null;
-        const kind = field.kind() orelse if (searched_only) search.columns.Kind.keyword else return self.fail("Field `{s}` is not kept for filtering: declare it with `facet: true`.", .{name});
+        // Every document has an id, declared or not.
+        const field = self.declared.field(name) orelse if (eql(u8, name, "id")) Field{ .name = "id", .type = "string", .facet = true } else return self.fail("Could not find a filter field named `{s}` in the schema.", .{name});
+        const by_id = eql(u8, name, "id");
+        const searched_only = field.isText() and field.kind() == null and !by_id;
+        const kind = field.kind() orelse if (by_id) search.columns.Kind.keyword else if (searched_only) search.columns.Kind.keyword else return self.fail("Field `{s}` is not kept for filtering: declare it with `facet: true`.", .{name});
         self.space();
         if (kind == .geo) return self.place(name);
         var op: []const u8 = "=";
         var negated = false;
         // With no `=`, a string is asked for its words and not for the whole of its value.
-        var words = kind == .keyword and field.isText();
+        var words = kind == .keyword and field.isText() and !by_id;
         for ([_][2][]const u8{ .{ "!=", "!=" }, .{ ">=", ">=" }, .{ "<=", "<=" }, .{ "=", "=" }, .{ ">", ">" }, .{ "<", "<" } }) |pair| {
             if (self.starts(pair[0])) {
                 op = pair[1];
@@ -2842,7 +2969,13 @@ const Translator = struct {
                 break;
             }
         }
+        // `:!` is the opposite of `:`, as `:!=` is of `:=`.
+        if (eql(u8, op, "=") and self.starts("!")) {
+            op = "!=";
+            self.at += 1;
+        }
         if (eql(u8, op, "!=")) negated = true;
+        const listed = field.isNumbers();
         self.space();
         if (self.starts("[")) {
             self.at += 1;
@@ -2853,7 +2986,7 @@ const Translator = struct {
                 self.space();
                 if (self.starts("]")) break;
                 if (count > 0) try self.add(" OR ");
-                try self.item(name, "=", kind, ",]", words, searched_only);
+                try self.item(name, "=", kind, ",]", words, searched_only, listed);
                 count += 1;
                 self.space();
                 if (self.starts(",")) self.at += 1;
@@ -2863,15 +2996,28 @@ const Translator = struct {
             try self.add(")");
             return;
         }
-        try self.item(name, op, kind, "", words, searched_only);
+        try self.item(name, op, kind, "", words, searched_only, listed);
     }
 
     /// One value or one range of values, written as a comparison with the column.
-    fn item(self: *Translator, name: []const u8, op: []const u8, kind: search.columns.Kind, enders: []const u8, words: bool, searched_only: bool) Error!void {
+    fn item(self: *Translator, name: []const u8, op: []const u8, kind: search.columns.Kind, enders: []const u8, words: bool, searched_only: bool, listed: bool) Error!void {
         const given = try self.valueText(enders);
-        if (kind != .keyword) {
+        if (kind != .keyword or listed) {
+            const opposite = eql(u8, op, "!=");
             if (std.mem.indexOf(u8, given, "..")) |dots| {
-                try self.to.print(self.arena, "({s} >= {s} AND {s} <= {s})", .{ name, std.mem.trim(u8, given[0..dots], " "), name, std.mem.trim(u8, given[dots + 2 ..], " ") });
+                const low = std.mem.trim(u8, given[0..dots], " ");
+                const high = std.mem.trim(u8, given[dots + 2 ..], " ");
+                try self.number(name, low);
+                try self.number(name, high);
+                if (opposite) try self.add("NOT ");
+                if (listed) {
+                    try self.to.print(self.arena, "number({s}, {s}, {s})", .{ name, low, high });
+                } else try self.to.print(self.arena, "({s} >= {s} AND {s} <= {s})", .{ name, low, name, high });
+                return;
+            }
+            try self.number(name, given);
+            if (listed) {
+                try self.to.print(self.arena, "number({s}) {s} {s}", .{ name, op, given });
                 return;
             }
             try self.to.print(self.arena, "{s} {s} {s}", .{ name, op, given });
@@ -2881,12 +3027,22 @@ const Translator = struct {
             // The whole of a value, asked of the field as it is searched.
             if (!eql(u8, op, "=") and !eql(u8, op, "!=")) return self.fail("Field `{s}` is a string: it is asked for a value with `:=` or `:!=`.", .{name});
             try self.to.print(self.arena, "{s}{s} IS \"", .{ if (eql(u8, op, "!=")) "NOT " else "", name });
-        } else try self.to.print(self.arena, "{s} {s} \"", .{ name, if (words) "HAS" else op });
+        } else if (words) {
+            try self.to.print(self.arena, "{s}{s} HAS \"", .{ if (eql(u8, op, "!=")) "NOT " else "", name });
+        } else try self.to.print(self.arena, "{s} {s} \"", .{ name, op });
         for (given) |byte| {
             if (byte == '"' or byte == '\\') try self.to.append(self.arena, '\\');
             try self.to.append(self.arena, byte);
         }
         try self.to.append(self.arena, '"');
+    }
+
+    /// What is compared with a number is written into the filter as it is given, so it has to
+    /// be a number, or `true` or `false`.
+    fn number(self: *Translator, name: []const u8, given: []const u8) Error!void {
+        if (eql(u8, given, "true") or eql(u8, given, "false")) return;
+        const value = std.fmt.parseFloat(f64, given) catch std.math.nan(f64);
+        if (!std.math.isFinite(value)) return self.fail("Error with filter field `{s}`: Not a number.", .{name});
     }
 
     /// A value: between backticks as it is, or up to what ends it.
@@ -3022,6 +3178,9 @@ const SearchParams = struct {
     override_tags: ?[]const u8 = null,
     stopwords: ?[]const u8 = null,
     enable_synonyms: ?[]const u8 = null,
+    synonym_sets: ?[]const u8 = null,
+    min_len_1typo: ?[]const u8 = null,
+    min_len_2typo: ?[]const u8 = null,
     filter_curated_hits: ?[]const u8 = null,
     enable_highlight: ?[]const u8 = null,
     enable_highlight_v1: ?[]const u8 = null,
@@ -3049,7 +3208,7 @@ const SearchParams = struct {
                 if (eql(u8, key, "filter_by")) self.filter_by = val else if (eql(u8, key, "facet_by")) self.facet_by = val else if (eql(u8, key, "facet_query")) self.facet_query = val else if (eql(u8, key, "filter_curated_hits")) self.filter_curated_hits = val;
             },
             's' => {
-                if (eql(u8, key, "sort_by")) self.sort_by = val else if (eql(u8, key, "search_cutoff_ms")) self.search_cutoff_ms = val else if (eql(u8, key, "stopwords")) self.stopwords = val else if (eql(u8, key, "snippet_threshold")) self.snippet_threshold = val else if (eql(u8, key, "sort_facet_values_by")) self.sort_facet_values_by = val;
+                if (eql(u8, key, "sort_by")) self.sort_by = val else if (eql(u8, key, "search_cutoff_ms")) self.search_cutoff_ms = val else if (eql(u8, key, "stopwords")) self.stopwords = val else if (eql(u8, key, "snippet_threshold")) self.snippet_threshold = val else if (eql(u8, key, "sort_facet_values_by")) self.sort_facet_values_by = val else if (eql(u8, key, "synonym_sets")) self.synonym_sets = val;
             },
             'p' => {
                 if (eql(u8, key, "per_page")) self.per_page = val else if (eql(u8, key, "page")) self.page = val else if (eql(u8, key, "prefix")) self.prefix = val else if (eql(u8, key, "pinned_hits")) self.pinned_hits = val;
@@ -3088,7 +3247,7 @@ const SearchParams = struct {
                 if (eql(u8, key, "typo_tokens_threshold")) self.typo_tokens_threshold = val;
             },
             'm' => {
-                if (eql(u8, key, "max_facet_values")) self.max_facet_values = val;
+                if (eql(u8, key, "max_facet_values")) self.max_facet_values = val else if (eql(u8, key, "min_len_1typo")) self.min_len_1typo = val else if (eql(u8, key, "min_len_2typo")) self.min_len_2typo = val;
             },
             else => {},
         }
@@ -3740,8 +3899,15 @@ fn matchCurationQuery(arena: Allocator, entry: *Entry, declared: Declared, asked
     const is_contains = eql(u8, match_mode, "contains");
     if (std.mem.indexOfScalar(u8, want, '{') == null) {
         if (is_contains) {
-            const at = std.ascii.findIgnoreCase(asked, want) orelse return null;
-            return .{ .start = at, .end = at + want.len };
+            // Whole words: a rule for `art` is not one for `cart`.
+            var from: usize = 0;
+            while (std.ascii.findIgnoreCase(asked[from..], want)) |found_at| {
+                const at = from + found_at;
+                const end = at + want.len;
+                if ((at == 0 or isSpaceByte(asked[at - 1])) and (end == asked.len or isSpaceByte(asked[end]))) return .{ .start = at, .end = end };
+                from = at + 1;
+            }
+            return null;
         }
         if (!std.ascii.eqlIgnoreCase(asked, want)) return null;
         return .{ .start = 0, .end = asked.len };
@@ -3942,9 +4108,18 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     };
     var same: Same = undefined;
     var with_synonyms = false;
-    if (extras) |all| if (declared.synonym_sets.len > 0 and SearchParams.flagVal(sp.enable_synonyms, true)) {
+    if (extras) |all| if ((declared.synonym_sets.len > 0 or sp.synonym_sets != null) and SearchParams.flagVal(sp.enable_synonyms, true)) {
         with_synonyms = true;
-        same = .{ .extras = all, .sets = declared.synonym_sets, .arena = arena };
+        // Those of the collection, and those the search names.
+        var sets: std.ArrayList([]const u8) = .empty;
+        try sets.appendSlice(arena, declared.synonym_sets);
+        var named = std.mem.tokenizeAny(u8, sp.synonym_sets orelse "", ", ");
+        while (named.next()) |one| {
+            for (declared.synonym_sets) |have| {
+                if (eql(u8, have, one)) break;
+            } else try sets.append(arena, one);
+        }
+        same = .{ .extras = all, .sets = sets.items, .arena = arena, .stem = entry.collection.schema.text.stem };
         options.search.synonyms = .{ .context = &same, .of = Same.of };
     };
 
@@ -4017,11 +4192,13 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     if (any_infix) options.search.infix_modes = infix_modes.items;
 
     // The page.
-    const per_page = @min(SearchParams.numVal(sp.per_page, 10) catch return problem(trouble, arena, 400, "Parameter `per_page` must be an unsigned integer.", .{}), 250);
+    const limit = if (sp.limit != null)
+        SearchParams.numVal(sp.limit, 10) catch return problem(trouble, arena, 400, "Parameter `limit` must be an unsigned integer.", .{})
+    else
+        SearchParams.numVal(sp.per_page, 10) catch return problem(trouble, arena, 400, "Parameter `per_page` must be an unsigned integer.", .{});
+    if (limit > 250) return problem(trouble, arena, 422, "Only upto 250 hits can be fetched per page.", .{});
     const page = SearchParams.numVal(sp.page, 0) catch return problem(trouble, arena, 400, "Parameter `page` must be an unsigned integer.", .{});
-    var limit = per_page;
-    var offset: usize = if (page > 0) (page - 1) * per_page else 0;
-    if (sp.limit != null) limit = @min(SearchParams.numVal(sp.limit, 10) catch return problem(trouble, arena, 400, "Parameter `limit` must be an unsigned integer.", .{}), 250);
+    var offset: usize = if (page > 0) (page - 1) *| limit else 0;
     if (sp.offset != null and page == 0) offset = SearchParams.numVal(sp.offset, 0) catch return problem(trouble, arena, 400, "Parameter `offset` must be an unsigned integer.", .{});
     if (offset > node.options.max_offset) return problem(trouble, arena, 422, "Only upto {d} hits can be fetched.", .{node.options.max_offset});
     options.limit = limit;
@@ -4029,6 +4206,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     options.count = SearchParams.flagVal(sp.count, true);
 
     // Typos, prefixes and words left out.
+    if (sp.min_len_1typo != null) options.search.min_len_one_typo = @intCast(@min(SearchParams.numVal(sp.min_len_1typo, 0) catch return problem(trouble, arena, 400, "Parameter `min_len_1typo` must be an unsigned integer.", .{}), 255));
+    if (sp.min_len_2typo != null) options.search.min_len_two_typos = @intCast(@min(SearchParams.numVal(sp.min_len_2typo, 0) catch return problem(trouble, arena, 400, "Parameter `min_len_2typo` must be an unsigned integer.", .{}), 255));
     if (sp.num_typos) |list| {
         var most: u8 = 0;
         var parts = std.mem.tokenizeAny(u8, list, ", ");
@@ -4235,7 +4414,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             const hres = entry.collection.hybridFind(arena, q, vq.field, vq.values, .{
                 .query = options,
                 .ef = vq.ef,
-                .max_distance = vq.distance_threshold,
+                .max_distance = if (vq.distance_threshold) |most| most - distanceOf(entry, vq.field, 0) else null,
                 .candidates = @max(vq.k, offset + limit),
                 .fusion = .{ .alpha = vq.alpha },
             }) catch |err| switch (err) {
@@ -4251,7 +4430,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 try buf.appendSlice(arena, try shape_v.of(arena, one.document));
                 try buf.appendSlice(arena, ",\"highlight\":{},\"highlights\":[],\"hybrid_search_info\":{\"rank_fusion_score\":");
                 try buf.print(arena, "{d:.6}}}", .{one.score});
-                if (one.vector_distance) |d| try buf.print(arena, ",\"vector_distance\":{d:.6}", .{d});
+                if (one.vector_distance) |d| try buf.print(arena, ",\"vector_distance\":{d:.6}", .{distanceOf(entry, vq.field, d)});
                 try buf.append(arena, '}');
             }
             try buf.print(arena, "],\"out_of\":{d},\"page\":{d},\"request_params\":{{\"collection_name\":", .{ entry.collection.stats().documents, if (limit > 0) offset / limit + 1 else 1 });
@@ -4268,7 +4447,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 .k = @min(vq.k, limit),
                 .offset = offset,
                 .ef = vq.ef,
-                .max_distance = vq.distance_threshold,
+                .max_distance = if (vq.distance_threshold) |most| most - distanceOf(entry, vq.field, 0) else null,
                 .deadline = options.deadline,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -4281,7 +4460,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 if (at > 0) try buf.append(arena, ',');
                 try buf.appendSlice(arena, "{\"document\":");
                 try buf.appendSlice(arena, try shape_v.of(arena, one.document));
-                try buf.print(arena, ",\"highlight\":{{}},\"highlights\":[],\"vector_distance\":{d:.6}}}", .{one.distance});
+                try buf.print(arena, ",\"highlight\":{{}},\"highlights\":[],\"vector_distance\":{d:.6}}}", .{distanceOf(entry, vq.field, one.distance)});
             }
             try buf.print(arena, "],\"out_of\":{d},\"page\":{d},\"request_params\":{{\"collection_name\":", .{ entry.collection.stats().documents, if (limit > 0) offset / limit + 1 else 1 });
             try server.appendJsonString(arena, buf, entry.name);
@@ -4333,7 +4512,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     // The query again with words that mean the same, where those are more than one word.
     // Passed straight to the engine so counts, facets, sorting, and `group_by` are exact
     // over the deduplicated union of every wording.
-    const variants: []const []const u8 = if (with_synonyms and q.len > 0) try extras.?.variantsOf(arena, declared.synonym_sets, q) else &.{};
+    const variants: []const []const u8 = if (with_synonyms and q.len > 0) try extras.?.variantsOf(arena, same.sets, q) else &.{};
     options.alternatives = variants;
     // What is put in a place or left out is not there for the search, which then counts
     // without it. With pins, the page is cut here after placing pinned documents.
@@ -4497,7 +4676,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                             if (fast_geo) |pt| {
                                 try to.appendSlice(a, ",\"geo_distance_meters\":{");
                                 try server.appendJsonString(a, to, from.name);
-                                try to.print(a, ":{d}}}", .{@as(i64, @intFromFloat(@round(distance(from.point, pt))))});
+                                try to.print(a, ":{d}}}", .{std.math.lossyCast(i64, @round(distance(from.point, pt)))});
                             }
                         }
                         if (shown) |it| {
@@ -4530,7 +4709,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                             if (lat != null and lng != null) {
                                 try to.appendSlice(a, ",\"geo_distance_meters\":{");
                                 try server.appendJsonString(a, to, from.name);
-                                try to.print(a, ":{d}}}", .{@as(i64, @intFromFloat(@round(distance(from.point, .{ lat.?, lng.? }))))});
+                                try to.print(a, ":{d}}}", .{std.math.lossyCast(i64, @round(distance(from.point, .{ lat.?, lng.? })))});
                             }
                         }
                     };
@@ -4892,6 +5071,15 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     }
 }
 
+/// A distance as Typesense says it: that of `ip` is one less the product, where ours is the
+/// product's negative.
+fn distanceOf(entry: *Entry, name: []const u8, given: f32) f32 {
+    for (entry.collection.schema.vectors) |field| {
+        if (eql(u8, field.name, name)) return if (field.metric == .dot) 1 + given else given;
+    }
+    return given;
+}
+
 fn fail(call: *Call, trouble: Trouble) !void {
     call.res.status = trouble.status;
     try server.text(call.res, "{\"message\":");
@@ -4910,7 +5098,8 @@ fn searchOne(call: *Call, name: []const u8) !void {
 }
 
 fn multiSearch(call: *Call) !void {
-    {
+    // With no key, each search has to have its own.
+    if (call.hasKey()) {
         call.node.lock.lockSharedUncancelable(call.node.io);
         defer call.node.lock.unlockShared(call.node.io);
         _ = try call.accessLocked(null);
@@ -4925,6 +5114,11 @@ fn multiSearch(call: *Call) !void {
     if (searches.?.array.items.len > max_multi_searches) {
         return refuse(call, error.InvalidParameter, "Too many searches in multi_search (max 50).", .{});
     }
+    if (!call.hasKey() and searches.?.array.items.len == 0) return error.Unauthorized;
+    if (!call.hasKey()) for (searches.?.array.items) |one| {
+        const own = if (one == .object) one.object.get(key_param) else null;
+        if (own == null or own.? != .string) return error.Unauthorized;
+    };
     if (parsed.object.get("union")) |together| {
         if (together == .bool and together.bool) return unionOf(call, searches.?.array.items, parsed.object);
     }
@@ -5148,8 +5342,8 @@ fn recordQueryHit(call: *Call, dest_name: []const u8, raw_q: []const u8, delta: 
     if (try entry.collection.get(a, norm)) |existing| {
         if (std.json.parseFromSliceLeaky(Value, a, existing, .{}) catch null) |val| {
             if (val == .object) if (val.object.get("count")) |cv| switch (cv) {
-                .integer => |n| count = n + delta,
-                .float => |f| count = @as(i64, @intFromFloat(f)) + delta,
+                .integer => |n| count = n +| delta,
+                .float => |f| count = std.math.lossyCast(i64, f) +| delta,
                 else => {},
             };
         }
@@ -5179,8 +5373,8 @@ fn recordCounterEvent(call: *Call, dest_name: []const u8, doc_id: []const u8, co
     if (parsed != .object) return error.InvalidBody;
     var next_val: i64 = weight;
     if (parsed.object.get(counter_field)) |prev| switch (prev) {
-        .integer => |n| next_val = n + weight,
-        .float => |f| next_val = @as(i64, @intFromFloat(f)) + weight,
+        .integer => |n| next_val = n +| weight,
+        .float => |f| next_val = std.math.lossyCast(i64, f) +| weight,
         else => {},
     };
     try parsed.object.put(a, counter_field, .{ .integer = next_val });
@@ -5191,10 +5385,19 @@ fn recordCounterEvent(call: *Call, dest_name: []const u8, doc_id: []const u8, co
     server.add(&entry.generation, 1);
 }
 
+/// The name of a key in an address, or in one search of a multi-search.
+pub const key_param = "x-typesense-api-key";
+
 /// What one search of a multi-search asks, and of which collection: what the address says
 /// is for every search, and each search says the rest.
 fn askedOf(call: *Call, one: std.json.ObjectMap, params: *Params) ![]const u8 {
-    for (call.req.query) |common| try params.set(call.arena, common.key, common.value);
+    // A key of its own is that search's alone, and what the last one's key fixed goes with it.
+    call.scope = null;
+    const own = one.get(key_param);
+    call.own_key = if (own != null and own.? == .string) own.?.string else null;
+    for (call.req.query) |common| {
+        if (!eql(u8, common.key, key_param)) try params.set(call.arena, common.key, common.value);
+    }
     var collection: []const u8 = "";
     var members = one.iterator();
     while (members.next()) |member| {
@@ -5206,6 +5409,7 @@ fn askedOf(call: *Call, one: std.json.ObjectMap, params: *Params) ![]const u8 {
             .number_string => |bytes| bytes,
             else => continue,
         };
+        if (eql(u8, member.key_ptr.*, key_param)) continue;
         if (eql(u8, member.key_ptr.*, "collection")) collection = text else try params.set(call.arena, member.key_ptr.*, text);
     }
     if (collection.len == 0) collection = params.get("collection") orelse "";
@@ -5391,12 +5595,12 @@ fn unionOf(call: *Call, searches: []const Value, body: std.json.ObjectMap) !void
     var paging = Params{};
     for (call.req.query) |common| try paging.set(arena, common.key, common.value);
     const bad_page = "{\"code\":400,\"error\":\"Parameter `page` and `per_page` must be unsigned integers.\"}";
-    var per_page = @min(paging.number("per_page", 10) catch return server.text(call.res, bad_page), 250);
-    if (paging.get("limit") != null) per_page = @min(paging.number("limit", 10) catch return server.text(call.res, bad_page), 250);
+    const per_page = paging.number(if (paging.get("limit") != null) "limit" else "per_page", 10) catch return server.text(call.res, bad_page);
+    if (per_page > 250) return server.text(call.res, "{\"code\":422,\"error\":\"Only upto 250 hits can be fetched per page.\"}");
     const page = paging.number("page", 0) catch return server.text(call.res, bad_page);
-    var offset: usize = if (page > 0) (page - 1) * per_page else 0;
+    var offset: usize = if (page > 0) (page - 1) *| per_page else 0;
     if (page == 0 and paging.get("offset") != null) offset = paging.number("offset", 0) catch return server.text(call.res, bad_page);
-    const wanted = try std.fmt.allocPrint(arena, "{d}", .{@max(@min(offset + per_page, 250), 1)});
+    const wanted = try std.fmt.allocPrint(arena, "{d}", .{@max(@min(offset +| per_page, 250), 1)});
     const duplicates_out = if (body.get("remove_duplicates")) |given| !(given == .bool and !given.bool) else true;
 
     var hits: std.ArrayList(UnionHit) = .empty;
@@ -5801,7 +6005,7 @@ test "documents by the Typesense API: each way of putting one, and taking them a
     try expectStatus(201, try t.call(.POST, "/collections", "root-key", films), &t);
     try expectStatus(201, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":\"1\",\"title\":\"Stalker\",\"maker\":\"Tarkovsky\",\"year\":1979}"), &t);
     try expectStatus(409, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":\"1\",\"title\":\"Stalker\",\"maker\":\"Tarkovsky\",\"year\":1979}"), &t);
-    try expectStatus(400, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":\"2\",\"title\":\"Solaris\",\"maker\":\"Tarkovsky\",\"year\":\"1972\"}"), &t);
+    try expectStatus(400, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":\"2\",\"title\":\"Solaris\",\"maker\":\"Tarkovsky\",\"year\":\"early\"}"), &t);
     try testing.expectEqualStrings("{\"message\":\"Field `year` must be an int32.\"}", t.body);
     try expectStatus(400, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":2,\"title\":\"Solaris\",\"maker\":\"Tarkovsky\",\"year\":1972}"), &t);
     try expectStatus(404, try t.call(.POST, "/collections/films/documents?action=update", "root-key", "{\"id\":\"2\",\"year\":1972}"), &t);
@@ -6531,4 +6735,128 @@ test "a restricted key reaches no further than it says" {
     }
     try expectStatus(200, try t.call(.POST, "/multi_search", tenant, "{\"searches\":[{\"collection\":\"films\",\"q\":\"*\",\"pinned_hits\":\"2:1\",\"filter_by\":\"tenant:>0\"}]}"), &t);
     try testing.expect(t.has("Mine") and !t.has("Theirs"));
+}
+
+/// Asks for the first page of a search and compares the ids of what is found, in any order.
+fn expectFound(b: *server.Bench, collection: []const u8, filter: []const u8, want: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    errdefer std.debug.print("{s}\n{s}\n", .{ filter, b.t.body });
+    try b.ask(200, .POST, "/multi_search", try std.json.Stringify.valueAlloc(arena, .{ .searches = .{.{ .collection = collection, .q = "*", .query_by = "title", .filter_by = filter }} }, .{}));
+    const answered = try std.json.parseFromSliceLeaky(Value, arena, b.t.body, .{});
+    const hits = answered.object.get("results").?.array.items[0].object.get("hits").?.array.items;
+    try testing.expectEqual(want.len, hits.len);
+    for (hits) |hit| {
+        const id = hit.object.get("document").?.object.get("id").?.string;
+        for (want) |one| {
+            if (eql(u8, one, id)) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "Typesense: filters by id, by lists of numbers, by ranges and by what is not" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .POST, "/collections", "{\"name\":\"t\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"year\",\"type\":\"int32\"},{\"name\":\"r\",\"type\":\"int32[]\"}]}");
+    try b.ask(200, .POST, "/collections/t/documents/import?action=upsert",
+        \\{"id":"1","title":"tv stand","year":1,"r":[1,2]}
+        \\{"id":"2","title":"television big","year":2,"r":[10]}
+        \\{"id":"3","title":"Hotel -Paris","year":3,"r":[7]}
+        \\{"id":"4","title":"Hotel Rome","year":4,"r":[5]}
+    );
+    try expectFound(&b, "t", "title:=`Hotel -Paris`", &.{"3"});
+    try expectFound(&b, "t", "title:!=foo bar", &.{ "1", "2", "3", "4" });
+    try expectFound(&b, "t", "year:!=[1..3]", &.{"4"});
+    try expectFound(&b, "t", "r:>5", &.{ "2", "3" });
+    try expectFound(&b, "t", "r:[5..7]", &.{ "3", "4" });
+    try expectFound(&b, "t", "id:[1,2]", &.{ "1", "2" });
+    try expectFound(&b, "t", "id:!=[1,2]", &.{ "3", "4" });
+    // Those deleted by a filter are, and asking again ends.
+    try b.ask(200, .DELETE, "/collections/t/documents?filter_by=year:%3C3", "");
+    try testing.expectEqualStrings("{\"num_deleted\":2}", b.t.body);
+}
+
+test "Typesense: a change is laid over a document at every depth, and values are held to their type" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .POST, "/collections", "{\"name\":\"p\",\"enable_nested_fields\":true,\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"n\",\"type\":\"int32\",\"optional\":true},{\"name\":\"user\",\"type\":\"object\"}]}");
+    try b.ask(201, .POST, "/collections/p/documents", "{\"id\":\"1\",\"title\":\"a\",\"n\":\"5\",\"user\":{\"name\":\"x\",\"at\":{\"city\":\"y\",\"zip\":1}}}");
+    try testing.expect(b.t.has("\"n\":5"));
+    try b.ask(201, .POST, "/collections/p/documents?action=update", "{\"id\":\"1\",\"n\":null,\"user\":{\"at\":{\"zip\":2}}}");
+    try b.ask(200, .GET, "/collections/p/documents/1", "");
+    try testing.expectEqualStrings("{\"id\":\"1\",\"title\":\"a\",\"user\":{\"name\":\"x\",\"at\":{\"city\":\"y\",\"zip\":2}}}", b.t.body);
+    try b.ask(400, .POST, "/collections/p/documents", "{\"id\":\"2\",\"title\":\"a\",\"n\":3000000000,\"user\":{}}");
+    // Fields inside others are left out, or alone kept.
+    try b.ask(200, .GET, "/collections/p/documents/search?q=*&exclude_fields=user.at", "");
+    try testing.expect(b.t.has("\"document\":{\"id\":\"1\",\"title\":\"a\",\"user\":{\"name\":\"x\"}}"));
+    try b.ask(200, .GET, "/collections/p/documents/search?q=*&include_fields=user.at.city", "");
+    try testing.expect(b.t.has("\"document\":{\"user\":{\"at\":{\"city\":\"y\"}}}"));
+}
+
+test "Typesense: a key in the address, and one for each search of many" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const t = &b.t;
+    for ([_][]const u8{ "a", "b" }) |name| {
+        var buf: [160]u8 = undefined;
+        try b.ask(201, .POST, "/collections", try std.fmt.bufPrint(&buf, "{{\"name\":\"{s}\",\"fields\":[{{\"name\":\"title\",\"type\":\"string\"}},{{\"name\":\"of\",\"type\":\"int32\"}}]}}", .{name}));
+        try b.ask(200, .POST, try std.fmt.bufPrint(buf[100..], "/collections/{s}/documents/import", .{name}), "{\"id\":\"1\",\"title\":\"x\",\"of\":1}\n{\"id\":\"2\",\"title\":\"x\",\"of\":2}");
+        try b.ask(201, .POST, "/keys", try std.fmt.bufPrint(&buf, "{{\"value\":\"key-for-{s}\",\"description\":\"\",\"actions\":[\"documents:search\"],\"collections\":[\"{s}\"]}}", .{ name, name }));
+    }
+    try expectStatus(200, try t.call(.GET, "/collections/a/documents/search?q=x&query_by=title&x-typesense-api-key=key-for-a", "", ""), t);
+    try testing.expect(t.has("\"found\":2"));
+    try expectStatus(403, try t.call(.GET, "/collections/b/documents/search?q=x&query_by=title&x-typesense-api-key=key-for-a", "", ""), t);
+    try expectStatus(401, try t.call(.GET, "/collections/a/documents/search?q=x&query_by=title", "", ""), t);
+    // It opens nothing on the other APIs, whose addresses are kept in more places.
+    try expectStatus(401, try t.call(.GET, "/v1/collections/a/search?q=x&x-typesense-api-key=root-key", "", ""), t);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const narrow = try scopedKey(arena, "key-for-a", "{\"filter_by\":\"of:=2\"}");
+    const search_a = "\"collection\":\"a\",\"q\":\"x\",\"query_by\":\"title\"";
+    const search_b = "\"collection\":\"b\",\"q\":\"x\",\"query_by\":\"title\"";
+    // What the first key fixes is not laid on the second search, nor lost to a third.
+    const many = try std.fmt.allocPrint(arena, "{{\"searches\":[{{{s},\"x-typesense-api-key\":\"{s}\"}},{{{s},\"x-typesense-api-key\":\"key-for-b\"}},{{{s},\"x-typesense-api-key\":\"key-for-b\"}},{{{s},\"x-typesense-api-key\":\"{s}\"}}]}}", .{ search_a, narrow, search_b, search_a, search_a, narrow });
+    try expectStatus(200, try t.call(.POST, "/multi_search", "", many), t);
+    const results = (try std.json.parseFromSliceLeaky(Value, arena, t.body, .{})).object.get("results").?.array.items;
+    try testing.expectEqual(1, results[0].object.get("found").?.integer);
+    try testing.expectEqual(2, results[1].object.get("found").?.integer);
+    try testing.expectEqual(403, results[2].object.get("code").?.integer);
+    try testing.expectEqual(1, results[3].object.get("found").?.integer);
+    // One with none, when the request has none.
+    try expectStatus(401, try t.call(.POST, "/multi_search", "", try std.fmt.allocPrint(arena, "{{\"searches\":[{{{s},\"x-typesense-api-key\":\"key-for-a\"}},{{{s}}}]}}", .{ search_a, search_b })), t);
+}
+
+test "Typesense: pages, vector fields as they were made, and rules for whole words" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .POST, "/collections", "{\"name\":\"v\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"e\",\"type\":\"float[]\",\"num_dim\":2,\"vec_dist\":\"ip\"}]}");
+    try testing.expect(b.t.has("\"num_dim\":2") and b.t.has("\"vec_dist\":\"ip\"") and b.t.has("\"hnsw_params\":{\"M\":16"));
+    try b.ask(200, .POST, "/collections/v/documents/import", "{\"id\":\"1\",\"title\":\"art\",\"e\":[1,0]}\n{\"id\":\"2\",\"title\":\"cart\",\"e\":[0.25,0]}");
+    try b.ask(200, .POST, "/multi_search", "{\"searches\":[{\"collection\":\"v\",\"q\":\"*\",\"vector_query\":\"e:([1,0], distance_threshold:0.5)\"}]}");
+    try testing.expect(b.t.has("\"vector_distance\":0.0000") and !b.t.has("\"id\":\"2\""));
+
+    try b.ask(422, .GET, "/collections/v/documents/search?q=*&per_page=251", "");
+    try b.ask(422, .GET, "/collections/v/documents/search?q=*&limit=251", "");
+    try b.ask(200, .GET, "/collections/v/documents/search?q=*&limit=1&page=2&sort_by=_text_match:desc", "");
+    try testing.expect(b.t.has("\"page\":2"));
+    for ([_][]const u8{ "a", "z", "m" }) |name| {
+        var buf: [100]u8 = undefined;
+        try b.ask(201, .POST, "/collections", try std.fmt.bufPrint(&buf, "{{\"name\":\"{s}\",\"fields\":[{{\"name\":\"t\",\"type\":\"string\"}}]}}", .{name}));
+    }
+    try b.ask(200, .GET, "/collections?offset=1&limit=2", "");
+    try testing.expect(b.t.has("\"name\":\"m\"") and b.t.has("\"name\":\"v\"") and !b.t.has("\"name\":\"a\"") and !b.t.has("\"name\":\"z\""));
+
+    try b.ask(200, .PUT, "/curation_sets/s", "{\"items\":[{\"id\":\"r\",\"rule\":{\"query\":\"art\",\"match\":\"contains\"},\"excludes\":[{\"id\":\"1\"},{\"id\":\"2\"}]}]}");
+    try b.ask(200, .PATCH, "/collections/v", "{\"curation_sets\":[\"s\"]}");
+    try b.ask(200, .GET, "/collections/v/documents/search?q=cart&query_by=title", "");
+    try testing.expect(b.t.has("\"id\":\"2\""));
+    try b.ask(200, .GET, "/collections/v/documents/search?q=art&query_by=title", "");
+    try testing.expect(b.t.has("\"found\":0"));
 }
