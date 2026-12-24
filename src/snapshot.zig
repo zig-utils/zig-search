@@ -227,22 +227,129 @@ pub fn replicateLocal(io: Io, primary: *Collection, replica_parent: Io.Dir, repl
     return stats;
 }
 
-/// Restores a snapshot directory into `dest_path` under `dest_parent`.
+/// Whether a file of this name is one a collection keeps in its directory.
+fn isCollectionFile(name: []const u8) bool {
+    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", collection_mod.lock_name, "typesense.json", "meilisearch.json" }) |known| {
+        if (std.mem.eql(u8, name, known)) return true;
+    }
+    if (std.mem.startsWith(u8, name, "wal-") and std.mem.endsWith(u8, name, ".log")) return true;
+    return std.mem.endsWith(u8, name, ".zseg") or std.mem.endsWith(u8, name, ".ids");
+}
+
+/// Whether everything in a directory belongs to a collection, so that it may be replaced
+/// whole and nothing of anyone else's goes with it.
+fn holdsOnlyCollection(io: Io, dir: Io.Dir) !bool {
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !isCollectionFile(entry.name)) return false;
+    }
+    return true;
+}
+
+/// Opens `path` to look through it, or null when there is no such directory.
+fn openIfThere(io: Io, parent: Io.Dir, path: []const u8) !?Io.Dir {
+    return parent.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+/// Removes what an earlier restore left beside its destination, if that is all it is.
+fn clearLeftover(io: Io, parent: Io.Dir, path: []const u8) !void {
+    {
+        var dir = try openIfThere(io, parent, path) orelse return;
+        defer dir.close(io);
+        if (!try holdsOnlyCollection(io, dir)) return error.DestinationNotEmpty;
+    }
+    try parent.deleteTree(io, path);
+}
+
+/// Restores a snapshot directory into `dest_path` under `dest_parent`, in place of the
+/// collection that is there, if any. That one must not be open.
+///
+/// The files are copied to `<dest_path>.restoring`, opened to see that they are a whole
+/// collection, and only then exchanged with what was there. They are never written over a
+/// file of the destination: a snapshot shares its segments with the collection it was made
+/// from (they are hard links), so that would destroy both. When a restore is cut short
+/// between the two renames, what was there is in `<dest_path>.replaced`, and the next
+/// restore to the same place puts it back before it begins.
+///
+/// Fails with `error.DestinationNotEmpty` when the destination holds anything that is not a
+/// collection's, and leaves it alone.
 pub fn restore(io: Io, src_parent: Io.Dir, src_path: []const u8, dest_parent: Io.Dir, dest_path: []const u8) !void {
     var src = try src_parent.openDir(io, src_path, .{ .iterate = true });
     defer src.close(io);
-    var dst = try dest_parent.createDirPathOpen(io, dest_path, .{ .open_options = .{ .iterate = true } });
-    defer dst.close(io);
+    src.access(io, "MANIFEST", .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.NoCollection,
+        else => return err,
+    };
 
-    var it = src.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (std.mem.eql(u8, entry.name, "MANIFEST")) continue;
-        _ = try copyFile(io, src, entry.name, dst, entry.name, true);
+    var dest = dest_path;
+    while (dest.len > 1 and std.fs.path.isSep(dest[dest.len - 1])) dest.len -= 1;
+    const base = std.fs.path.basename(dest);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidArgument;
+    var made_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const made = std.fmt.bufPrint(&made_buf, "{s}.restoring", .{dest}) catch return error.NameTooLong;
+    const old = std.fmt.bufPrint(&old_buf, "{s}.replaced", .{dest}) catch return error.NameTooLong;
+    if (std.fs.path.dirname(dest)) |above| try dest_parent.createDirPath(io, above);
+
+    var there = try openIfThere(io, dest_parent, dest);
+    if (there == null) {
+        if (dest_parent.rename(old, dest_parent, dest, io)) |_| {
+            there = try openIfThere(io, dest_parent, dest);
+        } else |err| if (err != error.FileNotFound) return err;
     }
-    _ = try copyFile(io, src, "MANIFEST", dst, "MANIFEST.tmp", true);
-    try dst.rename("MANIFEST.tmp", dst, "MANIFEST", io);
-    syncDir(io, dst);
+    var lock: ?Io.File = null;
+    defer {
+        if (lock) |file| file.close(io);
+        if (there) |*dir| dir.close(io);
+    }
+    if (there) |dir| {
+        if (!try holdsOnlyCollection(io, dir)) return error.DestinationNotEmpty;
+        lock = try Collection.lockDir(io, dir);
+    }
+
+    try clearLeftover(io, dest_parent, made);
+    errdefer dest_parent.deleteTree(io, made) catch {};
+    {
+        var dst = try dest_parent.createDirPathOpen(io, made, .{ .open_options = .{ .iterate = true } });
+        defer dst.close(io);
+        var it = src.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or std.mem.eql(u8, entry.name, collection_mod.lock_name)) continue;
+            _ = try copyFile(io, src, entry.name, dst, entry.name, true);
+        }
+        syncDir(io, dst);
+    }
+    // A snapshot that cannot be opened takes the place of nothing.
+    {
+        var whole = try Collection.openReadOnly(std.heap.page_allocator, io, dest_parent, made, .{});
+        whole.close();
+    }
+
+    if (there != null) {
+        try clearLeftover(io, dest_parent, old);
+        // Windows does not rename a directory that something is open in.
+        if (@import("builtin").os.tag == .windows) {
+            if (lock) |file| file.close(io);
+            lock = null;
+            there.?.close(io);
+            there = null;
+        }
+        try dest_parent.rename(dest, dest_parent, old, io);
+        dest_parent.rename(made, dest_parent, dest, io) catch |err| {
+            dest_parent.rename(old, dest_parent, dest, io) catch {};
+            return err;
+        };
+    } else try dest_parent.rename(made, dest_parent, dest, io);
+    if (std.fs.path.dirname(dest)) |above| {
+        var dir = try dest_parent.openDir(io, above, .{});
+        defer dir.close(io);
+        syncDir(io, dir);
+    } else syncDir(io, dest_parent);
+    // The restored collection is in place whatever comes of clearing away the one before.
+    clearLeftover(io, dest_parent, old) catch {};
 }
 
 // ---- Unit Tests ----
@@ -314,4 +421,65 @@ test "differential replica sync ships only new immutable segments" {
     try testing.expectEqual(@as(u64, 2), replica.stats().documents);
     const res = try replica.search(arena, "second", .{});
     try testing.expectEqual(@as(usize, 1), res.hits.len);
+}
+
+test "a snapshot restored over the collection it was made from" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    const schema = collection_mod.Schema{ .fields = &.{"title"} };
+    {
+        var live = try Collection.create(testing.allocator, io, tmp.dir, "live", schema, .{ .sync = false });
+        defer live.close();
+        try live.put("{\"id\":\"1\",\"title\":\"Alpha\"}");
+        try live.commit();
+        _ = try create(arena, io, &live, tmp.dir, "snap");
+        _ = try live.delete("1");
+        try live.put("{\"id\":\"2\",\"title\":\"Beta\"}");
+        try live.commit();
+        // Not while it is open.
+        try testing.expectError(error.CollectionInUse, restore(io, tmp.dir, "snap", tmp.dir, "live"));
+        try testing.expect((try live.get(arena, "2")) != null);
+    }
+
+    // Twice: the snapshot is as good after a restore as before it.
+    for (0..2) |_| {
+        try restore(io, tmp.dir, "snap", tmp.dir, "live/");
+        for ([_][]const u8{ "live", "snap" }) |name| {
+            var again = try Collection.open(testing.allocator, io, tmp.dir, name, .{ .sync = false });
+            defer again.close();
+            try testing.expectEqual(@as(u64, 1), again.stats().documents);
+            try testing.expect((try again.get(arena, "1")) != null);
+            try testing.expect((try again.get(arena, "2")) == null);
+        }
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "live.replaced", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "live.restoring", .{}));
+
+    // Cut short between the two renames: what was there is still to be had, and is replaced.
+    try tmp.dir.rename("live", tmp.dir, "live.replaced", io);
+    try restore(io, tmp.dir, "snap", tmp.dir, "live");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "live.replaced", .{}));
+
+    // A snapshot that is not whole replaces nothing, and is told apart from none at all.
+    {
+        var snap = try tmp.dir.openDir(io, "snap", .{});
+        defer snap.close(io);
+        const file = try snap.createFile(io, "1.zseg", .{});
+        file.close(io);
+    }
+    try testing.expectError(error.CorruptCollection, restore(io, tmp.dir, "snap", tmp.dir, "live"));
+    try tmp.dir.createDirPath(io, "empty");
+    try testing.expectError(error.NoCollection, restore(io, tmp.dir, "empty", tmp.dir, "live"));
+    // A directory with something else in it is left alone.
+    try tmp.dir.createDirPath(io, "home/photos");
+    try testing.expectError(error.DestinationNotEmpty, restore(io, tmp.dir, "live", tmp.dir, "home"));
+    try tmp.dir.access(io, "home/photos", .{});
+    var kept = try Collection.open(testing.allocator, io, tmp.dir, "live", .{ .sync = false });
+    defer kept.close();
+    try testing.expect((try kept.get(arena, "1")) != null);
 }

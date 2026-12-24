@@ -235,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         },
         // Mistakes in what was asked, not in the program: said plainly, with no stack trace.
-        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.TooComplex, error.InvalidSort, error.InvalidColumns, error.NoFields, error.NoCollection, error.CollectionExists => {
+        error.InvalidFilter, error.UnknownColumn, error.WrongType, error.TooComplex, error.InvalidSort, error.InvalidColumns, error.NoFields, error.NoCollection, error.CollectionExists, error.CollectionInUse, error.DestinationNotEmpty => {
             try out.flush();
             std.debug.print("zig-search: {s}\n", .{switch (err) {
                 error.InvalidFilter => "that is not a filter",
@@ -246,6 +246,8 @@ pub fn main(init: std.process.Init) !void {
                 error.NoFields => "name at least one field to search",
                 error.NoCollection => "there is no collection there",
                 error.CollectionExists => "there is a collection there already",
+                error.CollectionInUse => "the collection is open in another process, such as a server: stop that, or ask it over HTTP",
+                error.DestinationNotEmpty => "the destination holds something that is not a collection's: nothing was changed",
                 else => "columns are written name:kind, with a kind of int, float, keyword or geo",
             }});
             std.process.exit(1);
@@ -295,7 +297,7 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         try collection.commit();
         try out.print("removed {d} of {d}\n", .{ removed, args.count - 1 });
     } else if (std.mem.eql(u8, command, "get") and args.count == 2) {
-        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         if (try collection.get(init.arena.allocator(), args.plain[1])) |json| try out.print("{s}\n", .{json}) else {
             try out.flush();
@@ -308,12 +310,12 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         try collection.optimize();
         try out.print("{d} documents in {d} segments, in {d:.0} ms\n", .{ collection.stats().documents, collection.stats().segments, milliseconds(start, init.io) });
     } else if (std.mem.eql(u8, command, "stats") and args.count == 1) {
-        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         const stats = collection.stats();
         try out.print("{d} documents: {d} segments, {d} not yet in one, {d} removed and not yet dropped\n", .{ stats.documents, stats.segments, stats.fresh, stats.removed });
     } else if (std.mem.eql(u8, command, "inspect") and args.count == 1) {
-        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         const s = collection.schema;
         const st = collection.stats();
@@ -325,7 +327,7 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         for (s.vectors) |v| try out.print(" {s}:{d}:{s}:{s}", .{ v.name, v.dims, @tagName(v.metric), @tagName(v.quantization) });
         try out.print("\ntext: split={s} stem={s} cjk_bigrams={}\n", .{ @tagName(s.text.split), @tagName(s.text.stem), s.text.cjk_bigrams });
     } else if (std.mem.eql(u8, command, "verify") and args.count == 1) {
-        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         try collection.refresh();
         const st = collection.stats();
@@ -342,7 +344,7 @@ fn run(init: std.process.Init, out: *std.Io.Writer, command: []const u8, rest: [
         }
         try out.print("verified ok: {d} readable documents across {d} segments\n", .{ verified, st.segments + @intFromBool(st.fresh > 0) });
     } else if (std.mem.eql(u8, command, "export") and args.count == 1) {
-        var collection = try Collection.open(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, init.io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         try collection.refresh();
         var cursor: ?search.collection.Cursor = null;
@@ -748,7 +750,7 @@ fn bench(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     defer scratch.deinit();
 
     if (isDirectory(io, args.plain[0])) {
-        var collection = try Collection.open(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
+        var collection = try Collection.openReadOnly(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
         defer collection.close();
         var lines = std.mem.splitScalar(u8, queries, '\n');
         while (lines.next()) |raw| {
@@ -806,7 +808,7 @@ fn printFacets(out: *std.Io.Writer, facets: []const search.query.Facet) !void {
 
 fn queryCollection(init: std.process.Init, out: *std.Io.Writer, args: Args) !void {
     const io = init.io;
-    var collection = try Collection.open(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
+    var collection = try Collection.openReadOnly(init.gpa, io, std.Io.Dir.cwd(), args.plain[0], .{});
     defer collection.close();
     const options = try optionsOf(init.arena.allocator(), args);
 

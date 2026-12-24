@@ -112,6 +112,15 @@ pub const Log = struct {
         return self;
     }
 
+    /// Opens a log whose good records have been read, to add nothing to it: the file is left
+    /// as it is, whatever follows them. For a collection that is only read.
+    pub fn openRead(allocator: Allocator, io: Io, dir: Io.Dir, name: []const u8, good: u64) !Log {
+        const file = try dir.openFile(io, name, .{});
+        var self = Log{ .allocator = allocator, .io = io, .file = file, .written = good };
+        self.setName(name);
+        return self;
+    }
+
     pub fn close(self: *Log) void {
         self.pending.deinit(self.allocator);
         self.file.close(self.io);

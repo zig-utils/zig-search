@@ -45,7 +45,7 @@ fn statusCodeFromErr(err: anyerror) Status {
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.FileNotFound, error.NoCollection => .not_found,
-        error.CollectionExists => .exists,
+        error.CollectionExists, error.DestinationNotEmpty => .exists,
         error.InvalidFilter,
         error.InvalidRules,
         error.TooManyFields,

@@ -165,6 +165,8 @@ pub const Page = struct {
 
 const manifest_name = "MANIFEST";
 const manifest_tmp = "MANIFEST.tmp";
+/// Locked by whoever has the collection open to write. Empty, and never part of a snapshot.
+pub const lock_name = "LOCK";
 const manifest_magic = "ZCOL0002";
 const ids_magic = "ZIDS0002";
 const ids_head = 16;
@@ -605,6 +607,12 @@ pub const Collection = struct {
     pending: std.ArrayList(Pending) = .empty,
     /// Whether anything has changed since searches were last shown.
     dirty: bool = true,
+    /// Held for as long as the collection is open to be written, so that no other process
+    /// (or other handle in this one) writes it too. Null when it is only read, and on a file
+    /// system that has no locks.
+    lock: ?Io.File = null,
+    /// Opened by `openReadOnly`: nothing on disk is touched, and every change is refused.
+    read_only: bool = false,
 
     const Pending = struct { disk: *Disk, doc: u32 };
 
@@ -647,6 +655,10 @@ pub const Collection = struct {
         var dir = try parent.createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
         errdefer dir.close(io);
         if (dir.access(io, manifest_name, .{})) |_| return error.CollectionExists else |_| {}
+        const lock = try lockDir(io, dir);
+        errdefer if (lock) |file| file.close(io);
+        // Another may have made one between the look and the lock.
+        if (dir.access(io, manifest_name, .{})) |_| return error.CollectionExists else |_| {}
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -665,6 +677,7 @@ pub const Collection = struct {
             .wal_id = 1,
             .next_segment = 1,
             .scratch = std.heap.ArenaAllocator.init(allocator),
+            .lock = lock,
         };
         try self.writeManifest(self.disks.items, 1);
         // The collection's own name is in the directory above.
@@ -672,30 +685,86 @@ pub const Collection = struct {
         return self;
     }
 
-    /// Opens the collection in `path` under `parent`, as it was at its last commit.
+    /// Takes the lock of a collection's directory: whoever has it is the one that writes
+    /// there. It goes with the process, so one that dies leaves nothing to clear away. Null
+    /// on a file system without locks.
+    pub fn lockDir(io: Io, dir: Io.Dir) !?Io.File {
+        return dir.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => error.CollectionInUse,
+            error.FileLocksUnsupported => null,
+            else => err,
+        };
+    }
+
+    /// Opens the collection in `path` under `parent`, as it was at its last commit. Fails with
+    /// `error.CollectionInUse` while another has it open: what is not in the manifest is
+    /// cleared away here, and that may be what the other is writing.
     pub fn open(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !Collection {
+        return openAs(allocator, io, parent, path, options, false);
+    }
+
+    /// Opens the collection only to read it, as it was at its last commit. Nothing on disk is
+    /// changed, so another process may have it open and be writing it; what that one does
+    /// afterwards is not seen here.
+    pub fn openReadOnly(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options) !Collection {
+        // A flush or a merge may remove a file of the manifest just read, but only once another
+        // manifest is in its place. So a file that is missing while the manifest stays the same
+        // is lost, and otherwise there is a newer state to read.
+        var before = try readManifestFile(allocator, io, parent, path);
+        defer allocator.free(before);
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            return openAs(allocator, io, parent, path, options, true) catch |err| {
+                if (err != error.FileNotFound or tries == 10_000) return err;
+                const after = try readManifestFile(allocator, io, parent, path);
+                const same = std.mem.eql(u8, before, after);
+                allocator.free(before);
+                before = after;
+                if (same) return err;
+                continue;
+            };
+        }
+    }
+
+    fn readManifestFile(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8) ![]u8 {
+        var dir = try parent.openDir(io, path, .{});
+        defer dir.close(io);
+        return dir.readFileAlloc(io, manifest_name, allocator, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => error.NoCollection,
+            else => err,
+        };
+    }
+
+    fn openAs(allocator: Allocator, io: Io, parent: Io.Dir, path: []const u8, options: Options, read_only: bool) !Collection {
         var dir = try parent.openDir(io, path, .{ .iterate = true });
         errdefer dir.close(io);
+        // Looked for first, so that no lock is left in a directory with no collection in it.
+        dir.access(io, manifest_name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return error.NoCollection,
+            else => return err,
+        };
+        const lock = if (read_only) null else try lockDir(io, dir);
+        errdefer if (lock) |file| file.close(io);
         const bytes = dir.readFileAlloc(io, manifest_name, allocator, .unlimited) catch |err| switch (err) {
             error.FileNotFound => return error.NoCollection,
             else => return err,
         };
         defer allocator.free(bytes);
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
         var self = Collection{
             .allocator = allocator,
             .io = io,
             .dir = dir,
             .options = options,
-            .arena = arena,
+            .arena = std.heap.ArenaAllocator.init(allocator),
             .schema = undefined,
             .fresh = .{ .arena = std.heap.ArenaAllocator.init(allocator) },
             .log = undefined,
             .wal_id = 0,
             .next_segment = 0,
             .scratch = std.heap.ArenaAllocator.init(allocator),
+            .lock = lock,
+            .read_only = read_only,
         };
         errdefer {
             for (self.disks.items) |disk| disk.close(allocator, io);
@@ -703,9 +772,10 @@ pub const Collection = struct {
             self.pending.deinit(allocator);
             self.fresh.deinit(allocator);
             self.scratch.deinit();
+            self.arena.deinit();
         }
         try self.readManifest(bytes);
-        try self.sweep();
+        if (!read_only) try self.sweep();
 
         // What the log holds is done again over the segments.
         var name_buf: [40]u8 = undefined;
@@ -723,7 +793,10 @@ pub const Collection = struct {
                 .delete => _ = try self.applyDelete(record.payload),
             }
         }
-        self.log = try wal.Log.openAt(allocator, io, dir, log_name, reader.good, options.power);
+        self.log = if (read_only)
+            try wal.Log.openRead(allocator, io, dir, log_name, reader.good)
+        else
+            try wal.Log.openAt(allocator, io, dir, log_name, reader.good, options.power);
         for (self.disks.items) |disk| disk.show();
         self.pending.clearRetainingCapacity();
         return self;
@@ -745,6 +818,7 @@ pub const Collection = struct {
         self.fresh.deinit(self.allocator);
         self.scratch.deinit();
         self.arena.deinit();
+        if (self.lock) |file| file.close(self.io);
         self.dir.close(self.io);
         self.* = undefined;
     }
@@ -763,6 +837,7 @@ pub const Collection = struct {
     /// Adds a document, in place of any other with its id. It can be searched for at once,
     /// and is done when `commit` returns.
     pub fn put(self: *Collection, json: []const u8) !void {
+        if (self.read_only) return error.ReadOnly;
         _ = self.scratch.reset(.retain_capacity);
         const line = std.mem.trim(u8, json, " \t\r\n");
         const id = try document.validateId(self.scratch.allocator(), self.schema, line) orelse return error.NoId;
@@ -789,6 +864,7 @@ pub const Collection = struct {
         /// Fast path when the caller has already validated JSON object syntax and extracted `id`.
         pub fn putValidated(self: *Batch, id: []const u8, line: []const u8) !void {
             const col = self.collection;
+            if (col.read_only) return error.ReadOnly;
             const wal_mark = col.log.pending.items.len;
             try col.log.append(.put, line);
             errdefer col.log.pending.items.len = wal_mark;
@@ -809,6 +885,7 @@ pub const Collection = struct {
         /// without decompressing docs on miss, and inserts if absent. Returns `false` if `id` already exists.
         pub fn putIfAbsent(self: *Batch, id: []const u8, line: []const u8) !bool {
             const col = self.collection;
+            if (col.read_only) return error.ReadOnly;
             if (!self.locked) {
                 col.guard.lockUncancelable(col.io);
                 self.locked = true;
@@ -847,6 +924,7 @@ pub const Collection = struct {
 
     /// Removes the document with this id. Returns whether there was one.
     pub fn delete(self: *Collection, id: []const u8) !bool {
+        if (self.read_only) return error.ReadOnly;
         _ = self.scratch.reset(.retain_capacity);
         const wal_mark = self.log.pending.items.len;
         try self.log.append(.delete, id);
@@ -858,6 +936,7 @@ pub const Collection = struct {
     /// writes the fresh documents as a segment, and merges segments. `flush`, `merge` and
     /// `optimize` commit too.
     pub fn commit(self: *Collection) !void {
+        if (self.read_only) return error.ReadOnly;
         try self.log.commit(self.options.sync);
         if (self.fresh.docs.items.len >= self.options.flush_docs or self.fresh.bytes >= self.options.flush_bytes) return self.flush();
         try self.takeUp(false);
@@ -1141,6 +1220,7 @@ pub const Collection = struct {
     /// Writes the fresh documents as a segment and starts a new log. After an error the
     /// collection should be closed and opened again.
     pub fn flush(self: *Collection) !void {
+        if (self.read_only) return error.ReadOnly;
         try self.log.commit(self.options.sync);
         try self.writeFresh();
         try self.takeUp(false);
@@ -1309,6 +1389,7 @@ pub const Collection = struct {
     /// `merge_factor` of them, and any segment more than half removed. Commits first: a merge
     /// writes down which documents are removed, and that must not run ahead of the log.
     pub fn merge(self: *Collection) !void {
+        if (self.read_only) return error.ReadOnly;
         try self.log.commit(self.options.sync);
         try self.takeUp(true);
         while (self.dueForMerge()) |run| try self.mergeRun(run.start, run.len);
@@ -1393,6 +1474,7 @@ pub const Collection = struct {
     /// Waits for the merges going on in the background, and those they set off, and takes
     /// them up. Commits first.
     pub fn settle(self: *Collection) !void {
+        if (self.read_only) return error.ReadOnly;
         try self.log.commit(self.options.sync);
         while (self.running != null) {
             try self.takeUp(true);
@@ -1433,6 +1515,7 @@ pub const Collection = struct {
 
     /// Makes one segment of all that is in the collection, dropping every removed document.
     pub fn optimize(self: *Collection) !void {
+        if (self.read_only) return error.ReadOnly;
         try self.flush();
         try self.takeUp(true);
         var removed = false;
@@ -4046,4 +4129,59 @@ test "wave 8.1: boolean OR/-negation/field:term, wildcards, phrase slop, BM25F w
     try std.testing.expectEqual(@as(usize, 2), removed);
     const rem = try c.search(a, "", .{ .count = true });
     try std.testing.expectEqual(@as(usize, 2), rem.found);
+}
+
+test "a collection is written by one at a time, and one that is only read is left as it is" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var live = try Collection.create(std.testing.allocator, io, tmp.dir, "live", .{ .fields = &.{"title"} }, .{ .sync = false });
+    try live.put("{\"id\":\"1\",\"title\":\"one\"}");
+    try live.flush();
+    try live.put("{\"id\":\"2\",\"title\":\"two\"}");
+    try live.commit();
+    {
+        defer live.close();
+        // What a flush in the middle of its work looks like: a segment that no manifest names
+        // yet, and a record that is not wholly in the log.
+        var dir = try tmp.dir.openDir(io, "live", .{});
+        defer dir.close(io);
+        const coming = try dir.createFile(io, "99.zseg", .{});
+        coming.close(io);
+        var name_buf: [40]u8 = undefined;
+        const log_name = try std.fmt.bufPrint(&name_buf, "wal-{d}.log", .{live.wal_id});
+        const log = try dir.openFile(io, log_name, .{ .mode = .read_write });
+        defer log.close(io);
+        const good = try log.length(io);
+        try log.writePositionalAll(io, "half", good);
+
+        try std.testing.expectError(error.CollectionInUse, Collection.open(std.testing.allocator, io, tmp.dir, "live", .{}));
+
+        var seen = try Collection.openReadOnly(std.testing.allocator, io, tmp.dir, "live", .{});
+        defer seen.close();
+        try std.testing.expectEqual(@as(u64, 2), seen.stats().documents);
+        try std.testing.expect((try seen.get(arena, "2")) != null);
+        try std.testing.expectEqual(@as(usize, 1), (try seen.search(arena, "two", .{})).hits.len);
+        try std.testing.expectError(error.ReadOnly, seen.put("{\"id\":\"3\",\"title\":\"three\"}"));
+        try std.testing.expectError(error.ReadOnly, seen.delete("1"));
+        try std.testing.expectError(error.ReadOnly, seen.commit());
+        try std.testing.expectError(error.ReadOnly, seen.optimize());
+
+        try dir.access(io, "99.zseg", .{});
+        try std.testing.expectEqual(good + 4, try log.length(io));
+        // One that has lost a file is said to have, and not waited for.
+        try dir.rename("1.ids", dir, "gone", io);
+        try std.testing.expectError(error.FileNotFound, Collection.openReadOnly(std.testing.allocator, io, tmp.dir, "live", .{}));
+        try dir.rename("gone", dir, "1.ids", io);
+    }
+
+    // Once it is closed another may have it, and that one does clear away what is left over.
+    var again = try Collection.open(std.testing.allocator, io, tmp.dir, "live", .{ .sync = false });
+    defer again.close();
+    try std.testing.expectEqual(@as(u64, 2), again.stats().documents);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "live/99.zseg", .{}));
 }

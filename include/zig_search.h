@@ -103,7 +103,9 @@ zig_search_status zig_search_snapshot_v1(
     zig_search_collection *handle,
     const char *dest_path);
 
-/* Restores a snapshot from `snapshot_path` into `dest_path`. */
+/* Restores a snapshot from `snapshot_path` into `dest_path`, in place of the collection there,
+ * which must not be open. Nothing is changed when the snapshot is not whole, or when
+ * `dest_path` holds anything that is not a collection's. */
 zig_search_status zig_search_restore_v1(
     const char *snapshot_path,
     const char *dest_path);
