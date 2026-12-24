@@ -1865,7 +1865,9 @@ fn sameSchema(a: search.collection.Schema, b: search.collection.Schema) bool {
 
 /// Adds and drops fields, and says which sets a collection reads. A change to what is
 /// indexed makes the collection again from its own documents, beside the one being
-/// searched, and puts it in its place in one step.
+/// searched, and puts it in its place in one step. The sets alone are only written beside
+/// it: a declaration does not say all of a collection made by the node's own API (its
+/// vectors, its `id`, how its text is split), so one made again from it would lose that.
 fn patchCollection(call: *Call, name: []const u8) !void {
     const node = call.node;
     const io = node.io;
@@ -1889,9 +1891,11 @@ fn patchCollection(call: *Call, name: []const u8) !void {
     declared.name = entry.name;
     var fields: std.ArrayList(Field) = .empty;
     try fields.appendSlice(call.arena, declared.fields);
+    var changed = false;
     for (patch.fields) |change| {
         if (change.name.len == 0) return refuse(call, error.InvalidBody, "A field needs a `name`.", .{});
         if (eql(u8, change.name, "id")) continue;
+        changed = true;
         const at: ?usize = for (fields.items, 0..) |field, i| {
             if (eql(u8, field.name, change.name)) break i;
         } else null;
@@ -1905,9 +1909,24 @@ fn patchCollection(call: *Call, name: []const u8) !void {
     declared.fields = fields.items;
     if (patch.synonym_sets) |sets| declared.synonym_sets = sets;
     if (patch.curation_sets) |sets| declared.curation_sets = sets;
-    try checkDeclared(call, declared);
-    try rebuildEntry(call, entry, declared);
+    if (changed) {
+        try checkDeclared(call, declared);
+        try rebuildEntry(call, entry, declared);
+    } else try keepDeclared(call, entry, declared);
     try server.text(call.res, call.req.body);
+}
+
+/// Persists `declared` beside a collection of which nothing that is indexed changes.
+/// Caller holds `entry.writer`.
+fn keepDeclared(call: *Call, entry: *Entry, declared: Declared) !void {
+    const node = call.node;
+    const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
+    const meta = try Meta.create(node.gpa, json);
+    errdefer meta.destroy(node.gpa);
+    try keep(node, entry.namespace, entry.name, json);
+    meta.older = entry.ts.load(.acquire);
+    entry.ts.store(meta, .release);
+    server.add(&entry.generation, 1);
 }
 
 /// Persists `declared` and, if the underlying search schema changed, atomically rebuilds
@@ -1915,20 +1934,11 @@ fn patchCollection(call: *Call, name: []const u8) !void {
 fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
     const node = call.node;
     const io = node.io;
-    const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
     const schema = try schemaOf(call.arena, declared);
+    if (sameSchema(schema, entry.collection.schema)) return keepDeclared(call, entry, declared);
+
+    const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
     const meta = try Meta.create(node.gpa, json);
-
-    if (sameSchema(schema, entry.collection.schema)) {
-        // Nothing that is indexed changes: only what is written beside the collection.
-        errdefer meta.destroy(node.gpa);
-        try keep(node, entry.namespace, entry.name, json);
-        meta.older = entry.ts.load(.acquire);
-        entry.ts.store(meta, .release);
-        server.add(&entry.generation, 1);
-        return;
-    }
-
     var meta_given = false;
     errdefer if (!meta_given) meta.destroy(node.gpa);
     var ns_dir = try node.dir.openDir(io, entry.namespace, .{});
@@ -7083,4 +7093,70 @@ test "Typesense: sorts by filter, by missing values and in parts; typos and pref
     try testing.expect(!b.t.has("\"e\"") and b.t.has("\"t\""));
     try b.ask(200, .GET, "/collections/p/documents/export", "");
     try testing.expect(!b.t.has("\"e\""));
+}
+
+test "Typesense: naming the sets of a collection made by the node's own API changes nothing else of it" {
+    const Set = struct { put: []const u8, items: []const u8, patch: []const u8, named: []const u8 };
+    const sets = [_]Set{
+        .{ .put = "/synonym_sets/s", .items = "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"lamp\",\"lantern\"]}]}", .patch = "{\"synonym_sets\":[\"s\"]}", .named = "\"synonym_sets\":[\"s\"]" },
+        .{ .put = "/curation_sets/s", .items = "{\"items\":[{\"id\":\"r\",\"rule\":{\"query\":\"lamp\",\"match\":\"exact\"},\"replace_query\":\"lantern\"}]}", .patch = "{\"curation_sets\":[\"s\"]}", .named = "\"curation_sets\":[\"s\"]" },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (sets) |set| for ([_]bool{ false, true }) |with_documents| {
+        errdefer std.debug.print("{s}, documents before it: {}\n", .{ set.patch, with_documents });
+        var b: server.Bench = undefined;
+        try b.init();
+        defer b.deinit();
+        try b.ask(201, .PUT, "/v1/collections/c",
+            \\{"id":"sku","fields":["title"],"columns":[{"name":"kind","type":"keyword"},{"name":"price","type":"int"}],
+            \\"vectors":[{"name":"e","dims":2,"metric":"dot","quantization":"f32","m":8,"ef_construction":64}],
+            \\"text":{"separators":"_","symbols":"+","stem":"en","cjk_bigrams":true}}
+        );
+        const documents =
+            \\{"sku":"k1","title":"running lanterns","kind":"a","price":3,"e":[1,0]}
+            \\{"sku":"k2","title":"copper pots","kind":"b","price":1,"e":[0,1]}
+        ;
+        if (with_documents) try b.ask(200, .POST, "/v1/collections/c/documents", documents);
+        // Everything after the counts is how the collection was made.
+        try b.ask(200, .GET, "/v1/collections/c", "");
+        const made = try arena.dupe(u8, b.t.body[std.mem.indexOf(u8, b.t.body, "\"id\":").?..]);
+        const before = b.node.namespaces.get("default").?.collections.get("c").?;
+
+        try b.ask(200, .PUT, set.put, set.items);
+        // The second time it has a declaration of its own.
+        for (0..2) |_| {
+            try b.ask(200, .PATCH, "/collections/c", set.patch);
+            try b.ask(200, .GET, "/v1/collections/c", "");
+            try testing.expectEqualStrings(made, b.t.body[std.mem.indexOf(u8, b.t.body, "\"id\":").?..]);
+            try testing.expect(b.t.has(if (with_documents) "\"documents\":2" else "\"documents\":0"));
+            try testing.expect(before == b.node.namespaces.get("default").?.collections.get("c").?);
+        }
+        try b.ask(200, .GET, "/collections/c", "");
+        try testing.expect(b.t.has(set.named));
+
+        // Writes by its own id go on, and so do its stems and its vectors.
+        if (!with_documents) try b.ask(200, .POST, "/v1/collections/c/documents", documents);
+        try b.ask(200, .POST, "/v1/collections/c/documents", "{\"sku\":\"k3\",\"title\":\"glass bowl\",\"kind\":\"b\",\"price\":2,\"e\":[0.5,0.5]}");
+        try b.ask(200, .GET, "/v1/collections/c/documents/k3", "");
+        try b.ask(200, .GET, "/v1/collections/c/documents/k1", "");
+        try b.ask(200, .POST, "/v1/collections/c/search", "{\"q\":\"run\"}");
+        try testing.expect(b.t.has("\"k1\"") and !b.t.has("\"k2\""));
+        try b.ask(200, .POST, "/v1/collections/c/search", "{\"vector\":{\"field\":\"e\",\"values\":[0,1],\"k\":1}}");
+        try testing.expect(b.t.has("\"k2\"") and !b.t.has("\"k1\""));
+        // And the set is read.
+        try b.ask(200, .GET, "/collections/c/documents/search?q=lamp&query_by=title", "");
+        try testing.expect(b.t.has("\"found\":1") and b.t.has("\"k1\""));
+
+        // It is the same after a restart.
+        b.t.deinit();
+        b.node.close();
+        b.node = try server.Node.open(testing.allocator, testing.io, b.tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        b.t = server.Tester.init(b.node);
+        try b.ask(200, .GET, "/v1/collections/c", "");
+        try testing.expectEqualStrings(made, b.t.body[std.mem.indexOf(u8, b.t.body, "\"id\":").?..]);
+        try b.ask(200, .GET, "/collections/c/documents/search?q=lamp&query_by=title", "");
+        try testing.expect(b.t.has("\"found\":1") and b.t.has("\"k1\""));
+    };
 }
