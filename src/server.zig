@@ -7761,8 +7761,8 @@ test "a dropped collection is closed, and a merge taken up, by neither the one w
     // Two segments of which one is all removed: a merge is due, and is done with no write after it.
     try entry.collection.flush();
     try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"name\":\"Main again\"}");
+    // No `commit` after this: it would take up a merge that is done already.
     try entry.collection.flush();
-    try entry.collection.commit();
     try testing.expect(entry.collection.running != null);
     var waited: usize = 0;
     while (!entry.collection.hasReadyMerge()) : (waited += 1) {
