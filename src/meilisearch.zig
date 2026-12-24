@@ -5971,3 +5971,49 @@ test "Meilisearch: null, empty and absent; names in quotes; least score; where s
     try b.ask(400, .POST, "/indexes/m/search", "{\"rankingScoreThreshold\":1.5}");
     try testing.expect(b.t.has("invalid_search_ranking_score_threshold"));
 }
+
+test "Meilisearch: a setting of a collection made by the node's own API changes nothing else of it" {
+    const kind = "{\"name\":\"kind\",\"type\":\"keyword\"}";
+    const price = "{\"name\":\"price\",\"type\":\"int\"}";
+    const as_made = "\"fields\":[\"title\"],\"columns\":[" ++ kind ++ "," ++ price ++ "]";
+    const Case = struct { method: http.Method = .PATCH, path: []const u8 = "/indexes/c/settings", body: []const u8, parts: []const []const u8, text: []const u8 = server.NativeBench.made_text, same: bool = false };
+    const cases = [_]Case{
+        // Nothing of these is indexed.
+        .{ .body = "{\"stopWords\":[\"the\"]}", .parts = &.{as_made}, .same = true },
+        .{ .body = "{\"synonyms\":{\"torch\":[\"lantern\"]}}", .parts = &.{as_made}, .same = true },
+        .{ .method = .PUT, .path = "/indexes/c/settings/ranking-rules", .body = "[\"words\",\"typo\"]", .parts = &.{as_made}, .same = true },
+        .{ .body = "{\"filterableAttributes\":[\"kind\",\"price\",\"brand\"]}", .parts = &.{ "\"fields\":[\"title\"]", kind, price, "{\"name\":\"brand\",\"type\":\"keyword\"}" } },
+        .{ .body = "{\"filterableAttributes\":[\"kind\"],\"sortableAttributes\":[]}", .parts = &.{ "\"fields\":[\"title\"]", "\"columns\":[" ++ kind ++ "]" } },
+        .{ .method = .PUT, .path = "/indexes/c/settings/searchable-attributes", .body = "[\"title\",\"brand\"]", .parts = &.{ "\"fields\":[\"title\",\"brand\"]", "\"columns\":[" ++ kind ++ "," ++ price ++ "]" } },
+        // All there is to search has the text of the collection first.
+        .{ .method = .DELETE, .path = "/indexes/c/settings/searchable-attributes", .body = "", .parts = &.{ "\"fields\":[\"title\",\"kind\",\"price\"]", "\"columns\":[" ++ kind ++ "," ++ price ++ "]" } },
+        // One part of how text is split, and no other.
+        .{ .method = .DELETE, .path = "/indexes/c/settings/separator-tokens", .body = "", .parts = &.{as_made}, .text = "\"text\":{\"split\":\"whitespace\",\"separators\":\"\",\"symbols\":\"+\",\"stem\":\"en\",\"cjk_bigrams\":true," },
+        .{ .body = "{\"nonSeparatorTokens\":[\"+\",\"#\"]}", .parts = &.{as_made}, .text = "\"text\":{\"split\":\"whitespace\",\"separators\":\"_\",\"symbols\":\"+#\",\"stem\":\"en\",\"cjk_bigrams\":true," },
+    };
+    var failed = false;
+    for (cases) |case| for (std.enums.values(server.NativeBench.Set)) |set| for ([_]bool{ false, true }) |with_documents| {
+        settingCase(case.method, case.path, case.body, case.parts, case.text, case.same, set, with_documents) catch |err| {
+            std.debug.print("{s}: {s} {s} {s}, set {s}, documents before it: {}\n", .{ @errorName(err), @tagName(case.method), case.path, case.body, @tagName(set), with_documents });
+            failed = true;
+        };
+    };
+    try testing.expect(!failed);
+}
+
+fn settingCase(method: http.Method, path: []const u8, body: []const u8, parts: []const []const u8, text: []const u8, same: bool, set: server.NativeBench.Set, with_documents: bool) !void {
+    var n: server.NativeBench = undefined;
+    try n.init(with_documents, set);
+    defer n.deinit();
+    const before = n.b.node.namespaces.get("default").?.collections.get("c").?;
+    try n.b.ask(202, method, path, body);
+    if (same) try testing.expect(before == n.b.node.namespaces.get("default").?.collections.get("c").?);
+    const kept = [_][]const u8{ server.NativeBench.made_id, server.NativeBench.made_vectors, text };
+    try n.described(&kept);
+    try n.described(parts);
+    try n.works(with_documents, set);
+    try n.reopen();
+    try n.described(&kept);
+    try n.described(parts);
+    try n.reads(set);
+}

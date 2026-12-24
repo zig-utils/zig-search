@@ -7604,6 +7604,102 @@ pub const Bench = struct {
     }
 };
 
+/// What a collection made by the node's own API can say that no declaration can.
+pub const NativeBench = struct {
+    b: Bench,
+    arena: std.heap.ArenaAllocator,
+
+    pub const documents =
+        \\{"sku":"k1","title":"running lanterns","kind":"a","price":3,"brand":"acme","e":[1,0]}
+        \\{"sku":"k2","title":"copper pots","kind":"b","price":1,"brand":"zeta","e":[0,1]}
+    ;
+    /// Everything of its description but what a test changes.
+    pub const made_id = "\"id\":\"sku\"";
+    pub const made_vectors = "\"vectors\":[{\"name\":\"e\",\"dims\":2,\"metric\":\"dot\",\"quantization\":\"f32\",\"m\":8,\"ef_construction\":64}]";
+    pub const made_text = "\"text\":{\"split\":\"whitespace\",\"separators\":\"_\",\"symbols\":\"+\",\"stem\":\"en\",\"cjk_bigrams\":true,";
+    pub const kept = [_][]const u8{ made_id, made_vectors, made_text };
+
+    pub fn init(self: *NativeBench, with_documents: bool, set: Set) !void {
+        self.arena = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer self.arena.deinit();
+        try self.b.init();
+        errdefer self.b.deinit();
+        try self.b.ask(201, .PUT, "/v1/collections/c",
+            \\{"id":"sku","fields":["title"],"columns":[{"name":"kind","type":"keyword"},{"name":"price","type":"int"}],
+            \\"vectors":[{"name":"e","dims":2,"metric":"dot","quantization":"f32","m":8,"ef_construction":64}],
+            \\"text":{"split":"whitespace","separators":"_","symbols":"+","stem":"en","cjk_bigrams":true}}
+        );
+        if (with_documents) try self.b.ask(200, .POST, "/v1/collections/c/documents", documents);
+        switch (set) {
+            .none => {},
+            .synonyms => {
+                try self.b.ask(200, .PUT, "/synonym_sets/s", "{\"items\":[{\"id\":\"a\",\"synonyms\":[\"lamp\",\"lantern\"]}]}");
+                try self.b.ask(200, .PATCH, "/collections/c", "{\"synonym_sets\":[\"s\"]}");
+            },
+            .curations => {
+                try self.b.ask(200, .PUT, "/curation_sets/s", "{\"items\":[{\"id\":\"r\",\"rule\":{\"query\":\"lamp\",\"match\":\"exact\"},\"replace_query\":\"lantern\"}]}");
+                try self.b.ask(200, .PATCH, "/collections/c", "{\"curation_sets\":[\"s\"]}");
+            },
+        }
+    }
+
+    pub fn deinit(self: *NativeBench) void {
+        self.b.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn reopen(self: *NativeBench) !void {
+        self.b.t.deinit();
+        self.b.node.close();
+        self.b.node = try Node.open(testing.allocator, testing.io, self.b.tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+        self.b.t = Tester.init(self.b.node);
+    }
+
+    /// That it is described with each of `parts`.
+    pub fn described(self: *NativeBench, parts: []const []const u8) !void {
+        try self.b.ask(200, .GET, "/v1/collections/c", "");
+        for (parts) |part| if (!self.b.t.has(part)) {
+            std.debug.print("not described with {s}\n{s}\n", .{ part, self.b.t.body });
+            return error.TestUnexpectedResult;
+        };
+    }
+
+    /// That documents are kept, written and found as before, and the set is still read.
+    pub fn works(self: *NativeBench, with_documents: bool, set: Set) !void {
+        const b = &self.b;
+        if (!with_documents) {
+            try b.ask(200, .GET, "/v1/collections/c", "");
+            try testing.expect(b.t.has("\"documents\":0"));
+            try b.ask(200, .POST, "/v1/collections/c/documents", documents);
+        }
+        try b.ask(200, .POST, "/v1/collections/c/documents", "{\"sku\":\"k3\",\"title\":\"glass bowl\",\"kind\":\"b\",\"price\":2,\"brand\":\"acme\",\"e\":[0.5,0.5]}");
+        try b.ask(200, .GET, "/v1/collections/c", "");
+        try testing.expect(b.t.has("\"documents\":3"));
+        for ([_][]const u8{ "k1", "k2", "k3" }) |sku| {
+            try b.ask(200, .GET, try std.fmt.allocPrint(self.arena.allocator(), "/v1/collections/c/documents/{s}", .{sku}), "");
+        }
+        try b.ask(200, .POST, "/v1/collections/c/search", "{\"q\":\"run\"}");
+        try testing.expect(b.t.has("\"k1\"") and !b.t.has("\"k2\""));
+        try b.ask(200, .POST, "/v1/collections/c/search", "{\"vector\":{\"field\":\"e\",\"values\":[0,1],\"k\":1}}");
+        try testing.expect(b.t.has("\"k2\"") and !b.t.has("\"k1\""));
+        try self.reads(set);
+    }
+
+    pub fn reads(self: *NativeBench, set: Set) !void {
+        const b = &self.b;
+        try b.ask(200, .GET, "/collections/c", "");
+        switch (set) {
+            .none => return,
+            .synonyms => try testing.expect(b.t.has("\"synonym_sets\":[\"s\"]")),
+            .curations => try testing.expect(b.t.has("\"curation_sets\":[\"s\"]")),
+        }
+        try b.ask(200, .GET, "/collections/c/documents/search?q=lamp&query_by=title", "");
+        try testing.expect(b.t.has("\"found\":1") and b.t.has("\"k1\""));
+    }
+
+    pub const Set = enum { none, synonyms, curations };
+};
+
 test "names that differ in their capitals only are refused by every API" {
     var b: Bench = undefined;
     try b.init();

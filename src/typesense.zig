@@ -7160,3 +7160,48 @@ test "Typesense: naming the sets of a collection made by the node's own API chan
         try testing.expect(b.t.has("\"found\":1") and b.t.has("\"k1\""));
     };
 }
+
+test "Typesense: a field added to or dropped from a collection made by the node's own API changes nothing else of it" {
+    const Case = struct { patch: []const u8, parts: []const []const u8 };
+    const cases = [_]Case{
+        .{ .patch = "{\"fields\":[{\"name\":\"brand\",\"type\":\"string\",\"facet\":true,\"optional\":true}]}", .parts = &.{ "\"fields\":[\"title\",\"brand\"]", "\"columns\":[{\"name\":\"kind\",\"type\":\"keyword\"},{\"name\":\"price\",\"type\":\"int\"},{\"name\":\"brand\",\"type\":\"keyword\"}]" } },
+        .{ .patch = "{\"fields\":[{\"name\":\"price\",\"drop\":true}]}", .parts = &.{ "\"fields\":[\"title\"]", "\"columns\":[{\"name\":\"kind\",\"type\":\"keyword\"}]" } },
+        .{ .patch = "{\"fields\":[{\"name\":\"brand\",\"type\":\"string\",\"stem\":true,\"locale\":\"fr\",\"optional\":true}]}", .parts = &.{"\"fields\":[\"title\",\"brand\"]"} },
+    };
+    var failed = false;
+    for (cases) |case| for (std.enums.values(server.NativeBench.Set)) |set| for ([_]bool{ false, true }) |with_documents| {
+        fieldCase(case.patch, case.parts, set, with_documents) catch |err| {
+            std.debug.print("{s}: {s}, set {s}, documents before it: {}\n", .{ @errorName(err), case.patch, @tagName(set), with_documents });
+            failed = true;
+        };
+    };
+    try testing.expect(!failed);
+}
+
+fn fieldCase(patch: []const u8, parts: []const []const u8, set: server.NativeBench.Set, with_documents: bool) !void {
+    var n: server.NativeBench = undefined;
+    try n.init(with_documents, set);
+    defer n.deinit();
+    try n.b.ask(200, .PATCH, "/collections/c", patch);
+    try n.described(&server.NativeBench.kept);
+    try n.described(parts);
+    try n.works(with_documents, set);
+    try n.reopen();
+    try n.described(&server.NativeBench.kept);
+    try n.described(parts);
+    try n.reads(set);
+}
+
+test "Typesense: a changed field leaves what the Meilisearch API keeps of a collection" {
+    var n: server.NativeBench = undefined;
+    try n.init(true, .none);
+    defer n.deinit();
+    try n.b.ask(202, .PATCH, "/indexes/c/settings", "{\"stopWords\":[\"the\"],\"synonyms\":{\"lamp\":[\"lantern\"]}}");
+    try n.b.ask(200, .PATCH, "/collections/c", "{\"fields\":[{\"name\":\"brand\",\"type\":\"string\",\"optional\":true}]}");
+    for (0..2) |_| {
+        try n.b.ask(200, .GET, "/indexes/c/settings", "");
+        try testing.expect(n.b.t.has("\"stopWords\":[\"the\"]") and n.b.t.has("\"synonyms\":{\"lamp\":[\"lantern\"]}"));
+        try n.described(&server.NativeBench.kept);
+        try n.reopen();
+    }
+}
