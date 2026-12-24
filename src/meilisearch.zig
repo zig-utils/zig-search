@@ -354,6 +354,7 @@ pub const Extras = struct {
             "indexCreation",  "indexUpdate",              "indexDeletion",
             "indexSwap",      "documentAdditionOrUpdate", "documentDeletion",
             "settingsUpdate", "taskCancelation",          "taskDeletion",
+            "dumpCreation",   "snapshotCreation",
         };
         for (known) |w| if (eql(u8, k, w)) return w;
         return "documentAdditionOrUpdate";
@@ -1036,6 +1037,7 @@ fn createIndexLocked(arena: Allocator, node: *Node, namespace: *Namespace, uid: 
     var meta_given = false;
     errdefer if (!meta_given) meta.destroy(node.gpa);
 
+    try namespace.checkWhole(uid);
     var ns_dir = try node.dir.openDir(node.io, namespace.name, .{});
     defer ns_dir.close(node.io);
     var collection = try Collection.create(node.gpa, node.io, ns_dir, uid, schema, .{ .sync = node.options.sync });
@@ -1114,6 +1116,7 @@ fn deleteIndex(call: *Call, uid: []const u8) !void {
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
     const extras = try getExtras(node, namespace);
 
+    try namespace.checkWhole(uid);
     const entry = namespace.collections.get(uid) orelse {
         const msg = try std.fmt.allocPrint(call.arena, "Index `{s}` not found.", .{uid});
         const task_uid = try extras.record(node, uid, "indexDeletion", "{}", now_s, started_ns, .{
@@ -1161,6 +1164,11 @@ fn swapIndexes(call: *Call) !void {
         defer node.lock.unlockShared(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
+        const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        for (pairs) |pair| for (pair.indexes) |uid| {
+            if (!server.allows(access.collections, uid)) return error.Forbidden;
+            try namespace.checkWhole(uid);
+        };
         break :blk try call.arena.dupe(u8, access.namespace);
     };
 
@@ -2229,7 +2237,7 @@ fn projectDocument(arena: Allocator, raw: []const u8, fields: []const []const u8
 }
 
 fn getDocument(call: *Call, uid: []const u8, id: []const u8) !void {
-    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .document, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     const raw = (try entry.collection.get(call.arena, id)) orelse {
         return refuse(call, error.NotFound, "document_not_found", "Document `{s}` not found.", .{id});
@@ -2244,7 +2252,7 @@ fn getDocument(call: *Call, uid: []const u8, id: []const u8) !void {
 }
 
 fn listDocuments(call: *Call, uid: []const u8) !void {
-    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .documents, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     const offset = paramUsize(call, "offset", 0);
     const limit = paramUsize(call, "limit", 20);
@@ -2257,7 +2265,7 @@ fn listDocuments(call: *Call, uid: []const u8) !void {
 }
 
 fn fetchDocuments(call: *Call, uid: []const u8) !void {
-    const entry = call.enter(uid, .read, null) catch |err| return noIndex(call, uid, err);
+    const entry = call.enter(uid, .documents, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
     const parsed = if (call.req.body.len == 0) Value{ .object = .empty } else std.json.parseFromSliceLeaky(Value, call.arena, call.req.body, .{}) catch {
         return refuse(call, error.InvalidBody, "malformed_payload", "Bad JSON.", .{});
@@ -2379,6 +2387,9 @@ fn deleteByFilterDocuments(call: *Call, uid: []const u8) !void {
     };
     if (parsed != .object) return refuse(call, error.InvalidBody, "malformed_payload", "Expected JSON object with `filter`.", .{});
     const filter_val = parsed.object.get("filter") orelse return refuse(call, error.InvalidBody, "missing_document_filter", "Parameter `filter` is required.", .{});
+    // An empty filter passes every document, which is what a search wants of it. Here it is
+    // far likelier a filter that was built wrong than a wish to delete them all.
+    if (isEmptyFilter(filter_val)) return refuse(call, error.InvalidBody, "invalid_document_filter", "Parameter `filter` is empty. To delete every document, use `DELETE /indexes/{s}/documents`.", .{uid});
 
     const entry = call.enter(uid, .write, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
@@ -2825,6 +2836,47 @@ fn resetSubSetting(call: *Call, uid: []const u8, sub: []const u8) !void {
 
 // ---- Meilisearch Filter Translation ----
 
+/// Whether nothing is left of a filter once what `buildFilterExpr` passes over is gone.
+fn isEmptyFilter(val: Value) bool {
+    return switch (val) {
+        .null => true,
+        .string => |s| std.mem.trim(u8, s, &std.ascii.whitespace).len == 0,
+        .array => |arr| for (arr.items) |elem| {
+            if (!isEmptyFilter(elem)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+/// Reads a filter to its end by itself. Filters are only put together as text once each has
+/// been read like this: one that closes a parenthesis it did not open would otherwise reach
+/// out of the pair put around it.
+fn checkFilter(call: *Call, text: []const u8) !void {
+    _ = search.filter.parse(call.arena, text, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
+    };
+}
+
+/// The filter of a search, with a tenant token's own added to it. Null when there is neither.
+fn searchFilterOf(call: *Call, asked: ?Value, tenant: ?Value, dec: Declared) !?search.filter.Expr {
+    var own: std.ArrayList(u8) = .empty;
+    if (asked) |fv| try buildFilterExpr(call, &own, fv, dec);
+    var fixed: std.ArrayList(u8) = .empty;
+    if (tenant) |tf| try buildFilterExpr(call, &fixed, tf, dec);
+    if (own.items.len == 0 and fixed.items.len == 0) return null;
+    var text = if (own.items.len > 0) own.items else fixed.items;
+    if (own.items.len > 0 and fixed.items.len > 0) {
+        try checkFilter(call, own.items);
+        try checkFilter(call, fixed.items);
+        text = try std.fmt.allocPrint(call.arena, "({s}) AND ({s})", .{ own.items, fixed.items });
+    }
+    return search.filter.parse(call.arena, text, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
+    };
+}
+
 fn translateFilterValue(call: *Call, val: Value, dec: Declared) !search.filter.Expr {
     var buf: std.ArrayList(u8) = .empty;
     try buildFilterExpr(call, &buf, val, dec);
@@ -2853,6 +2905,7 @@ fn buildFilterExpr(call: *Call, out: *std.ArrayList(u8), val: Value, dec: Declar
                         const trimmed = std.mem.trim(u8, s, " \t\r\n");
                         if (trimmed.len == 0) continue;
                         try translateFilterString(call, &part, trimmed, dec);
+                        try checkFilter(call, part.items);
                     },
                     .array => |or_arr| {
                         var first_or = true;
@@ -2863,7 +2916,9 @@ fn buildFilterExpr(call: *Call, out: *std.ArrayList(u8), val: Value, dec: Declar
                             if (!first_or) try part.appendSlice(call.arena, " OR ");
                             first_or = false;
                             try part.append(call.arena, '(');
+                            const from = part.items.len;
                             try translateFilterString(call, &part, trimmed, dec);
+                            try checkFilter(call, part.items[from..]);
                             try part.append(call.arena, ')');
                         }
                     },
@@ -3593,29 +3648,7 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
 
     const dec = try declaredOf(call.arena, entry);
 
-    // Combine caller filter and tenant token filter.
-    var filter_buf: std.ArrayList(u8) = .empty;
-    if (req.filter) |fv| try buildFilterExpr(call, &filter_buf, fv, dec);
-    if (tenant_filter) |tf| {
-        var tbuf: std.ArrayList(u8) = .empty;
-        try buildFilterExpr(call, &tbuf, tf, dec);
-        if (tbuf.items.len > 0) {
-            if (filter_buf.items.len > 0) {
-                const combined = try std.fmt.allocPrint(call.arena, "({s}) AND ({s})", .{ filter_buf.items, tbuf.items });
-                filter_buf.clearRetainingCapacity();
-                try filter_buf.appendSlice(call.arena, combined);
-            } else {
-                try filter_buf.appendSlice(call.arena, tbuf.items);
-            }
-        }
-    }
-    const filter_expr: ?search.filter.Expr = if (filter_buf.items.len > 0)
-        search.filter.parse(call.arena, filter_buf.items, null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
-        }
-    else
-        null;
+    const filter_expr = try searchFilterOf(call, req.filter, tenant_filter, dec);
 
     // Sort rules + custom ranking rules.
     const rule_info = mapRankingRules(dec.ranking_rules);
@@ -4114,28 +4147,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         const started_ns = http.io.monotonicNs();
         const dec = try declaredOf(call.arena, entry);
         const tenant_filter = try tenantRuleFor(call, uid, entry.currentName());
-        var filter_buf: std.ArrayList(u8) = .empty;
-        if (req.filter) |fv| try buildFilterExpr(call, &filter_buf, fv, dec);
-        if (tenant_filter) |tf| {
-            var tbuf: std.ArrayList(u8) = .empty;
-            try buildFilterExpr(call, &tbuf, tf, dec);
-            if (tbuf.items.len > 0) {
-                if (filter_buf.items.len > 0) {
-                    const combined = try std.fmt.allocPrint(call.arena, "({s}) AND ({s})", .{ filter_buf.items, tbuf.items });
-                    filter_buf.clearRetainingCapacity();
-                    try filter_buf.appendSlice(call.arena, combined);
-                } else {
-                    try filter_buf.appendSlice(call.arena, tbuf.items);
-                }
-            }
-        }
-        const filter_expr: ?search.filter.Expr = if (filter_buf.items.len > 0)
-            search.filter.parse(call.arena, filter_buf.items, null) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return refuse(call, error.InvalidParameter, "invalid_search_filter", "Invalid filter expression.", .{}),
-            }
-        else
-            null;
+        const filter_expr = try searchFilterOf(call, req.filter, tenant_filter, dec);
         const vfield = try std.fmt.allocPrint(call.arena, "_vectors.{s}", .{req.hybrid_embedder});
         const eff_limit = @min(req.limit, @min(node.options.max_limit, dec.pagination.maxTotalHits));
         const eff_offset = @min(req.offset, @min(node.options.max_offset, dec.pagination.maxTotalHits));
@@ -4264,31 +4276,82 @@ fn facetSearch(call: *Call, uid: []const u8) !void {
 }
 
 fn createDump(call: *Call) !void {
-    const started_ns = http.io.monotonicNs();
-    const now_s = nowSeconds(call.node);
-    {
-        call.node.lock.lockSharedUncancelable(call.node.io);
-        defer call.node.lock.unlockShared(call.node.io);
-        const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
-    }
-    const dump_uid = try std.fmt.allocPrint(call.arena, "dump-{d}", .{now_s});
-    const details = try std.fmt.allocPrint(call.arena, "{{\"dumpUid\":\"{s}\"}}", .{dump_uid});
-    const task_uid = try recordNsTask(call, null, "dumpCreation", details, now_s, started_ns, null);
-    return writeEnqueuedTask(call, task_uid, null, "dumpCreation", now_s);
+    return copyIndexes(call, "dump", "dumpCreation");
 }
 
 fn createSnapshot(call: *Call) !void {
+    return copyIndexes(call, "snapshot", "snapshotCreation");
+}
+
+/// Snapshots every index of the namespace under `.snapshots/<namespace>/<uid>/<index>`, each
+/// with its settings, and records the task. The task has failed if any index is not in it,
+/// and nothing of it is left then. `zig-search restore` puts an index back while the node is
+/// stopped. Keys and tasks are the node's, and are not in it.
+fn copyIndexes(call: *Call, prefix: []const u8, kind: []const u8) !void {
     const started_ns = http.io.monotonicNs();
-    const now_s = nowSeconds(call.node);
-    {
-        call.node.lock.lockSharedUncancelable(call.node.io);
-        defer call.node.lock.unlockShared(call.node.io);
+    const node = call.node;
+    const io = node.io;
+    const now_s = nowSeconds(node);
+    const ns_name = blk: {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
         const access = try call.accessLocked(null);
-        if (access.role != .admin) return error.Forbidden;
+        // It is of every index, so it is for a key that reaches them all.
+        if (access.role != .admin or !server.covers(access.collections, "*")) return error.Forbidden;
+        if (!node.namespaces.contains(access.namespace)) return error.NotFound;
+        break :blk try call.arena.dupe(u8, access.namespace);
+    };
+    const seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
+    const uid = try std.fmt.allocPrint(call.arena, "{s}-{d}-{d}", .{ prefix, Io.Timestamp.now(io, .real).toMilliseconds(), seq });
+    const path = try std.fmt.allocPrint(call.arena, ".snapshots/{s}/{s}", .{ ns_name, uid });
+    const details = try std.fmt.allocPrint(call.arena, "{{\"{s}Uid\":\"{s}\",\"path\":\"{s}\"}}", .{ prefix, uid, path });
+    var failed: ?TaskError = null;
+    copyIndexesTo(call, ns_name, path) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        node.dir.deleteTree(io, path) catch {};
+        failed = .{
+            .code = "internal",
+            .message = try std.fmt.allocPrint(call.arena, "{s}", .{call.detail orelse @errorName(err)}),
+            .err_type = "internal",
+        };
+        call.detail = null;
+    };
+    const task_uid = try recordNsTask(call, null, kind, details, now_s, started_ns, failed);
+    return writeEnqueuedTask(call, task_uid, null, kind, now_s);
+}
+
+fn copyIndexesTo(call: *Call, ns_name: []const u8, path: []const u8) !void {
+    const node = call.node;
+    const io = node.io;
+    var held: std.ArrayList(*Entry) = .empty;
+    defer for (held.items) |entry| entry.release();
+    {
+        node.lock.lockSharedUncancelable(io);
+        defer node.lock.unlockShared(io);
+        const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
+        if (namespace.damaged.count() > 0) {
+            var names = namespace.damaged.keyIterator();
+            return refuse(call, error.Unavailable, "internal", "Index `{s}` could not be opened, so it cannot be copied.", .{names.next().?.*});
+        }
+        try held.ensureTotalCapacity(call.arena, namespace.collections.count());
+        var entries = namespace.collections.valueIterator();
+        while (entries.next()) |slot| {
+            _ = slot.*.refs.fetchAdd(1, .acq_rel);
+            held.appendAssumeCapacity(slot.*);
+        }
     }
-    const task_uid = try recordNsTask(call, null, "snapshotCreation", "{}", now_s, started_ns, null);
-    return writeEnqueuedTask(call, task_uid, null, "snapshotCreation", now_s);
+    // There even when the namespace has no index in it.
+    try node.dir.createDirPath(io, path);
+    for (held.items) |entry| {
+        call.lockWriter(entry) catch |err| switch (err) {
+            // Deleted since they were listed.
+            error.NotFound => continue,
+            else => return err,
+        };
+        defer entry.writer.unlock(io);
+        const to = try std.fmt.allocPrint(call.arena, "{s}/{s}", .{ path, entry.currentName() });
+        _ = try search.snapshot.create(call.arena, io, &entry.collection, node.dir, to);
+    }
 }
 
 fn batchesRoute(call: *Call, rest: []const []const u8) !void {
@@ -4602,6 +4665,12 @@ fn describeKey(call: *Call, key: *const server.Key) !void {
     });
 }
 
+/// Whether whoever asks may see and change a key: these are given with their secrets, so
+/// only one that reaches no further than the asking key does.
+fn manages(access: server.Access, key: *const server.Key) bool {
+    return key.is_meili and eql(u8, key.namespace, access.namespace) and server.covers(access.collections, key.collections);
+}
+
 fn keysRoute(call: *Call, rest: []const []const u8) !void {
     const node = call.node;
     const io = node.io;
@@ -4620,7 +4689,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
             var it = node.keys.valueIterator();
             while (it.next()) |slot| {
                 const k = slot.*;
-                if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+                if (!manages(access, k)) continue;
                 if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) return describeKey(call, k);
             }
             return refuse(call, error.NotFound, "api_key_not_found", "API key `{s}` not found.", .{rest[0]});
@@ -4632,7 +4701,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         var it = node.keys.valueIterator();
         while (it.next()) |slot| {
             const k = slot.*;
-            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            if (!manages(access, k)) continue;
             try list.append(call.arena, k);
         }
         const total = list.items.len;
@@ -4688,7 +4757,10 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         defer node.lock.unlock(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
+        if (!server.covers(access.collections, reach.items)) return refuse(call, error.Forbidden, "invalid_api_key", "A key cannot make one that reaches indexes it does not reach itself.", .{});
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
+        // Tenant tokens find their key by its uid, so a second one of the same would take them over.
+        if (node.keys_by_id.contains(uid)) return refuse(call, error.Exists, "api_key_already_exists", "`uid` field value `{s}` is already an existing API key.", .{uid});
 
         const key = try node.addKey(uid, hash, access.namespace, role, reach.items, 0, desc);
         errdefer node.removeKey(hash);
@@ -4716,7 +4788,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         var it = node.keys.valueIterator();
         while (it.next()) |slot| {
             const k = slot.*;
-            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            if (!manages(access, k)) continue;
             if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) {
                 try k.setMeta(new_name, new_desc, nowSeconds(node));
                 try node.save();
@@ -4737,7 +4809,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         var it = node.keys.valueIterator();
         while (it.next()) |slot| {
             const k = slot.*;
-            if (!k.is_meili or !eql(u8, k.namespace, access.namespace)) continue;
+            if (!manages(access, k)) continue;
             if (eql(u8, k.id, rest[0]) or std.crypto.timing_safe.eql([32]u8, k.hash, target_hash)) {
                 found = k.hash;
                 break;
@@ -5020,4 +5092,107 @@ test "Meilisearch vector/hybrid, NDJSON, crop, typo disableOnWords, fieldDistrib
     defer t2.deinit();
     try expectStatus(200, try t2.call(.GET, "/tasks", "master-key", ""), &t2);
     try testing.expect(t2.has("\"documentAdditionOrUpdate\"") and t2.has("\"taskDeletion\""));
+}
+
+test "Meilisearch: a tenant's filter holds, an empty one deletes nothing, and a dump is a dump" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const options = server.Options{ .admin_key = "master-key", .sync = false };
+    var dump_task: []const u8 = "";
+    var dump_path: []const u8 = "";
+    {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        for ([_][]const u8{ "books", "films" }) |uid| {
+            try expectStatus(202, try t.call(.POST, "/indexes", "master-key", try std.fmt.allocPrint(arena, "{{\"uid\":\"{s}\",\"primaryKey\":\"id\"}}", .{uid})), &t);
+            try expectStatus(202, try t.call(.PATCH, try std.fmt.allocPrint(arena, "/indexes/{s}/settings", .{uid}), "master-key", "{\"filterableAttributes\":[\"tenant\"]}"), &t);
+            try expectStatus(202, try t.call(.POST, try std.fmt.allocPrint(arena, "/indexes/{s}/documents", .{uid}), "master-key", "[{\"id\":1,\"title\":\"Mine\",\"tenant\":1},{\"id\":2,\"title\":\"Theirs\",\"tenant\":2}]"), &t);
+        }
+
+        // Tenants.
+        try expectStatus(201, try t.call(.POST, "/keys", "master-key", "{\"actions\":[\"search\"],\"indexes\":[\"books\"]}"), &t);
+        const key = (try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{})).object;
+        const token = try makeTenantToken(arena, key.get("key").?.string, try std.fmt.allocPrint(arena, "{{\"searchRules\":{{\"books\":{{\"filter\":\"tenant = 1\"}}}},\"apiKeyUid\":\"{s}\"}}", .{key.get("uid").?.string}));
+        try expectStatus(200, try t.call(.POST, "/indexes/books/search", token, "{\"q\":\"\",\"filter\":\"tenant > 0\"}"), &t);
+        try testing.expect(t.has("Mine") and !t.has("Theirs"));
+        for ([_][]const u8{
+            "\"tenant = 0) OR (tenant > 0\"",
+            "[\"tenant = 0) OR (tenant > 0\"]",
+            "[\"tenant = 0)) OR ((tenant > 0\"]",
+            "[[\"tenant = 0\",\"tenant = 0))) OR (((tenant > 0\"]]",
+        }) |bad| {
+            for ([_][]const u8{ "\"q\":\"\"", "\"vector\":[1,0],\"hybrid\":{\"embedder\":\"default\"}" }) |how| {
+                try expectStatus(400, try t.call(.POST, "/indexes/books/search", token, try std.fmt.allocPrint(arena, "{{{s},\"filter\":{s}}}", .{ how, bad })), &t);
+                try testing.expect(t.has("invalid_search_filter") and !t.has("Theirs"));
+            }
+        }
+        // Its key searches, and is not given the documents.
+        try expectStatus(403, try t.call(.GET, "/indexes/books/documents", key.get("key").?.string, ""), &t);
+        try expectStatus(403, try t.call(.POST, "/indexes/books/documents/fetch", key.get("key").?.string, "{}"), &t);
+
+        // Keys of one index.
+        try expectStatus(201, try t.call(.POST, "/keys", "master-key", "{\"actions\":[\"*\"],\"indexes\":[\"books\"]}"), &t);
+        const books_admin = (try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{})).object.get("key").?.string;
+        try expectStatus(201, try t.call(.POST, "/keys", "master-key", "{\"actions\":[\"*\"],\"indexes\":[\"*\"]}"), &t);
+        const everything = (try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{})).object;
+        try expectStatus(403, try t.call(.POST, "/keys", books_admin, "{\"actions\":[\"*\"],\"indexes\":[\"*\"]}"), &t);
+        try expectStatus(200, try t.call(.GET, "/keys?limit=20", books_admin, ""), &t);
+        try testing.expect(t.has(books_admin) and !t.has(everything.get("key").?.string));
+        try expectStatus(404, try t.call(.GET, try std.fmt.allocPrint(arena, "/keys/{s}", .{everything.get("uid").?.string}), books_admin, ""), &t);
+        try expectStatus(409, try t.call(.POST, "/keys", books_admin, try std.fmt.allocPrint(arena, "{{\"actions\":[\"search\"],\"indexes\":[\"books\"],\"uid\":\"{s}\"}}", .{everything.get("uid").?.string})), &t);
+        try expectStatus(403, try t.call(.POST, "/swap-indexes", books_admin, "[{\"indexes\":[\"books\",\"films\"]}]"), &t);
+        try expectStatus(403, try t.call(.POST, "/dumps", books_admin, ""), &t);
+
+        // Deletes.
+        for ([_][]const u8{ "\"\"", "\"  \"", "null", "[]", "[[]]", "[\"\",[\" \"]]" }) |empty| {
+            try expectStatus(400, try t.call(.POST, "/indexes/books/documents/delete", "master-key", try std.fmt.allocPrint(arena, "{{\"filter\":{s}}}", .{empty})), &t);
+            try testing.expect(t.has("invalid_document_filter"));
+        }
+        try expectStatus(200, try t.call(.GET, "/indexes/books/stats", "master-key", ""), &t);
+        try testing.expect(t.has("\"numberOfDocuments\":2"));
+
+        // Dumps.
+        for ([_][2][]const u8{ .{ "/snapshots", "snapshotCreation" }, .{ "/dumps", "dumpCreation" } }) |case| {
+            try expectStatus(202, try t.call(.POST, case[0], "master-key", ""), &t);
+            const number = (try std.json.parseFromSliceLeaky(Value, arena, t.body, .{})).object.get("taskUid").?.integer;
+            dump_task = try std.fmt.allocPrint(arena, "/tasks/{d}", .{number});
+            try expectStatus(200, try t.call(.GET, dump_task, "master-key", ""), &t);
+            try testing.expect(t.has("\"status\":\"succeeded\"") and t.has(case[1]));
+            const task = try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{});
+            dump_path = task.object.get("details").?.object.get("path").?.string;
+        }
+        try expectStatus(202, try t.call(.DELETE, "/indexes/books/documents", "master-key", ""), &t);
+    }
+
+    // What is in it is what was there, with its settings.
+    try search.snapshot.restore(io, tmp.dir, try std.fmt.allocPrint(arena, "node/{s}/books", .{dump_path}), tmp.dir, "node/default/books");
+    {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(200, try t.call(.POST, "/indexes/books/search", "master-key", "{\"q\":\"theirs\",\"filter\":\"tenant = 2\"}"), &t);
+        try testing.expect(t.has("Theirs"));
+        try expectStatus(200, try t.call(.GET, dump_task, "master-key", ""), &t);
+        try testing.expect(t.has("dumpCreation"));
+    }
+
+    // One that cannot be made says so, and leaves nothing that looks like one.
+    try tmp.dir.deleteFile(io, "node/default/films/MANIFEST");
+    const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(202, try t.call(.POST, "/dumps", "master-key", ""), &t);
+    const number = (try std.json.parseFromSliceLeaky(Value, arena, t.body, .{})).object.get("taskUid").?.integer;
+    try expectStatus(200, try t.call(.GET, try std.fmt.allocPrint(arena, "/tasks/{d}", .{number}), "master-key", ""), &t);
+    try testing.expect(t.has("\"status\":\"failed\"") and t.has("films"));
+    const failed = try std.json.parseFromSliceLeaky(Value, arena, try arena.dupe(u8, t.body), .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, try std.fmt.allocPrint(arena, "node/{s}", .{failed.object.get("details").?.object.get("path").?.string}), .{}));
 }

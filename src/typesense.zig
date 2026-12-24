@@ -629,6 +629,7 @@ fn createCollection(call: *Call) !void {
     const access = try call.accessLocked(null);
     if (access.role != .admin or !server.allows(access.collections, name)) return error.Forbidden;
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    try namespace.checkWhole(name);
     if (namespace.collections.contains(name) or namespace.aliases.contains(name)) {
         return refuse(call, error.Exists, "A collection with name `{s}` already exists.", .{name});
     }
@@ -740,6 +741,7 @@ fn dropCollection(call: *Call, name: []const u8) !void {
     const access = try call.accessLocked(null);
     if (access.role != .admin or !server.allows(access.collections, name)) return error.Forbidden;
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+    try namespace.checkWhole(name);
     const entry = namespace.collections.get(name) orelse return refuse(call, error.NotFound, "No collection with name `{s}` found.", .{name});
     // What it was is the answer, so it is written before it goes.
     try describe(call, entry);
@@ -1447,9 +1449,14 @@ fn operations(call: *Call, rest: []const []const u8) !void {
             const ns = node.namespaces.get(ns_name) orelse return error.NotFound;
             var it = ns.collections.keyIterator();
             while (it.next()) |k| try col_names.append(call.arena, try call.arena.dupe(u8, k.*));
+            if (ns.damaged.count() > 0) return error.Unavailable;
         }
         for (col_names.items) |cname| {
-            const entry = call.enter(cname, .read, null) catch continue;
+            const entry = call.enter(cname, .read, null) catch |err| switch (err) {
+                // Dropped since the names were read.
+                error.NotFound => continue,
+                else => return err,
+            };
             defer entry.release();
             try call.lockWriter(entry);
             defer entry.writer.unlock(io);
@@ -1587,7 +1594,7 @@ fn noDocument(call: *Call, id: []const u8) anyerror {
 }
 
 fn getDocument(call: *Call, name: []const u8, id: []const u8) !void {
-    const entry = call.enter(name, .read, null) catch |err| return noCollection(call, name, err);
+    const entry = call.enter(name, .document, null) catch |err| return noCollection(call, name, err);
     defer entry.release();
     flushDestAnalytics(call.node, entry.namespace, entry.name);
     const found = try entry.collection.get(call.arena, id) orelse return noDocument(call, id);
@@ -1647,7 +1654,7 @@ fn deleteMany(call: *Call, name: []const u8) !void {
 }
 
 fn exportDocuments(call: *Call, name: []const u8) !void {
-    const entry = call.enter(name, .read, null) catch |err| return noCollection(call, name, err);
+    const entry = call.enter(name, .documents, null) catch |err| return noCollection(call, name, err);
     defer entry.release();
     const declared = try declaredOf(call.arena, entry);
     const res = call.res;
@@ -1953,6 +1960,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         while (all.next()) |slot| {
             const key = slot.*;
             if (key.is_meili or key.secret.len == 0 or !eql(u8, key.namespace, access.namespace)) continue;
+            if (!server.covers(access.collections, key.collections)) continue;
             if (rest.len == 1) {
                 if (eql(u8, key.id, rest[0])) return describeKey(call, key, false);
                 continue;
@@ -1993,6 +2001,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         defer node.lock.unlock(io);
         const access = try call.accessLocked(null);
         if (access.role != .admin) return error.Forbidden;
+        if (!server.covers(access.collections, reach.items)) return refuse(call, error.Forbidden, "A key cannot make one that reaches collections it does not reach itself.", .{});
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         if (node.keys.contains(hash)) return refuse(call, error.Exists, "A key with that value already exists.", .{});
         const key = try node.addKey(&id, hash, access.namespace, role, reach.items, 0, new.description);
@@ -2010,7 +2019,8 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         var found: ?[32]u8 = null;
         var all = node.keys.valueIterator();
         while (all.next()) |slot| {
-            if (!slot.*.is_meili and eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace)) found = slot.*.hash;
+            if (!slot.*.is_meili and eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace) and
+                server.covers(access.collections, slot.*.collections)) found = slot.*.hash;
         }
         const hash = found orelse return refuse(call, error.NotFound, "Not Found", .{});
         node.removeKey(hash);
@@ -2718,6 +2728,31 @@ fn filterOf(call: *Call, declared: Declared, text: []const u8) !search.filter.Ex
         error.OutOfMemory => error.OutOfMemory,
         else => refuse(call, error.InvalidParameter, "Could not parse the filter query.", .{}),
     };
+}
+
+/// Says what is wrong with a search.
+fn problem(trouble: *Trouble, arena: Allocator, status: u16, comptime fmt: []const u8, args: anytype) anyerror {
+    trouble.* = .{ .status = status, .message = std.fmt.allocPrint(arena, fmt, args) catch return error.OutOfMemory };
+    return error.InvalidParameter;
+}
+
+/// A `filter_by` by itself, as the text of the node's own filter. Filters are only put
+/// together as text once each has been read to its end like this: one that closes a
+/// parenthesis it did not open would otherwise reach out of the pair put around it, and
+/// past what a scoped key fixes.
+fn translated(arena: Allocator, declared: Declared, text: []const u8, trouble: *Trouble) ![]const u8 {
+    var translator = Translator{ .arena = arena, .text = text, .declared = declared };
+    translator.either() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return problem(trouble, arena, 400, "{s}", .{translator.why orelse "Could not parse the filter query."});
+    };
+    translator.space();
+    if (translator.at != text.len) return problem(trouble, arena, 400, "Could not parse the filter query.", .{});
+    _ = search.filter.parse(arena, translator.to.items, null) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return problem(trouble, arena, 400, "Could not parse the filter query.", .{});
+    };
+    return translator.to.items;
 }
 
 const Translator = struct {
@@ -3832,13 +3867,6 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const meta_ptr = entry.ts.load(.acquire);
     const declared = if (meta_ptr) |m| m.declared else try declaredOf(arena, entry);
     const sp = SearchParams.from(params);
-    const problem = struct {
-        fn of(t: *Trouble, a: Allocator, status: u16, comptime fmt: []const u8, args: anytype) anyerror {
-            t.* = .{ .status = status, .message = std.fmt.allocPrint(a, fmt, args) catch return error.OutOfMemory };
-            return error.InvalidParameter;
-        }
-    }.of;
-
     const q_given = sp.q orelse "*";
     if (q_given.len > 4096) return problem(trouble, arena, 400, "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
     var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
@@ -4021,24 +4049,25 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
 
     // The filter, with a curation's and a scoped key's own before it.
-    var filter_text = sp.filter_by orelse "";
+    var filter_text: []const u8 = "";
+    if (sp.filter_by) |asked| if (asked.len > 0) {
+        filter_text = try translated(arena, declared, asked, trouble);
+    };
     for (curated.items) |hit| if (hit.rule.filter_by.len > 0) {
-        const eff_filter = try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true);
-        filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ eff_filter, filter_text });
+        const eff_filter = try translated(arena, declared, try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true), trouble);
+        filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) AND ({s})", .{ eff_filter, filter_text });
     };
-    if (filter_text.len > 0) {
-        var translator = Translator{ .arena = arena, .text = filter_text, .declared = declared };
-        translator.either() catch |err| {
+    // What a scoped key fixes, which nothing in the search or a curation widens: a document
+    // it leaves out is not shown for being pinned either.
+    var fixed_filter: ?search.filter.Expr = null;
+    if (try scopeFilter(call)) |fixed| {
+        const own = try translated(arena, declared, fixed, trouble);
+        filter_text = if (filter_text.len == 0) own else try std.fmt.allocPrint(arena, "({s}) AND ({s})", .{ own, filter_text });
+        fixed_filter = search.filter.parse(arena, own, null) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return problem(trouble, arena, 400, "{s}", .{translator.why orelse "Could not parse the filter query."});
+            return problem(trouble, arena, 400, "Could not parse the filter query.", .{});
         };
-        translator.space();
-        if (translator.at != filter_text.len) return problem(trouble, arena, 400, "Could not parse the filter query.", .{});
-        filter_text = translator.to.items;
     }
-    if (call.scope) |scope| if (scope.filter.len > 0) {
-        filter_text = if (filter_text.len == 0) scope.filter else try std.fmt.allocPrint(arena, "({s}) AND ({s})", .{ scope.filter, filter_text });
-    };
     if (filter_text.len > 0) {
         options.filter = search.filter.parse(arena, filter_text, null) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -4333,9 +4362,11 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
         var placed: std.ArrayList([]const u8) = .empty;
         for (all_includes.items) |pin| {
             const document = try entry.collection.get(arena, pin.id) orelse continue;
-            // With `filter_curated_hits` a pin has to pass the filter like any other.
-            if (filter_pins and options.filter != null) {
-                const passing = entry.collection.find(arena, "", .{ .filter = options.filter, .filter_lists = options.filter_lists, .only = &.{pin.id}, .limit = 1 }) catch |err| switch (err) {
+            // With `filter_curated_hits` a pin has to pass the filter like any other. It always
+            // has to pass a scoped key's.
+            const must_pass = if (filter_pins) options.filter else fixed_filter;
+            if (must_pass != null) {
+                const passing = entry.collection.find(arena, "", .{ .filter = must_pass, .filter_lists = options.filter_lists, .only = &.{pin.id}, .limit = 1 }) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
                 };
@@ -4769,23 +4800,33 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
 const most_facet_values_searched = 10_000;
 
 /// One search by its parameters, with what the node kept of the same question before.
-/// Lays the members of an object over the parameters. A `filter_by` among them is added to
-/// `filter_before` and not put in its place.
-fn layOver(arena: Allocator, params: *Params, object: std.json.ObjectMap, filter_before: ?[]const u8) !void {
+/// The `filter_by` a scoped key fixes, if it fixes one.
+fn scopeFilter(call: *Call) !?[]const u8 {
+    const scope = call.scope orelse return null;
+    if (scope.embedded.len == 0) return null;
+    const fixed = std.json.parseFromSliceLeaky(Value, call.arena, scope.embedded, .{}) catch return error.Unauthorized;
+    if (fixed != .object) return error.Unauthorized;
+    const text = fixed.object.get("filter_by") orelse return null;
+    // One that is there and is not text is no filter to go on without.
+    if (text != .string) return error.Unauthorized;
+    return if (std.mem.trim(u8, text.string, &std.ascii.whitespace).len == 0) null else text.string;
+}
+
+/// Lays the members of an object over the parameters. With `fixed`, which is for what a scoped
+/// key says, a `filter_by` is left out: `run` adds it to the search's own.
+fn layOver(arena: Allocator, params: *Params, object: std.json.ObjectMap, fixed: bool) !void {
     var members = object.iterator();
     while (members.next()) |member| {
         const name = member.key_ptr.*;
         if (eql(u8, name, "expires_at") or eql(u8, name, "limit_multi_searches")) continue;
-        var text: []const u8 = switch (member.value_ptr.*) {
+        if (fixed and eql(u8, name, "filter_by")) continue;
+        const text: []const u8 = switch (member.value_ptr.*) {
             .string => |bytes| bytes,
             .integer => |number| try std.fmt.allocPrint(arena, "{d}", .{number}),
             .float => |number| try std.fmt.allocPrint(arena, "{d}", .{number}),
             .bool => |yes| if (yes) "true" else "false",
             .number_string => |bytes| bytes,
             else => continue,
-        };
-        if (eql(u8, name, "filter_by")) if (filter_before) |before| {
-            if (before.len > 0 and text.len > 0) text = try std.fmt.allocPrint(arena, "({s}) && ({s})", .{ text, before });
         };
         try params.set(arena, name, text);
     }
@@ -4814,14 +4855,14 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
         if (given.get("preset")) |preset_name| preset: {
             const presets = (if (extras) |it| it.section(.presets) else null) orelse break :preset;
             const value = presets.get(preset_name) orelse break :preset;
-            if (value == .object) try layOver(arena, &all, value.object, null);
+            if (value == .object) try layOver(arena, &all, value.object, false);
         }
         for (given.base) |one| try all.set(arena, one.key, one.value);
         for (given.names.items, given.values.items) |key, value| try all.set(arena, key, value);
         if (call.scope) |scope| if (scope.embedded.len > 0) {
             const fixed = std.json.parseFromSliceLeaky(Value, arena, scope.embedded, .{}) catch return error.Unauthorized;
             if (fixed != .object) return error.Unauthorized;
-            try layOver(arena, &all, fixed.object, all.get("filter_by"));
+            try layOver(arena, &all, fixed.object, true);
         };
         break :blk &all;
     };
@@ -4834,7 +4875,9 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     var hash: u64 = 0;
     if (use_cache) {
         try question.appendSlice(arena, "typesense\x00");
-        if (call.scope) |scope| try question.appendSlice(arena, scope.filter);
+        // What a scoped key leaves of the answer is not what the same words are answered with
+        // for its key.
+        if (try scopeFilter(call)) |fixed| try question.appendSlice(arena, fixed);
         for (params.base) |one| try question.print(arena, "\x00{s}={s}", .{ one.key, one.value });
         for (params.names.items, params.values.items) |key, value| try question.print(arena, "\x00{s}={s}", .{ key, value });
         hash = std.hash.Wyhash.hash(7, question.items);
@@ -5177,6 +5220,7 @@ fn failureOf(err: anyerror, trouble: Trouble) Trouble {
             error.Unauthorized => 401,
             error.Forbidden => 403,
             error.RateLimited => 429,
+            error.Unavailable => 503,
             else => 400,
         },
         .message = @errorName(err),
@@ -5468,6 +5512,7 @@ fn aliases(call: *Call, rest: []const []const u8) !void {
         const access = try call.accessLocked(null);
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
         if (rest.len == 1) {
+            if (!server.allows(access.collections, rest[0])) return error.Forbidden;
             const to = namespace.aliases.get(rest[0]) orelse return refuse(call, error.NotFound, "Not Found", .{});
             try server.text(res, "{\"collection_name\":");
             try server.string(res, to);
@@ -5479,6 +5524,7 @@ fn aliases(call: *Call, rest: []const []const u8) !void {
         var first = true;
         var all = namespace.aliases.iterator();
         while (all.next()) |alias| {
+            if (!server.allows(access.collections, alias.key_ptr.*)) continue;
             if (!first) try server.text(res, ",");
             first = false;
             try server.text(res, "{\"collection_name\":");
@@ -5494,7 +5540,7 @@ fn aliases(call: *Call, rest: []const []const u8) !void {
     node.lock.lockUncancelable(io);
     defer node.lock.unlock(io);
     const access = try call.accessLocked(null);
-    if (access.role != .admin) return error.Forbidden;
+    if (access.role != .admin or !server.allows(access.collections, alias)) return error.Forbidden;
     const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
     switch (call.req.method) {
         .PUT => {
@@ -5503,6 +5549,10 @@ fn aliases(call: *Call, rest: []const []const u8) !void {
             if (body.collection_name.len == 0) return refuse(call, error.InvalidBody, "Parameter `collection_name` is required.", .{});
             if (!server.validName(alias)) return error.InvalidName;
             if (namespace.collections.contains(alias)) return refuse(call, error.Exists, "Name `{s}` already exists as a collection.", .{alias});
+            if (namespace.damaged.contains(alias)) return error.Unavailable;
+            // Whoever may use the alias uses the collection, so it cannot be given to one the
+            // key does not reach.
+            if (!server.allows(access.collections, body.collection_name)) return refuse(call, error.Forbidden, "This key does not reach the collection `{s}`.", .{body.collection_name});
             // The collection need not be there yet: until it is, the alias finds nothing.
             if (!server.validName(body.collection_name)) return error.InvalidName;
             try node.setAlias(namespace, alias, body.collection_name);
@@ -6409,4 +6459,76 @@ test "Typesense vector_query, hybrid search, array columns, PATCH-by-filter, pin
     try testing.expect(t.has("\"success\":true"));
     try expectStatus(200, try t.call(.POST, "/operations/snapshot?snapshot_path=/tmp/snap1", "root-key", ""), &t);
     try testing.expect(t.has("\"success\":true"));
+}
+
+test "a restricted key reaches no further than it says" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    for ([_][]const u8{ "films", "secrets" }) |name| {
+        try expectStatus(201, try t.call(.POST, "/collections", "root-key", try std.fmt.allocPrint(arena, "{{\"name\":\"{s}\",\"fields\":[{{\"name\":\"title\",\"type\":\"string\"}},{{\"name\":\"tenant\",\"type\":\"int32\"}}]}}", .{name})), &t);
+        try expectStatus(200, try t.call(.POST, try std.fmt.allocPrint(arena, "/collections/{s}/documents/import", .{name}), "root-key", "{\"id\":\"1\",\"title\":\"Mine\",\"tenant\":1}\n{\"id\":\"2\",\"title\":\"Theirs\",\"tenant\":2}"), &t);
+    }
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"actions\":[\"documents:search\"],\"collections\":[\"films\"]}"), &t);
+    const search_only = try valueIn(arena, t.body, "value");
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"actions\":[\"documents:search\",\"documents:export\"],\"collections\":[\"films\"]}"), &t);
+    const exporter = try valueIn(arena, t.body, "value");
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"actions\":[\"*\"],\"collections\":[\"films.*\",\"films\",\"f_*\"]}"), &t);
+    const films_admin = try valueIn(arena, t.body, "value");
+    try expectStatus(201, try t.call(.POST, "/keys", "root-key", "{\"actions\":[\"documents:search\"],\"collections\":[\"*\"]}"), &t);
+    const wide_id = try valueIn(arena, t.body, "id");
+    try testing.expect(!eql(u8, films_admin, search_only));
+
+    // To search is not to be given everything, by whichever API it is asked.
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=*", search_only, ""), &t);
+    for ([_][]const u8{ "/collections/films/documents/export", "/collections/films/documents/1", "/v1/collections/films/documents", "/v1/collections/films/documents/1", "/indexes/films/documents", "/indexes/films/documents/1" }) |target| {
+        try expectStatus(403, try t.call(.GET, target, search_only, ""), &t);
+    }
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/export", exporter, ""), &t);
+    try testing.expect(t.has("Theirs"));
+    try expectStatus(403, try t.call(.GET, "/collections/films/documents/1", exporter, ""), &t);
+
+    // A key makes, sees and takes away only what is within it.
+    for ([_][]const u8{ "*", ".*", "secrets", "f*" }) |reach| {
+        try expectStatus(403, try t.call(.POST, "/keys", films_admin, try std.fmt.allocPrint(arena, "{{\"actions\":[\"*\"],\"collections\":[\"films\",\"{s}\"]}}", .{reach})), &t);
+    }
+    try expectStatus(403, try t.call(.POST, "/keys", films_admin, "{\"name\":\"m\",\"actions\":[\"*\"],\"indexes\":[\"*\"]}"), &t);
+    try expectStatus(201, try t.call(.POST, "/keys", films_admin, "{\"actions\":[\"documents:search\"],\"collections\":[\"films\"]}"), &t);
+    try expectStatus(200, try t.call(.GET, "/keys", films_admin, ""), &t);
+    try testing.expect(!t.has(wide_id));
+    try expectStatus(404, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/keys/{s}", .{wide_id}), films_admin, ""), &t);
+
+    // An alias is no way round.
+    try expectStatus(403, try t.call(.PUT, "/aliases/f_new", films_admin, "{\"collection_name\":\"secrets\"}"), &t);
+    try expectStatus(403, try t.call(.PUT, "/aliases/other", films_admin, "{\"collection_name\":\"films\"}"), &t);
+    try expectStatus(200, try t.call(.PUT, "/aliases/f_new", films_admin, "{\"collection_name\":\"films\"}"), &t);
+    try expectStatus(200, try t.call(.PUT, "/aliases/other", "root-key", "{\"collection_name\":\"secrets\"}"), &t);
+    try expectStatus(403, try t.call(.DELETE, "/aliases/other", films_admin, ""), &t);
+    try expectStatus(200, try t.call(.GET, "/aliases", films_admin, ""), &t);
+    try testing.expect(t.has("f_new") and !t.has("secrets"));
+
+    // What a scoped key fixes holds whatever the search says, and pins what it says.
+    const tenant = try scopedKey(arena, search_only, "{\"filter_by\":\"tenant:=1\"}");
+    for ([_][]const u8{ "tenant:=0)+||+(tenant:>0", "tenant:=0)+||+(tenant:>0)+||+(tenant:=0", ")", "(" }) |bad| {
+        try expectStatus(400, try t.call(.GET, try std.fmt.allocPrint(arena, "/collections/films/documents/search?q=*&filter_by={s}", .{bad}), tenant, ""), &t);
+        try testing.expect(!t.has("Theirs"));
+    }
+    const pinned = "/collections/films/documents/search?q=*&pinned_hits=2:1,1:2";
+    // Asked first by one that may see it all, whose answer is kept.
+    const as_text = "/collections/films/documents/search?q=*&pinned_hits=2:1&filter_by=tenant:=1";
+    try expectStatus(200, try t.call(.GET, as_text, search_only, ""), &t);
+    try testing.expect(t.has("Theirs"));
+    for ([_][]const u8{ pinned, pinned ++ "&filter_curated_hits=false", "/collections/films/documents/search?q=*&pinned_hits=2:1", as_text }) |target| {
+        try expectStatus(200, try t.call(.GET, target, tenant, ""), &t);
+        try testing.expect(t.has("Mine") and !t.has("Theirs"));
+        try testing.expect(t.has("\"found\":1,"));
+    }
+    try expectStatus(200, try t.call(.POST, "/multi_search", tenant, "{\"searches\":[{\"collection\":\"films\",\"q\":\"*\",\"pinned_hits\":\"2:1\",\"filter_by\":\"tenant:>0\"}]}"), &t);
+    try testing.expect(t.has("Mine") and !t.has("Theirs"));
 }

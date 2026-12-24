@@ -137,6 +137,22 @@ pub const Key = struct {
     updated_at: i64 = 0,
     is_meili: bool = false,
 
+    /// Whether the key may be given documents other than as what a search found. A key made
+    /// through the Typesense or Meilisearch API says so among its actions; one made through
+    /// the node's own API has none, and its role is all there is to ask.
+    fn mayRead(self: *const Key, all_of_them: bool) bool {
+        if (self.role == .admin or self.actions.len == 0) return true;
+        var buf: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buf);
+        const actions = std.json.parseFromSliceLeaky([]const []const u8, fixed.allocator(), self.actions, .{}) catch return false;
+        for (actions) |action| {
+            for ([_][]const u8{ "*", "documents:*", "documents.*", "documents.get", if (all_of_them) "documents:export" else "documents:get" }) |enough| {
+                if (std.mem.eql(u8, action, enough)) return true;
+            }
+        }
+        return false;
+    }
+
     /// What a key made through the Typesense API has besides.
     pub fn also(self: *Key, expires: i64, secret: []const u8, actions: []const u8) !void {
         const a = self.arena.allocator();
@@ -171,6 +187,22 @@ pub fn allows(collections: []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Whether `outer` reaches every collection `inner` can, both written as a key's
+/// `collections` are. A key may only make, see or change keys that reach no further than it.
+pub fn covers(outer: []const u8, inner: []const u8) bool {
+    var parts = std.mem.tokenizeScalar(u8, inner, ',');
+    while (parts.next()) |part| {
+        var within = std.mem.tokenizeScalar(u8, outer, ',');
+        const found = while (within.next()) |wide| {
+            if (std.mem.endsWith(u8, wide, "*")) {
+                if (std.mem.startsWith(u8, part, wide[0 .. wide.len - 1])) break true;
+            } else if (std.mem.eql(u8, part, wide)) break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
+
 pub const Namespace = struct {
     const SearchShard = struct { count: Counter = .init(0) };
 
@@ -181,6 +213,9 @@ pub const Namespace = struct {
     searches_per_second: u32 = 0,
     collections: std.StringHashMapUnmanaged(*Entry) = .empty,
     aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Collections that are on disk and could not be opened, with why. The others are served
+    /// without them; their names are not free, so that nothing is written over what is left.
+    damaged: std.StringHashMapUnmanaged(anyerror) = .empty,
     bucket: Bucket = .{},
     search_shards: [Metrics.num_shards]SearchShard align(128) = @splat(.{}),
     documents_put: Counter = .init(0),
@@ -208,6 +243,14 @@ pub const Namespace = struct {
         if (self.collections.get(name)) |entry| return entry;
         const target = self.aliases.get(name) orelse return null;
         return self.collections.get(target);
+    }
+
+    /// Fails when `name` is, or is an alias of, a collection that could not be opened.
+    pub fn checkWhole(self: *const Namespace, name: []const u8) error{Unavailable}!void {
+        if (self.damaged.count() == 0) return;
+        if (self.damaged.contains(name)) return error.Unavailable;
+        if (self.collections.contains(name)) return;
+        if (self.aliases.get(name)) |target| if (self.damaged.contains(target)) return error.Unavailable;
     }
 
     pub fn documents(self: *const Namespace) u64 {
@@ -584,6 +627,7 @@ const ApiError = error{
     Busy,
     NotEmpty,
     Moved,
+    Unavailable,
 };
 
 const Failure = struct { status: u16, code: []const u8, message: []const u8 };
@@ -602,6 +646,7 @@ fn failureOf(err: anyerror) Failure {
         error.QuotaExceeded => .{ .status = 403, .code = "quota_exceeded", .message = "The namespace is at its limit." },
         error.RateLimited => .{ .status = 429, .code = "rate_limited", .message = "Too many searches a second." },
         error.Moved => .{ .status = 410, .code = "moved", .message = "The collection's segments have changed since that page: start again without `after`." },
+        error.Unavailable => .{ .status = 503, .code = "unavailable", .message = "This collection is on disk and could not be opened: the node said why when it started. Repair or restore it, or move its directory away, and start the node again." },
         error.Busy => .{ .status = 503, .code = "busy", .message = "Another write to this collection is still going on." },
         error.BodyTooLarge => .{ .status = 413, .code = "body_too_large", .message = "Payload too large." },
         error.OutOfMemory => .{ .status = 500, .code = "out_of_memory", .message = "Out of memory." },
@@ -922,7 +967,8 @@ pub const Node = struct {
                 namespace.searches_per_second = from.searches_per_second;
                 try self.openCollections(namespace);
                 for (from.aliases) |alias| {
-                    if (!validName(alias.alias) or !namespace.collections.contains(alias.collection)) continue;
+                    if (!validName(alias.alias)) continue;
+                    if (!namespace.collections.contains(alias.collection) and !namespace.damaged.contains(alias.collection)) continue;
                     try self.setAlias(namespace, alias.alias, alias.collection);
                 }
             }
@@ -1019,6 +1065,9 @@ pub const Node = struct {
             slot.*.release();
         }
         namespace.collections.deinit(gpa);
+        var damaged = namespace.damaged.keyIterator();
+        while (damaged.next()) |name| gpa.free(name.*);
+        namespace.damaged.deinit(gpa);
         var aliases = namespace.aliases.iterator();
         while (aliases.next()) |alias| {
             gpa.free(alias.key_ptr.*);
@@ -1043,7 +1092,27 @@ pub const Node = struct {
         return namespace;
     }
 
-    /// Opens every collection in a namespace's directory.
+    fn openCollection(self: *Node, dir: Io.Dir, name: []const u8) !Collection {
+        var collection = try Collection.open(self.gpa, self.io, dir, name, .{ .sync = self.options.sync });
+        errdefer collection.close();
+        try collection.refresh();
+        return collection;
+    }
+
+    /// Whether a directory without a manifest still has segments in it.
+    fn hasSegments(io: Io, parent: Io.Dir, name: []const u8) !bool {
+        var dir = try parent.openDir(io, name, .{ .iterate = true });
+        defer dir.close(io);
+        var entries = dir.iterate();
+        while (try entries.next(io)) |found| {
+            if (std.mem.endsWith(u8, found.name, ".zseg")) return true;
+        }
+        return false;
+    }
+
+    /// Opens every collection in a namespace's directory. One that cannot be read is said to
+    /// be so and set aside in `damaged`: it keeps neither the node nor the others from being
+    /// served. What is wrong with the machine and not with the collection does.
     fn openCollections(self: *Node, namespace: *Namespace) !void {
         var dir = try self.dir.openDir(self.io, namespace.name, .{ .iterate = true });
         defer dir.close(self.io);
@@ -1057,13 +1126,21 @@ pub const Node = struct {
                 continue;
             }
             if (found.kind != .directory or !validName(found.name)) continue;
-            var collection = Collection.open(self.gpa, self.io, dir, found.name, .{ .sync = self.options.sync }) catch |err| switch (err) {
-                // A directory with no collection in it: one that was being made or dropped.
-                error.FileNotFound => continue,
-                else => return err,
+            var collection = self.openCollection(dir, found.name) catch |err| {
+                switch (err) {
+                    error.OutOfMemory, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.CollectionInUse => return err,
+                    // A directory with no collection in it: one that was being made or dropped.
+                    error.NoCollection => if (!try hasSegments(self.io, dir, found.name)) continue,
+                    else => {},
+                }
+                if (!@import("builtin").is_test) {
+                    std.debug.print("{{\"level\":\"error\",\"event\":\"collection_unavailable\",\"namespace\":\"{s}\",\"collection\":\"{s}\",\"error\":\"{s}\"}}\n", .{ namespace.name, found.name, @errorName(err) });
+                }
+                try namespace.damaged.ensureUnusedCapacity(self.gpa, 1);
+                namespace.damaged.putAssumeCapacity(try self.gpa.dupe(u8, found.name), err);
+                continue;
             };
             errdefer collection.close();
-            try collection.refresh();
             const entry = try self.addEntry(namespace, found.name, collection);
             typesense.load(self, entry);
             meilisearch.load(self, entry);
@@ -1263,6 +1340,7 @@ pub const Node = struct {
     /// Leaves a request for the writers. Its body stays where the worker has it; the rest is
     /// copied, since that is gone when this returns.
     fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request) void {
+        later.res.allow_origin = null;
         const job = copy(later, req) catch {
             later.res.status = 500;
             return later.finish();
@@ -1367,6 +1445,8 @@ pub const Node = struct {
         const start_ns: u64 = if (self.options.slow_query_ms > 0 and isSearchPath(req.path)) http.io.monotonicNs() else 0;
         const req_id = self.requestIdOf(res.gpa, req);
         const allow_origin = corsAllowOrigin(self.options.cors_origins, req);
+        // What `--cors-origins` says is all that is said of origins, not the library's own `*`.
+        res.allow_origin = null;
 
         if (req.method == .OPTIONS and self.options.cors_origins.len > 0) {
             res.status = 204;
@@ -1868,7 +1948,7 @@ pub const Node = struct {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
                 const namespace = self.namespaces.get(ns_name) orelse (self.addNamespace(ns_name) catch return);
-                if (namespace.collections.contains(col_name)) return;
+                if (namespace.collections.contains(col_name) or namespace.damaged.contains(col_name)) return;
                 var dir = self.dir.openDir(io, namespace.name, .{}) catch return;
                 defer dir.close(io);
                 dir.deleteTree(io, col_name) catch {};
@@ -2202,7 +2282,9 @@ pub const Call = struct {
         if (!access.root) return error.Forbidden;
     }
 
-    pub const Use = enum { read, search, write, admin };
+    /// `document` and `documents` read what is stored without searching for it, one and all;
+    /// `read` is only what a collection is like.
+    pub const Use = enum { read, document, documents, search, write, admin };
 
     /// Finds a collection for a request that reads or writes it, and counts the request. The
     /// caller releases what it is given.
@@ -2227,6 +2309,9 @@ pub const Call = struct {
             const access = try self.accessLockedHashed(given, hash, ah.namespace, &key, false);
             if (use == .write and access.role == .search) return error.Forbidden;
             if (use == .admin and access.role != .admin) return error.Forbidden;
+            if (use == .document or use == .documents) {
+                if (key) |it| if (!it.mayRead(use == .documents)) return error.Forbidden;
+            }
             const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
             if (!allows(access.collections, name)) return error.Forbidden;
             if (self.scope) |scope| {
@@ -2246,7 +2331,10 @@ pub const Call = struct {
                 }
                 namespace.recordSearch(self.ctx.worker_id);
             }
-            const resolved = namespace.resolve(name) orelse return error.NotFound;
+            const resolved = namespace.resolve(name) orelse {
+                try namespace.checkWhole(name);
+                return error.NotFound;
+            };
             if (room_for) |room| {
                 room.* = std.math.maxInt(u64);
                 if (namespace.max_documents != 0) room.* = namespace.max_documents -| namespace.documents();
@@ -2374,6 +2462,7 @@ pub const Call = struct {
         const access = try self.accessLocked(null);
         if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        try namespace.checkWhole(name);
         if (namespace.collections.contains(name) or namespace.aliases.contains(name)) return error.Exists;
         if (namespace.max_collections != 0 and namespace.collections.count() >= namespace.max_collections) return error.QuotaExceeded;
         var dir = try node.dir.openDir(io, namespace.name, .{});
@@ -2858,7 +2947,22 @@ pub const Call = struct {
             first = false;
             try self.describe(slot.*);
         }
-        try text(self.res, "]}\n");
+        try text(self.res, "]");
+        if (namespace.damaged.count() > 0) {
+            try text(self.res, ",\"unavailable\":[");
+            first = true;
+            var damaged = namespace.damaged.iterator();
+            while (damaged.next()) |one| {
+                if (!allows(access.collections, one.key_ptr.*)) continue;
+                if (!first) try text(self.res, ",");
+                first = false;
+                try text(self.res, "{\"name\":");
+                try string(self.res, one.key_ptr.*);
+                try print(self.res, ",\"error\":\"{s}\"}}", .{@errorName(one.value_ptr.*)});
+            }
+            try text(self.res, "]");
+        }
+        try text(self.res, "}\n");
     }
 
     fn dropCollection(self: *Call, name: []const u8) !void {
@@ -2885,6 +2989,7 @@ pub const Call = struct {
         const access = try self.accessLocked(null);
         if (access.role != .admin or !allows(access.collections, name)) return error.Forbidden;
         const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
+        try namespace.checkWhole(name);
         const removed = namespace.collections.fetchRemove(name) orelse return error.NotFound;
         const entry = removed.value;
         // An alias for it goes with it.
@@ -2988,7 +3093,7 @@ pub const Call = struct {
 
     /// Every document, a page at a time, one a line. `X-Next` is what to ask for after it.
     fn readDocuments(self: *Call, name: []const u8) !void {
-        const entry = try self.enter(name, .read, null);
+        const entry = try self.enter(name, .documents, null);
         defer entry.release();
         var limit: usize = 1000;
         var from: ?search.collection.Cursor = null;
@@ -3015,7 +3120,7 @@ pub const Call = struct {
     }
 
     fn getDocument(self: *Call, name: []const u8, id: []const u8) !void {
-        const entry = try self.enter(name, .read, null);
+        const entry = try self.enter(name, .document, null);
         defer entry.release();
         const found = try entry.collection.get(self.arena, id) orelse return error.NotFound;
         try text(self.res, found);
@@ -3381,6 +3486,16 @@ pub const Call = struct {
         return out;
     }
 
+    /// A filter by itself, saying where it stops being one.
+    fn filterOf(self: *Call, given: []const u8) !search.filter.Expr {
+        var failed_at: usize = 0;
+        return search.filter.parse(self.arena, given, &failed_at) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            self.detail = try std.fmt.allocPrint(self.arena, "The filter stops making sense at character {d}.", .{failed_at + 1});
+            return error.InvalidParameter;
+        };
+    }
+
     fn optionsOf(self: *Call, from: Asked) !search.query.Options {
         const limits = self.node.options;
         if (from.limit > limits.max_limit or from.offset > limits.max_offset or from.typos > 2) {
@@ -3409,12 +3524,7 @@ pub const Call = struct {
             .count = from.count,
         };
         if (from.filter) |filter| if (filter.len > 0) {
-            var failed_at: usize = 0;
-            options.filter = search.filter.parse(self.arena, filter, &failed_at) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                self.detail = try std.fmt.allocPrint(self.arena, "The filter stops making sense at character {d}.", .{failed_at + 1});
-                return error.InvalidParameter;
-            };
+            options.filter = try self.filterOf(filter);
         };
         if (from.sort) |list| options.sort = try sortsOf(self.arena, list);
         if (from.facets) |list| {
@@ -3496,7 +3606,12 @@ pub const Call = struct {
 
         var from = try self.asked();
         if (narrowed.len > 0) {
-            const also = from.filter orelse "";
+            const also = std.mem.trim(u8, from.filter orelse "", &std.ascii.whitespace);
+            // Each has to be a filter by itself before they are put together as text: one that
+            // closes a parenthesis it did not open would otherwise end the scope's own, and
+            // reach past it.
+            _ = try self.filterOf(narrowed);
+            _ = try self.filterOf(also);
             from.filter = if (also.len == 0) narrowed else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ narrowed, also });
         }
         var options = try self.optionsOf(from);
@@ -3732,6 +3847,7 @@ pub const Call = struct {
         if (new) |it| {
             if (!validName(name)) return error.InvalidName;
             if (namespace.collections.contains(name)) return error.Exists;
+            if (namespace.damaged.contains(name)) return error.Unavailable;
             if (!namespace.collections.contains(it.collection) or !allows(access.collections, it.collection)) return error.NotFound;
             // From here on the name is answered by the other collection: one step, and no
             // search sees neither.
@@ -3812,6 +3928,10 @@ pub const Call = struct {
             return text(res, "\n");
         }
         if (std.mem.eql(u8, name, default_namespace)) return error.Forbidden;
+        if (node.namespaces.get(name)) |namespace| if (namespace.damaged.count() > 0) {
+            self.detail = "It has a collection that could not be opened. Move that one's directory away and start the node again to drop the rest.";
+            return error.NotEmpty;
+        };
         const removed = node.namespaces.fetchRemove(name) orelse return error.NotFound;
         // Its keys go with it, and its collections.
         var gone: std.ArrayList([32]u8) = .empty;
@@ -5389,5 +5509,123 @@ test "a vector search is read as the general parser reads it, or left to it" {
         var members = Call.Members{ .raw = number, .at = 0 };
         try std.testing.expectEqual(@as(u32, @bitCast(try std.fmt.parseFloat(f32, number))), @as(u32, @bitCast(members.number().?)));
         try std.testing.expectEqual(number.len, members.at);
+    }
+}
+
+test "a filter cannot reach out of a scoped key's own" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"aarhus\",\"n\":3}\n{\"id\":\"2\",\"name\":\"Main Road\",\"city\":\"odense\",\"n\":9}\n"), &t);
+    try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", "{\"namespace\":\"default\",\"role\":\"search\"}"), &t);
+    const aarhus = try scopedKey(arena, try keyOf(arena, t.body), "{\"filter\":\"city = aarhus\"}");
+    for ([_][]const u8{ "n = 0) OR (n > 0", "n = 0) OR (n > 0) OR (n = 0", ")", "(", "n > 0) OR n > 0 OR (n > 0" }) |bad| {
+        const asked = try std.fmt.allocPrint(arena, "{{\"q\":\"main\",\"filter\":\"{s}\"}}", .{bad});
+        try expectStatus(400, try t.call(.POST, "/v1/collections/streets/search", aarhus, asked), &t);
+        try testing.expect(!t.has("Main Road"));
+    }
+    for ([_][]const u8{ "(n = 0) OR (n > 0)", "", "  ", "city = \\\") OR (\\\" OR n > 0" }) |good| {
+        const asked = try std.fmt.allocPrint(arena, "{{\"q\":\"main\",\"filter\":\"{s}\"}}", .{good});
+        try expectStatus(200, try t.call(.POST, "/v1/collections/streets/search", aarhus, asked), &t);
+        try testing.expect(t.has("Main Street") and !t.has("Main Road"));
+    }
+}
+
+test "a collection that cannot be opened keeps no other from being served, and is not written over" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    const options = Options{ .admin_key = "root-key", .sync = false };
+    {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        for ([_][]const u8{ "good", "hurt", "bare" }) |name| {
+            var buf: [100]u8 = undefined;
+            try expectStatus(201, try t.call(.PUT, try std.fmt.bufPrint(&buf, "/v1/collections/{s}", .{name}), "root-key", streets), &t);
+            try expectStatus(200, try t.call(.POST, try std.fmt.bufPrint(&buf, "/v1/collections/{s}/documents", .{name}), "root-key", "{\"id\":\"1\",\"name\":\"Main\",\"city\":\"a\",\"n\":1}\n"), &t);
+            // A snapshot has it written to a segment first.
+            try expectStatus(200, try t.call(.POST, try std.fmt.bufPrint(&buf, "/v1/collections/{s}/snapshot", .{name}), "root-key", try std.fmt.bufPrint(buf[60..], "{{\"path\":\"{s}\"}}", .{name})), &t);
+        }
+        try expectStatus(200, try t.call(.PUT, "/v1/aliases/pain", "root-key", "{\"collection\":\"hurt\"}"), &t);
+    }
+    // One has lost a segment, one its manifest, and one directory never had anything in it.
+    try tmp.dir.deleteFile(io, "node/default/hurt/1.zseg");
+    try tmp.dir.deleteFile(io, "node/default/bare/MANIFEST");
+    try tmp.dir.createDirPath(io, "node/default/empty");
+
+    for (0..2) |_| {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try expectStatus(200, try t.call(.GET, "/v1/collections/good/search?q=main", "root-key", ""), &t);
+        try testing.expect(t.has("\"found\":1"));
+        try expectStatus(200, try t.call(.GET, "/v1/collections", "root-key", ""), &t);
+        try testing.expect(t.has("\"unavailable\":[") and t.has("{\"name\":\"hurt\"") and t.has("{\"name\":\"bare\"") and !t.has("empty"));
+        for ([_][]const u8{ "/v1/collections/hurt/search?q=main", "/v1/collections/bare/search?q=main", "/v1/collections/pain/search?q=main" }) |target| {
+            try expectStatus(503, try t.call(.GET, target, "root-key", ""), &t);
+            try testing.expect(t.has("unavailable"));
+        }
+        // By no API is there anything made in its place, or taken away.
+        try expectStatus(503, try t.call(.PUT, "/v1/collections/hurt", "root-key", streets), &t);
+        try expectStatus(503, try t.call(.DELETE, "/v1/collections/hurt", "root-key", ""), &t);
+        try expectStatus(503, try t.call(.PUT, "/v1/aliases/hurt", "root-key", "{\"collection\":\"good\"}"), &t);
+        try expectStatus(503, try t.call(.POST, "/collections", "root-key", "{\"name\":\"hurt\",\"fields\":[{\"name\":\"t\",\"type\":\"string\"}]}"), &t);
+        try expectStatus(503, try t.call(.POST, "/indexes", "root-key", "{\"uid\":\"hurt\"}"), &t);
+        try expectStatus(503, try t.call(.POST, "/indexes/hurt/documents", "root-key", "[{\"id\":1}]"), &t);
+        try expectStatus(503, try t.call(.POST, "/operations/snapshot?snapshot_path=all", "root-key", ""), &t);
+        try tmp.dir.access(io, "node/default/hurt/MANIFEST", .{});
+        try tmp.dir.access(io, "node/default/bare/1.zseg", .{});
+        // A name with nothing behind it is free.
+        try expectStatus(404, try t.call(.GET, "/v1/collections/empty", "root-key", ""), &t);
+    }
+
+    // Restored, it is there again, and the alias still leads to it.
+    try search.snapshot.restore(io, tmp.dir, "node/.snapshots/default/hurt", tmp.dir, "node/default/hurt");
+    const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(200, try t.call(.GET, "/v1/collections/pain/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.has("\"found\":1"));
+}
+
+test "what one key reaches of another" {
+    try testing.expect(covers("*", "*") and covers("*", "a,b*") and covers("a*,b", "ab,b,a*,abc*"));
+    try testing.expect(!covers("a*", "*") and !covers("a", "a*") and !covers("a,b", "a,c") and !covers("ab*", "a*"));
+}
+
+test "only the origins that are set are told they may read an answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false, .cors_origins = "https://app.example.com" });
+    defer node.close();
+    var server = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.handler());
+    try server.start();
+    defer server.stop();
+    const stream = try http.io.Stream.connect(http.Address.loopback(server.port));
+    defer stream.close();
+    var buf: [8192]u8 = undefined;
+    // Answered by a worker, and by a writer.
+    for ([_][]const u8{ "GET /v1/collections", "PUT /v1/collections/none" }) |what| {
+        for ([_]struct { []const u8, ?[]const u8 }{
+            .{ "https://evil.example.com", null },
+            .{ "https://app.example.com", "Access-Control-Allow-Origin: https://app.example.com\r\n" },
+        }) |case| {
+            var request_buf: [300]u8 = undefined;
+            try stream.writeAll(try std.fmt.bufPrint(&request_buf, "{s} HTTP/1.1\r\nHost: x\r\nOrigin: {s}\r\nAuthorization: Bearer root-key\r\nContent-Length: 0\r\n\r\n", .{ what, case[0] }));
+            const got = try readAnswer(stream, &buf);
+            try testing.expectEqual(@as(usize, @intFromBool(case[1] != null)), std.mem.count(u8, got, "Access-Control-Allow-Origin"));
+            if (case[1]) |line| try testing.expect(std.mem.indexOf(u8, got, line) != null);
+        }
     }
 }

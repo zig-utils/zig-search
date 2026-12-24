@@ -253,7 +253,9 @@ Key native server capabilities (full route table at the top of [src/server.zig](
 - **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits.
 - **Hashed API keys & offline scoped keys:** `POST /v1/keys` (`search`, `write`, `admin`); mint narrow filter/expiry tokens offline with `ZIG_SEARCH_KEY=<key> zig-search scope --filter 'tenant = 42' --expires-in 3600`.
 - **Atomic aliases & zero-downtime swaps:** `PUT /v1/aliases/live` with `{"collection":"streets-v2"}`.
-- **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"backups/streets-01"}`.
+- **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"streets-01"}` writes `.snapshots/<namespace>/streets-01` in the data directory. With the server stopped, `zig-search restore <snapshot> <collection>` puts it in place of what is there, once it is seen to be whole.
+- **One damaged collection does not stop the rest:** a collection that cannot be opened is logged, answered with `503`, listed under `unavailable` in `GET /v1/collections`, and never written over.
+- **CORS is off until it is asked for:** `serve --cors-origins 'https://app.example.com,https://admin.example.com'` (or `'*'`) says which origins a browser may read answers from. Without it no `Access-Control-Allow-Origin` is sent.
 - **Deadlines, pagination & observability:** `timeout_ms` returns `"partial": true` on timeout; `GET /v1/collections/streets/documents?limit=10000` streams full exports via `X-Next`; `GET /metrics` exposes Prometheus metrics.
 
 ### 4. Vector & Hybrid Search (Memory-Mapped HNSW + RRF)
@@ -338,6 +340,8 @@ curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/
 curl -X POST -H "$K" -H "Content-Type: application/json" localhost:8108/indexes/books/search \
   -d '{"q":"hobbti","filter":"year 1930 TO 1960","facets":["author"],"attributesToHighlight":["title"]}'
 ```
+
+`POST /dumps` and `POST /snapshots` copy every index, with its settings, to `.snapshots/<namespace>/<uid>/<index>` in the data directory (the task's `details.path` says where), and the task is `failed` if any index could not be copied. They are not Meilisearch's own `.dump` files: put an index back with `zig-search restore <data>/<path>/<index> <data>/<namespace>/<index>` while the server is stopped. API keys and tasks are not in them.
 
 Verified live against the official `meilisearch` JS SDK and Stacks' Meilisearch driver in [compat/meilisearch/driver.test.ts](compat/meilisearch/driver.test.ts):
 

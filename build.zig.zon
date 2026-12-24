@@ -20,8 +20,8 @@
             .hash = "zig_bench-0.2.1-FoCM--g7AwBKI7pKOE_UBYMOONDqfGQr-pR8nTpwf7vw",
         },
         .http = .{
-            .url = "https://registry.pantry.dev/zig/packages/zig-http/0.1.1/tarball",
-            .hash = "zig_http-0.1.1-jwO_7XuwAQCDuzbkOn1iX0ztRY48zE4ldGbKd6H29_dr",
+            .url = "https://registry.pantry.dev/zig/packages/zig-http/0.1.2/tarball",
+            .hash = "zig_http-0.1.2-jwO_7Q21AQAyHIvXobS_ZS8YmJZ_EjH2BzcnYqp9v9dB",
         },
     },
 
