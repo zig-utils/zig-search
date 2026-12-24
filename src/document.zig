@@ -61,6 +61,68 @@ pub const Schema = struct {
         };
     }
 
+    /// This schema with what differs between `was` and `now`, and with nothing else changed.
+    /// An API with words for only a part of a schema says that part as it was and as it is
+    /// to be: what it has no words for, or was never told of, stays as it is here.
+    pub fn changed(self: Schema, arena: Allocator, was: Schema, now: Schema) !Schema {
+        const fields = try changedList([]const u8, arena, self.fields, was.fields, now.fields);
+        var text = self.text;
+        if (was.text.split != now.text.split) text.split = now.text.split;
+        if (!std.mem.eql(u8, was.text.separators, now.text.separators)) text.separators = now.text.separators;
+        if (!std.mem.eql(u8, was.text.index_symbols, now.text.index_symbols)) text.index_symbols = now.text.index_symbols;
+        if (was.text.stem != now.text.stem) text.stem = now.text.stem;
+        if (was.text.cjk_bigrams != now.text.cjk_bigrams) text.cjk_bigrams = now.text.cjk_bigrams;
+        return .{
+            .id = if (std.mem.eql(u8, was.id, now.id)) self.id else now.id,
+            // There has to be one.
+            .fields = if (fields.len > 0) fields else now.fields,
+            .columns = try changedList(columns.Spec, arena, self.columns, was.columns, now.columns),
+            .vectors = try changedList(vector.Spec, arena, self.vectors, was.vectors, now.vectors),
+            .text = text,
+        };
+    }
+
+    /// `have` with what differs between `was` and `now`, in the order of `now`. What neither
+    /// of them names comes last.
+    fn changedList(comptime T: type, arena: Allocator, have: []const T, was: []const T, now: []const T) ![]const T {
+        if (was.len == now.len) {
+            for (was, now) |one, other| {
+                if (!sameItem(T, one, other)) break;
+            } else return have;
+        }
+        var out: std.ArrayList(T) = .empty;
+        for (now) |item| {
+            const before = named(T, was, nameOf(T, item));
+            if (before == null or !sameItem(T, before.?, item)) {
+                try out.append(arena, item);
+            } else if (named(T, have, nameOf(T, item))) |kept| try out.append(arena, kept);
+        }
+        for (have) |item| {
+            const name = nameOf(T, item);
+            if (named(T, was, name) == null and named(T, now, name) == null) try out.append(arena, item);
+        }
+        return out.items;
+    }
+
+    fn nameOf(comptime T: type, item: T) []const u8 {
+        return if (T == []const u8) item else item.name;
+    }
+
+    fn named(comptime T: type, list: []const T, name: []const u8) ?T {
+        for (list) |item| if (std.mem.eql(u8, nameOf(T, item), name)) return item;
+        return null;
+    }
+
+    fn sameItem(comptime T: type, a: T, b: T) bool {
+        if (!std.mem.eql(u8, nameOf(T, a), nameOf(T, b))) return false;
+        return switch (T) {
+            []const u8 => true,
+            columns.Spec => a.kind == b.kind,
+            vector.Spec => a.dims == b.dims and a.metric == b.metric and a.quantization == b.quantization and a.m == b.m and a.ef_construction == b.ef_construction,
+            else => comptime unreachable,
+        };
+    }
+
     /// From lists as a person writes them: `name,locality` and `country:keyword,rank:int`.
     pub fn parse(arena: Allocator, id: []const u8, field_list: []const u8, column_list: []const u8) !Schema {
         var names: std.ArrayList([]const u8) = .empty;
@@ -1287,4 +1349,38 @@ test "a document is cut to the fields that are named, however deep they are" {
         const got = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = try shaped(a, whole, "", include, exclude) }, .{});
         try std.testing.expectEqualStrings(one[2], got);
     }
+}
+
+test "a schema takes up what changed in the part of it that an API knows, and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const have = Schema{
+        .id = "sku",
+        .fields = &.{ "title", "body" },
+        .columns = &.{ .{ .name = "kind", .kind = .keyword }, .{ .name = "hidden", .kind = .int } },
+        .vectors = &.{.{ .name = "e", .dims = 2, .quantization = .f32 }},
+        .text = .{ .split = .whitespace, .separators = "_", .stem = .english, .cjk_bigrams = true, .rules = .first },
+    };
+    const was = Schema{ .fields = &.{ "title", "body" }, .columns = &.{ .{ .name = "kind", .kind = .keyword }, .{ .name = "gone", .kind = .int } } };
+
+    // No change is none, whatever `was` does not know.
+    try std.testing.expectEqualDeep(have, try have.changed(arena, was, was));
+
+    var want = have;
+    want.fields = &.{ "body", "tags" };
+    want.columns = &.{ .{ .name = "kind", .kind = .int }, .{ .name = "rank", .kind = .float }, .{ .name = "hidden", .kind = .int } };
+    want.text.separators = "/";
+    try std.testing.expectEqualDeep(want, try have.changed(arena, was, .{
+        .fields = &.{ "body", "tags" },
+        // `gone` is said to be there still, and is not brought back by that.
+        .columns = &.{ .{ .name = "kind", .kind = .int }, .{ .name = "gone", .kind = .int }, .{ .name = "rank", .kind = .float } },
+        .text = .{ .separators = "/" },
+    }));
+
+    // A vector and an id are changed when they are what is named.
+    const other = [_]vector.Spec{.{ .name = "e", .dims = 3 }};
+    const third = try have.changed(arena, was, .{ .id = "id2", .fields = was.fields, .columns = was.columns, .vectors = &other });
+    try std.testing.expectEqualStrings("id2", third.id);
+    try std.testing.expectEqualDeep(@as([]const vector.Spec, &other), third.vectors);
 }

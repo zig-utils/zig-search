@@ -32,6 +32,7 @@ const std = @import("std");
 const http = @import("http");
 const search = @import("search");
 const server = @import("server.zig");
+const typesense = @import("typesense.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -589,6 +590,18 @@ fn keep(node: *Node, namespace: []const u8, directory: []const u8, json: []const
     try writeFile(node, path, json);
 }
 
+/// Writes what this API keeps of `entry` into `directory`, where the collection that takes
+/// its place is being made, and gives a copy for that one. Caller holds `entry.writer`.
+pub fn carry(node: *Node, entry: *Entry, directory: []const u8) !?*Meta {
+    const held = entry.ms.load(.acquire) orelse return null;
+    const json = try std.json.Stringify.valueAlloc(node.gpa, held.declared, .{});
+    defer node.gpa.free(json);
+    const meta = try Meta.create(node.gpa, json);
+    errdefer meta.destroy(node.gpa);
+    try keep(node, entry.namespace, directory, json);
+    return meta;
+}
+
 fn formatIso(buf: *[32]u8, unix_s: i64) []const u8 {
     const z = @divFloor(unix_s, 86400) + 719468;
     const rem = @mod(unix_s, 86400);
@@ -723,30 +736,47 @@ fn declaredOf(arena: Allocator, entry: *const Entry) !Declared {
         return copy;
     }
     // Synthesize a Meilisearch view of a collection created natively or via Typesense.
+    const schema = entry.collection.schema;
     var fields: std.ArrayList([]const u8) = .empty;
-    for (entry.collection.schema.fields) |f| try fields.append(arena, f);
     var cols: std.ArrayList([]const u8) = .empty;
     var disc: std.ArrayList(DiscoveredField) = .empty;
-    for (entry.collection.schema.columns) |c| {
-        try cols.append(arena, c.name);
-        try disc.append(arena, .{
-            .name = c.name,
-            .kind = switch (c.kind) {
-                .int => .int,
-                .float => .float,
-                .keyword => .text,
-                .geo => .geo,
-            },
-        });
+    for (schema.fields) |f| {
+        try fields.append(arena, f);
+        // All fields, `*`, are these too.
+        try disc.append(arena, .{ .name = f, .kind = .text });
     }
+    for (schema.columns) |c| {
+        try cols.append(arena, c.name);
+        const kind: FieldKind = switch (c.kind) {
+            .int => .int,
+            .float => .float,
+            .keyword => .text,
+            .geo => .geo,
+        };
+        for (disc.items) |*one| {
+            if (!eql(u8, one.name, c.name)) continue;
+            one.kind = kind;
+            break;
+        } else try disc.append(arena, .{ .name = c.name, .kind = kind });
+    }
+    const all_locales = [_]LocalizedAttribute{.{ .locales = try arena.dupe([]const u8, &.{schema.text.stem.code()}), .attributePatterns = &star_list }};
     return .{
         .uid = entry.name,
-        .primary_key = entry.collection.schema.id,
+        .primary_key = schema.id,
+        .separator_tokens = try eachByte(arena, schema.text.separators),
+        .non_separator_tokens = try eachByte(arena, schema.text.index_symbols),
+        .localized_attributes = if (schema.text.stem == .none) &.{} else try arena.dupe(LocalizedAttribute, &all_locales),
         .searchable_attributes = if (fields.items.len > 0) fields.items else &star_list,
         .filterable_attributes = cols.items,
         .sortable_attributes = cols.items,
         .discovered = disc.items,
     };
+}
+
+fn eachByte(arena: Allocator, text: []const u8) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, text.len);
+    for (out, 0..) |*slot, i| slot.* = text[i..][0..1];
+    return out;
 }
 
 fn isStar(list: []const []const u8) bool {
@@ -873,7 +903,9 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
     const node = call.node;
     const io = node.io;
     const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
-    const schema = try schemaOf(call.arena, declared);
+    // Only what the settings change: they do not say all of a collection made by another API.
+    const was = try schemaOf(call.arena, try declaredOf(call.arena, entry));
+    const schema = try entry.collection.schema.changed(call.arena, was, try schemaOf(call.arena, declared));
     const meta = try Meta.create(node.gpa, json);
 
     if (sameSchema(schema, entry.collection.schema)) {
@@ -916,6 +948,9 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
         var path_buf: [320]u8 = undefined;
         try writeFile(node, try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ entry.namespace, beside, sidecar }), json);
     }
+    const other = try typesense.carry(node, entry, beside);
+    var other_given = false;
+    errdefer if (!other_given) if (other) |one| one.destroy(node.gpa);
 
     node.lock.lockUncancelable(io);
     defer node.lock.unlock(io);
@@ -943,6 +978,8 @@ fn applyDeclared(call: *Call, entry: *Entry, declared: Declared) !*Entry {
     made_given = true;
     fresh.ms.store(meta, .release);
     meta_given = true;
+    fresh.ts.store(other, .release);
+    other_given = true;
     entry.aside = aside_path;
     entry.dropped.store(true, .release);
     // Caller holds a ref on `entry` and releases it; give caller a ref on `fresh` too?

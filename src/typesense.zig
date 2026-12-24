@@ -27,6 +27,7 @@ const std = @import("std");
 const http = @import("http");
 const search = @import("search");
 const server = @import("server.zig");
+const meilisearch = @import("meilisearch.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -450,6 +451,18 @@ fn keep(node: *Node, namespace: []const u8, directory: []const u8, json: []const
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ namespace, directory, sidecar });
     try writeFile(node, path, json);
+}
+
+/// Writes what this API keeps of `entry` into `directory`, where the collection that takes
+/// its place is being made, and gives a copy for that one. Caller holds `entry.writer`.
+pub fn carry(node: *Node, entry: *Entry, directory: []const u8) !?*Meta {
+    const held = entry.ts.load(.acquire) orelse return null;
+    const json = try std.json.Stringify.valueAlloc(node.gpa, held.declared, .{});
+    defer node.gpa.free(json);
+    const meta = try Meta.create(node.gpa, json);
+    errdefer meta.destroy(node.gpa);
+    try keep(node, entry.namespace, directory, json);
+    return meta;
 }
 
 pub fn handles(first: []const u8) bool {
@@ -1866,8 +1879,7 @@ fn sameSchema(a: search.collection.Schema, b: search.collection.Schema) bool {
 /// Adds and drops fields, and says which sets a collection reads. A change to what is
 /// indexed makes the collection again from its own documents, beside the one being
 /// searched, and puts it in its place in one step. The sets alone are only written beside
-/// it: a declaration does not say all of a collection made by the node's own API (its
-/// vectors, its `id`, how its text is split), so one made again from it would lose that.
+/// it. See `rebuildEntry` for what stays.
 fn patchCollection(call: *Call, name: []const u8) !void {
     const node = call.node;
     const io = node.io;
@@ -1934,8 +1946,14 @@ fn keepDeclared(call: *Call, entry: *Entry, declared: Declared) !void {
 fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
     const node = call.node;
     const io = node.io;
-    const schema = try schemaOf(call.arena, declared);
-    if (sameSchema(schema, entry.collection.schema)) return keepDeclared(call, entry, declared);
+    // Only what the declaration changes: it does not say all of a collection made by the
+    // node's own API, nor what another API has changed since.
+    const have = entry.collection.schema;
+    const was = try schemaOf(call.arena, try declaredOf(call.arena, entry));
+    var schema = try have.changed(call.arena, was, try schemaOf(call.arena, declared));
+    // One language is for every field, so a field that is added does not bring another.
+    if (was.text.stem == .none and have.text.stem != .none) schema.text.stem = have.text.stem;
+    if (sameSchema(schema, have)) return keepDeclared(call, entry, declared);
 
     const json = try std.json.Stringify.valueAlloc(call.arena, declared, .{});
     const meta = try Meta.create(node.gpa, json);
@@ -1970,6 +1988,9 @@ fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
         var path_buf: [320]u8 = undefined;
         try writeFile(node, try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ entry.namespace, beside, sidecar }), json);
     }
+    const other = try meilisearch.carry(node, entry, beside);
+    var other_given = false;
+    errdefer if (!other_given) if (other) |one| one.destroy(node.gpa);
 
     // The exchange: the old one is put aside, the new one takes the name.
     node.lock.lockUncancelable(io);
@@ -1999,6 +2020,8 @@ fn rebuildEntry(call: *Call, entry: *Entry, declared: Declared) !void {
     made_given = true;
     fresh.ts.store(meta, .release);
     meta_given = true;
+    fresh.ms.store(other, .release);
+    other_given = true;
     entry.aside = aside_path;
     entry.dropped.store(true, .release);
     // The node's own hold on the old one; this request still has its own.
