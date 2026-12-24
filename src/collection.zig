@@ -3286,10 +3286,10 @@ fn keyOfResolved(rs: ResolvedSort, column: ?*const columns.Column, doc: u32, sco
         },
         .distance => |it| {
             const point = column.?.geo(doc) orelse return .{ .missing = true };
-            const key = columns.floatKey(columns.metresFrom(rs.lat1_rad, rs.cos_lat1, rs.lng1_deg, point));
-            return .{ .number = if (it.descending) columns.invertSortKey(.float, key) else key };
+            return .{ .number = it.key(columns.metresFrom(rs.lat1_rad, rs.cos_lat1, rs.lng1_deg, point)) };
         },
         .cases => |it| return .{ .number = it.key(doc) },
+        .random => |it| return .{ .number = it.key(doc) },
     }
 }
 
@@ -3340,14 +3340,14 @@ fn gatherCandidates(arena: Allocator, views: []const View, results: []const quer
         if (result.docs.len == 0) continue;
         for (view_cols, sorts) |*cslot, by| {
             cslot.* = switch (by) {
-                .relevance, .relevance_by, .cases => null,
+                .relevance, .relevance_by, .cases, .random => null,
                 .column => |it| view.segment.column(it.name),
                 .distance => |it| view.segment.column(it.column),
             };
         }
-        // The filters in an order are of one segment.
+        // The filters in an order are of one segment, and so is what is random.
         for (resolved, try query.SortBy.prepared(arena, sorts, view.segment, options.filter_lists)) |*slot, by| {
-            if (by == .cases) slot.by = by;
+            if (by == .cases or by == .random) slot.by = by;
         }
         for (result.docs, result.scores) |doc, score| {
             const keys = all_keys[cursor * sorts.len ..][0..sorts.len];

@@ -3195,6 +3195,8 @@ pub const Call = struct {
     held: ?struct { entry: *Entry, documents: u64 } = null,
     /// Whether the request came by the Typesense API, whose errors are written its way.
     as_typesense: bool = false,
+    /// Whether asking the same again is to give another answer, which is then not kept.
+    never_same: bool = false,
     /// Whether the request came by the Meilisearch API, whose errors are written its way.
     as_meilisearch: bool = false,
     /// The key one search of a multi-search brings, in the place of the request's.

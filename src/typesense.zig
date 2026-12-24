@@ -4106,6 +4106,34 @@ fn nearest(entry: *Entry, arena: Allocator, q: []const u8, vq: VectorQuery, opti
     return .{ .hits = hits.items, .found = found.found, .found_exact = found.found_exact, .partial = found.partial, .groups = found.groups, .found_groups = found.found_groups, .facets = found.facets, .total_docs = total_docs };
 }
 
+/// `48.85, 2.34, precision: 2 km`: where a sort by distance measures from, and how closely.
+const Around = struct {
+    from: [2]f64,
+    within: f64 = 0,
+    step: f64 = 0,
+
+    const Wrong = error{ Syntax, Unit, NotPositive };
+
+    fn parse(inside: []const u8) Wrong!Around {
+        var parts = std.mem.splitScalar(u8, inside, ',');
+        var self = Around{ .from = undefined };
+        for (&self.from) |*slot| {
+            slot.* = std.fmt.parseFloat(f64, std.mem.trim(u8, parts.next() orelse "", " ")) catch return error.Syntax;
+        }
+        const last = std.mem.trim(u8, parts.next() orelse return self, " ");
+        if (parts.next() != null) return error.Syntax;
+        const colon = std.mem.indexOfScalar(u8, last, ':') orelse return error.Syntax;
+        const what = std.mem.trim(u8, last[0..colon], " ");
+        const slot = if (eql(u8, what, "exclude_radius")) &self.within else if (eql(u8, what, "precision")) &self.step else return error.Syntax;
+        const given = std.mem.trim(u8, last[colon + 1 ..], " ");
+        const unit: f64 = if (std.mem.endsWith(u8, given, "km")) 1000 else if (std.mem.endsWith(u8, given, "mi")) 1609.344 else return error.Unit;
+        const count = std.fmt.parseFloat(f64, std.mem.trim(u8, given[0 .. given.len - 2], " ")) catch return error.Syntax;
+        if (!std.math.isFinite(count) or count * unit < 1) return error.NotPositive;
+        slot.* = count * unit;
+        return self;
+    }
+};
+
 /// The filters of `_eval(...)` and what each is worth: one filter, worth 1, or a list of them
 /// as `[(brand:nike):3, (brand:puma):2]`, of which the first that a document passes counts.
 fn evalCases(arena: Allocator, declared: Declared, given: []const u8, trouble: *Trouble) ![]const search.query.SortBy.Case {
@@ -4451,6 +4479,15 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 try sorts.append(arena, .relevance);
                 continue;
             }
+            if (eql(u8, name, "_rand") or (std.mem.startsWith(u8, name, "_rand(") and std.mem.endsWith(u8, name, ")"))) {
+                const seed = std.mem.trim(u8, name["_rand".len..], "() ");
+                if (seed.len == 0) call.never_same = true;
+                try sorts.append(arena, .{ .random = .{
+                    .descending = descending,
+                    .seed = if (seed.len == 0) http.io.monotonicNs() else std.fmt.parseInt(u32, seed, 10) catch return problem(trouble, arena, 400, "Only positive integer seed value is allowed.", .{}),
+                } });
+                continue;
+            }
             // The order a search by vector has anyway.
             if (sp.vector_query != null and (eql(u8, name, "_vector_distance") or std.mem.startsWith(u8, name, "_vector_distance(") or eql(u8, name, "_vector_query"))) {
                 if (descending) return problem(trouble, arena, 400, "Sorting by `_vector_distance` can only be ascending.", .{});
@@ -4473,14 +4510,16 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             };
             if (std.mem.indexOfScalar(u8, name, '(')) |open| {
                 const close = std.mem.indexOfScalar(u8, name, ')') orelse return problem(trouble, arena, 400, "Parameter `sort_by` is malformed.", .{});
-                var coords = std.mem.tokenizeAny(u8, name[open + 1 .. close], ", ");
-                const lat = std.fmt.parseFloat(f64, coords.next() orelse "") catch return problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name[0..open]});
-                const lng = std.fmt.parseFloat(f64, coords.next() orelse "") catch return problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name[0..open]});
+                const around = Around.parse(name[open + 1 .. close]) catch |err| return switch (err) {
+                    error.Syntax => problem(trouble, arena, 400, "Bad syntax for geopoint sorting field `{s}`", .{name[0..open]}),
+                    error.Unit => problem(trouble, arena, 400, "Sort field's parameter unit must be either `km` or `mi`.", .{}),
+                    error.NotPositive => problem(trouble, arena, 400, "Sort field's parameter must be a positive number.", .{}),
+                };
                 name = name[0..open];
                 const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
                 if (field.kind() != .geo) return problem(trouble, arena, 400, "Field `{s}` is not a geopoint.", .{name});
-                try sorts.append(arena, .{ .distance = .{ .column = name, .from = .{ lat, lng }, .descending = descending } });
-                if (from_point == null) from_point = .{ .name = name, .point = .{ lat, lng } };
+                try sorts.append(arena, .{ .distance = .{ .column = name, .from = around.from, .descending = descending, .within = around.within, .step = around.step } });
+                if (from_point == null) from_point = .{ .name = name, .point = around.from };
                 continue;
             }
             const field = fieldLookup(meta_ptr, declared, name) orelse return problem(trouble, arena, 404, "Could not find a field named `{s}` in the schema for sorting.", .{name});
@@ -5257,8 +5296,9 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
         }
     }
     const start = buf.items.len;
+    call.never_same = false;
     if (try run(call, entry, params, buf, trouble, extras)) {
-        if (use_cache) entry.cache.put(node, hash, question.items, generation, buf.items[start..]);
+        if (use_cache and !call.never_same) entry.cache.put(node, hash, question.items, generation, buf.items[start..]);
     }
 }
 
@@ -5641,6 +5681,8 @@ const UnionSort = struct {
     name: []const u8,
     kind: enum { text_match, distance, field },
     descending: bool,
+    /// Of a distance: see `Around`.
+    around: ?Around = null,
 };
 
 const UnionHit = struct {
@@ -5678,6 +5720,7 @@ fn unionSorts(arena: Allocator, sort_by: []const u8) ![]const UnionSort {
             .name = name,
             .kind = if (eql(u8, name, "_text_match")) .text_match else if (open != null) .distance else .field,
             .descending = std.ascii.eqlIgnoreCase(direction, "desc"),
+            .around = if (open) |at_open| Around.parse(std.mem.trimEnd(u8, whole[at_open + 1 ..], " )")) catch null else null,
         });
     }
     return made.items;
@@ -5690,7 +5733,11 @@ fn unionKey(hit: Value, sort: UnionSort) ?Value {
         .text_match => return hit.object.get("text_match"),
         .distance => {
             const distances = hit.object.get("geo_distance_meters") orelse return null;
-            return if (distances == .object) distances.object.get(sort.name) else null;
+            const far = if (distances == .object) distances.object.get(sort.name) orelse return null else return null;
+            const around = sort.around orelse return far;
+            const metres = unionNumber(far) orelse return far;
+            const by = search.query.SortBy.Distance{ .column = sort.name, .from = around.from, .within = around.within, .step = around.step };
+            return .{ .float = by.counted(metres) };
         },
         .field => {
             const document = hit.object.get("document") orelse return null;
@@ -7226,5 +7273,89 @@ test "Typesense: a changed field leaves what the Meilisearch API keeps of a coll
         try testing.expect(n.b.t.has("\"stopWords\":[\"the\"]") and n.b.t.has("\"synonyms\":{\"lamp\":[\"lantern\"]}"));
         try n.described(&server.NativeBench.kept);
         try n.reopen();
+    }
+}
+
+test "Typesense: sorts by chance, and by distance with a radius and a precision" {
+    var b: server.Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Ids = struct {
+        fn of(a: Allocator, bench: *server.Bench, asked: []const u8) ![]const u8 {
+            errdefer std.debug.print("{s}\n{s}\n", .{ asked, bench.t.body });
+            try bench.ask(200, .GET, try std.mem.concat(a, u8, &.{ "/collections/p/documents/search?q=*&", asked }), "");
+            const got = try std.json.parseFromSliceLeaky(Value, a, bench.t.body, .{});
+            var ids: std.ArrayList(u8) = .empty;
+            for (got.object.get("hits").?.array.items, 0..) |hit, i| {
+                if (i > 0) try ids.append(a, ',');
+                try ids.appendSlice(a, hit.object.get("document").?.object.get("id").?.string);
+            }
+            return ids.items;
+        }
+    };
+    try b.ask(201, .POST, "/collections", "{\"name\":\"p\",\"fields\":[{\"name\":\"at\",\"type\":\"geopoint\"},{\"name\":\"n\",\"type\":\"int32\"}]}");
+    // About 0, 1.1, 2.2, 3.3 and 11 km north of (50, 10), in two segments.
+    try b.ask(200, .POST, "/collections/p/documents/import",
+        \\{"id":"0","at":[50,10],"n":1}
+        \\{"id":"1","at":[50.01,10],"n":5}
+        \\{"id":"2","at":[50.02,10],"n":3}
+    );
+    try b.node.namespaces.get("default").?.collections.get("p").?.collection.flush();
+    try b.ask(200, .POST, "/collections/p/documents/import",
+        \\{"id":"3","at":[50.03,10],"n":4}
+        \\{"id":"4","at":[50.1,10],"n":2}
+    );
+    const from = "sort_by=at(50,10";
+    for ([_][2][]const u8{
+        .{ "):asc", "0,1,2,3,4" },
+        // Those within 3 km are all as near as can be.
+        .{ ",exclude_radius:%203%20km):asc,n:desc", "1,2,0,3,4" },
+        .{ ",exclude_radius:%203km):asc,n:asc", "0,2,1,3,4" },
+        .{ ",%20exclude_radius:2mi):desc,n:asc", "4,3,0,2,1" },
+        // 0; 1.1 to 4; 11 to 12.
+        .{ ",%20precision:%204%20km):asc,n:asc", "0,2,3,1,4" },
+        .{ ",%20precision:%204%20km):desc,n:desc", "4,1,3,2,0" },
+        .{ ",%20precision:%204%20km):asc,n:asc&per_page=2&page=2", "3,1" },
+    }) |case| try testing.expectEqualStrings(case[1], try Ids.of(arena, &b, try std.mem.concat(arena, u8, &.{ from, case[0] })));
+    // How far each is, is not rounded in what is shown.
+    try testing.expect(b.t.has("\"geo_distance_meters\":{\"at\":3336}"));
+
+    // The same seed gives the same order, of which a page is a part, and `desc` its end first.
+    const whole = try Ids.of(arena, &b, "sort_by=_rand(42):asc");
+    try testing.expectEqual(@as(usize, 9), whole.len);
+    for ("01234") |id| try testing.expect(std.mem.indexOfScalar(u8, whole, id) != null);
+    try testing.expectEqualStrings(whole, try Ids.of(arena, &b, "sort_by=_rand(42):asc&use_cache=false"));
+    try testing.expectEqualStrings(whole[4..7], try Ids.of(arena, &b, "sort_by=_rand(42):asc&per_page=2&page=2"));
+    const down = try arena.dupe(u8, try Ids.of(arena, &b, "sort_by=_rand(42):desc"));
+    std.mem.reverse(u8, down);
+    try testing.expectEqualStrings(whole, down);
+    var orders: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..20) |seed| try orders.put(arena, try Ids.of(arena, &b, try std.fmt.allocPrint(arena, "sort_by=_rand({d}):asc", .{seed})), {});
+    try testing.expect(orders.count() > 10);
+    // With no seed, each search has an order of its own and none is kept to be given again.
+    orders.clearRetainingCapacity();
+    for (0..20) |_| try orders.put(arena, try Ids.of(arena, &b, "sort_by=_rand():asc"), {});
+    try testing.expect(orders.count() > 10);
+    // It decides between those that are otherwise equal.
+    const near = try Ids.of(arena, &b, "sort_by=at(50,10,exclude_radius:%205km):asc,_rand(7):asc");
+    try testing.expect(std.mem.endsWith(u8, near, ",4"));
+
+    for ([_][]const u8{
+        "_rand(-1):asc",                  "_rand(x):asc",                "_rand(4294967296):asc",
+        "at(50,10,exclude_radius:3):asc", "at(50,10,precision:0km):asc", "at(50,10,precision:-2km):asc",
+        "at(50,10,precision):asc",        "at(50,10,around:2km):asc",    "at(50,10,precision:2km,precision:3km):asc",
+        "at(50):asc",
+    }) |wrong| try b.ask(400, .GET, try std.mem.concat(arena, u8, &.{ "/collections/p/documents/search?q=*&sort_by=", wrong }), "");
+
+    // Two searches put together go by the same rounding.
+    try b.ask(200, .POST, "/multi_search", "{\"union\":true,\"searches\":[{\"collection\":\"p\",\"q\":\"*\",\"filter_by\":\"id:[1,2]\",\"sort_by\":\"at(50,10,precision: 4km):asc,n:asc\"},{\"collection\":\"p\",\"q\":\"*\",\"filter_by\":\"id:[0,3]\",\"sort_by\":\"at(50,10,precision: 4km):asc,n:asc\"}]}");
+    var last: usize = 0;
+    for ([_][]const u8{ "\"id\":\"0\"", "\"id\":\"2\"", "\"id\":\"3\"", "\"id\":\"1\"" }) |id| {
+        const at = std.mem.indexOf(u8, b.t.body, id) orelse return error.TestUnexpectedResult;
+        try testing.expect(at >= last);
+        last = at;
     }
 }

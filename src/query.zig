@@ -31,9 +31,50 @@ pub const SortBy = union(enum) {
     relevance_by: u8,
     column: struct { name: []const u8, descending: bool = false },
     /// How far the document's point in a geo column is from a point, nearest first.
-    distance: struct { column: []const u8, from: [2]f64, descending: bool = false },
+    distance: Distance,
+    /// In no order, and in the same one for the same seed for as long as nothing is written
+    /// and no segments are merged.
+    random: Random,
     /// By the number of the first of these filters that a document passes, or 0.
     cases: Cases,
+
+    pub const Distance = struct {
+        column: []const u8,
+        from: [2]f64,
+        descending: bool = false,
+        /// Nearer than this many metres is as near as can be: the next sort decides.
+        within: f64 = 0,
+        /// Distances are rounded up to a multiple of this many metres, and those that are
+        /// then the same are left to the next sort.
+        step: f64 = 0,
+
+        /// Whether the order is another than by how far each document is.
+        pub fn coarse(self: Distance) bool {
+            return self.within > 0 or self.step > 0;
+        }
+
+        pub fn key(self: Distance, metres: f64) u64 {
+            const raw = columns.floatKey(self.counted(metres));
+            return if (self.descending) columns.invertSortKey(.float, raw) else raw;
+        }
+
+        pub fn counted(self: Distance, metres: f64) f64 {
+            const far = if (metres < self.within) 0 else metres;
+            return if (self.step > 0) @ceil(far / self.step) * self.step else far;
+        }
+    };
+
+    pub const Random = struct {
+        seed: u64,
+        descending: bool = false,
+        /// What tells one segment's documents from another's. See `prepared`.
+        salt: u64 = 0,
+
+        pub fn key(self: Random, doc: u32) u64 {
+            const up = std.hash.int(self.seed ^ std.hash.int(self.salt +% doc));
+            return if (self.descending) ~up else up;
+        }
+    };
 
     pub const Cases = struct {
         list: []const Case,
@@ -63,13 +104,16 @@ pub const SortBy = union(enum) {
         return .{ .cases = .{ .list = list } };
     }
 
-    /// The same sorts, with the filters in them made ready for `index`.
+    /// The same sorts, with what in them is of one segment made ready for `index`.
     pub fn prepared(arena: Allocator, sorts: []const SortBy, index: *const Segment, most_lists: usize) (Error || Allocator.Error)![]const SortBy {
         for (sorts) |by| {
-            if (by == .cases) break;
+            if (by == .cases or by == .random) break;
         } else return sorts;
         const own = try arena.dupe(SortBy, sorts);
-        for (own) |*by| if (by.* == .cases) {
+        for (own) |*by| if (by.* == .random) {
+            const end = index.data[index.data.len -| 256..];
+            by.random.salt = std.hash.Wyhash.hash(index.data.len, end);
+        } else if (by.* == .cases) {
             const ready = try arena.alloc(?segment.Allow, by.cases.list.len);
             for (ready, by.cases.list) |*slot, case| {
                 const made = try arena.create(filter_mod.Filter);
@@ -283,7 +327,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     const sort_columns = try arena.alloc(?*const columns.Column, options.sort.len);
     for (options.sort, sort_columns) |by, *slot| {
         slot.* = switch (by) {
-            .relevance, .relevance_by, .cases => null,
+            .relevance, .relevance_by, .cases, .random => null,
             .column => |it| column: {
                 const column = index.column(it.name) orelse return error.UnknownColumn;
                 if (column.kind == .geo) return error.WrongType;
@@ -1134,9 +1178,9 @@ fn readInOrder(
     const from = column orelse return null;
     if (from.buckets == 0) return null;
     switch (by) {
-        .relevance, .relevance_by, .cases => return null,
+        .relevance, .relevance_by, .cases, .random => return null,
         .column => if (from.kind == .keyword) return null,
-        .distance => |it| if (it.descending) return null,
+        .distance => |it| if (it.descending or it.coarse()) return null,
     }
     // A filter that names few documents is quicker from its own lists.
     if (allow) |it| {
@@ -1162,7 +1206,7 @@ fn readInOrder(
     for (buckets, 0..) |*slot, at| {
         const bucket: u32 = @intCast(at);
         slot.* = .{ .at = bucket, .least = switch (by) {
-            .relevance, .relevance_by, .cases => unreachable,
+            .relevance, .relevance_by, .cases, .random => unreachable,
             .column => |it| least: {
                 const ends: [2]u64 = if (from.kind == .int) ends: {
                     const ints = from.bucketInts(bucket);
@@ -1425,7 +1469,7 @@ fn readInOrder(
             }
             try docs.append(arena, doc);
             const key: u64 = switch (by) {
-                .relevance, .relevance_by, .cases => unreachable,
+                .relevance, .relevance_by, .cases, .random => unreachable,
                 .column => |it| if (it.descending) ~from.sortKey(doc) else from.sortKey(doc),
                 .distance => columns.floatKey(columns.metresFrom(lat1_rad, cos_lat1, lng1_deg, from.geo(doc).?)),
             };
@@ -1487,10 +1531,10 @@ fn sortKey(by: SortBy, column: ?*const columns.Column, doc: u32, score: Score, r
         .distance => |it| {
             const point = column.?.geo(doc) orelse return missing;
             const lat1 = it.from[0] * std.math.rad_per_deg;
-            const key = columns.floatKey(columns.metresFrom(lat1, @cos(lat1), it.from[1], point));
-            return if (it.descending) columns.invertSortKey(.float, key) else key;
+            return it.key(columns.metresFrom(lat1, @cos(lat1), it.from[1], point));
         },
         .cases => |it| return it.key(doc),
+        .random => |it| return it.key(doc),
     }
 }
 
@@ -1509,8 +1553,10 @@ fn groupKey(arena: Allocator, column: *const columns.Column, doc: u32, key: *std
 }
 
 const SortPrep = struct {
-    kind: enum { int_dense, column, distance, cases, relevance },
+    kind: enum { int_dense, column, distance, cases, random, relevance },
     cases: SortBy.Cases = undefined,
+    random: SortBy.Random = undefined,
+    far: SortBy.Distance = undefined,
     column: ?*const columns.Column = null,
     descending: bool = false,
     width: u8 = 0,
@@ -1523,6 +1569,7 @@ const SortPrep = struct {
         return switch (by) {
             .relevance, .relevance_by => .{ .kind = .relevance },
             .cases => |it| .{ .kind = .cases, .cases = it },
+            .random => |it| .{ .kind = .random, .random = it },
             .column => |it| blk: {
                 const col = column.?;
                 if (col.kind == .int and col.present.len == 0) {
@@ -1534,6 +1581,7 @@ const SortPrep = struct {
                 const lat1 = it.from[0] * std.math.rad_per_deg;
                 break :blk .{
                     .kind = .distance,
+                    .far = it,
                     .column = column.?,
                     .descending = it.descending,
                     .lat1_rad = lat1,
@@ -1560,10 +1608,10 @@ const SortPrep = struct {
             },
             .distance => blk: {
                 const point = self.column.?.geo(doc) orelse break :blk missing;
-                const k = columns.floatKey(columns.metresFrom(self.lat1_rad, self.cos_lat1, self.lng1_deg, point));
-                break :blk if (self.descending) columns.invertSortKey(.float, k) else k;
+                break :blk self.far.key(columns.metresFrom(self.lat1_rad, self.cos_lat1, self.lng1_deg, point));
             },
             .cases => self.cases.key(doc),
+            .random => self.random.key(doc),
             .relevance => unreachable,
         };
     }
@@ -1633,10 +1681,11 @@ const TopKVisitor = struct {
             },
             .distance => blk: {
                 const point = self.prep.column.?.geo(doc) orelse break :blk .{ .key = 0, .missing = true, .doc = doc };
-                const raw = columns.floatKey(columns.metresFrom(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_deg, point));
-                break :blk .{ .key = if (self.prep.descending) columns.invertSortKey(.float, raw) else raw, .missing = false, .doc = doc };
+                const metres = columns.metresFrom(self.prep.lat1_rad, self.prep.cos_lat1, self.prep.lng1_deg, point);
+                break :blk .{ .key = self.prep.far.key(metres), .missing = false, .doc = doc };
             },
             .cases => .{ .key = self.prep.cases.key(doc), .missing = false, .doc = doc },
+            .random => .{ .key = self.prep.random.key(doc), .missing = false, .doc = doc },
             .relevance => unreachable,
         };
     }

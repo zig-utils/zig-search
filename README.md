@@ -334,7 +334,8 @@ STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/types
 - `text_match` preserves Typesense ordering semantics without mirroring Typesense's exact integer encoding.
 - `num_typos` and `prefix` may be lists with a value for each field of `query_by`; a list of another length is a `400`, as it is there.
 - A field with `store: false` is left out of every answer and export, but is still kept in the data directory: do not count on it to keep a secret from someone with the files.
-- Not implemented on Typesense routes: `_rand` in `sort_by`, `exclude_radius` and `precision` of a distance, and pre-v30 synonym/override routes.
+- `_rand(seed)` in `sort_by` gives the same order for the same seed for as long as the collection's segments stay the same: a write or a merge may change it. Without a seed every search has another order, and none is answered from the cache.
+- Not implemented on Typesense routes: the pre-v30 synonym/override routes.
 - Dropping a collection also drops aliases pointing to it. Keys created through the Typesense API are stored verbatim in `node.json` (as Typesense does) so client-signed scoped keys can be verified; native API keys are stored as SHA-256 hashes.
 
 </details>
