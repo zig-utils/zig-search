@@ -6659,6 +6659,57 @@ test "a write that waits does not keep the worker from its searches" {
     try testing.expect(std.mem.indexOf(u8, try readAnswer(asking, &buf), "\"found\":2") != null);
 }
 
+test "a server that stops answers the write it has taken, and the next one has it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var tester = Tester.init(node);
+    defer tester.deinit();
+    try expectStatus(201, try tester.call(.PUT, "/v1/collections/streets", "root-key", streets), &tester);
+    {
+        var server = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.handler());
+        try server.start();
+        var stopped = false;
+        defer if (!stopped) server.stop();
+        const writing = try http.io.Stream.connect(http.Address.loopback(server.port));
+        defer writing.close();
+        const entry = node.namespaces.get(default_namespace).?.collections.get("streets").?;
+        entry.writer.lockUncancelable(testing.io);
+        var held = true;
+        defer if (held) entry.writer.unlock(testing.io);
+        const doc = "{\"id\":\"1\",\"name\":\"Main Road\",\"city\":\"Odense\",\"n\":4}";
+        try writing.writeAll("POST /v1/collections/streets/documents HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer root-key\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{doc.len}) ++ "\r\n\r\n" ++ doc);
+        // Until a writer has it, and waits for the collection.
+        const taken = for (0..2000) |_| {
+            node.writers.mutex.lock();
+            const busy = std.mem.indexOfNone(u64, node.writers.active_lanes, &.{0}) != null;
+            node.writers.mutex.unlock();
+            if (busy) break true;
+            http.io.sleepMs(1);
+        } else false;
+        try testing.expect(taken);
+
+        const stopping = try std.Thread.spawn(.{}, http.Server.stop, .{&server});
+        stopped = true;
+        http.io.sleepMs(50);
+        entry.writer.unlock(testing.io);
+        held = false;
+        var buf: [8192]u8 = undefined;
+        const answer = readAnswer(writing, &buf);
+        stopping.join();
+        try testing.expect(std.mem.indexOf(u8, try answer, "\"put\":1") != null);
+    }
+    node.close();
+    node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    tester.node = node;
+    // What is open can be searched from the first request on.
+    try expectStatus(200, try tester.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &tester);
+    try testing.expect(tester.has("\"found\":1"));
+    // And while it is, no other process gets as far as listening.
+    try testing.expectError(error.CollectionInUse, Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false }));
+}
+
 test "queued writes on one held collection do not starve writes to another collection" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
