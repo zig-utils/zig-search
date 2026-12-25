@@ -4829,7 +4829,9 @@ const SearchExecution = struct {
 fn executeSearch(call: *Call, uid: []const u8, req: SearchReq, override_limit: ?usize, override_offset: ?usize) !SearchExecution {
     const entry = call.enter(uid, .search, null) catch |err| return noIndex(call, uid, err);
     defer entry.release();
-    return executeSearchEntry(call, entry, uid, req, override_limit, override_offset);
+    const exec = try executeSearchEntry(call, entry, uid, req, override_limit, override_offset);
+    try call.countSearch(entry);
+    return exec;
 }
 
 /// A search by vector, or by vector and words together.
@@ -5436,7 +5438,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
         hash = std.hash.Wyhash.hash(@backingInt(call.req.method), question);
         if (try entry.cache.getInto(node.io, call.res.gpa, &call.res.body, hash, question, generation)) {
             node.metrics.recordCacheHit(call.ctx.worker_id);
-            return;
+            return call.countSearch(entry);
         }
     }
     const req = if (call.req.method == .GET) try parseSearchReqFromQuery(call) else blk: {
@@ -5454,6 +5456,7 @@ fn searchOne(call: *Call, uid: []const u8) !void {
     try call.res.body.ensureUnusedCapacity(call.res.gpa, body_est);
     try writeSearchResponse(call, &call.res.body, null, req, exec);
     if (use_cache and !exec.result.partial) entry.cache.put(node, hash, question, generation, call.res.body.items);
+    try call.countSearch(entry);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -5765,9 +5768,10 @@ fn similarSearch(call: *Call, uid: []const u8) !void {
     }
     try server.text(call.res, "],\"id\":");
     try server.string(call.res, doc_id);
-    return server.print(call.res, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}}}", .{
+    try server.print(call.res, ",\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}}}", .{
         elapsed_ms, limit, offset, total_other,
     });
+    try call.countSearch(entry);
 }
 
 fn multiSearch(call: *Call) !void {
@@ -5787,6 +5791,7 @@ fn multiSearch(call: *Call) !void {
 
     const fed_val = parsed.object.get("federation");
     const is_federated = fed_val != null and fed_val.? != .null;
+    call.in_parts = true;
 
     if (!is_federated) {
         var out: std.ArrayList(u8) = .empty;
@@ -5801,7 +5806,8 @@ fn multiSearch(call: *Call) !void {
             try writeSearchResponse(call, &out, uid_val.string, req, exec);
         }
         try out.appendSlice(call.arena, "]}");
-        return server.text(call.res, out.items);
+        try server.text(call.res, out.items);
+        return call.countParts();
     }
 
     // Federated multi-search: merge hits across queries sorted by ranking score.
@@ -5905,7 +5911,8 @@ fn multiSearch(call: *Call) !void {
     try out.print(call.arena, "],\"processingTimeMs\":{d},\"limit\":{d},\"offset\":{d},\"estimatedTotalHits\":{d}}}", .{
         elapsed_ms, fed_limit, fed_offset, total_est,
     });
-    return server.text(call.res, out.items);
+    try server.text(call.res, out.items);
+    call.countParts();
 }
 
 // ---- API Keys & HS256 JWT Tenant Tokens ----

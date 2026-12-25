@@ -5305,7 +5305,7 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
         hash = std.hash.Wyhash.hash(7, question.items);
         if (try entry.cache.getInto(node.io, call.arena, buf, hash, question.items, generation)) {
             node.metrics.recordCacheHit(call.ctx.worker_id);
-            return;
+            return call.countSearch(entry);
         }
     }
     const start = buf.items.len;
@@ -5313,6 +5313,7 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     if (try run(call, entry, params, buf, trouble, extras)) {
         if (use_cache and !call.never_same) entry.cache.put(node, hash, question.items, generation, buf.items[start..]);
     }
+    try call.countSearch(entry);
 }
 
 /// A distance as Typesense says it: that of `ip` is one less the product, where ours is the
@@ -5363,6 +5364,7 @@ fn multiSearch(call: *Call) !void {
         const own = if (one == .object) one.object.get(key_param) else null;
         if (own == null or own.? != .string) return error.Unauthorized;
     };
+    call.in_parts = true;
     if (parsed.object.get("union")) |together| {
         if (together == .bool and together.bool) return unionOf(call, searches.?.array.items, parsed.object);
     }
@@ -5386,6 +5388,7 @@ fn multiSearch(call: *Call) !void {
     }
     try buf.appendSlice(call.arena, "]}");
     try server.text(call.res, buf.items);
+    call.countParts();
 }
 
 // ---- Analytics rules and events ----
@@ -5952,6 +5955,7 @@ fn unionOf(call: *Call, searches: []const Value, body: std.json.ObjectMap) !void
         out_of, page, cut, (http.io.monotonicNs() - started) / std.time.ns_per_ms, asked.items,
     });
     try server.text(call.res, made.items);
+    call.countParts();
 }
 
 // ---- Aliases ----

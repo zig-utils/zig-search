@@ -240,11 +240,13 @@ pub fn covers(outer: []const u8, inner: []const u8) bool {
 }
 
 pub const Namespace = struct {
-    const SearchShard = struct { count: Counter = .init(0) };
-
     /// What there still is of a namespace, when it is dropped, for those at work in one of its
     /// collections. Every entry holds a count of it.
     pub const Life = struct {
+        const SearchShard = struct { count: Counter = .init(0) };
+
+        /// Searches that were answered. See `Call.countSearch`.
+        search_shards: [Metrics.num_shards]SearchShard align(128) = @splat(.{}),
         refs: std.atomic.Value(u32) = .init(1),
         /// Set before the snapshots of a dropped namespace are taken away. Who makes one looks
         /// here after it is made: either it was there to be taken away, or its maker does it.
@@ -257,6 +259,10 @@ pub const Namespace = struct {
 
         pub fn release(self: *Life, gpa: Allocator) void {
             if (self.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(self);
+        }
+
+        inline fn recordSearch(self: *Life, worker_id: usize) void {
+            add(&self.search_shards[worker_id & (Metrics.num_shards - 1)].count, 1);
         }
     };
 
@@ -272,7 +278,6 @@ pub const Namespace = struct {
     /// without them; their names are not free, so that nothing is written over what is left.
     damaged: std.StringHashMapUnmanaged(anyerror) = .empty,
     bucket: Bucket = .{},
-    search_shards: [Metrics.num_shards]SearchShard align(128) = @splat(.{}),
     documents_put: Counter = .init(0),
     documents_deleted: Counter = .init(0),
     bytes_in: Counter = .init(0),
@@ -284,13 +289,9 @@ pub const Namespace = struct {
     /// Tasks made through the Meilisearch API.
     meili: ?*meilisearch.Extras = null,
 
-    pub inline fn recordSearch(self: *Namespace, worker_id: usize) void {
-        add(&self.search_shards[worker_id & (Metrics.num_shards - 1)].count, 1);
-    }
-
     pub fn totalSearches(self: *const Namespace) u64 {
         var sum: u64 = 0;
-        for (&self.search_shards) |*s| sum += s.count.load(.monotonic);
+        for (&self.life.search_shards) |*s| sum += s.count.load(.monotonic);
         return sum;
     }
 
@@ -3300,6 +3301,10 @@ pub const Call = struct {
     /// the task it is.
     granted: ?Access = null,
     later: ?struct { task: u64, again: bool } = null,
+    /// Whether the searches of this request are parts of one answer, and those answered so
+    /// far. See `countSearch`.
+    in_parts: bool = false,
+    parts: std.ArrayList(*Namespace.Life) = .empty,
     /// Whether the request came by the Meilisearch API, whose errors are written its way.
     as_meilisearch: bool = false,
     /// The key one search of a multi-search brings, in the place of the request's.
@@ -3684,7 +3689,23 @@ pub const Call = struct {
         return room;
     }
 
+    /// Counts a search for its namespace, now that there is an answer to it: a host may bill
+    /// by the count, and a search that failed is not to be paid for. When it is one of many in
+    /// a request, it waits until the whole of that is answered. The entry is still held.
+    pub fn countSearch(self: *Call, entry: *Entry) !void {
+        if (!self.in_parts) return entry.life.recordSearch(self.ctx.worker_id);
+        try self.parts.ensureUnusedCapacity(self.arena, 1);
+        self.parts.appendAssumeCapacity(entry.life.retain());
+    }
+
+    /// Counts the searches of a request that has many, now that it is answered.
+    pub fn countParts(self: *Call) void {
+        for (self.parts.items) |life| life.recordSearch(self.ctx.worker_id);
+    }
+
     fn letGo(self: *Call) void {
+        for (self.parts.items) |life| life.release(self.node.gpa);
+        self.parts = .empty;
         const held = self.held orelse return;
         self.held = null;
         _ = held.entry.reserved.fetchSub(held.documents, .acq_rel);
@@ -3743,7 +3764,6 @@ pub const Call = struct {
                         return error.RateLimited;
                     }
                 }
-                namespace.recordSearch(self.ctx.worker_id);
             }
             const resolved = namespace.resolve(name) orelse {
                 try namespace.checkWhole(name);
@@ -5052,7 +5072,6 @@ pub const Call = struct {
 
     fn searchCollection(self: *Call, name: []const u8) !void {
         const node = self.node;
-        const res = self.res;
         const started = http.io.monotonicNs();
 
         // Optional linearizable ReadIndex consistency check when Raft is enabled (`?consistency=linearizable`).
@@ -5067,7 +5086,13 @@ pub const Call = struct {
 
         const entry = try self.enter(name, .search, null);
         defer entry.release();
+        try self.searchEntry(entry, linearizable, started);
+        try self.countSearch(entry);
+    }
 
+    fn searchEntry(self: *Call, entry: *Entry, linearizable: bool, started: u64) !void {
+        const node = self.node;
+        const res = self.res;
         // The same question of an unchanged collection has the same answer.
         const use_cache = node.options.cache_bytes > 0 and !linearizable;
         const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
@@ -6148,6 +6173,75 @@ test "a namespace that is dropped takes its snapshots and dumps along" {
         try testing.expect(!Look.there(tmp.dir, "node/.snapshots/acme"));
         try expectStatus(404, try t.call(.GET, "/v1/namespaces/acme", "root-key", ""), &t);
     }
+}
+
+test "only searches that were answered are counted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    const Count = struct {
+        fn expect(want: u64, tester: *Tester) !void {
+            const got = tester.node.namespaces.get(default_namespace).?.totalSearches();
+            if (got == want) return;
+            std.debug.print("{d} searches counted, not {d}, after: {s}\n", .{ got, want, tester.body });
+            return error.TestUnexpectedCount;
+        }
+    };
+
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/streets", "root-key", streets), &t);
+    try expectStatus(200, try t.call(.POST, "/v1/collections/streets/documents", "root-key", "{\"id\":\"1\",\"name\":\"Main Street\",\"city\":\"Aarhus\",\"n\":3}"), &t);
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try Count.expect(1, &t);
+    // An answer that was kept is an answer.
+    try expectStatus(200, try t.call(.GET, "/v1/collections/streets/search?q=main", "root-key", ""), &t);
+    try testing.expect(t.cached);
+    try Count.expect(2, &t);
+    try expectStatus(404, try t.call(.GET, "/v1/collections/nowhere/search?q=main", "root-key", ""), &t);
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/search?q=main&fields=nothing", "root-key", ""), &t);
+    try expectStatus(400, try t.call(.GET, "/v1/collections/streets/search?q=main&filter=n%20%3E", "root-key", ""), &t);
+    try expectStatus(400, try t.call(.POST, "/v1/collections/streets/search", "root-key", "{"), &t);
+    try Count.expect(2, &t);
+
+    // Typesense: each search of a multi-search is answered by itself, and a union as a whole.
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", "{\"name\":\"films\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"}]}"), &t);
+    try expectStatus(201, try t.call(.POST, "/collections/films/documents", "root-key", "{\"id\":\"1\",\"title\":\"Stalker\"}"), &t);
+    try expectStatus(200, try t.call(.GET, "/collections/films/documents/search?q=stalker&query_by=title", "root-key", ""), &t);
+    try Count.expect(3, &t);
+    try expectStatus(404, try t.call(.GET, "/collections/nowhere/documents/search?q=stalker&query_by=title", "root-key", ""), &t);
+    try testing.expectEqual(@as(u16, 404), try t.call(.GET, "/collections/films/documents/search?q=stalker&query_by=nothing", "root-key", ""));
+    try Count.expect(3, &t);
+    const good = "{\"collection\":\"films\",\"q\":\"stalker\",\"query_by\":\"title\"}";
+    const bad = "{\"collection\":\"nowhere\",\"q\":\"stalker\",\"query_by\":\"title\"}";
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key", "{\"searches\":[" ++ good ++ "," ++ bad ++ "," ++ good ++ "]}"), &t);
+    try Count.expect(5, &t);
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key", "{\"union\":true,\"searches\":[" ++ good ++ "," ++ bad ++ "]}"), &t);
+    try testing.expect(t.has("\"code\":404"));
+    try Count.expect(5, &t);
+    try expectStatus(200, try t.call(.POST, "/multi_search", "root-key", "{\"union\":true,\"searches\":[" ++ good ++ "," ++ good ++ "]}"), &t);
+    try Count.expect(7, &t);
+
+    // Meilisearch: a multi-search is answered as a whole.
+    try expectStatus(202, try t.call(.POST, "/indexes", "root-key", "{\"uid\":\"books\",\"primaryKey\":\"id\"}"), &t);
+    try expectStatus(202, try t.call(.POST, "/indexes/books/documents", "root-key", "[{\"id\":1,\"title\":\"Roadside Picnic\"}]"), &t);
+    for (0..2) |_| try expectStatus(200, try t.call(.POST, "/indexes/books/search", "root-key", "{\"q\":\"picnic\"}"), &t);
+    try Count.expect(9, &t);
+    try expectStatus(404, try t.call(.POST, "/indexes/nowhere/search", "root-key", "{\"q\":\"picnic\"}"), &t);
+    try expectStatus(400, try t.call(.POST, "/indexes/books/search", "root-key", "{\"q\":\"picnic\",\"filter\":\"title = \"}"), &t);
+    try expectStatus(400, try t.call(.POST, "/indexes/books/similar", "root-key", "{\"id\":1}"), &t);
+    try Count.expect(9, &t);
+    try expectStatus(404, try t.call(.POST, "/multi-search", "root-key", "{\"queries\":[{\"indexUid\":\"books\",\"q\":\"picnic\"},{\"indexUid\":\"nowhere\",\"q\":\"\"}]}"), &t);
+    try expectStatus(404, try t.call(.POST, "/multi-search", "root-key", "{\"federation\":{},\"queries\":[{\"indexUid\":\"books\",\"q\":\"picnic\"},{\"indexUid\":\"nowhere\",\"q\":\"\"}]}"), &t);
+    try Count.expect(9, &t);
+    for ([_][]const u8{ "", "\"federation\":{}," }) |how| {
+        var buf: [256]u8 = undefined;
+        try expectStatus(200, try t.call(.POST, "/multi-search", "root-key", try std.fmt.bufPrint(&buf, "{{{s}\"queries\":[{{\"indexUid\":\"books\",\"q\":\"picnic\"}},{{\"indexUid\":\"books\",\"q\":\"road\"}}]}}", .{how})), &t);
+    }
+    try Count.expect(13, &t);
+    try expectStatus(200, try t.call(.GET, "/v1/namespaces/default", "root-key", ""), &t);
+    try testing.expect(t.has("\"searches\":13"));
 }
 
 fn readAnswer(stream: http.io.Stream, buf: []u8) ![]const u8 {
