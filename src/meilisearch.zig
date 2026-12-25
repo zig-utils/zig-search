@@ -654,6 +654,8 @@ pub const Queue = struct {
         index: ?[]const u8 = null,
         /// What the key has to be for.
         role: server.Role = .admin,
+        /// Whether it is for the node's own key alone.
+        root: bool = false,
 
         /// Null for one that is no task, and for one that is refused as it stands.
         fn of(call: *Call, path: []const []const u8) ?Asked {
@@ -662,8 +664,8 @@ pub const Queue = struct {
             const what = path[0];
             if (path.len == 1 and method == .POST) {
                 if (eql(u8, what, "swap-indexes")) return .{ .kind = "indexSwap" };
-                if (eql(u8, what, "dumps")) return .{ .kind = "dumpCreation" };
-                if (eql(u8, what, "snapshots")) return .{ .kind = "snapshotCreation" };
+                if (eql(u8, what, "dumps")) return .{ .kind = "dumpCreation", .root = true };
+                if (eql(u8, what, "snapshots")) return .{ .kind = "snapshotCreation", .root = true };
             }
             if (!eql(u8, what, "indexes")) return null;
             if (path.len == 1) {
@@ -710,6 +712,7 @@ pub const Queue = struct {
         for (self.jobs.items) |job| {
             if (job.forgotten or !eql(u8, job.namespace, namespace.name)) continue;
             if (@backingInt(access.role) < @backingInt(asked.role)) return error.Forbidden;
+            if (asked.root and !access.root) return refuseCopy(call);
             if (asked.index) |uid| if (!server.allows(access.collections, uid)) return error.Forbidden;
             server.add(&namespace.bytes_in, call.req.body.len);
             return true;
@@ -5521,10 +5524,18 @@ fn createSnapshot(call: *Call) !void {
     return copyIndexes(call, "snapshot", "snapshotCreation");
 }
 
+fn refuseCopy(call: *Call) anyerror {
+    return refuse(call, error.Forbidden, "invalid_api_key", "Only the master key makes dumps and snapshots.", .{});
+}
+
 /// Snapshots every index of the namespace under `.snapshots/<namespace>/<uid>/<index>`, each
 /// with its settings, and records the task. The task has failed if any index is not in it,
 /// and nothing of it is left then. `zig-search restore` puts an index back while the node is
 /// stopped. Keys and tasks are the node's, and are not in it.
+///
+/// Only the node's own key makes one, as with the other two APIs. No limit of a namespace
+/// takes them in, so whoever could make them could fill the drive that all namespaces share;
+/// and they are of use only to who can reach the data directory.
 fn copyIndexes(call: *Call, prefix: []const u8, kind: []const u8) !void {
     const started_ns = http.io.monotonicNs();
     const node = call.node;
@@ -5534,8 +5545,7 @@ fn copyIndexes(call: *Call, prefix: []const u8, kind: []const u8) !void {
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
         const access = try call.accessLocked(null);
-        // It is of every index, so it is for a key that reaches them all.
-        if (access.role != .admin or !server.covers(access.collections, "*")) return error.Forbidden;
+        if (!access.root) return refuseCopy(call);
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         break :blk try call.arena.dupe(u8, access.namespace);
     };
@@ -6457,7 +6467,12 @@ test "Meilisearch: a tenant's filter holds, an empty one deletes nothing, and a 
         try expectStatus(404, try t.call(.GET, try std.fmt.allocPrint(arena, "/keys/{s}", .{everything.get("uid").?.string}), books_admin, ""), &t);
         try expectStatus(409, try t.call(.POST, "/keys", books_admin, try std.fmt.allocPrint(arena, "{{\"actions\":[\"search\"],\"indexes\":[\"books\"],\"uid\":\"{s}\"}}", .{everything.get("uid").?.string})), &t);
         try expectStatus(403, try t.call(.POST, "/swap-indexes", books_admin, "[{\"indexes\":[\"books\",\"films\"]}]"), &t);
-        try expectStatus(403, try t.call(.POST, "/dumps", books_admin, ""), &t);
+        // Dumps and snapshots take room that no limit counts: no key but the node's makes them.
+        for ([_][]const u8{ "/dumps", "/snapshots" }) |path| {
+            for ([_][]const u8{ books_admin, everything.get("key").?.string }) |one| try expectStatus(403, try t.call(.POST, path, one, ""), &t);
+            try testing.expect(t.has("Only the master key"));
+        }
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "node/.snapshots", .{}));
 
         // Deletes.
         for ([_][]const u8{ "\"\"", "\"  \"", "null", "[]", "[[]]", "[\"\",[\" \"]]" }) |empty| {
@@ -6818,6 +6833,11 @@ test "a write that makes a large index again is answered before it is done, and 
     // One that is no write is not put off, nor one that is refused as it stands.
     try b.ask(400, .POST, "/indexes", "{");
     try server.expectStatus(401, try b.t.call(.POST, "/indexes/books/documents", "no-key", "[]"), &b.t);
+    try b.ask(201, .POST, "/v1/keys", "{\"role\":\"admin\"}");
+    var key: [51]u8 = undefined;
+    @memcpy(&key, b.t.body[std.mem.indexOf(u8, b.t.body, "\"key\":\"").? + 7 ..][0..key.len]);
+    try server.expectStatus(403, try b.t.call(.POST, "/dumps", &key, ""), &b.t);
+    try testing.expectEqual(@as(usize, 7), try p.files());
 
     p.pause(false);
     b.node.meili_queue.settle();
