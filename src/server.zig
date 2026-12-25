@@ -3248,6 +3248,7 @@ pub const Node = struct {
         entry.collection.misfits.forget();
         var batch = entry.collection.beginBatch();
         batch.room = room;
+        batch.addressed = true;
         defer batch.end();
         var lines = std.mem.splitScalar(u8, body, '\n');
         var number: usize = 0;
@@ -3266,7 +3267,7 @@ pub const Node = struct {
                     continue;
                 },
                 // Of the document alone, and so the same wherever it is put.
-                error.NoId, error.NotAnObject, error.TooDeep, error.RecordTooLong => {},
+                error.NoId, error.UnaddressableId, error.NotAnObject, error.TooDeep, error.RecordTooLong => {},
                 else => if (strict) return err,
             }
             out.failed += 1;
@@ -3855,6 +3856,11 @@ pub const Call = struct {
     /// The schema a request for a new collection describes, or why it is none.
     fn schemaOf(arena: Allocator, new: NewCollection, detail: *?[]const u8) !search.collection.Schema {
         if (new.fields.len == 0 or new.id.len == 0) return error.InvalidBody;
+        for (new.fields, 0..) |field, at| for (new.fields[0..at]) |earlier| {
+            if (!std.mem.eql(u8, earlier, field)) continue;
+            detail.* = try std.fmt.allocPrint(arena, "The field `{s}` is named twice.", .{field});
+            return error.InvalidBody;
+        };
         const specs = try arena.alloc(search.columns.Spec, new.columns.len);
         for (specs, new.columns, 0..) |*spec, column, at| {
             const kind = std.meta.stringToEnum(search.columns.Kind, column.type) orelse {
@@ -8218,6 +8224,38 @@ test "vector and hybrid searches by HTTP: facets, groups, limits and what is mis
     }) |body| try b.ask(400, .POST, url, body);
     try b.ask(400, .GET, url ++ "?q=red&fitler=n%20%3E%201", "");
     try testing.expect(b.t.has("`fitler`"));
+}
+
+test "a document that no address could name is refused by every API, and so is a field named twice" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(400, .PUT, "/v1/collections/n", "{\"fields\":[\"t\",\"u\",\"t\"]}");
+    try testing.expect(b.t.has("The field `t` is named twice."));
+    try b.ask(201, .PUT, "/v1/collections/n", "{\"fields\":[\"t\",\"u\"]}");
+    // The others of the request are put, and `...` is a name like any other.
+    try b.ask(200, .POST, "/v1/collections/n/documents", "{\"id\":\"..\",\"t\":\"a\"}\n{\"id\":\".\",\"t\":\"a\"}\n{\"id\":\"\\u002e.\",\"t\":\"a\"}\n{\"id\":\"...\",\"t\":\"a\"}");
+    try testing.expect(b.t.has("\"put\":1") and b.t.has("\"failed\":3") and b.t.has("{\"line\":1,\"error\":\"UnaddressableId\"}"));
+    try b.ask(200, .GET, "/v1/collections/n/documents/...", "");
+
+    try b.ask(201, .POST, "/collections", "{\"name\":\"y\",\"fields\":[{\"name\":\"t\",\"type\":\"string\"}]}");
+    for ([_][]const u8{ "create", "upsert", "emplace" }) |action| {
+        var url: [96]u8 = undefined;
+        try b.ask(400, .POST, try std.fmt.bufPrint(&url, "/collections/y/documents?action={s}", .{action}), "{\"id\":\"..\",\"t\":\"a\"}");
+        try b.ask(200, .POST, try std.fmt.bufPrint(&url, "/collections/y/documents/import?action={s}", .{action}), "{\"id\":\"..\",\"t\":\"a\"}\n{\"id\":\"1\",\"t\":\"a\"}");
+        try testing.expect(b.t.has("The `id` cannot be `.` or `..`") and std.mem.count(u8, b.t.body, "\"success\":false") >= 1);
+    }
+    try b.ask(200, .GET, "/collections/y", "");
+    try testing.expect(b.t.has("\"num_documents\":1"));
+
+    // By the Meilisearch API one such document fails the whole task, as one with no id does.
+    for ([_][]const u8{ "[{\"id\":\"1\",\"t\":\"a\"},{\"id\":\"..\",\"t\":\"a\"}]", "{\"id\":\".\",\"t\":\"a\"}" }) |body| {
+        try b.ask(202, .POST, "/indexes/m/documents?primaryKey=id", body);
+        try b.ask(200, .GET, "/tasks?limit=1", "");
+        try testing.expect(b.t.has("\"status\":\"failed\"") and b.t.has("invalid_document_id"));
+    }
+    try b.ask(200, .GET, "/indexes/m/documents", "");
+    try testing.expect(b.t.has("\"total\":0"));
 }
 
 test "values that do not fit their column are told of" {

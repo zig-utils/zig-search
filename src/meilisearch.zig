@@ -2800,6 +2800,7 @@ fn addDocumentsFast(call: *Call, uid: []const u8, pk_param: ?[]const u8, started
                                 if (p.pos - val_start <= 2) return false; // empty string id
                                 has_pk = true;
                                 const inner = p.s[val_start + 1 .. p.pos - 1];
+                                if (!search.document.addressable(inner)) return false;
                                 if (std.mem.indexOfScalar(u8, inner, '\\') == null) pk_slice = inner;
                             } else if (vc == '-' or (vc >= '0' and vc <= '9')) {
                                 if (fkind != .int) return false;
@@ -3037,6 +3038,15 @@ fn addOrUpdateDocuments(call: *Call, uid: []const u8, partial_merge: bool) !void
             });
             return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
         };
+        if (!search.document.addressable(id)) {
+            const details = try std.fmt.allocPrint(call.arena, "{{\"receivedDocuments\":{d},\"indexedDocuments\":0}}", .{docs_slice.len});
+            const task_uid = try recordNsTask(call, uid, "documentAdditionOrUpdate", details, now_s, started_ns, .{
+                .code = "invalid_document_id",
+                .message = "Document identifier cannot be `.` or `..`: no address can name such a document.",
+                .err_type = "invalid_request",
+            });
+            return writeEnqueuedTask(call, task_uid, uid, "documentAdditionOrUpdate", now_s);
+        }
         valid_ids.appendAssumeCapacity(id);
         doc_count += 1;
     }

@@ -1071,6 +1071,9 @@ pub const Collection = struct {
         /// How many more documents there may be: with none left only those that take the
         /// place of another are put, and the rest are `error.QuotaExceeded`.
         room: u64 = std.math.maxInt(u64),
+        /// Whether `put` refuses a document whose id cannot be written in an address, with
+        /// `error.UnaddressableId`: see `document.addressable`.
+        addressed: bool = false,
 
         /// How long searches may be kept waiting, about.
         const hold_ns = 4 * std.time.ns_per_ms;
@@ -1101,6 +1104,7 @@ pub const Collection = struct {
             _ = col.scratch.reset(.retain_capacity);
             const line = std.mem.trim(u8, json, " \t\r\n");
             const id = try document.validateId(col.scratch.allocator(), col.schema, line) orelse return error.NoId;
+            if (self.addressed and !document.addressable(id)) return error.UnaddressableId;
             try self.putChecked(id, line);
         }
 

@@ -257,6 +257,7 @@ fn flushBufferedHits(node: *Node, namespace_name: []const u8, items: []const Pen
         const sa = scratch.allocator();
         var wrote_any = false;
         for (group) |hit| {
+            if (!search.document.addressable(hit.norm_q)) continue;
             var count: i64 = hit.delta;
             if (dest_entry.collection.get(sa, hit.norm_q) catch null) |existing| {
                 if (std.json.parseFromSliceLeaky(Value, sa, existing, .{}) catch null) |val| {
@@ -1159,7 +1160,7 @@ fn readyFast(declared: Declared, line: []const u8) ?Ready {
         p.ws();
         if (eql(u8, key, "id")) {
             const given = p.plainString() orelse return null;
-            if (given.len == 0) return null;
+            if (given.len == 0 or !search.document.addressable(given)) return null;
             id = given;
         } else {
             var matched = false;
@@ -1207,7 +1208,10 @@ fn ready(arena: Allocator, entry: *Entry, declared: Declared, line: []const u8, 
     if (object.get("id")) |given| {
         if (given != .string) return refusal(arena, 400, "Document's `id` field should be a string.", .{});
         if (given.string.len == 0) return refusal(arena, 400, "The `id` should not be empty.", .{});
-        if (id == null) id = given.string;
+        if (id == null) {
+            if (!search.document.addressable(given.string)) return refusal(arena, 400, "The `id` cannot be `.` or `..`: no address can name such a document.", .{});
+            id = given.string;
+        }
     } else if (id == null) {
         if (action == .update) return refusal(arena, 400, "For update, the `id` key must be provided.", .{});
         var random: [8]u8 = undefined;
@@ -5642,6 +5646,8 @@ fn analyticsEvents(call: *Call) !void {
 }
 
 fn recordQueryHit(call: *Call, dest_name: []const u8, raw_q: []const u8, delta: i64) !void {
+    // A query is the id of its document.
+    if (!search.document.addressable(raw_q)) return;
     const a = call.arena;
     const entry = call.enter(dest_name, .write, null) catch return;
     defer entry.release();

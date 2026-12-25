@@ -1022,6 +1022,13 @@ const Quick = struct {
     }
 };
 
+/// Whether an id can be the last part of an address. `.` and `..` cannot, also written as
+/// `%2e`: browsers and most HTTP clients take them for this directory and the one above, so
+/// that deleting the document `..` would ask for its whole collection to be deleted.
+pub fn addressable(id: []const u8) bool {
+    return !std.mem.eql(u8, id, ".") and !std.mem.eql(u8, id, "..");
+}
+
 fn idText(scratch: Allocator, maybe_value: ?std.json.Value) Allocator.Error!?[]const u8 {
     const value = maybe_value orelse return null;
     return switch (value) {
