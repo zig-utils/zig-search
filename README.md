@@ -250,7 +250,9 @@ curl -X POST -H "$K" localhost:8108/v1/collections/streets/search \
   -d '{"q":"main st","limit":5,"filter":"country = dk","sort":"-population","facets":"country","count":true}'
 ```
 
-A search takes `q`, `fields` (which to search, with commas between), `prefix`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `limit`, `offset`, `count`, `bm25`, `infix`, `drop_words`, `split_join`, `explain` and `timeout_ms`; with a POST also `field_weights`, `vector` and `hybrid`.
+A search takes `q`, `fields` (which to search, with commas between), `prefix`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `limit`, `offset`, `count`, `bm25`, `infix`, `drop_words`, `split_join`, `explain`, `highlight` and `timeout_ms`; with a POST also `field_weights`, `vector` and `hybrid`.
+
+`highlight=name,city` (or `*`, for the fields searched) gives each hit a `highlight` with a `snippet` of every field that has a word that was found, and the `matched_tokens`. The words are between `<mark>` and `</mark>`, or `highlight_start` and `highlight_end`. The rest of the text is as it was stored: escape it before it is shown as HTML.
 
 Key native server capabilities (full route table at the top of [src/server.zig](src/server.zig)):
 

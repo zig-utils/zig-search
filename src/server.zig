@@ -4890,6 +4890,11 @@ pub const Call = struct {
         explain: bool = false,
         field_weights: []const f32 = &.{},
         timeout_ms: ?u64 = null,
+        /// The fields to show the words that were found in, with commas between; `*` for those
+        /// searched.
+        highlight: ?[]const u8 = null,
+        highlight_start: []const u8 = "<mark>",
+        highlight_end: []const u8 = "</mark>",
         vector: ?AskedVector = null,
         hybrid: ?AskedHybrid = null,
     };
@@ -5178,6 +5183,12 @@ pub const Call = struct {
                 out.split_join = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "timeout_ms")) {
                 out.timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "highlight")) {
+                out.highlight = value;
+            } else if (std.mem.eql(u8, param.key, "highlight_start")) {
+                out.highlight_start = value;
+            } else if (std.mem.eql(u8, param.key, "highlight_end")) {
+                out.highlight_end = value;
             } else if (std.mem.eql(u8, param.key, "field_weights") or std.mem.eql(u8, param.key, "vector") or std.mem.eql(u8, param.key, "hybrid")) {
                 self.detail = try std.fmt.allocPrint(self.arena, "`{s}` goes with a POST, as JSON.", .{param.key});
                 return error.InvalidParameter;
@@ -5331,14 +5342,9 @@ pub const Call = struct {
             from.filter = if (also.len == 0) narrowed else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ narrowed, also });
         }
         var options = try self.optionsOf(from);
-        for (options.search.fields) |wanted| {
-            for (entry.collection.schema.fields) |known| {
-                if (std.mem.eql(u8, wanted, known)) break;
-            } else {
-                self.detail = try std.fmt.allocPrint(self.arena, "There is no field `{s}`.", .{wanted});
-                return error.InvalidParameter;
-            }
-        }
+        try self.areFields(entry, options.search.fields);
+        const shown = try self.highlighted(entry, from, options.search.fields);
+        var scratch = typesense.Marks.Scratch{};
         const timeout = @min(from.timeout_ms orelse node.options.search_timeout_ms, node.options.max_search_timeout_ms);
         var throttled = ThrottledDeadline{ .deadline = .{ .at_ns = started +| timeout *| std.time.ns_per_ms } };
         options.deadline = .{ .context = &throttled, .expired = ThrottledDeadline.expired };
@@ -5366,12 +5372,14 @@ pub const Call = struct {
                 var size: usize = 0;
                 for (hres.hits) |hit| size += hit.document.len + 72;
                 try res.body.ensureUnusedCapacity(res.gpa, size);
+                const marks = try self.marksOf(entry, from, options.search, shown, true);
                 for (hres.hits, 0..) |hit, at| {
                     if (at > 0) try text(res, ",");
                     try text(res, "{\"document\":");
                     try text(res, hit.document);
                     try print(res, ",\"hybrid_score\":{d:.6}", .{hit.score});
                     if (hit.vector_distance) |d| try print(res, ",\"vector_distance\":{d:.6}", .{d});
+                    if (marks) |*it| try it.show(res.gpa, &res.body, hit.document, &scratch);
                     try text(res, "}");
                 }
                 try text(res, "]");
@@ -5415,6 +5423,10 @@ pub const Call = struct {
 
         const result = try entry.collection.find(self.arena, from.q, options);
 
+        const typos = for (result.hits) |hit| {
+            if (hit.score.typos > 0) break true;
+        } else false;
+        const marks = try self.marksOf(entry, from, options.search, shown, typos);
         var body_est: usize = 128;
         for (result.hits) |hit| body_est += hit.document.len + 96;
         try res.body.ensureUnusedCapacity(res.gpa, body_est);
@@ -5437,6 +5449,7 @@ pub const Call = struct {
             try text(res, ",\"inexact\":");
             try appendU64(res.gpa, &res.body, hit.score.inexact);
             try text(res, "}");
+            if (marks) |*it| try it.show(res.gpa, &res.body, hit.document, &scratch);
             if (from.explain) {
                 if (try search.document.idOf(self.arena, entry.collection.schema, hit.document)) |doc_id| {
                     if (try entry.collection.explain(self.arena, from.q, doc_id, options.search)) |exp| {
@@ -5468,6 +5481,33 @@ pub const Call = struct {
         var timing_buf: [64]u8 = undefined;
         const timing = std.fmt.bufPrint(&timing_buf, "Server-Timing: search;dur={d}.{d:0>3}", .{ us / 1000, us % 1000 }) catch "";
         if (timing.len > 0) try res.addHeader(try self.arena.dupe(u8, timing));
+    }
+
+    fn areFields(self: *Call, entry: *Entry, names: []const []const u8) !void {
+        for (names) |wanted| {
+            for (entry.collection.schema.fields) |known| {
+                if (std.mem.eql(u8, wanted, known)) break;
+            } else {
+                self.detail = try std.fmt.allocPrint(self.arena, "There is no field `{s}`.", .{wanted});
+                return error.InvalidParameter;
+            }
+        }
+    }
+
+    /// The fields to show what was found in: none when the search does not ask for it.
+    fn highlighted(self: *Call, entry: *Entry, from: Asked, searched: []const []const u8) ![]const []const u8 {
+        const list = std.mem.trim(u8, from.highlight orelse return &.{}, " ");
+        if (std.mem.eql(u8, list, "*")) return if (searched.len > 0) searched else entry.collection.schema.fields;
+        var names: std.ArrayList([]const u8) = .empty;
+        var parts = std.mem.tokenizeAny(u8, list, ", ");
+        while (parts.next()) |name| try names.append(self.arena, name);
+        try self.areFields(entry, names.items);
+        return names.items;
+    }
+
+    fn marksOf(self: *Call, entry: *Entry, from: Asked, options: search.segment.SearchOptions, shown: []const []const u8, typos: bool) !?typesense.Marks {
+        if (shown.len == 0) return null;
+        return try typesense.Marks.plain(self.arena, from.q, entry.collection.schema.text, options, typos, shown, from.highlight_start, from.highlight_end);
     }
 
     fn writeGroups(res: *http.Response, options: search.query.Options, found: usize, groups: []const search.query.Group) !void {
@@ -8546,6 +8586,35 @@ test "a key is used from where it is for and from nowhere else, by every API and
         b.t.from = "203.0.114.5";
         try expectStatus(403, try b.t.call(.GET, "/indexes/c/search?q=word", token, ""), &b.t);
     }
+}
+
+test "a search shows the words it found, where that is asked for" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/c", "{\"fields\":[\"title\",\"tags\",\"body\"],\"vectors\":[{\"name\":\"e\",\"dims\":2}]}");
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"title\":\"Seven Samurai\",\"tags\":[\"drama\",\"samurai film\"],\"body\":\"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty samurai a b c d e f g h i j k l\",\"e\":[1,0]}\n{\"id\":\"2\",\"title\":\"A \\\"samurai\\\" sword\"}");
+    const url = "/v1/collections/c/search";
+    try b.ask(200, .GET, url ++ "?q=samurai", "");
+    try testing.expect(!b.t.has("highlight"));
+    // As far as it was typed, in the fields that have it and no others.
+    try b.ask(200, .GET, url ++ "?q=samu&highlight=title", "");
+    try testing.expect(b.t.has("\"highlight\":{\"title\":{\"matched_tokens\":[\"Samu\"],\"snippet\":\"Seven <mark>Samu</mark>rai\"}}"));
+    try testing.expect(b.t.has("\"snippet\":\"A \\\"<mark>samu</mark>rai\\\" sword\""));
+    // A list has one for each of its texts, and a long text is shown around the word.
+    try b.ask(200, .POST, url, "{\"q\":\"samurai\",\"prefix\":false,\"highlight\":\"*\",\"highlight_start\":\"[\",\"highlight_end\":\"]\"}");
+    try testing.expect(b.t.has("{\"matched_tokens\":[],\"snippet\":\"drama\"},{\"matched_tokens\":[\"samurai\"],\"snippet\":\"[samurai] film\"}"));
+    try testing.expect(b.t.has("\"snippet\":\"seventeen eighteen nineteen twenty [samurai] a b c d\""));
+    // With a typo, beside another search's fields, and with a vector.
+    try b.ask(200, .POST, url, "{\"q\":\"samurau\",\"fields\":\"title\",\"highlight\":\"*\"}");
+    try testing.expect(b.t.has("Seven <mark>Samurai</mark>") and !b.t.has("\"tags\":[{\"matched"));
+    try b.ask(200, .POST, url, "{\"q\":\"samurai\",\"highlight\":\"title\",\"vector\":{\"field\":\"e\",\"values\":[1,0]}}");
+    try testing.expect(b.t.has("Seven <mark>Samurai</mark>") and b.t.has("hybrid_score"));
+    try b.ask(400, .GET, url ++ "?q=a&highlight=nothing", "");
+    try testing.expect(b.t.has("There is no field `nothing`."));
+    // With nothing asked for there is nothing to show.
+    try b.ask(200, .GET, url ++ "?q=&highlight=*", "");
+    try testing.expect(b.t.has("\"highlight\":{}"));
 }
 
 test "when a key was last used is told, and is still known after a restart" {

@@ -3423,7 +3423,7 @@ fn distance(from: [2]f64, to: [2]f64) f64 {
 }
 
 /// How the words of a query are shown in the documents it found.
-const Marks = struct {
+pub const Marks = struct {
     words: []const Asked,
     fields: []const []const u8,
     full: []const []const u8,
@@ -3439,7 +3439,7 @@ const Marks = struct {
     const Span = struct { start: u32, end: u32, from: u32, until: u32, hit: bool };
 
     /// Reusable scratch buffers across hits in one search response.
-    const Scratch = struct {
+    pub const Scratch = struct {
         spans: std.ArrayList(Span) = .empty,
         matched: std.ArrayList([]const u8) = .empty,
         by_name: std.ArrayList(u8) = .empty,
@@ -3455,6 +3455,72 @@ const Marks = struct {
         automaton: ?search.levenshtein.Automaton = null,
         synonyms: []const []const u8 = &.{},
     };
+
+    /// The words of a query as they are looked for in what it found. `typos` is whether any of
+    /// that was found by words with typos, and `variants` are the other wordings asked for.
+    fn wordsOf(arena: Allocator, q: []const u8, config: search.analysis.Config, options: search.segment.SearchOptions, typos: bool, same: ?*const Same, variants: []const []const u8) ![]const Asked {
+        var asked: std.ArrayList(Asked) = .empty;
+        var tokens = search.analysis.Tokenizer.init(q, config);
+        var token_buf: [search.analysis.max_token_len]u8 = undefined;
+        while (tokens.next(&token_buf)) |token| {
+            const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
+            const most: u8 = if (chars >= options.min_len_two_typos) @min(options.typos, 2) else if (chars >= options.min_len_one_typo) @min(options.typos, 1) else 0;
+            const word = try arena.dupe(u8, token.text);
+            try asked.append(arena, .{
+                .text = word,
+                .chars = chars,
+                .typos = most,
+                .automaton = if (most > 0 and typos) search.levenshtein.Automaton.init(word, most, false) else null,
+                .synonyms = if (same) |it| Same.of(it, word) else &.{},
+            });
+        }
+        if (asked.items.len > 0 and options.prefix) asked.items[asked.items.len - 1].prefix = true;
+        // Include tokens from multi-word synonym expansions so synonym hits are highlighted too.
+        for (variants) |variant| {
+            var vtokens = search.analysis.Tokenizer.init(variant, config);
+            while (vtokens.next(&token_buf)) |token| {
+                const seen = for (asked.items) |prev| {
+                    if (eql(u8, prev.text, token.text)) break true;
+                } else false;
+                if (seen) continue;
+                const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
+                try asked.append(arena, .{ .text = try arena.dupe(u8, token.text), .chars = chars });
+            }
+        }
+        return asked.items;
+    }
+
+    /// For a search by the node's own API: `"highlight":{field:{...}}` of each document.
+    pub fn plain(arena: Allocator, q: []const u8, config: search.analysis.Config, options: search.segment.SearchOptions, typos: bool, fields: []const []const u8, open: []const u8, close: []const u8) !Marks {
+        return .{
+            .words = try wordsOf(arena, q, config, options, typos, null, &.{}),
+            .fields = fields,
+            .full = &.{},
+            .open = open,
+            .close = close,
+            .affix = 4,
+            .threshold = 30,
+            .config = config,
+            .same = null,
+            .infix = options.infix != .off,
+            .v1 = false,
+        };
+    }
+
+    /// Writes `,"highlight":{...}` of one document.
+    pub fn show(self: *const Marks, a: Allocator, to: *std.ArrayList(u8), document: []const u8, scratch: *Scratch) !void {
+        var values: [16]?[]const u8 = @splat(null);
+        var no_point: ?[2]f64 = null;
+        if (self.fields.len <= values.len and scanPlainDoc(document, self.fields, values[0..self.fields.len], null, &no_point)) {
+            return self.ofPlain(a, to, values[0..self.fields.len], scratch);
+        }
+        const parsed = std.json.parseFromSliceLeaky(Value, a, document, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => Value.null,
+        };
+        if (parsed != .object) return to.appendSlice(a, ",\"highlight\":{}");
+        return self.of(a, to, parsed.object);
+    }
 
     const whole = std.math.maxInt(usize);
 
@@ -4882,41 +4948,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 break;
             }
         }
-        var asked: std.ArrayList(Marks.Asked) = .empty;
-        var tokens = search.analysis.Tokenizer.init(q, config);
-        var token_buf: [search.analysis.max_token_len]u8 = undefined;
-        while (tokens.next(&token_buf)) |token| {
-            const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
-            const typos: u8 = if (chars >= options.search.min_len_two_typos) @min(options.search.typos, 2) else if (chars >= options.search.min_len_one_typo) @min(options.search.typos, 1) else 0;
-            const word = try arena.dupe(u8, token.text);
-            try asked.append(arena, .{
-                .text = word,
-                .chars = chars,
-                .typos = typos,
-                .automaton = if (typos > 0 and any_typos) search.levenshtein.Automaton.init(word, typos, false) else null,
-                .synonyms = if (with_synonyms) Same.of(&same, word) else &.{},
-            });
-        }
-        if (asked.items.len > 0 and options.search.prefix) asked.items[asked.items.len - 1].prefix = true;
-        // Include tokens from multi-word synonym expansions so synonym hits are highlighted too.
-        for (variants) |variant| {
-            var vtokens = search.analysis.Tokenizer.init(variant, config);
-            while (vtokens.next(&token_buf)) |token| {
-                const seen = for (asked.items) |prev| {
-                    if (eql(u8, prev.text, token.text)) break true;
-                } else false;
-                if (seen) continue;
-                const chars = std.unicode.utf8CountCodepoints(token.text) catch token.text.len;
-                const word = try arena.dupe(u8, token.text);
-                try asked.append(arena, .{
-                    .text = word,
-                    .chars = chars,
-                    .typos = 0,
-                    .automaton = null,
-                    .synonyms = &.{},
-                });
-            }
-        }
+        const asked = try Marks.wordsOf(arena, q, config, options.search, any_typos, if (with_synonyms) &same else null, variants);
         var shown: std.ArrayList([]const u8) = .empty;
         if (sp.highlight_fields) |list| {
             var parts = std.mem.tokenizeAny(u8, list, ", ");
@@ -4928,7 +4960,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
             while (parts.next()) |name| try full.append(arena, name);
         }
         marks = .{
-            .words = asked.items,
+            .words = asked,
             .fields = shown.items,
             .full = full.items,
             .open = sp.highlight_start_tag orelse "<mark>",
