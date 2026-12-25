@@ -616,6 +616,8 @@ pub const Queue = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// For tests: nothing is begun meanwhile.
     paused: bool = false,
+    /// For tests: what has begun goes no further meanwhile.
+    held: std.atomic.Value(bool) = .init(false),
 
     pub const directory = ".meili-queue";
     /// Writes that may wait at once. One more is refused, to be tried again.
@@ -727,7 +729,7 @@ pub const Queue = struct {
         const self = &node.meili_queue;
         if (self.count.load(.acquire) >= most) return refuse(call, error.Busy, "too_many_tasks", "{d} writes are waiting for an index that is being made again. Nothing was written: try again later.", .{most});
         // Numbered in the order they come in, and written down without holding anyone up.
-        const access, const task = numbered: {
+        const access, const task, const life = numbered: {
             node.lock.lockUncancelable(io);
             defer node.lock.unlock(io);
             const access = try call.accessLocked(null);
@@ -735,8 +737,9 @@ pub const Queue = struct {
             const extras = try getExtras(node, namespace);
             extras.mutex.lockUncancelable(io);
             defer extras.mutex.unlock(io);
-            break :numbered .{ access, extras.numberLocked() };
+            break :numbered .{ access, extras.numberLocked(), namespace.life.retain() };
         };
+        defer life.release(node.gpa);
         const put = Put{
             .method = call.req.method,
             .path = path,
@@ -773,6 +776,8 @@ pub const Queue = struct {
             errdefer discard(node, access.namespace, task);
             node.lock.lockSharedUncancelable(io);
             defer node.lock.unlockShared(io);
+            // One that has its name now is another.
+            if (life.dropped.load(.acquire)) return error.NotFound;
             const namespace = node.namespaces.get(access.namespace) orelse return error.NotFound;
             const extras = namespace.meili orelse return error.NotFound;
             // First as a task: what does it leaves alone what is none.
@@ -889,7 +894,8 @@ pub const Queue = struct {
         }
     }
 
-    fn isForgotten(self: *Queue) bool {
+    /// Whether the namespace of the write that is being done was dropped. For who does it.
+    pub fn isForgotten(self: *Queue) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.jobs.items[0].forgotten;
@@ -970,6 +976,7 @@ pub const Queue = struct {
             .body = bytes[std.mem.indexOfScalar(u8, bytes, '\n').? + 1 ..],
             .keep_alive = false,
         };
+        while (self.held.load(.acquire) and !self.stopping.load(.acquire)) http.io.sleepMs(1);
         while (true) {
             var arena = http.Arena.init(gpa, .{});
             defer arena.deinit();
@@ -1842,6 +1849,7 @@ fn swapIndexes(call: *Call) !void {
         {
             node.lock.lockSharedUncancelable(io);
             defer node.lock.unlockShared(io);
+            try call.notForgotten();
             const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
             if (namespace.collections.get(a_name)) |e| {
                 _ = e.refs.fetchAdd(1, .acq_rel);
@@ -1879,6 +1887,7 @@ fn swapIndexes(call: *Call) !void {
 
         node.lock.lockUncancelable(io);
         defer node.lock.unlock(io);
+        try call.notForgotten();
         const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
         const a_entry = namespace.collections.get(a_name);
         const b_entry = namespace.collections.get(b_name);
@@ -1936,6 +1945,7 @@ fn swapIndexes(call: *Call) !void {
     }
     node.lock.lockUncancelable(io);
     defer node.lock.unlock(io);
+    try call.notForgotten();
     const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
     const extras = try getExtras(node, namespace);
     const task_uid = try recordIn(call, extras, null, "indexSwap", details, now_s, started_ns, null);
@@ -5586,6 +5596,7 @@ fn copyIndexesTo(call: *Call, ns_name: []const u8, path: []const u8) !void {
     const life = life: {
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
+        try call.notForgotten();
         const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
         if (namespace.damaged.count() > 0) {
             var names = namespace.damaged.keyIterator();
@@ -7022,6 +7033,42 @@ test "what was put off can be canceled, and goes with its namespace" {
     try server.expectStatus(200, try b.t.callWith(.GET, "/tasks", &auth, ""), &b.t);
     try testing.expect(b.t.has("\"total\":0"));
     try server.expectStatus(404, try b.t.callWith(.GET, "/indexes/books", &auth, ""), &b.t);
+}
+
+test "a write that has begun does nothing to the next namespace of the name of its own" {
+    var p: PutOffBench = undefined;
+    try p.init();
+    defer p.b.deinit();
+    const b = &p.b;
+    const queue = &b.node.meili_queue;
+    const auth = [_]http.Header{ .{ .name = "Authorization", .value = "Bearer root-key" }, .{ .name = "X-Namespace", .value = "t" } };
+    // The next one has no such index, or has one with a document of its own.
+    for ([_]bool{ false, true }) |has_one| {
+        try b.ask(201, .PUT, "/v1/namespaces/t", "");
+        try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, three_books), &b.t);
+        queue.held.store(true, .release);
+        defer queue.held.store(false, .release);
+        try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, "[{\"id\":4,\"author\":\"Austen\"}]"), &b.t);
+        for (0..10_000) |_| {
+            try server.expectStatus(200, try b.t.callWith(.GET, "/tasks?statuses=processing", &auth, ""), &b.t);
+            if (b.t.has("\"total\":1")) break;
+            http.io.sleepMs(1);
+        } else return error.TestTimeout;
+        try b.ask(200, .DELETE, "/v1/namespaces/t", "");
+        try b.ask(201, .PUT, "/v1/namespaces/t", "");
+        if (has_one) try server.expectStatus(202, try b.t.callWith(.POST, "/indexes/books/documents", &auth, "[{\"id\":9,\"title\":\"Ulysses\"}]"), &b.t);
+        queue.held.store(false, .release);
+        queue.settle();
+        if (has_one) {
+            try server.expectStatus(200, try b.t.callWith(.GET, "/indexes/books/documents/9", &auth, ""), &b.t);
+            try server.expectStatus(404, try b.t.callWith(.GET, "/indexes/books/documents/4", &auth, ""), &b.t);
+        } else {
+            try server.expectStatus(200, try b.t.callWith(.GET, "/tasks", &auth, ""), &b.t);
+            try testing.expect(b.t.has("\"total\":0"));
+            try server.expectStatus(404, try b.t.callWith(.GET, "/indexes/books", &auth, ""), &b.t);
+        }
+        try b.ask(200, .DELETE, "/v1/namespaces/t", "");
+    }
 }
 
 test "a node that stopped half way through a swap has both indexes when it starts" {

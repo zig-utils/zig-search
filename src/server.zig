@@ -3781,7 +3781,10 @@ pub const Call = struct {
     }
 
     fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, ns_header: ?[]const u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
-        if (self.granted) |access| return access;
+        if (self.granted) |access| {
+            try self.notForgotten();
+            return access;
+        }
         if (!self.outside and std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
             const namespace = ns_header orelse default_namespace;
             return .{ .root = true, .role = .admin, .namespace = if (dupe_slices and namespace.ptr != default_namespace.ptr) try self.arena.dupe(u8, namespace) else namespace, .collections = "*" };
@@ -3803,6 +3806,13 @@ pub const Call = struct {
             .collections = if (dupe_slices) try self.arena.dupe(u8, key.collections) else key.collections,
             .limits = if (dupe_slices) try key.limits.dupe(self.arena) else key.limits,
         };
+    }
+
+    /// Refuses a write that was put off in a namespace that has been dropped since: one that
+    /// has its name now is another. The node's lock is held, shared or alone, for as long as
+    /// what is found by the name is used.
+    pub fn notForgotten(self: *Call) !void {
+        if (self.later != null and self.node.meili_queue.isForgotten()) return error.NotFound;
     }
 
     /// Refuses the request when it does not come from where its key may be used, and otherwise
@@ -3990,6 +4000,7 @@ pub const Call = struct {
         add(&node.metrics.documents_deleted, deleted);
         node.lock.lockSharedUncancelable(node.io);
         defer node.lock.unlockShared(node.io);
+        self.notForgotten() catch return;
         const namespace = node.namespaces.get(namespace_name) orelse return;
         add(&namespace.documents_put, put);
         add(&namespace.documents_deleted, deleted);
