@@ -5350,7 +5350,8 @@ pub const Call = struct {
         const rules_ptr: ?*typesense.Rules = if (rules) |*it| it else null;
         if (rules_ptr) |it| {
             from.q = it.q;
-            if (it.sort.len > 0 and (from.sort orelse "").len == 0) from.sort = it.sort;
+            const own_sort: []const u8 = from.sort orelse "";
+            if (it.sort.len > 0 and own_sort.len == 0) from.sort = it.sort;
             if (it.filter.len > 0) {
                 const also = std.mem.trim(u8, from.filter orelse "", &std.ascii.whitespace);
                 _ = try self.filterOf(also);
