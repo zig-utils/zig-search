@@ -1144,6 +1144,7 @@ pub const Node = struct {
     // Locks are taken in this order: `raft_ship_lock` or `raft_incoming_lock`,
     // `raft_apply_lock`, `lock`, an entry's writer, `raft_lock`, `raft_wait_lock`.
     aside_seq: Counter = .init(0),
+    signers: typesense.Signers = .{},
     /// Held to give out room for documents. See `Call.roomIn`.
     quota: Io.Mutex = .init,
     req_seq: Counter = .init(0),
@@ -1305,6 +1306,7 @@ pub const Node = struct {
         var keys = self.keys.valueIterator();
         while (keys.next()) |slot| freeKey(gpa, slot.*);
         self.keys.deinit(gpa);
+        self.signers.deinit(gpa);
         if (self.raft_auth.len > 0) gpa.free(self.raft_auth);
         if (self.raft_applied) |*applied| applied.close();
         self.raftForgetIncoming();
@@ -3623,7 +3625,7 @@ pub const Call = struct {
         if (std.mem.startsWith(u8, given, scoped_prefix)) return self.scopedLocked(given[scoped_prefix.len..], key_out);
         const key = self.node.keys.get(hash) orelse {
             if (self.as_meilisearch) return meilisearch.tenantToken(self, given, key_out);
-            if (self.as_typesense) return typesense.scoped(self, given, key_out);
+            if (self.as_typesense) return typesense.scoped(self, given, hash, key_out);
             return error.Unauthorized;
         };
         if (key.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= key.expires) return error.Unauthorized;

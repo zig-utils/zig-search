@@ -2187,35 +2187,102 @@ fn keys(call: *Call, rest: []const []const u8) !void {
     return error.MethodNotAllowed;
 }
 
+/// Which key each scoped key was made from, for those that were seen to be real, by their
+/// hashes. A scoped key says of its key only the first four characters, and a host may begin
+/// all of its keys alike: without this, every search would try every one of them.
+pub const Signers = struct {
+    const stripe_count = 16;
+    /// In a stripe. A full one is begun again: what is in it can be found out again.
+    const most = 4096;
+
+    const Stripe = struct {
+        lock: Io.Mutex = .init,
+        found: std.AutoHashMapUnmanaged([32]u8, [32]u8) = .empty,
+    };
+
+    stripes: [stripe_count]Stripe = @splat(.{}),
+    /// Signatures made to compare one with.
+    tried: std.atomic.Value(u64) = .init(0),
+
+    fn get(self: *Signers, io: Io, scoped_hash: [32]u8) ?[32]u8 {
+        const stripe = &self.stripes[scoped_hash[0] % stripe_count];
+        stripe.lock.lockUncancelable(io);
+        defer stripe.lock.unlock(io);
+        return stripe.found.get(scoped_hash);
+    }
+
+    fn put(self: *Signers, node: *Node, scoped_hash: [32]u8, key_hash: [32]u8) void {
+        const stripe = &self.stripes[scoped_hash[0] % stripe_count];
+        stripe.lock.lockUncancelable(node.io);
+        defer stripe.lock.unlock(node.io);
+        if (stripe.found.count() >= most) stripe.found.clearRetainingCapacity();
+        // With no memory for it, it is found out again the next time.
+        stripe.found.put(node.gpa, scoped_hash, key_hash) catch {};
+    }
+
+    pub fn deinit(self: *Signers, gpa: Allocator) void {
+        for (&self.stripes) |*stripe| stripe.found.deinit(gpa);
+    }
+
+    fn signed(self: *Signers, key: *const server.Key, params: []const u8, digest: *const [44]u8) bool {
+        server.add(&self.tried, 1);
+        var mac: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, params, key.secret);
+        var expected: [44]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&expected, &mac);
+        return std.crypto.timing_safe.eql([44]u8, expected, digest.*);
+    }
+};
+
+/// The parameter in which a scoped key may say the `id` of the key it was made from.
+const key_id_param = "key_id";
+
+/// The key a scoped key was made from, if any. The node's lock is held, shared or alone, so no
+/// key goes while this looks.
+fn signerOf(node: *Node, scoped_hash: [32]u8, fixed: std.json.ObjectMap, params: []const u8, prefix: []const u8, digest: *const [44]u8) ?*server.Key {
+    const signers = &node.signers;
+    // One that names its key is of that key or of none.
+    if (fixed.get(key_id_param)) |id| if (id == .string) {
+        const key = node.keys_by_id.get(id.string) orelse return null;
+        if (key.is_meili or key.secret.len < 4 or !eql(u8, key.secret[0..4], prefix)) return null;
+        return if (signers.signed(key, params, digest)) key else null;
+    };
+    if (signers.get(node.io, scoped_hash)) |key_hash| if (node.keys.get(key_hash)) |key| {
+        // The hash is of the whole scoped key and of the whole secret, so the signature is as
+        // good as it was. A key that was taken away and made again may be another API's.
+        if (!key.is_meili and key.secret.len > 0) return key;
+    };
+    var every = node.keys.valueIterator();
+    while (every.next()) |slot| {
+        const one = slot.*;
+        // Only a key that can do no more than search makes a scoped key.
+        if (one.role != .search or one.is_meili or one.secret.len < 4 or !eql(u8, one.secret[0..4], prefix)) continue;
+        if (!signers.signed(one, params, digest)) continue;
+        signers.put(node, scoped_hash, one.hash);
+        return one;
+    }
+    return null;
+}
+
 /// A scoped key as Typesense makes them: base64 of a signature, the first four characters
 /// of the key it was made from, and the search parameters it fixes. It can be made by
-/// whoever holds that key, without asking the node. The node's lock is held.
-pub fn scoped(call: *Call, given: []const u8, key_out: ?*?*server.Key) !server.Access {
+/// whoever holds that key, without asking the node. `hash` is that of all of it. The node's
+/// lock is held.
+pub fn scoped(call: *Call, given: []const u8, hash: [32]u8, key_out: ?*?*server.Key) !server.Access {
     const node = call.node;
     const b64 = std.base64.standard;
     const size = b64.Decoder.calcSizeForSlice(given) catch return error.Unauthorized;
     if (size < 44 + 4 + 2 or size > 16 << 10) return error.Unauthorized;
     const raw = try call.arena.alloc(u8, size);
     b64.Decoder.decode(raw, given) catch return error.Unauthorized;
-    const digest = raw[0..44];
-    const prefix = raw[44..48];
     const params = raw[48..];
-    var every = node.keys.valueIterator();
-    const key: *server.Key = while (every.next()) |slot| {
-        const one = slot.*;
-        if (one.is_meili or one.secret.len < 4 or !eql(u8, one.secret[0..4], prefix)) continue;
-        var mac: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, params, one.secret);
-        var expected: [44]u8 = undefined;
-        _ = b64.Encoder.encode(&expected, &mac);
-        if (std.crypto.timing_safe.eql([44]u8, expected, digest.*)) break one;
-    } else return error.Unauthorized;
+    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, params, .{}) catch return error.Unauthorized;
+    if (parsed != .object) return error.Unauthorized;
+    const key = signerOf(node, hash, parsed.object, params, raw[44..48], raw[0..44]) orelse return error.Unauthorized;
     const now = nowSeconds(node);
     if (key.expires != 0 and now >= key.expires) return error.Unauthorized;
     // A scoped key is for searching, and only a key that can do no more makes one.
     if (key.role != .search) return error.Unauthorized;
-    const parsed = std.json.parseFromSliceLeaky(Value, call.arena, params, .{}) catch return error.Unauthorized;
-    if (parsed != .object) return error.Unauthorized;
     if (parsed.object.get("expires_at")) |until| {
         if (until != .integer or now >= until.integer) return error.Unauthorized;
     }
@@ -5235,13 +5302,14 @@ fn scopeFilter(call: *Call) !?[]const u8 {
 }
 
 /// Lays the members of an object over the parameters. With `fixed`, which is for what a scoped
-/// key says, a `filter_by` is left out: `run` adds it to the search's own.
+/// key says, a `filter_by` is left out: `run` adds it to the search's own. So is the name of
+/// its key, which is nothing of the search's.
 fn layOver(arena: Allocator, params: *Params, object: std.json.ObjectMap, fixed: bool) !void {
     var members = object.iterator();
     while (members.next()) |member| {
         const name = member.key_ptr.*;
         if (eql(u8, name, "expires_at") or eql(u8, name, "limit_multi_searches")) continue;
-        if (fixed and eql(u8, name, "filter_by")) continue;
+        if (fixed and (eql(u8, name, "filter_by") or eql(u8, name, key_id_param))) continue;
         const text: []const u8 = switch (member.value_ptr.*) {
             .string => |bytes| bytes,
             .integer => |number| try std.fmt.allocPrint(arena, "{d}", .{number}),
@@ -6198,6 +6266,69 @@ test "what is made the Typesense way is there after the node is opened again" {
     try expectStatus(200, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/keys/{s}", .{id}), "root-key", ""), &t);
     try expectStatus(401, try t.call(.GET, "/collections/films/documents/search?q=*", key, ""), &t);
     try expectStatus(401, try t.call(.GET, "/collections/films/documents/search?q=*", scoped_key, ""), &t);
+}
+
+test "a scoped key is known again, or names its key, among many keys that begin alike" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    try expectStatus(201, try t.call(.POST, "/collections", "root-key", films), &t);
+    try expectStatus(200, try t.call(.POST, "/collections/films/documents/import", "root-key", film_lines), &t);
+    const key = "searchhq_pk_7";
+    const many = 40;
+    for (0..many) |n| {
+        try expectStatus(201, try t.call(.POST, "/keys", "root-key", try std.fmt.allocPrint(arena, "{{\"value\":\"searchhq_pk_{d}\",\"actions\":[\"documents:search\"],\"collections\":[\"films\"]}}", .{n})), &t);
+    }
+    const ids = ids: {
+        var found: [2][]const u8 = undefined;
+        for (&found, [_][]const u8{ key, "searchhq_pk_8" }) |*id, secret| {
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(secret, &hash, .{});
+            // Whoever holds the key can work out its id.
+            id.* = try arena.dupe(u8, &std.fmt.bytesToHex(hash[0..6].*, .lower));
+            try expectStatus(200, try t.call(.GET, try std.fmt.allocPrint(arena, "/keys/{s}", .{id.*}), "root-key", ""), &t);
+        }
+        break :ids found;
+    };
+    const tried = &node.signers.tried;
+    const ask = "/collections/films/documents/search?q=*&query_by=title";
+
+    // Two of one key, told apart: each is looked for once.
+    const kurosawa = try scopedKey(arena, key, "{\"filter_by\":\"maker:=Kurosawa\"}");
+    const newer = try scopedKey(arena, key, "{\"filter_by\":\"year:>1980\"}");
+    for ([_][]const u8{ kurosawa, newer }) |one| try expectStatus(200, try t.call(.GET, ask, one, ""), &t);
+    const looked = tried.load(.monotonic);
+    try testing.expect(looked >= 2 and looked <= 2 * many);
+    for (0..3) |_| {
+        try expectStatus(200, try t.call(.GET, ask, kurosawa, ""), &t);
+        try testing.expect(t.has("\"found\":2,") and t.has("Ikiru"));
+        try expectStatus(200, try t.call(.GET, ask, newer, ""), &t);
+        try testing.expect(t.has("\"found\":1,") and t.has("Ran"));
+    }
+    try testing.expectEqual(looked, tried.load(.monotonic));
+
+    // One that names its key is compared with that key alone, real or not.
+    const named = try scopedKey(arena, key, try std.fmt.allocPrint(arena, "{{\"key_id\":\"{s}\",\"filter_by\":\"maker:=Kurosawa\"}}", .{ids[0]}));
+    try expectStatus(200, try t.call(.GET, ask, named, ""), &t);
+    try testing.expect(t.has("\"found\":2,") and !t.has("key_id"));
+    try testing.expectEqual(looked + 1, tried.load(.monotonic));
+    const of_another = try scopedKey(arena, key, try std.fmt.allocPrint(arena, "{{\"key_id\":\"{s}\"}}", .{ids[1]}));
+    try expectStatus(401, try t.call(.GET, ask, of_another, ""), &t);
+    try expectStatus(401, try t.call(.GET, ask, try scopedKey(arena, key, "{\"key_id\":\"nobody\"}"), ""), &t);
+    try testing.expectEqual(looked + 2, tried.load(.monotonic));
+
+    // One that is not real is not remembered as if it were.
+    for (0..2) |_| try expectStatus(401, try t.call(.GET, ask, try scopedKey(arena, "searchhq_pk_none", "{}"), ""), &t);
+
+    // Known or named, it goes with its key.
+    try expectStatus(200, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/keys/{s}", .{ids[0]}), "root-key", ""), &t);
+    for ([_][]const u8{ kurosawa, newer, named }) |one| try expectStatus(401, try t.call(.GET, ask, one, ""), &t);
 }
 
 test "a change of fields makes the collection again and keeps its documents" {

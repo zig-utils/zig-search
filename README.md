@@ -338,6 +338,7 @@ STACKS_DIR=~/Code/stacks COMPAT_PORT=8108 COMPAT_KEY=<key> bun test compat/types
 - `_rand(seed)` in `sort_by` gives the same order for the same seed for as long as the collection's segments stay the same: a write or a merge may change it. Without a seed every search has another order, and none is answered from the cache.
 - Not implemented on Typesense routes: the pre-v30 synonym/override routes.
 - Dropping a collection also drops aliases pointing to it. Keys created through the Typesense API are stored verbatim in `node.json` (as Typesense does) so client-signed scoped keys can be verified; native API keys are stored as SHA-256 hashes.
+- A scoped key says only the first four characters of the key it was made from. The first time one is used it is compared with every search key that begins with those four; after that it is known, and costs the same however many keys there are (the last 65,536 or so are remembered, until the node stops). Where many keys begin alike, put the key's `id` in the scoped parameters as `key_id`: `{"key_id":"<id>","filter_by":"tenant:=7"}`. It is then compared with that key only, the first time too. One that is not real is not remembered, and is compared with all of them each time unless it names its key. The `id` is in the answer of `POST /keys`, and is the first 12 hex digits of the SHA-256 of the key.
 
 </details>
 
