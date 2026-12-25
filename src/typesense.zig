@@ -2103,6 +2103,7 @@ fn describeKey(call: *Call, key: *const server.Key, with_value: bool) !void {
         try server.string(res, key.secret[0..@min(key.secret.len, 4)]);
     }
     try Call.writeLimits(res, key.limits);
+    if (!with_value) try Call.writeUse(res, key);
     try server.text(res, "}");
 }
 

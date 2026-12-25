@@ -93,6 +93,12 @@ pub const Options = struct {
 pub const default_namespace = "default";
 const state_name = "node.json";
 const state_tmp = "node.json.tmp";
+/// When each key was last used, by its id. Apart from the state, since it is this node's own
+/// and nothing is lost with it.
+const uses_name = "key-use.json";
+const uses_tmp = "key-use.json.tmp";
+/// How often it is written at most, in seconds.
+const uses_every = 600;
 
 pub const Role = enum { search, write, admin };
 
@@ -147,6 +153,8 @@ pub const Key = struct {
     updated_at: i64 = 0,
     is_meili: bool = false,
     limits: whence.Limits = .{},
+    /// Seconds since 1970; 0 when it was not used yet.
+    last_used: std.atomic.Value(i64) = .init(0),
 
     /// Whether the key may be given documents other than as what a search found. A key made
     /// through the Typesense or Meilisearch API says so among its actions; one made through
@@ -1051,6 +1059,8 @@ const Chores = struct {
     thread: ?std.Thread = null,
     stopping: bool = false,
     busy: bool = false,
+    /// Whether to write down when the keys were used.
+    uses: bool = false,
 
     const What = enum(u1) { merge, close };
 
@@ -1066,10 +1076,28 @@ const Chores = struct {
         return true;
     }
 
+    /// Asks for the times the keys were used to be written down.
+    fn noteUses(self: *Chores) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.uses = true;
+        self.changed.broadcast();
+    }
+
     fn work(self: *Chores) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
+            if (self.uses) {
+                self.uses = false;
+                self.busy = true;
+                self.mutex.unlock();
+                const node: *Node = @alignCast(@fieldParentPtr("chores", self));
+                node.saveUses();
+                self.mutex.lock();
+                self.busy = false;
+                continue;
+            }
             for (&self.first, 0..) |*first, slot| {
                 const entry = first.* orelse continue;
                 first.* = entry.next_chore[slot];
@@ -1098,7 +1126,7 @@ const Chores = struct {
     pub fn settle(self: *Chores) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        while (self.thread != null and (self.busy or self.first[0] != null or self.first[1] != null)) self.changed.wait(&self.mutex);
+        while (self.thread != null and (self.busy or self.uses or self.first[0] != null or self.first[1] != null)) self.changed.wait(&self.mutex);
     }
 
     /// Does what is left. Nothing is taken after this.
@@ -1125,6 +1153,8 @@ pub const Node = struct {
     namespaces: std.StringHashMapUnmanaged(*Namespace) = .empty,
     keys: std.AutoHashMapUnmanaged([32]u8, *Key) = .empty,
     keys_by_id: std.StringHashMapUnmanaged(*Key) = .empty,
+    /// When `uses_name` was last asked for, in seconds since 1970.
+    uses_saved: std.atomic.Value(i64) = .init(0),
     cache_used: Counter = .init(0),
     analytics_pending: Counter = .init(0),
     metrics: Metrics = .{},
@@ -1229,6 +1259,8 @@ pub const Node = struct {
             for (gone.items) |name| dir.deleteTree(io, name) catch {};
         }
         if (bytes) |json| try self.loadState(arena, json);
+        self.loadUses(arena);
+        self.uses_saved.store(Io.Timestamp.now(io, .real).toSeconds(), .monotonic);
         if (!self.namespaces.contains(default_namespace)) {
             const namespace = try self.addNamespace(default_namespace);
             try self.openCollections(namespace);
@@ -1322,6 +1354,7 @@ pub const Node = struct {
         self.meili_queue.stop(self.gpa);
         self.chores.stop();
         typesense.flushAllAnalytics(self);
+        self.saveUses();
         self.gpa.free(self.writers.threads);
         self.gpa.free(self.writers.active_lanes);
         self.free();
@@ -1722,6 +1755,56 @@ pub const Node = struct {
             defer file.close(io);
             search.power.syncFile(io, file) catch {};
         } else |_| {}
+    }
+
+    /// Notes that a key was used. The lock is held, shared or alone.
+    fn used(self: *Node, key: *Key) void {
+        const now = Io.Timestamp.now(self.io, .real).toSeconds();
+        // Most often it was used this very second, and there is nothing to write.
+        if (key.last_used.load(.monotonic) >= now) return;
+        key.last_used.store(now, .monotonic);
+        const saved = self.uses_saved.load(.monotonic);
+        if (now - saved < uses_every) return;
+        if (self.uses_saved.cmpxchgStrong(saved, now, .monotonic, .monotonic) == null) self.chores.noteUses();
+    }
+
+    /// Writes down when each key was used. What cannot be written is not worth a failure: the
+    /// times are then those of the last start.
+    fn saveUses(self: *Node) void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        self.writeUses(scratch.allocator()) catch |err| std.log.warn("{s}: {s}", .{ uses_name, @errorName(err) });
+    }
+
+    fn writeUses(self: *Node, arena: Allocator) !void {
+        var out: std.ArrayList(u8) = .empty;
+        {
+            self.lock.lockSharedUncancelable(self.io);
+            defer self.lock.unlockShared(self.io);
+            try out.append(arena, '{');
+            var all = self.keys.valueIterator();
+            while (all.next()) |slot| {
+                const at = slot.*.last_used.load(.monotonic);
+                if (at == 0) continue;
+                try out.appendSlice(arena, if (out.items.len > 1) ",\n" else "\n");
+                try appendJsonString(arena, &out, slot.*.id);
+                try out.print(arena, ":{d}", .{at});
+            }
+            try out.appendSlice(arena, "}\n");
+        }
+        try self.dir.writeFile(self.io, .{ .sub_path = uses_tmp, .data = out.items });
+        try self.dir.rename(uses_tmp, self.dir, uses_name, self.io);
+    }
+
+    fn loadUses(self: *Node, arena: Allocator) void {
+        const bytes = self.dir.readFileAlloc(self.io, uses_name, arena, .unlimited) catch return;
+        const saved = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return;
+        if (saved != .object) return;
+        var all = saved.object.iterator();
+        while (all.next()) |one| {
+            const key = self.keys_by_id.get(one.key_ptr.*) orelse continue;
+            if (one.value_ptr.* == .integer) key.last_used.store(one.value_ptr.integer, .monotonic);
+        }
     }
 
     pub fn handler(self: *Node) http.Handler {
@@ -3719,8 +3802,9 @@ pub const Call = struct {
         };
     }
 
-    /// Refuses the request when it does not come from where its key may be used.
-    pub fn within(self: *Call, key: *const Key) !void {
+    /// Refuses the request when it does not come from where its key may be used, and otherwise
+    /// notes that it was used now. Asked once it is known to be the key's own.
+    pub fn within(self: *Call, key: *Key) !void {
         if (key.limits.ips.len > 0) {
             const from = self.clientIp() orelse {
                 self.detail = "This key is for certain addresses, and it is not known which one this request is from.";
@@ -3738,6 +3822,7 @@ pub const Call = struct {
                 return error.Forbidden;
             }
         }
+        self.node.used(key);
     }
 
     /// The address the request is from, as far as the operator's own proxies say.
@@ -5651,6 +5736,12 @@ pub const Call = struct {
         try print(res, ",\"searches_per_second\":{d},\"description\":", .{key.searches_per_second});
         try string(res, key.description);
         try writeLimits(res, key.limits);
+        try writeUse(res, key);
+    }
+
+    pub fn writeUse(res: *http.Response, key: *const Key) !void {
+        const at = key.last_used.load(.monotonic);
+        if (at == 0) try text(res, ",\"last_used_at\":null") else try print(res, ",\"last_used_at\":{d}", .{at});
     }
 
     /// The members that say where a key may be used from, when it is not from anywhere.
@@ -8455,6 +8546,56 @@ test "a key is used from where it is for and from nowhere else, by every API and
         b.t.from = "203.0.114.5";
         try expectStatus(403, try b.t.call(.GET, "/indexes/c/search?q=word", token, ""), &b.t);
     }
+}
+
+test "when a key was last used is told, and is still known after a restart" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try b.ask(201, .PUT, "/v1/collections/c", "{\"fields\":[\"t\"]}");
+    try b.ask(201, .POST, "/v1/keys", "{\"role\":\"search\",\"allowed_ips\":[\"203.0.113.1\"]}");
+    try testing.expect(b.t.has("\"last_used_at\":null"));
+    const key = try keyOf(a, b.t.body);
+    const lastUse = struct {
+        fn lastUse(bench: *Bench, arena: Allocator, target: []const u8) !?i64 {
+            try bench.ask(200, .GET, target, "");
+            const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.dupe(u8, bench.t.body), .{});
+            const at = listed.object.get("keys").?.array.items[0].object.get("last_used_at").?;
+            return if (at == .null) null else at.integer;
+        }
+    }.lastUse;
+    // Tried from elsewhere it was not used, and asking for the list is no use of it.
+    b.t.from = "203.0.113.2";
+    try expectStatus(403, try b.t.call(.GET, "/v1/collections/c/search?q=a", key, ""), &b.t);
+    try testing.expectEqual(null, try lastUse(&b, a, "/v1/keys"));
+    b.t.from = "203.0.113.1";
+    const before = Io.Timestamp.now(testing.io, .real).toSeconds();
+    // What is signed with it is a use of it.
+    try expectStatus(200, try b.t.call(.GET, "/v1/collections/c/search?q=a", try scopedKey(a, key, "{\"filter\":\"\"}"), ""), &b.t);
+    const at = (try lastUse(&b, a, "/v1/keys")).?;
+    try testing.expect(at >= before and at <= Io.Timestamp.now(testing.io, .real).toSeconds());
+
+    b.node.close();
+    b.node = try Node.open(testing.allocator, testing.io, b.tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    b.t.node = b.node;
+    try testing.expectEqual(at, (try lastUse(&b, a, "/v1/keys")).?);
+
+    // A node that is not closed has it on disk too, some time after.
+    b.node.uses_saved.store(0, .monotonic);
+    var all = b.node.keys.valueIterator();
+    all.next().?.*.last_used.store(1, .monotonic);
+    try expectStatus(200, try b.t.call(.GET, "/v1/collections/c/search?q=b", key, ""), &b.t);
+    b.node.chores.settle();
+    const bytes = try b.tmp.dir.readFileAlloc(testing.io, "node/key-use.json", a, .unlimited);
+    try testing.expect(std.mem.indexOf(u8, bytes, ":1}") == null and std.mem.indexOf(u8, bytes, ":") != null);
+
+    // By the Typesense API it is told the same way.
+    try b.ask(201, .POST, "/keys", "{\"actions\":[\"documents:search\"],\"collections\":[\"*\"]}");
+    try b.ask(200, .GET, "/keys", "");
+    try testing.expect(b.t.has("\"last_used_at\":null"));
 }
 
 test "beside an admin port, the other one answers nothing that is the owner's" {
