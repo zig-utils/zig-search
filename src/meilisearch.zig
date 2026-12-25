@@ -5538,7 +5538,7 @@ fn copyIndexes(call: *Call, prefix: []const u8, kind: []const u8) !void {
     };
     const seq = node.aside_seq.fetchAdd(1, .monotonic) + 1;
     const uid = try std.fmt.allocPrint(call.arena, "{s}-{d}-{d}", .{ prefix, Io.Timestamp.now(io, .real).toMilliseconds(), seq });
-    const path = try std.fmt.allocPrint(call.arena, ".snapshots/{s}/{s}", .{ ns_name, uid });
+    const path = try std.fmt.allocPrint(call.arena, server.snapshots_dir ++ "/{s}/{s}", .{ ns_name, uid });
     const details = try std.fmt.allocPrint(call.arena, "{{\"{s}Uid\":\"{s}\",\"path\":\"{s}\"}}", .{ prefix, uid, path });
     var failed: ?TaskError = null;
     copyIndexesTo(call, ns_name, path) catch |err| {
@@ -5560,7 +5560,7 @@ fn copyIndexesTo(call: *Call, ns_name: []const u8, path: []const u8) !void {
     const io = node.io;
     var held: std.ArrayList(*Entry) = .empty;
     defer for (held.items) |entry| entry.release();
-    {
+    const life = life: {
         node.lock.lockSharedUncancelable(io);
         defer node.lock.unlockShared(io);
         const namespace = node.namespaces.get(ns_name) orelse return error.NotFound;
@@ -5574,7 +5574,11 @@ fn copyIndexesTo(call: *Call, ns_name: []const u8, path: []const u8) !void {
             _ = slot.*.refs.fetchAdd(1, .acq_rel);
             held.appendAssumeCapacity(slot.*);
         }
-    }
+        break :life namespace.life.retain();
+    };
+    defer life.release(node.gpa);
+    // Dropped with its namespace, or, if that was gone before it was made, here.
+    defer if (life.dropped.load(.seq_cst)) node.takeBack(path);
     // There even when the namespace has no index in it.
     try node.dir.createDirPath(io, path);
     for (held.items) |entry| {

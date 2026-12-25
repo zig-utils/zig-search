@@ -242,7 +242,26 @@ pub fn covers(outer: []const u8, inner: []const u8) bool {
 pub const Namespace = struct {
     const SearchShard = struct { count: Counter = .init(0) };
 
+    /// What there still is of a namespace, when it is dropped, for those at work in one of its
+    /// collections. Every entry holds a count of it.
+    pub const Life = struct {
+        refs: std.atomic.Value(u32) = .init(1),
+        /// Set before the snapshots of a dropped namespace are taken away. Who makes one looks
+        /// here after it is made: either it was there to be taken away, or its maker does it.
+        dropped: std.atomic.Value(bool) = .init(false),
+
+        pub fn retain(self: *Life) *Life {
+            _ = self.refs.fetchAdd(1, .acq_rel);
+            return self;
+        }
+
+        pub fn release(self: *Life, gpa: Allocator) void {
+            if (self.refs.fetchSub(1, .acq_rel) == 1) gpa.destroy(self);
+        }
+    };
+
     name: []const u8,
+    life: *Life,
     /// Zero is no limit.
     max_collections: u32 = 0,
     max_documents: u64 = 0,
@@ -501,6 +520,8 @@ pub const Cache = struct {
 pub const Entry = struct {
     node: *Node,
     namespace: []const u8,
+    /// That of its namespace.
+    life: *Namespace.Life,
     name: []const u8,
     collection: Collection,
     /// Held by the one that writes.
@@ -614,6 +635,7 @@ pub const Entry = struct {
         self.retired_names.deinit(node.gpa);
         node.gpa.free(self.namespace);
         node.gpa.free(self.name);
+        self.life.release(node.gpa);
         node.gpa.destroy(self);
     }
 };
@@ -853,6 +875,8 @@ pub const Access = struct {
 };
 
 const scoped_prefix = "zss_";
+/// Where snapshots and dumps are, a directory for each namespace. No namespace has this name.
+pub const snapshots_dir = ".snapshots";
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const base64 = std.base64.url_safe_no_pad;
 
@@ -1296,6 +1320,7 @@ pub const Node = struct {
 
     fn freeNamespace(self: *Node, namespace: *Namespace, drop: bool) void {
         const gpa = self.gpa;
+        if (drop) namespace.life.dropped.store(true, .seq_cst);
         // Moved out of the way whole, with what else is in it: a request may still be at work
         // in one of its collections when there is a new namespace of this name.
         var aside_buf: [128]u8 = undefined;
@@ -1337,13 +1362,56 @@ pub const Node = struct {
         if (namespace.extras) |extras| extras.release();
         namespace.analytics.deinit(gpa);
         if (namespace.meili) |meili| meili.destroy(gpa);
+        namespace.life.release(gpa);
         gpa.free(namespace.name);
         gpa.destroy(namespace);
     }
 
-    /// Copies a collection to `path`. An earlier copy there stays until the new one is whole.
-    /// The entry's writer is held.
+    /// Copies a collection to `path`, under the snapshots of its namespace. An earlier copy
+    /// there stays until the new one is whole. The entry's writer is held.
     pub fn snapshot(self: *Node, arena: Allocator, entry: *Entry, path: []const u8) !search.snapshot.Info {
+        const made = self.copyOut(arena, entry, path);
+        if (!entry.life.dropped.load(.seq_cst)) return made;
+        self.takeBack(path);
+        return error.NotFound;
+    }
+
+    /// Takes a snapshot away whose namespace was dropped while it was made, with the
+    /// directories above it that have nothing else in them.
+    pub fn takeBack(self: *Node, path: []const u8) void {
+        self.dir.deleteTree(self.io, path) catch {};
+        var above = std.fs.path.dirname(path);
+        while (above) |dir| : (above = std.fs.path.dirname(dir)) {
+            if (std.mem.eql(u8, dir, snapshots_dir)) return;
+            self.dir.deleteDir(self.io, dir) catch return;
+        }
+    }
+
+    /// Moves the snapshots and dumps of a namespace out of the way, and says where they are to
+    /// be deleted, which takes a while and is for when the lock is let go of. A node that
+    /// stops before that does it when it starts. Null when there are none.
+    fn setSnapshotsAside(self: *Node, arena: Allocator, name: []const u8) !?[]const u8 {
+        const from = try std.fmt.allocPrint(arena, snapshots_dir ++ "/{s}", .{name});
+        const to = try std.fmt.allocPrint(arena, ".drop-{s}-{d}", .{ name, self.aside_seq.fetchAdd(1, .monotonic) + 1 });
+        self.dir.deleteTree(self.io, to) catch {};
+        self.dir.rename(from, self.dir, to, self.io) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        return to;
+    }
+
+    /// As `setSnapshotsAside`, for a name that is no namespace: what one that is gone may have
+    /// left, dropped by a node that stopped too soon or that did not see to its snapshots.
+    fn setLeftSnapshotsAside(self: *Node, arena: Allocator, name: []const u8) !?[]const u8 {
+        if (!validName(name) or self.namespaces.contains(name)) return null;
+        // On many drives they would be those of the other.
+        var others = self.namespaces.keyIterator();
+        while (others.next()) |other| if (clashes(name, other.*)) return null;
+        return self.setSnapshotsAside(arena, name);
+    }
+
+    fn copyOut(self: *Node, arena: Allocator, entry: *Entry, path: []const u8) !search.snapshot.Info {
         const io = self.io;
         const made = try std.fmt.allocPrint(arena, "{s}.new", .{path});
         const before = try std.fmt.allocPrint(arena, "{s}.old", .{path});
@@ -1384,7 +1452,10 @@ pub const Node = struct {
         try self.dir.createDirPath(self.io, name);
         const namespace = try gpa.create(Namespace);
         errdefer gpa.destroy(namespace);
-        namespace.* = .{ .name = try gpa.dupe(u8, name) };
+        const life = try gpa.create(Namespace.Life);
+        errdefer gpa.destroy(life);
+        life.* = .{};
+        namespace.* = .{ .name = try gpa.dupe(u8, name), .life = life };
         self.namespaces.putAssumeCapacity(namespace.name, namespace);
         return namespace;
     }
@@ -1477,7 +1548,7 @@ pub const Node = struct {
         errdefer gpa.free(owned_name);
         const box = try gpa.create(Entry.NameBox);
         box.* = .{ .slice = owned_name };
-        entry.* = .{ .node = self, .namespace = kept_namespace, .name = owned_name, .collection = collection, .name_box = .init(box) };
+        entry.* = .{ .node = self, .namespace = kept_namespace, .life = namespace.life.retain(), .name = owned_name, .collection = collection, .name_box = .init(box) };
         namespace.collections.putAssumeCapacity(entry.name, entry);
         return entry;
     }
@@ -2547,6 +2618,11 @@ pub const Node = struct {
             for (names.items) |name| self.freeNamespace(self.namespaces.fetchRemove(name).?.value, true);
             try self.raftPlace(a, ship, names.items);
             try self.loadState(a, ship.state);
+            // Those dropped while this node was away.
+            for (names.items) |name| {
+                const left = (self.setLeftSnapshotsAside(a, name) catch null) orelse continue;
+                self.dir.deleteTree(io, left) catch {};
+            }
             var there = self.namespaces.valueIterator();
             while (there.next()) |ns| if (ns.*.damaged.count() > 0) return error.CorruptCollection;
         }
@@ -2961,6 +3037,8 @@ pub const Node = struct {
             },
             else => {},
         }
+        var left: ?[]const u8 = null;
+        defer if (left) |path| self.dir.deleteTree(io, path) catch {};
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         switch (e.kind) {
@@ -3031,9 +3109,13 @@ pub const Node = struct {
             },
             .drop_namespace => {
                 if (std.mem.eql(u8, e.namespace, default_namespace)) return refused(error.Forbidden);
-                const ns = self.namespaces.get(e.namespace) orelse return refused(error.NotFound);
+                const ns = self.namespaces.get(e.namespace) orelse {
+                    // Of this node alone, and so not in what every node says.
+                    left = self.setLeftSnapshotsAside(arena, e.namespace) catch null;
+                    return refused(error.NotFound);
+                };
                 if (ns.damaged.count() > 0) return error.Unavailable;
-                try self.dropNamespaceLocked(arena, e.namespace);
+                left = try self.dropNamespaceLocked(arena, e.namespace);
                 try self.raftSaveState();
                 return .{};
             },
@@ -3115,15 +3197,24 @@ pub const Node = struct {
         return gone.items.len > 0;
     }
 
-    /// Its keys go with it, and its collections. What is left is to be saved.
-    fn dropNamespaceLocked(self: *Node, arena: Allocator, name: []const u8) !void {
+    /// Its keys go with it, its collections, and its snapshots and dumps. What is left is to be
+    /// saved. Gives what is to be deleted when the lock is let go of, if anything is: see
+    /// `setSnapshotsAside`.
+    fn dropNamespaceLocked(self: *Node, arena: Allocator, name: []const u8) !?[]const u8 {
         var gone: std.ArrayList([32]u8) = .empty;
         var all = self.keys.valueIterator();
         while (all.next()) |slot| {
             if (std.mem.eql(u8, slot.*.namespace, name)) try gone.append(arena, slot.*.hash);
         }
+        // Before the node forgets it, so that a node that stops in between still has the
+        // namespace, and it can be dropped again.
+        const life = self.namespaces.get(name).?.life;
+        life.dropped.store(true, .seq_cst);
+        errdefer life.dropped.store(false, .seq_cst);
+        const left = try self.setSnapshotsAside(arena, name);
         for (gone.items) |hash| self.removeKey(hash);
         self.freeNamespace(self.namespaces.fetchRemove(name).?.value, true);
+        return left;
     }
 
     const Put = struct { put: u64 = 0, failed: u64 = 0, refused: u64 = 0, notes: []const u8 = "", mistyped: []const u8 = "" };
@@ -4251,7 +4342,7 @@ pub const Call = struct {
 
         var rel_buf: [320]u8 = undefined;
         // The collection's name is in it: two may each have a `daily`.
-        const rel = try std.fmt.bufPrint(&rel_buf, ".snapshots/{s}/{s}/{s}", .{ entry.namespace, req_body.path, entry.currentName() });
+        const rel = try std.fmt.bufPrint(&rel_buf, snapshots_dir ++ "/{s}/{s}/{s}", .{ entry.namespace, req_body.path, entry.currentName() });
         const info = try self.node.snapshot(self.arena, entry, rel);
         try text(self.res, "{\"path\":");
         try string(self.res, rel);
@@ -5352,6 +5443,8 @@ pub const Call = struct {
                 .standalone => {},
             }
         }
+        var left: ?[]const u8 = null;
+        defer if (left) |path| node.dir.deleteTree(node.io, path) catch {};
         node.lock.lockUncancelable(node.io);
         defer node.lock.unlock(node.io);
         try self.rootOnly();
@@ -5379,8 +5472,11 @@ pub const Call = struct {
             self.detail = "It has a collection that could not be opened. Move that one's directory away and start the node again to drop the rest.";
             return error.NotEmpty;
         };
-        if (!node.namespaces.contains(name)) return error.NotFound;
-        try node.dropNamespaceLocked(self.arena, name);
+        if (!node.namespaces.contains(name)) {
+            left = try node.setLeftSnapshotsAside(self.arena, name) orelse return error.NotFound;
+            return text(res, "{\"dropped\":true}\n");
+        }
+        left = try node.dropNamespaceLocked(self.arena, name);
         try node.save();
         try text(res, "{\"dropped\":true}\n");
     }
@@ -5962,6 +6058,95 @@ test "namespaces keep tenants apart, and keys and limits hold" {
         try expectStatus(401, try t.call(.GET, "/v1/collections/streets/search?q=main", search_key, ""), &t);
         try expectStatus(401, try t.call(.GET, "/v1/collections", write_key, ""), &t);
         try expectStatus(403, try t.call(.DELETE, "/v1/namespaces/default", "root-key", ""), &t);
+    }
+}
+
+test "a namespace that is dropped takes its snapshots and dumps along" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options = Options{ .admin_key = "root-key", .sync = false };
+    const Look = struct {
+        fn there(dir: Io.Dir, path: []const u8) bool {
+            dir.access(testing.io, path, .{}) catch return false;
+            return true;
+        }
+        /// What is dropped and not deleted yet.
+        fn dropped(dir: Io.Dir) !usize {
+            var node_dir = try dir.openDir(testing.io, "node", .{ .iterate = true });
+            defer node_dir.close(testing.io);
+            var count: usize = 0;
+            var all = node_dir.iterate();
+            while (try all.next(testing.io)) |one| count += @intFromBool(std.mem.startsWith(u8, one.name, ".drop-"));
+            return count;
+        }
+    };
+    var before: []const u8 = "";
+    {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        for ([_][]const u8{ "acme", "acme2", "default" }) |name| {
+            const as = [_]http.Header{ .{ .name = "Authorization", .value = "Bearer root-key" }, .{ .name = "X-Namespace", .value = name } };
+            if (!std.mem.eql(u8, name, "default")) try expectStatus(201, try t.call(.PUT, try std.fmt.allocPrint(arena, "/v1/namespaces/{s}", .{name}), "root-key", ""), &t);
+            try expectStatus(201, try t.callWith(.PUT, "/v1/collections/streets", &as, streets), &t);
+            try expectStatus(200, try t.callWith(.POST, "/v1/collections/streets/documents", &as, "{\"id\":\"1\",\"name\":\"Main Street\"}"), &t);
+            try expectStatus(200, try t.callWith(.POST, "/v1/collections/streets/snapshot", &as, "{\"path\":\"daily\"}"), &t);
+            try expectStatus(202, try t.callWith(.POST, "/dumps", &as, ""), &t);
+            try testing.expect(Look.there(tmp.dir, try std.fmt.allocPrint(arena, "node/.snapshots/{s}/daily/streets/MANIFEST", .{name})));
+        }
+        before = try tmp.dir.readFileAlloc(io, "node/node.json", arena, .unlimited);
+
+        // One that is made while its namespace is dropped is not left behind either.
+        const entry = node.namespaces.get("acme").?.collections.get("streets").?;
+        _ = entry.refs.fetchAdd(1, .acq_rel);
+        {
+            defer entry.release();
+            try expectStatus(200, try t.call(.DELETE, "/v1/namespaces/acme", "root-key", ""), &t);
+            try testing.expect(!Look.there(tmp.dir, "node/.snapshots/acme"));
+            entry.writer.lockUncancelable(io);
+            defer entry.writer.unlock(io);
+            try testing.expectError(error.NotFound, node.snapshot(arena, entry, ".snapshots/acme/late/streets"));
+        }
+        node.chores.settle();
+        try testing.expect(!Look.there(tmp.dir, "node/.snapshots/acme"));
+        try testing.expectEqual(@as(usize, 0), try Look.dropped(tmp.dir));
+        // Those of the others stay.
+        for ([_][]const u8{ "acme2", "default" }) |name| {
+            try testing.expect(Look.there(tmp.dir, try std.fmt.allocPrint(arena, "node/.snapshots/{s}/daily/streets/MANIFEST", .{name})));
+        }
+        try expectStatus(404, try t.call(.DELETE, "/v1/namespaces/acme", "root-key", ""), &t);
+
+        // What one that is gone left behind goes when it is dropped again.
+        try tmp.dir.createDirPath(io, "node/.snapshots/acme/old/streets");
+        try expectStatus(401, try t.call(.DELETE, "/v1/namespaces/acme", "no-key", ""), &t);
+        try testing.expect(Look.there(tmp.dir, "node/.snapshots/acme/old"));
+        try expectStatus(200, try t.call(.DELETE, "/v1/namespaces/acme", "root-key", ""), &t);
+        try testing.expect(!Look.there(tmp.dir, "node/.snapshots/acme"));
+        // Another's are not reached by a name that is nearly its own, or that is a path.
+        for ([_][]const u8{ "ACME2", "%2e%2e", "acme2%2fdaily" }) |name| {
+            try expectStatus(404, try t.call(.DELETE, try std.fmt.allocPrint(arena, "/v1/namespaces/{s}", .{name}), "root-key", ""), &t);
+        }
+        try testing.expect(Look.there(tmp.dir, "node/.snapshots/acme2/daily/streets/MANIFEST"));
+    }
+    // A node that stopped in the middle: the snapshots were set aside and not deleted, and the
+    // namespace was not yet written off.
+    try tmp.dir.writeFile(io, .{ .sub_path = "node/node.json", .data = before });
+    try tmp.dir.createDirPath(io, "node/.drop-acme-1/daily/streets");
+    try tmp.dir.createDirPath(io, "node/.snapshots/acme/daily/streets");
+    {
+        const node = try Node.open(testing.allocator, io, tmp.dir, "node", options);
+        defer node.close();
+        var t = Tester.init(node);
+        defer t.deinit();
+        try testing.expectEqual(@as(usize, 0), try Look.dropped(tmp.dir));
+        try expectStatus(200, try t.call(.DELETE, "/v1/namespaces/acme", "root-key", ""), &t);
+        try testing.expect(!Look.there(tmp.dir, "node/.snapshots/acme"));
+        try expectStatus(404, try t.call(.GET, "/v1/namespaces/acme", "root-key", ""), &t);
     }
 }
 

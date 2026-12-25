@@ -1592,7 +1592,7 @@ fn operations(call: *Call, rest: []const []const u8) !void {
             defer entry.writer.unlock(io);
             if (entry.dropped.load(.acquire)) continue;
             var dst_buf: [320]u8 = undefined;
-            const dst = try std.fmt.bufPrint(&dst_buf, ".snapshots/{s}/{s}/{s}", .{ ns_name, snap_name, cname });
+            const dst = try std.fmt.bufPrint(&dst_buf, server.snapshots_dir ++ "/{s}/{s}/{s}", .{ ns_name, snap_name, cname });
             _ = try node.snapshot(call.arena, entry, dst);
         }
         return server.text(call.res, "{\"success\":true}");

@@ -254,7 +254,7 @@ A search takes `q`, `fields` (which to search, with commas between), `prefix`, `
 
 Key native server capabilities (full route table at the top of [src/server.zig](src/server.zig)):
 
-- **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits.
+- **Multi-tenant namespaces:** `PUT /v1/namespaces/acme` with per-tenant collection, document, and QPS limits. `DELETE /v1/namespaces/acme` takes its collections, its keys, and its snapshots and dumps along, so nothing of the tenant's documents stays in the data directory. If the node stops before that is done, drop it again: that also clears the snapshots of a namespace that is already gone, such as one dropped by an older version.
 - **Hashed API keys & offline scoped keys:** `POST /v1/keys` (`search`, `write`, `admin`); mint narrow filter/expiry tokens offline with `ZIG_SEARCH_KEY=<key> zig-search scope --filter 'tenant = 42' --expires-in 3600`.
 - **Atomic aliases & zero-downtime swaps:** `PUT /v1/aliases/live` with `{"collection":"streets-v2"}`.
 - **Point-in-time hard-link snapshots:** `POST /v1/collections/streets/snapshot` with `{"path":"streets-01"}` writes `.snapshots/<namespace>/streets-01/<collection>` in the data directory, so one path can hold every collection of a namespace, and a snapshot taken again by the same path takes the place of the last once it is whole. With the server stopped, `zig-search restore <snapshot> <collection>` puts it in place of what is there, once it is seen to be whole.
