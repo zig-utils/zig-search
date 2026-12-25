@@ -7548,12 +7548,15 @@ const TestCluster = struct {
         return got.body;
     }
 
-    /// The lines of an answer or the parts of a list in it, in one order whatever the node's.
+    /// The lines of an answer or the parts of a list in it, in one order whatever the node's,
+    /// and without when a key was last used, which each node knows only of itself.
     fn sorted(self: *TestCluster, body: []const u8) ![]const u8 {
         const a = self.arena.allocator();
         var lines: std.ArrayList([]const u8) = .empty;
         var split = std.mem.tokenizeAny(u8, body, "\n{}[]");
-        while (split.next()) |line| if (!std.mem.eql(u8, line, ",")) try lines.append(a, line);
+        while (split.next()) |line| if (!std.mem.eql(u8, line, ",")) {
+            try lines.append(a, line[0 .. std.mem.indexOf(u8, line, ",\"last_used_at\":") orelse line.len]);
+        };
         std.mem.sort([]const u8, lines.items, {}, struct {
             fn less(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.lessThan(u8, x, y);
@@ -8891,14 +8894,16 @@ test "a port that is not the owner's says so for reads and for writes, over a so
     defer arena_state.deinit();
     const a = arena_state.allocator();
     // A write is answered by another thread than the one that read it.
-    for ([_]struct { u16, u16, []const u8, []const u8 }{
-        .{ outer.port, 403, "GET", "/v1/namespaces" },
-        .{ outer.port, 403, "PUT", "/v1/namespaces/t" },
-        .{ outer.port, 401, "PUT", "/v1/collections/c" },
-        .{ inner.port, 201, "PUT", "/v1/namespaces/t" },
-        .{ inner.port, 200, "GET", "/v1/namespaces" },
+    const schema = "{\"fields\":[\"t\"]}";
+    for ([_]struct { u16, u16, []const u8, []const u8, []const u8 }{
+        .{ outer.port, 403, "GET", "/v1/namespaces", "" },
+        .{ outer.port, 403, "PUT", "/v1/namespaces/t", "" },
+        .{ outer.port, 401, "PUT", "/v1/collections/c", schema },
+        .{ inner.port, 201, "PUT", "/v1/collections/c", schema },
+        .{ inner.port, 201, "PUT", "/v1/namespaces/t", "" },
+        .{ inner.port, 200, "GET", "/v1/namespaces", "" },
     }) |one| {
-        const res = try Node.httpExchangeOpts(a, .{ .ip = .{ 127, 0, 0, 1 }, .port = one[0] }, one[2], one[3], "Bearer root-key", null, "application/json", "", 5000, "");
+        const res = try Node.httpExchangeOpts(a, .{ .ip = .{ 127, 0, 0, 1 }, .port = one[0] }, one[2], one[3], "Bearer root-key", null, "application/json", one[4], 5000, "");
         try testing.expectEqual(one[1], res.status);
     }
 }
