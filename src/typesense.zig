@@ -3491,9 +3491,9 @@ pub const Marks = struct {
     }
 
     /// For a search by the node's own API: `"highlight":{field:{...}}` of each document.
-    pub fn plain(arena: Allocator, q: []const u8, config: search.analysis.Config, options: search.segment.SearchOptions, typos: bool, fields: []const []const u8, open: []const u8, close: []const u8) !Marks {
+    pub fn plain(arena: Allocator, q: []const u8, config: search.analysis.Config, options: search.segment.SearchOptions, typos: bool, rules: ?*const Rules, fields: []const []const u8, open: []const u8, close: []const u8) !Marks {
         return .{
-            .words = try wordsOf(arena, q, config, options, typos, null, &.{}),
+            .words = try wordsOf(arena, q, config, options, typos, if (rules) |it| it.same else null, if (rules) |it| it.variants else &.{}),
             .fields = fields,
             .full = &.{},
             .open = open,
@@ -4342,27 +4342,27 @@ fn fieldLookup(meta: ?*const Meta, declared: Declared, name: []const u8) ?Field 
     return declared.field(name);
 }
 
-fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8), trouble: *Trouble, extras: ?*const Extras) !bool {
-    const arena = call.arena;
-    const node = call.node;
-    const started = http.io.monotonicNs();
-    const meta_ptr = entry.ts.load(.acquire);
-    const declared = if (meta_ptr) |m| m.declared else try declaredOf(arena, entry);
-    const sp = SearchParams.from(params);
-    const q_given = sp.q orelse "*";
-    if (q_given.len > 4096) return problem(trouble, arena, 400, "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
-    var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
-    var options = search.query.Options{};
+/// A rule of a curation set that a search is one for, and what of the query it was one for.
+const Curated = struct {
+    rule: Curation,
+    match: CurationMatch = .{},
 
-    // Matching rules of the collection's curation sets (stopping at the first rule with
-    // `stop_processing: true`, which is the default).
-    const MatchedCuration = struct { rule: Curation, match: CurationMatch = .{} };
-    var curated: std.ArrayList(MatchedCuration) = .empty;
-    var lasting = true;
-    if (extras) |all| if (SearchParams.flagVal(sp.enable_overrides, true)) {
-        const tags_given = sp.curation_tags orelse sp.override_tags orelse "";
-        const given_filter = std.mem.trim(u8, sp.filter_by orelse "", " \t");
-        const now = nowSeconds(node);
+    const Matched = struct {
+        rules: []const Curated,
+        /// The query as the rules leave it.
+        q: []const u8,
+        /// Whether the answer holds until something is changed: what the clock decides does not.
+        lasting: bool,
+    };
+
+    /// The rules of the collection's curation sets that apply, up to the first that says to
+    /// stop there, as they do unless they say otherwise.
+    fn of(arena: Allocator, entry: *Entry, declared: Declared, all: *const Extras, q_given: []const u8, filter_given: []const u8, tags_given: []const u8) !Matched {
+        var curated: std.ArrayList(Curated) = .empty;
+        var q = q_given;
+        var lasting = true;
+        const given_filter = std.mem.trim(u8, filter_given, " \t");
+        const now = nowSeconds(entry.node);
         find: for (declared.curation_sets) |set| {
             for (all.curations.get(set) orelse continue) |rule| {
                 if (rule.effective_from_ts != 0 or rule.effective_to_ts != 0) {
@@ -4406,6 +4406,215 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
                 if (rule.stop_processing) break :find;
             }
         }
+        return .{ .rules = curated.items, .q = q, .lasting = lasting };
+    }
+};
+
+/// The documents that have a place of their own in what is found, whatever is asked, and those
+/// that are to be left out.
+const Pins = struct {
+    list: std.ArrayList(Pin) = .empty,
+    /// What the search is to be made without: those left out, and the others, which are put in
+    /// afterwards.
+    hidden: std.ArrayList([]const u8) = .empty,
+    /// Whether one has to pass the search's filter like any other document.
+    filtered: bool = false,
+
+    const Pin = struct { id: []const u8, position: usize };
+
+    fn add(self: *Pins, arena: Allocator, id: []const u8, position: usize) !void {
+        const dup = for (self.list.items) |prev| {
+            if (eql(u8, prev.id, id)) break true;
+        } else false;
+        if (!dup) try self.list.append(arena, .{ .id = id, .position = position });
+        try self.hidden.append(arena, id);
+    }
+
+    fn addRules(self: *Pins, arena: Allocator, curated: []const Curated) !void {
+        for (curated) |hit| {
+            if (hit.rule.filter_curated_hits) self.filtered = true;
+            for (hit.rule.excludes) |one| try self.hidden.append(arena, one.id);
+            for (hit.rule.includes) |one| try self.add(arena, one.id, one.position);
+        }
+    }
+
+    /// Puts them in what was found from its first document on, and gives the ids of those that
+    /// are there and pass `must_pass`.
+    fn place(self: *Pins, arena: Allocator, entry: *Entry, result: *search.collection.Result, grouped: bool, must_pass: ?search.filter.Expr, filter_lists: usize, trouble: *Trouble) ![]const []const u8 {
+        if (self.list.items.len == 0) return &.{};
+        var list: std.ArrayList(search.collection.Hit) = .empty;
+        try list.appendSlice(arena, result.hits);
+        // With groups a pin is one by itself, and its place is among those.
+        var groups: std.ArrayList(search.query.Group) = .empty;
+        try groups.appendSlice(arena, result.groups);
+        // Pins go in by place, the earliest place first.
+        std.sort.insertion(Pin, self.list.items, {}, struct {
+            fn before(_: void, x: Pin, y: Pin) bool {
+                return x.position < y.position;
+            }
+        }.before);
+        var placed: std.ArrayList([]const u8) = .empty;
+        for (self.list.items) |pin| {
+            const document = try entry.collection.get(arena, pin.id) orelse continue;
+            if (must_pass != null) {
+                const passing = entry.collection.find(arena, "", .{ .filter = must_pass, .filter_lists = filter_lists, .only = &.{pin.id}, .limit = 1 }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
+                };
+                if (passing.hits.len == 0) continue;
+            }
+            const hit = search.collection.Hit{ .document = document, .score = std.mem.zeroes(search.segment.Score) };
+            if (grouped) {
+                try groups.insert(arena, @min(pin.position -| 1, groups.items.len), .{ .first = list.items.len, .len = 1, .total = 1 });
+                try list.append(arena, hit);
+            } else try list.insert(arena, @min(pin.position -| 1, list.items.len), hit);
+            try placed.append(arena, pin.id);
+        }
+        result.found += placed.items.len;
+        result.hits = list.items;
+        if (grouped) result.found_groups += placed.items.len;
+        result.groups = groups.items;
+        return placed.items;
+    }
+};
+
+/// What the synonym and curation sets of a collection make of a search by the node's own API.
+/// They are named by the collection (`synonym_sets` and `curation_sets`, set by the Typesense
+/// API), and are the same ones a search by that API goes by.
+pub const Rules = struct {
+    /// The query as the curations leave it.
+    q: []const u8,
+    /// What the curations add to the filter and the order, as the node's own API writes them.
+    filter: []const u8 = "",
+    sort: []const u8 = "",
+    same: ?*Same = null,
+    variants: []const []const u8 = &.{},
+    pins: Pins = .{},
+    lasting: bool = true,
+
+    /// Null when the collection names no set, or none that is asked for.
+    pub fn of(call: *Call, entry: *Entry, extras: ?*const Extras, q: []const u8, filter: []const u8, synonyms: bool, curations: bool) !?Rules {
+        const all = extras orelse return null;
+        const meta = entry.ts.load(.acquire) orelse return null;
+        const declared = meta.declared;
+        const alike = synonyms and declared.synonym_sets.len > 0;
+        const curate = curations and declared.curation_sets.len > 0;
+        if (!alike and !curate) return null;
+        const arena = call.arena;
+        var self = Rules{ .q = q };
+        if (curate) {
+            const matched = try Curated.of(arena, entry, declared, all, q, filter, "");
+            self.q = matched.q;
+            self.lasting = matched.lasting;
+            try self.pins.addRules(arena, matched.rules);
+            var trouble = Trouble{};
+            for (matched.rules) |hit| {
+                if (hit.rule.filter_by.len > 0) {
+                    const own = translated(arena, declared, try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true), &trouble) catch |err| return told(call, err, trouble);
+                    self.filter = if (self.filter.len == 0) own else try std.fmt.allocPrint(arena, "({s}) AND ({s})", .{ own, self.filter });
+                }
+                if (self.sort.len == 0 and hit.rule.sort_by.len > 0) {
+                    self.sort = try sortOf(arena, try substitutePlaceholders(arena, hit.rule.sort_by, hit.match.bindings, false)) orelse "";
+                }
+            }
+        }
+        if (alike) {
+            const same = try arena.create(Same);
+            same.* = .{ .extras = all, .sets = declared.synonym_sets, .arena = arena, .stem = entry.collection.schema.text.stem };
+            self.same = same;
+            if (self.q.len > 0) self.variants = try all.variantsOf(arena, declared.synonym_sets, self.q);
+        }
+        return self;
+    }
+
+    /// `price:desc,_text_match:desc` as `-price,relevance`. Null for an order that has no such
+    /// words, as those with parentheses have none: the search then keeps its own.
+    fn sortOf(arena: Allocator, text: []const u8) !?[]const u8 {
+        var out_text: std.ArrayList(u8) = .empty;
+        var parts = std.mem.tokenizeAny(u8, text, ", ");
+        while (parts.next()) |part| {
+            const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return null;
+            const name = part[0..colon];
+            const descending = std.ascii.eqlIgnoreCase(part[colon + 1 ..], "desc");
+            if (!descending and !std.ascii.eqlIgnoreCase(part[colon + 1 ..], "asc")) return null;
+            if (name.len == 0 or std.mem.indexOfAny(u8, name, "()@") != null) return null;
+            if (out_text.items.len > 0) try out_text.append(arena, ',');
+            if (eql(u8, name, "_text_match")) {
+                if (!descending) return null;
+                try out_text.appendSlice(arena, "relevance");
+                continue;
+            }
+            if (name[0] == '_' or name[0] == '-') return null;
+            if (descending) try out_text.append(arena, '-');
+            try out_text.appendSlice(arena, name);
+        }
+        return out_text.items;
+    }
+
+    /// Sets of a search what these rules say of it, all but the filter and the order.
+    pub fn apply(self: *const Rules, options: *search.query.Options) void {
+        if (self.same) |same| options.search.synonyms = .{ .context = same, .of = Same.of };
+        options.alternatives = self.variants;
+        options.without = self.pins.hidden.items;
+        if (self.pins.list.items.len > 0) {
+            // The page is cut once they are in their places.
+            options.limit +|= options.offset;
+            options.offset = 0;
+        }
+    }
+
+    /// Puts the documents that have a place in it and cuts the page out of what was found.
+    /// `must_pass` is what a scoped key fixes. Gives the ids of those that were put in.
+    pub fn finish(self: *Rules, call: *Call, entry: *Entry, options: search.query.Options, offset: usize, limit: usize, must_pass: ?search.filter.Expr, result: *search.collection.Result) ![]const []const u8 {
+        if (self.pins.list.items.len == 0) return &.{};
+        const grouped = search.query.hasGroup(options);
+        var trouble = Trouble{};
+        const placed = self.pins.place(call.arena, entry, result, grouped, if (self.pins.filtered) options.filter else must_pass, options.filter_lists, &trouble) catch |err| return told(call, err, trouble);
+        if (grouped) {
+            const from = @min(offset, result.groups.len);
+            result.groups = result.groups[from..@min(from +| limit, result.groups.len)];
+            // The hits are those of the page's groups, which say where theirs are.
+            var hits: std.ArrayList(search.collection.Hit) = .empty;
+            const groups = try call.arena.dupe(search.query.Group, result.groups);
+            for (groups) |*group| {
+                const first = hits.items.len;
+                try hits.appendSlice(call.arena, result.hits[group.first..][0..group.len]);
+                group.first = first;
+            }
+            result.groups = groups;
+            result.hits = hits.items;
+        } else {
+            const from = @min(offset, result.hits.len);
+            result.hits = result.hits[from..@min(from +| limit, result.hits.len)];
+        }
+        return placed;
+    }
+
+    fn told(call: *Call, err: anyerror, trouble: Trouble) anyerror {
+        if (trouble.message.len > 0) call.detail = std.fmt.allocPrint(call.arena, "In a curation of this collection: {s}", .{trouble.message}) catch return error.OutOfMemory;
+        return err;
+    }
+};
+
+fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8), trouble: *Trouble, extras: ?*const Extras) !bool {
+    const arena = call.arena;
+    const node = call.node;
+    const started = http.io.monotonicNs();
+    const meta_ptr = entry.ts.load(.acquire);
+    const declared = if (meta_ptr) |m| m.declared else try declaredOf(arena, entry);
+    const sp = SearchParams.from(params);
+    const q_given = sp.q orelse "*";
+    if (q_given.len > 4096) return problem(trouble, arena, 400, "Parameter `q` exceeds maximum length of 4096 bytes.", .{});
+    var q: []const u8 = if (eql(u8, q_given, "*")) "" else q_given;
+    var options = search.query.Options{};
+
+    var curated: []const Curated = &.{};
+    var lasting = true;
+    if (extras) |all| if (SearchParams.flagVal(sp.enable_overrides, true)) {
+        const matched = try Curated.of(arena, entry, declared, all, q, sp.filter_by orelse "", sp.curation_tags orelse sp.override_tags orelse "");
+        curated = matched.rules;
+        q = matched.q;
+        lasting = matched.lasting;
     };
     if (sp.stopwords) |set_name| if (extras) |all| if (all.stops.get(set_name)) |stops| {
         var kept: std.ArrayList(u8) = .empty;
@@ -4565,7 +4774,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     if (sp.filter_by) |asked| if (asked.len > 0) {
         filter_text = try translated(arena, declared, asked, trouble);
     };
-    for (curated.items) |hit| if (hit.rule.filter_by.len > 0) {
+    for (curated) |hit| if (hit.rule.filter_by.len > 0) {
         const eff_filter = try translated(arena, declared, try substitutePlaceholders(arena, hit.rule.filter_by, hit.match.bindings, true), trouble);
         filter_text = if (filter_text.len == 0) eff_filter else try std.fmt.allocPrint(arena, "({s}) AND ({s})", .{ eff_filter, filter_text });
     };
@@ -4598,7 +4807,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     const sort_given = given: {
         const asked = sp.sort_by orelse "";
         if (asked.len > 0) break :given asked;
-        for (curated.items) |hit| {
+        for (curated) |hit| {
             if (hit.rule.sort_by.len > 0) break :given try substitutePlaceholders(arena, hit.rule.sort_by, hit.match.bindings, false);
         }
         break :given "";
@@ -4792,41 +5001,21 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     options.deadline = .{ .context = &throttled, .expired = server.Call.ThrottledDeadline.expired };
 
     // Documents a curation or query param (`pinned_hits` / `hidden_hits`) puts in a place or leaves out.
-    const Pin = struct { id: []const u8, position: usize };
-    var hidden: std.ArrayList([]const u8) = .empty;
-    var all_includes: std.ArrayList(Pin) = .empty;
-    var any_filter_curated_hits = false;
-    {
-        if (sp.hidden_hits) |h_csv| {
-            var h_it = std.mem.tokenizeAny(u8, h_csv, ", ");
-            while (h_it.next()) |hid| try hidden.append(arena, hid);
-        }
-        if (sp.pinned_hits) |p_csv| {
-            var p_it = std.mem.tokenizeAny(u8, p_csv, ", ");
-            while (p_it.next()) |entry_str| {
-                const colon = std.mem.lastIndexOfScalar(u8, entry_str, ':') orelse continue;
-                const pid = entry_str[0..colon];
-                const pos = std.fmt.parseInt(usize, entry_str[colon + 1 ..], 10) catch continue;
-                if (pid.len == 0 or pos == 0) continue;
-                const dup = for (all_includes.items) |prev| {
-                    if (eql(u8, prev.id, pid)) break true;
-                } else false;
-                if (!dup) try all_includes.append(arena, .{ .id = pid, .position = pos });
-                try hidden.append(arena, pid);
-            }
-        }
-        for (curated.items) |hit| {
-            if (hit.rule.filter_curated_hits) any_filter_curated_hits = true;
-            for (hit.rule.excludes) |one| try hidden.append(arena, one.id);
-            for (hit.rule.includes) |one| {
-                const dup = for (all_includes.items) |prev| {
-                    if (eql(u8, prev.id, one.id)) break true;
-                } else false;
-                if (!dup) try all_includes.append(arena, .{ .id = one.id, .position = one.position });
-                try hidden.append(arena, one.id);
-            }
+    var pins = Pins{};
+    if (sp.hidden_hits) |h_csv| {
+        var h_it = std.mem.tokenizeAny(u8, h_csv, ", ");
+        while (h_it.next()) |hid| try pins.hidden.append(arena, hid);
+    }
+    if (sp.pinned_hits) |p_csv| {
+        var p_it = std.mem.tokenizeAny(u8, p_csv, ", ");
+        while (p_it.next()) |entry_str| {
+            const colon = std.mem.lastIndexOfScalar(u8, entry_str, ':') orelse continue;
+            const pid = entry_str[0..colon];
+            const pos = std.fmt.parseInt(usize, entry_str[colon + 1 ..], 10) catch continue;
+            if (pid.len > 0 and pos > 0) try pins.add(arena, pid, pos);
         }
     }
+    try pins.addRules(arena, curated);
     // The query again with words that mean the same, where those are more than one word.
     // Passed straight to the engine so counts, facets, sorting, and `group_by` are exact
     // over the deduplicated union of every wording.
@@ -4834,8 +5023,8 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     options.alternatives = variants;
     // What is put in a place or left out is not there for the search, which then counts
     // without it. With pins, the page is cut here after placing pinned documents.
-    options.without = hidden.items;
-    const from_start = all_includes.items.len > 0;
+    options.without = pins.hidden.items;
+    const from_start = pins.list.items.len > 0;
     if (from_start) {
         options.offset = 0;
         options.limit = offset + limit;
@@ -4888,52 +5077,18 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     }
     if (result.partial) server.add(&node.metrics.partial, 1);
     var pinned_ids: []const []const u8 = &.{};
-    if (all_includes.items.len > 0) {
-        const filter_pins = SearchParams.flagVal(sp.filter_curated_hits, any_filter_curated_hits);
-        var list: std.ArrayList(search.collection.Hit) = .empty;
-        try list.appendSlice(arena, result.hits);
-        // With groups a pin is one by itself, and its place is among those.
-        var groups: std.ArrayList(search.query.Group) = .empty;
-        try groups.appendSlice(arena, result.groups);
-        const grouped = group_fields.items.len > 0;
-        // Pins go in by place, the earliest place first.
-        std.sort.insertion(Pin, all_includes.items, {}, struct {
-            fn before(_: void, x: Pin, y: Pin) bool {
-                return x.position < y.position;
-            }
-        }.before);
-        var placed: std.ArrayList([]const u8) = .empty;
-        for (all_includes.items) |pin| {
-            const document = try entry.collection.get(arena, pin.id) orelse continue;
-            // With `filter_curated_hits` a pin has to pass the filter like any other. It always
-            // has to pass a scoped key's.
-            const must_pass = if (filter_pins) options.filter else fixed_filter;
-            if (must_pass != null) {
-                const passing = entry.collection.find(arena, "", .{ .filter = must_pass, .filter_lists = options.filter_lists, .only = &.{pin.id}, .limit = 1 }) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return problem(trouble, arena, 400, "{s}", .{@errorName(err)}),
-                };
-                if (passing.hits.len == 0) continue;
-            }
-            const hit = search.collection.Hit{ .document = document, .score = std.mem.zeroes(search.segment.Score) };
-            if (grouped) {
-                try groups.insert(arena, @min(pin.position -| 1, groups.items.len), .{ .first = list.items.len, .len = 1, .total = 1 });
-                try list.append(arena, hit);
-            } else try list.insert(arena, @min(pin.position -| 1, list.items.len), hit);
-            try placed.append(arena, pin.id);
-        }
-        pinned_ids = placed.items;
-        result.found += placed.items.len;
-        result.hits = list.items;
-        if (grouped) result.found_groups += placed.items.len;
-        result.groups = groups.items;
+    if (from_start) {
+        // With `filter_curated_hits` a pin has to pass the filter like any other. It always has
+        // to pass a scoped key's.
+        const must_pass = if (SearchParams.flagVal(sp.filter_curated_hits, pins.filtered)) options.filter else fixed_filter;
+        pinned_ids = try pins.place(arena, entry, &result, group_fields.items.len > 0, must_pass, options.filter_lists, trouble);
     }
     if (from_start and group_fields.items.len > 0) {
         const from = @min(offset, result.groups.len);
-        result.groups = result.groups[from..@min(from + limit, result.groups.len)];
+        result.groups = result.groups[from..@min(from +| limit, result.groups.len)];
     } else if (from_start or bucketed) {
         const from = @min(offset, result.hits.len);
-        result.hits = result.hits[from..@min(from + limit, result.hits.len)];
+        result.hits = result.hits[from..@min(from +| limit, result.hits.len)];
     }
 
     // How the words asked for are shown in what was found.
@@ -5303,7 +5458,7 @@ fn run(call: *Call, entry: *Entry, params: *const Params, buf: *std.ArrayList(u8
     try buf.appendSlice(arena, "],");
     // Include custom curation `metadata` from the first matched curation rule that provides it (matching Typesense 30.2).
     var first_meta: ?Value = null;
-    for (curated.items) |hit| {
+    for (curated) |hit| {
         const meta = hit.rule.metadata orelse continue;
         if (meta == .null) continue;
         first_meta = meta;
@@ -5407,7 +5562,7 @@ fn answer(call: *Call, name: []const u8, given: *const Params, buf: *std.ArrayLi
     flushDestAnalytics(node, entry.namespace, entry.name);
 
     const use_cache = node.options.cache_bytes > 0 and params.flag("use_cache", true);
-    const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
+    const generation = if (use_cache) call.entered else 0;
     var question: std.ArrayList(u8) = .empty;
     var hash: u64 = 0;
     if (use_cache) {

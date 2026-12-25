@@ -250,9 +250,11 @@ curl -X POST -H "$K" localhost:8108/v1/collections/streets/search \
   -d '{"q":"main st","limit":5,"filter":"country = dk","sort":"-population","facets":"country","count":true}'
 ```
 
-A search takes `q`, `fields` (which to search, with commas between), `prefix`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `limit`, `offset`, `count`, `bm25`, `infix`, `drop_words`, `split_join`, `explain`, `highlight` and `timeout_ms`; with a POST also `field_weights`, `vector` and `hybrid`.
+A search takes `q`, `fields` (which to search, with commas between), `prefix`, `typos`, `filter`, `sort`, `facets`, `group_by`, `group_limit`, `limit`, `offset`, `count`, `bm25`, `infix`, `drop_words`, `split_join`, `explain`, `highlight`, `synonyms`, `curations` and `timeout_ms`; with a POST also `field_weights`, `vector` and `hybrid`.
 
 `highlight=name,city` (or `*`, for the fields searched) gives each hit a `highlight` with a `snippet` of every field that has a word that was found, and the `matched_tokens`. The words are between `<mark>` and `</mark>`, or `highlight_start` and `highlight_end`. The rest of the text is as it was stored: escape it before it is shown as HTML.
+
+The synonym and curation sets a collection names (`PATCH /collections/{name}` with `synonym_sets` and `curation_sets`, as in the Typesense API) count here as they do there; `synonyms=false` and `curations=false` leave them out. A document that is pinned has `"curated":true`. Curations are for searches by words, not for those with a `vector`; rules with `tags` do not apply, a rule's `filter_by` condition is compared with the `filter` as it is written, and a `sort_by` with parentheses is left out. Synonyms set by the Meilisearch API are for its own searches.
 
 Key native server capabilities (full route table at the top of [src/server.zig](src/server.zig)):
 

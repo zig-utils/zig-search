@@ -3430,6 +3430,9 @@ pub const Call = struct {
     /// like any other nobody made, and what is about the whole node is not answered.
     outside: bool = false,
     peer: ?whence.Ip = null,
+    /// The generation of the collection entered last, as it was when it was entered. An answer
+    /// made with the namespace's sets of then is kept as one of then.
+    entered: u64 = 0,
     /// More about what went wrong than the kind of failure says.
     detail: ?[]const u8 = null,
     /// What a scoped key adds to the request.
@@ -3973,6 +3976,7 @@ pub const Call = struct {
                 slot.* = if (namespace.extras) |all| all.retain() else null;
             }
             _ = resolved.refs.fetchAdd(1, .acq_rel);
+            self.entered = resolved.generation.load(.acquire);
             break :blk resolved;
         };
         if (use != .write) entry.maybeTakeUpMerge();
@@ -4895,6 +4899,9 @@ pub const Call = struct {
         highlight: ?[]const u8 = null,
         highlight_start: []const u8 = "<mark>",
         highlight_end: []const u8 = "</mark>",
+        /// Whether the collection's synonym and curation sets, if it has any, have a say.
+        synonyms: bool = true,
+        curations: bool = true,
         vector: ?AskedVector = null,
         hybrid: ?AskedHybrid = null,
     };
@@ -5183,6 +5190,10 @@ pub const Call = struct {
                 out.split_join = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "timeout_ms")) {
                 out.timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidParameter;
+            } else if (std.mem.eql(u8, param.key, "synonyms")) {
+                out.synonyms = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
+            } else if (std.mem.eql(u8, param.key, "curations")) {
+                out.curations = std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1");
             } else if (std.mem.eql(u8, param.key, "highlight")) {
                 out.highlight = value;
             } else if (std.mem.eql(u8, param.key, "highlight_start")) {
@@ -5304,18 +5315,20 @@ pub const Call = struct {
         }
         if (linearizable and node.raft_node.enabled()) try self.catchUp();
 
-        const entry = try self.enter(name, .search, null);
+        var extras: ?*typesense.Extras = null;
+        const entry = try self.enterWithExtras(name, .search, null, &extras);
         defer entry.release();
-        try self.searchEntry(entry, linearizable, started);
+        defer if (extras) |all| all.release();
+        try self.searchEntry(entry, extras, linearizable, started);
         try self.countSearch(entry);
     }
 
-    fn searchEntry(self: *Call, entry: *Entry, linearizable: bool, started: u64) !void {
+    fn searchEntry(self: *Call, entry: *Entry, extras: ?*const typesense.Extras, linearizable: bool, started: u64) !void {
         const node = self.node;
         const res = self.res;
         // The same question of an unchanged collection has the same answer.
         const use_cache = node.options.cache_bytes > 0 and !linearizable;
-        const generation = if (use_cache) entry.generation.load(.monotonic) else 0;
+        const generation = if (use_cache) self.entered else 0;
         const narrowed: []const u8 = if (self.scope) |scope| scope.filter else "";
         var question: []const u8 = "";
         var hash: u64 = 0;
@@ -5332,6 +5345,18 @@ pub const Call = struct {
         }
 
         var from = try self.asked();
+        // Which is nearest by a vector is not for a curation to say.
+        var rules = try typesense.Rules.of(self, entry, extras, from.q, from.filter orelse "", from.synonyms, from.curations and from.vector == null);
+        const rules_ptr: ?*typesense.Rules = if (rules) |*it| it else null;
+        if (rules_ptr) |it| {
+            from.q = it.q;
+            if (it.sort.len > 0 and (from.sort orelse "").len == 0) from.sort = it.sort;
+            if (it.filter.len > 0) {
+                const also = std.mem.trim(u8, from.filter orelse "", &std.ascii.whitespace);
+                _ = try self.filterOf(also);
+                from.filter = if (also.len == 0) it.filter else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ it.filter, also });
+            }
+        }
         if (narrowed.len > 0) {
             const also = std.mem.trim(u8, from.filter orelse "", &std.ascii.whitespace);
             // Each has to be a filter by itself before they are put together as text: one that
@@ -5342,6 +5367,7 @@ pub const Call = struct {
             from.filter = if (also.len == 0) narrowed else try std.fmt.allocPrint(self.arena, "({s}) AND ({s})", .{ narrowed, also });
         }
         var options = try self.optionsOf(from);
+        if (rules_ptr) |it| it.apply(&options);
         try self.areFields(entry, options.search.fields);
         const shown = try self.highlighted(entry, from, options.search.fields);
         var scratch = typesense.Marks.Scratch{};
@@ -5372,7 +5398,7 @@ pub const Call = struct {
                 var size: usize = 0;
                 for (hres.hits) |hit| size += hit.document.len + 72;
                 try res.body.ensureUnusedCapacity(res.gpa, size);
-                const marks = try self.marksOf(entry, from, options.search, shown, true);
+                const marks = try self.marksOf(entry, from, options.search, shown, true, rules_ptr);
                 for (hres.hits, 0..) |hit, at| {
                     if (at > 0) try text(res, ",");
                     try text(res, "{\"document\":");
@@ -5421,12 +5447,17 @@ pub const Call = struct {
             return;
         }
 
-        const result = try entry.collection.find(self.arena, from.q, options);
+        var result = try entry.collection.find(self.arena, from.q, options);
+        const placed: []const []const u8 = if (rules_ptr) |it|
+            try it.finish(self, entry, options, from.offset, from.limit, if (narrowed.len > 0) try self.filterOf(narrowed) else null, &result)
+        else
+            &.{};
+        const lasting = if (rules_ptr) |it| it.lasting else true;
 
         const typos = for (result.hits) |hit| {
             if (hit.score.typos > 0) break true;
         } else false;
-        const marks = try self.marksOf(entry, from, options.search, shown, typos);
+        const marks = try self.marksOf(entry, from, options.search, shown, typos, rules_ptr);
         var body_est: usize = 128;
         for (result.hits) |hit| body_est += hit.document.len + 96;
         try res.body.ensureUnusedCapacity(res.gpa, body_est);
@@ -5450,6 +5481,10 @@ pub const Call = struct {
             try appendU64(res.gpa, &res.body, hit.score.inexact);
             try text(res, "}");
             if (marks) |*it| try it.show(res.gpa, &res.body, hit.document, &scratch);
+            if (placed.len > 0) {
+                const id = try search.document.idOf(self.arena, entry.collection.schema, hit.document) orelse "";
+                for (placed) |one| if (std.mem.eql(u8, one, id)) try text(res, ",\"curated\":true");
+            }
             if (from.explain) {
                 if (try search.document.idOf(self.arena, entry.collection.schema, hit.document)) |doc_id| {
                     if (try entry.collection.explain(self.arena, from.q, doc_id, options.search)) |exp| {
@@ -5474,7 +5509,7 @@ pub const Call = struct {
         try writeGroups(res, options, result.found_groups, result.groups);
         try writeFacets(res, result.facets);
         try text(res, "}\n");
-        if (result.partial) add(&node.metrics.partial, 1) else if (use_cache) entry.cache.put(node, hash, question, generation, res.body.items);
+        if (result.partial) add(&node.metrics.partial, 1) else if (use_cache and lasting) entry.cache.put(node, hash, question, generation, res.body.items);
         const took = http.io.monotonicNs() - started;
         node.metrics.searched(self.ctx.worker_id, took);
         const us = took / 1000;
@@ -5505,9 +5540,9 @@ pub const Call = struct {
         return names.items;
     }
 
-    fn marksOf(self: *Call, entry: *Entry, from: Asked, options: search.segment.SearchOptions, shown: []const []const u8, typos: bool) !?typesense.Marks {
+    fn marksOf(self: *Call, entry: *Entry, from: Asked, options: search.segment.SearchOptions, shown: []const []const u8, typos: bool, rules: ?*const typesense.Rules) !?typesense.Marks {
         if (shown.len == 0) return null;
-        return try typesense.Marks.plain(self.arena, from.q, entry.collection.schema.text, options, typos, shown, from.highlight_start, from.highlight_end);
+        return try typesense.Marks.plain(self.arena, from.q, entry.collection.schema.text, options, typos, rules, shown, from.highlight_start, from.highlight_end);
     }
 
     fn writeGroups(res: *http.Response, options: search.query.Options, found: usize, groups: []const search.query.Group) !void {
@@ -8615,6 +8650,89 @@ test "a search shows the words it found, where that is asked for" {
     // With nothing asked for there is nothing to show.
     try b.ask(200, .GET, url ++ "?q=&highlight=*", "");
     try testing.expect(b.t.has("\"highlight\":{}"));
+}
+
+test "a search by the node's own API goes by the collection's synonyms and curations" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const url = "/v1/collections/shop/search";
+    try b.ask(201, .POST, "/collections", "{\"name\":\"shop\",\"fields\":[{\"name\":\"title\",\"type\":\"string\"},{\"name\":\"brand\",\"type\":\"string\",\"facet\":true},{\"name\":\"price\",\"type\":\"int32\"}]}");
+    for ([_][]const u8{
+        "{\"id\":\"1\",\"title\":\"red sneakers\",\"brand\":\"a\",\"price\":30}",  "{\"id\":\"2\",\"title\":\"blue trainers\",\"brand\":\"b\",\"price\":20}",
+        "{\"id\":\"3\",\"title\":\"running shoes\",\"brand\":\"a\",\"price\":10}", "{\"id\":\"4\",\"title\":\"wool socks\",\"brand\":\"b\",\"price\":5}",
+    }) |doc| try b.ask(201, .POST, "/collections/shop/documents", doc);
+    try b.ask(200, .GET, url ++ "?q=sneakers", "");
+    try testing.expect(b.t.has("\"found\":1,"));
+
+    // Changed sets are gone by at once, also where an answer was kept.
+    try b.ask(200, .PUT, "/synonym_sets/words", "{\"items\":[{\"id\":\"s\",\"synonyms\":[\"sneakers\",\"trainers\",\"running shoes\"]}]}");
+    try b.ask(200, .PATCH, "/collections/shop", "{\"synonym_sets\":[\"words\"]}");
+    try b.ask(200, .GET, url ++ "?q=sneakers&highlight=title&sort=price", "");
+    try testing.expect(b.t.has("\"found\":3,") and b.t.has("blue <mark>trainers</mark>") and b.t.has("<mark>running</mark> <mark>shoes</mark>"));
+    try b.ask(200, .GET, url ++ "?q=sneakers&synonyms=false", "");
+    try testing.expect(b.t.has("\"found\":1,"));
+
+    try b.ask(200, .PUT, "/curation_sets/rules",
+        \\{"items":[
+        \\ {"id":"pin","rule":{"query":"socks","match":"exact"},"includes":[{"id":"3","position":1}]},
+        \\ {"id":"hide","rule":{"query":"sneakers","match":"exact"},"excludes":[{"id":"1"}],"sort_by":"price:asc"},
+        \\ {"id":"brand","rule":{"query":"{brand} brand","match":"exact"},"filter_by":"brand:={brand}","remove_matched_tokens":true,"sort_by":"price:desc"},
+        \\ {"id":"new","rule":{"query":"footwear","match":"exact"},"replace_query":"trainers"}
+        \\]}
+    );
+    try b.ask(200, .PATCH, "/collections/shop", "{\"curation_sets\":[\"rules\"]}");
+    const idsOf = struct {
+        fn idsOf(t: *Tester, buf: []u8) ![]const u8 {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const answer = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), t.body, .{});
+            var len: usize = 0;
+            for (answer.object.get("hits").?.array.items) |hit| {
+                const id = hit.object.get("document").?.object.get("id").?.string;
+                @memcpy(buf[len..][0..id.len], id);
+                len += id.len;
+            }
+            return buf[0..len];
+        }
+    }.idsOf;
+    var buf: [64]u8 = undefined;
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "?q=socks", "34", 2 },
+        .{ "?q=socks&limit=1", "3", 2 },
+        .{ "?q=socks&limit=1&offset=1", "4", 2 },
+        .{ "?q=socks&curations=false", "4", 1 },
+        .{ "?q=sneakers", "32", 2 },
+        .{ "?q=sneakers&sort=-price", "23", 2 },
+        .{ "?q=sneakers&filter=price+%3E+15", "2", 1 },
+        .{ "?q=a+brand", "13", 2 },
+        .{ "?q=footwear&synonyms=false", "2", 1 },
+        .{ "?q=wool", "4", 1 },
+    }) |one| {
+        var target: [128]u8 = undefined;
+        try b.ask(200, .GET, try std.fmt.bufPrint(&target, "{s}{s}", .{ url, one[0] }), "");
+        try testing.expectEqualStrings(one[1], try idsOf(&b.t, &buf));
+        var found: [32]u8 = undefined;
+        try testing.expect(b.t.has(try std.fmt.bufPrint(&found, "\"found\":{d},", .{one[2]})));
+    }
+    try b.ask(200, .GET, url ++ "?q=socks", "");
+    try testing.expectEqual(1, std.mem.count(u8, b.t.body, "\"curated\":true"));
+    // The groups of a page say where their documents are in it.
+    try b.ask(200, .GET, url ++ "?q=socks&group_by=brand&limit=1&offset=1", "");
+    try testing.expectEqualStrings("4", try idsOf(&b.t, &buf));
+
+    // What a scoped key leaves out is not shown for being pinned.
+    try b.ask(201, .POST, "/v1/keys", "{\"role\":\"search\"}");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const token = try scopedKey(a, try keyOf(a, b.t.body), "{\"filter\":\"brand = b\"}");
+    try expectStatus(200, try b.t.call(.GET, url ++ "?q=socks", token, ""), &b.t);
+    try testing.expectEqualStrings("4", try idsOf(&b.t, &buf));
+
+    // And the Typesense API answers as it did.
+    try b.ask(200, .GET, "/collections/shop/documents/search?q=socks&query_by=title", "");
+    try testing.expect(b.t.has("\"found\":2,") and b.t.has("\"curated\":true"));
 }
 
 test "when a key was last used is told, and is still known after a restart" {
