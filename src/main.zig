@@ -28,6 +28,7 @@ const search = @import("search");
 const cpu = search.cpu;
 const http = @import("http");
 const server = @import("server.zig");
+const whence = @import("whence.zig");
 
 /// Whether this system has a `serve`. The HTTP layer waits for sockets with epoll or kqueue as
 /// Linux and macOS have them; on other systems every other command works.
@@ -35,6 +36,7 @@ const can_serve = builtin.os.tag == .linux or builtin.os.tag.isDarwin();
 
 test {
     if (can_serve) _ = server;
+    _ = whence;
 }
 
 const usage =
@@ -49,12 +51,13 @@ const usage =
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
     \\      [--timeout-ms 1000] [--cors-origins <origins>] [--slow-query-ms <ms>] [--no-sync] [--check]
-    \\      [--admin-port <port>] [--admin-host 127.0.0.1]
+    \\      [--admin-port <port>] [--admin-host 127.0.0.1] [--trusted-proxies <addresses>]
     \\      with an admin port, the other one no longer takes the admin key, nor answers what is about
-    \\      the node or its keys: it can be given to a proxy
+    \\      the node or its keys: it can be given to a proxy. Of the proxies named, as addresses or
+    \\      ranges with commas between, X-Forwarded-For is believed
     \\      env: ZIG_SEARCH_ADMIN_KEY (required), ZIG_SEARCH_PORT, ZIG_SEARCH_HOST, ZIG_SEARCH_THREADS,
     \\           ZIG_SEARCH_CACHE_MB, ZIG_SEARCH_TIMEOUT_MS, ZIG_SEARCH_CORS_ORIGINS, ZIG_SEARCH_SLOW_QUERY_MS,
-    \\           ZIG_SEARCH_ADMIN_PORT, ZIG_SEARCH_ADMIN_HOST
+    \\           ZIG_SEARCH_ADMIN_PORT, ZIG_SEARCH_ADMIN_HOST, ZIG_SEARCH_TRUSTED_PROXIES
     \\  zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
     \\      a scoped key of the search key in ZIG_SEARCH_KEY, made without asking the node
     \\  zig-search delete <collection> [--no-sync] [--] <id>...
@@ -486,6 +489,9 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     if (init.environ_map.get("ZIG_SEARCH_CORS_ORIGINS")) |v| {
         options.cors_origins = v;
     }
+    if (init.environ_map.get("ZIG_SEARCH_TRUSTED_PROXIES")) |v| {
+        options.trusted_proxies = v;
+    }
     if (init.environ_map.get("ZIG_SEARCH_SLOW_QUERY_MS")) |v| {
         options.slow_query_ms = std.fmt.parseInt(u64, v, 10) catch return usageExit(out);
     }
@@ -536,6 +542,8 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
             options.search_timeout_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--cors-origins")) {
             options.cors_origins = value;
+        } else if (std.mem.eql(u8, arg, "--trusted-proxies")) {
+            options.trusted_proxies = value;
         } else if (std.mem.eql(u8, arg, "--slow-query-ms")) {
             options.slow_query_ms = std.fmt.parseInt(u64, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--raft-node-id")) {
@@ -556,6 +564,11 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         std.debug.print("zig-search: --raft-peers needs --raft-node-id, which of them this node is\n", .{});
         return usageExit(out);
     }
+    var proxies = std.mem.tokenizeAny(u8, options.trusted_proxies, ", ");
+    while (proxies.next()) |one| if (whence.Range.parse(one) == null) {
+        std.debug.print("zig-search: --trusted-proxies: {s} is no address or range of them\n", .{one});
+        return usageExit(out);
+    };
     // Two may listen on one port, and the system would then deal the requests out between them.
     if (admin_port) |its| if (its == port and its != 0) {
         std.debug.print("zig-search: --admin-port is to be another port than --port\n", .{});

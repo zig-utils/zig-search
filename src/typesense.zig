@@ -26,6 +26,7 @@
 const std = @import("std");
 const http = @import("http");
 const search = @import("search");
+const whence = @import("whence.zig");
 const server = @import("server.zig");
 const meilisearch = @import("meilisearch.zig");
 
@@ -2053,6 +2054,9 @@ const NewKey = struct {
     collections: []const []const u8 = &.{},
     expires_at: i64 = 0,
     value: []const u8 = "",
+    // Of this engine, not of Typesense.
+    allowed_origins: []const []const u8 = &.{},
+    allowed_ips: []const []const u8 = &.{},
 };
 
 /// What a list of Typesense actions lets a key do here.
@@ -2098,6 +2102,7 @@ fn describeKey(call: *Call, key: *const server.Key, with_value: bool) !void {
         try server.text(res, ",\"value_prefix\":");
         try server.string(res, key.secret[0..@min(key.secret.len, 4)]);
     }
+    try Call.writeLimits(res, key.limits);
     try server.text(res, "}");
 }
 
@@ -2117,7 +2122,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         while (all.next()) |slot| {
             const key = slot.*;
             if (key.is_meili or key.secret.len == 0 or !eql(u8, key.namespace, access.namespace)) continue;
-            if (!server.covers(access.collections, key.collections)) continue;
+            if (!server.covers(access.collections, key.collections) or !access.limits.covers(key.limits)) continue;
             if (rest.len == 1) {
                 if (eql(u8, key.id, rest[0])) return describeKey(call, key, false);
                 continue;
@@ -2143,6 +2148,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
             // Typesense writes "every collection" as `.*`.
             try reach.appendSlice(call.arena, if (eql(u8, one, ".*")) "*" else one);
         }
+        const asked = try whence.Limits.of(call.arena, new.allowed_origins, new.allowed_ips) orelse return refuse(call, error.InvalidBody, "{s}", .{Call.bad_limits});
         var secret = new.value;
         if (secret.len == 0) {
             var random: [24]u8 = undefined;
@@ -2161,11 +2167,14 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         if (access.role != .admin) return error.Forbidden;
         if (asking) |own| if (!own.mayGive(new.actions)) return refuse(call, error.Forbidden, "A key cannot make one that may do what it may not do itself.", .{});
         if (!server.covers(access.collections, reach.items)) return refuse(call, error.Forbidden, "A key cannot make one that reaches collections it does not reach itself.", .{});
+        const limits = access.limits.given(asked);
+        if (!access.limits.covers(limits)) return refuse(call, error.Forbidden, "A key cannot make one that may be used where it may not be used itself.", .{});
         if (!node.namespaces.contains(access.namespace)) return error.NotFound;
         if (node.keys.contains(hash)) return refuse(call, error.Exists, "A key with that value already exists.", .{});
         const key = try node.addKey(&id, hash, access.namespace, role, reach.items, 0, new.description);
         errdefer node.removeKey(hash);
         try key.also(new.expires_at, secret, try std.json.Stringify.valueAlloc(call.arena, new.actions, .{}));
+        try key.limit(limits);
         try node.save();
         call.res.status = 201;
         return describeKey(call, key, true);
@@ -2179,7 +2188,7 @@ fn keys(call: *Call, rest: []const []const u8) !void {
         var all = node.keys.valueIterator();
         while (all.next()) |slot| {
             if (!slot.*.is_meili and eql(u8, slot.*.id, rest[0]) and eql(u8, slot.*.namespace, access.namespace) and
-                server.covers(access.collections, slot.*.collections)) found = slot.*.hash;
+                server.covers(access.collections, slot.*.collections) and access.limits.covers(slot.*.limits)) found = slot.*.hash;
         }
         const hash = found orelse return refuse(call, error.NotFound, "Not Found", .{});
         node.removeKey(hash);
@@ -2290,6 +2299,7 @@ pub fn scoped(call: *Call, given: []const u8, hash: [32]u8, key_out: ?*?*server.
     if (parsed.object.get("expires_at")) |until| {
         if (until != .integer or now >= until.integer) return error.Unauthorized;
     }
+    try call.within(key);
     if (!std.mem.endsWith(u8, call.req.path, "/documents/search") and !std.mem.endsWith(u8, call.req.path, "/multi_search")) return error.Forbidden;
     call.scope = .{ .embedded = params };
     if (key_out) |slot| slot.* = key;

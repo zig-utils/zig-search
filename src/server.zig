@@ -44,6 +44,7 @@
 const std = @import("std");
 const http = @import("http");
 const search = @import("search");
+const whence = @import("whence.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Collection = search.collection.Collection;
@@ -80,6 +81,9 @@ pub const Options = struct {
     /// Optional CORS `Access-Control-Allow-Origin` policy: empty disables CORS, `"*"` allows
     /// any origin, or a comma-separated list of exact allowed origins.
     cors_origins: []const u8 = "",
+    /// The addresses of the operator's own proxies, `127.0.0.1,10.0.0.0/8`, which are believed
+    /// when they say who a request is from. See `whence.client`.
+    trusted_proxies: []const u8 = "",
     /// Log search requests slower than this many milliseconds as structured JSON to stderr (0 = off).
     slow_query_ms: u64 = 0,
     /// Optional multi-writer Raft consensus configuration (disabled when `node_id == 0`).
@@ -142,6 +146,7 @@ pub const Key = struct {
     created_at: i64 = 0,
     updated_at: i64 = 0,
     is_meili: bool = false,
+    limits: whence.Limits = .{},
 
     /// Whether the key may be given documents other than as what a search found. A key made
     /// through the Typesense or Meilisearch API says so among its actions; one made through
@@ -165,6 +170,11 @@ pub const Key = struct {
         self.expires = expires;
         self.secret = try a.dupe(u8, secret);
         self.actions = try a.dupe(u8, actions);
+    }
+
+    /// Sets where the key may be used from.
+    pub fn limit(self: *Key, limits: whence.Limits) !void {
+        self.limits = try limits.dupe(self.arena.allocator());
     }
 
     pub fn alsoMeili(self: *Key, name: []const u8, created_at: i64, updated_at: i64) !void {
@@ -864,6 +874,8 @@ const Saved = struct {
         created_at: i64 = 0,
         updated_at: i64 = 0,
         is_meili: bool = false,
+        allowed_origins: []const u8 = "",
+        allowed_ips: []const u8 = "",
     };
 };
 
@@ -873,6 +885,8 @@ pub const Access = struct {
     role: Role,
     namespace: []const u8,
     collections: []const u8,
+    /// Where the key may be used from, as it holds for the keys it makes and sees too.
+    limits: whence.Limits = .{},
 };
 
 const scoped_prefix = "zss_";
@@ -906,10 +920,26 @@ pub fn scopedKey(arena: Allocator, key: []const u8, scope: []const u8) ![]u8 {
 }
 
 /// A request that changes something, waiting for one of the threads that do those.
+/// How a request came to the node.
+const Came = struct {
+    /// See `Call.outside`.
+    outside: bool = false,
+    /// Who opened the connection, where that is known already: see `Call.clientIp`.
+    peer: ?whence.Ip = null,
+
+    fn peerOf(ctx: *const http.Ctx) ?whence.Ip {
+        const stream = ctx.stream orelse return null;
+        var address: std.c.sockaddr.in = undefined;
+        var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+        if (std.c.getpeername(stream.fd, @ptrCast(&address), &len) != 0 or address.family != std.c.AF.INET) return null;
+        return .v4(@bitCast(address.addr));
+    }
+};
+
 const Job = struct {
     later: *http.server.Later,
     req: http.Request,
-    outside: bool = false,
+    came: Came = .{},
     /// Non-zero hash of the target collection so at most one writer thread works on a
     /// collection at a time, preventing queued writes on one collection from starving others.
     lane: u64 = 0,
@@ -1272,6 +1302,7 @@ pub const Node = struct {
             const key = try self.addKey(from.id, hash, from.namespace, role, from.collections, from.searches_per_second, from.description);
             try key.also(from.expires, from.secret, from.actions);
             if (from.is_meili) try key.alsoMeili(from.name, from.created_at, from.updated_at);
+            try key.limit(.{ .origins = from.allowed_origins, .ips = from.allowed_ips });
         }
     }
 
@@ -1665,6 +1696,11 @@ pub const Node = struct {
                 try string(&res, key.name);
                 try print(&res, ",\"created_at\":{d},\"updated_at\":{d}", .{ key.created_at, key.updated_at });
             }
+            for ([_][]const u8{ "allowed_origins", "allowed_ips" }, [_][]const u8{ key.limits.origins, key.limits.ips }) |name, list| {
+                if (list.len == 0) continue;
+                try print(&res, ",\"{s}\":", .{name});
+                try string(&res, list);
+            }
             try text(&res, "}");
         }
         try text(&res, "]}\n");
@@ -1715,31 +1751,31 @@ pub const Node = struct {
 
     fn handle(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         const self: *Node = @ptrCast(@alignCast(context));
-        self.take(ctx, req, res, false);
+        self.take(ctx, req, res, .{});
     }
 
     fn handleOutside(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         const self: *Node = @ptrCast(@alignCast(context));
-        self.take(ctx, req, res, true);
+        self.take(ctx, req, res, .{ .outside = true });
     }
 
-    fn take(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, outside: bool) void {
+    fn take(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, came: Came) void {
         self.metrics.recordRequest(ctx.worker_id);
         if (self.writers.threads.len > 0 and changes(req)) {
-            if (ctx.later()) |later| return self.handOver(later, req, outside);
+            if (ctx.later()) |later| return self.handOver(later, req, .{ .outside = came.outside, .peer = came.peer orelse Came.peerOf(ctx) });
         }
-        self.answer(ctx, req, res, outside);
+        self.answer(ctx, req, res, came);
     }
 
     /// Leaves a request for the writers. Its body stays where the worker has it; the rest is
     /// copied, since that is gone when this returns.
-    fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request, outside: bool) void {
+    fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request, came: Came) void {
         later.res.allow_origin = null;
         const job = copy(later, req) catch {
             later.res.status = 500;
             return later.finish();
         };
-        job.outside = outside;
+        job.came = came;
         if (!self.writers.give(job, self.options.max_write_queue)) {
             later.res.status = 503;
             later.res.content_type = "application/json;charset=utf-8";
@@ -1786,7 +1822,7 @@ pub const Node = struct {
             defer self.writers.done(slot);
             const later = job.later;
             var ctx: http.Ctx = .{ .worker_id = 0, .arena = &later.arena, .deadline = .none };
-            self.answer(&ctx, &job.req, &later.res, job.outside);
+            self.answer(&ctx, &job.req, &later.res, job.came);
             later.finish();
         }
     }
@@ -1836,7 +1872,7 @@ pub const Node = struct {
             std.mem.endsWith(u8, path, "/multi-search");
     }
 
-    fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, outside: bool) void {
+    fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, came: Came) void {
         const start_ns: u64 = if (self.options.slow_query_ms > 0 and isSearchPath(req.path)) http.io.monotonicNs() else 0;
         const req_id = self.requestIdOf(res.gpa, req);
         const allow_origin = corsAllowOrigin(self.options.cors_origins, req);
@@ -1860,7 +1896,7 @@ pub const Node = struct {
             return;
         }
 
-        var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa, .outside = outside };
+        var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa, .outside = came.outside, .peer = came.peer };
         defer call.letGo();
         call.route() catch |err| {
             const failure = failureOf(err);
@@ -1985,7 +2021,7 @@ pub const Node = struct {
         body: []const u8,
         timeout_ms: u32,
     ) !PeerResponse {
-        return httpExchangeOpts(arena, addr, method, target, auth_value, namespace_header, content_type, body, timeout_ms, false);
+        return httpExchangeOpts(arena, addr, method, target, auth_value, namespace_header, content_type, body, timeout_ms, "");
     }
 
     fn httpExchangeOpts(
@@ -1998,7 +2034,8 @@ pub const Node = struct {
         content_type: []const u8,
         body: []const u8,
         timeout_ms: u32,
-        forwarded: bool,
+        /// More header lines, each with its end.
+        more: []const u8,
     ) !PeerResponse {
         const stream = try connectTimed(addr, timeout_ms);
         defer stream.close();
@@ -2021,9 +2058,7 @@ pub const Node = struct {
         if (namespace_header) |ns| {
             try req_buf.print(arena, "X-Namespace: {s}\r\n", .{ns});
         }
-        if (forwarded) {
-            try req_buf.appendSlice(arena, "X-Raft-Forwarded: 1\r\n");
-        }
+        try req_buf.appendSlice(arena, more);
         try req_buf.appendSlice(arena, "\r\n");
         try req_buf.appendSlice(arena, body);
         try stream.writeAll(req_buf.items);
@@ -3149,7 +3184,9 @@ pub const Node = struct {
                 if (!self.namespaces.contains(new.namespace)) return refused(error.NotFound);
                 if (!self.keys.contains(hash)) {
                     if (self.keys_by_id.contains(new.id)) return refused(error.Exists);
-                    _ = try self.addKey(new.id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
+                    const key = try self.addKey(new.id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
+                    errdefer self.removeKey(hash);
+                    try key.limit(.{ .origins = new.allowed_origins, .ips = new.allowed_ips });
                 }
                 try self.raftSaveState();
                 return .{ .made = true };
@@ -3163,7 +3200,7 @@ pub const Node = struct {
         }
     }
 
-    const NewClusterKey = struct { id: []const u8, hash: []const u8, namespace: []const u8, role: []const u8, collections: []const u8, searches_per_second: u32 = 0, description: []const u8 = "" };
+    const NewClusterKey = struct { id: []const u8, hash: []const u8, namespace: []const u8, role: []const u8, collections: []const u8, searches_per_second: u32 = 0, description: []const u8 = "", allowed_origins: []const u8 = "", allowed_ips: []const u8 = "" };
 
     fn parsePayload(comptime T: type, arena: Allocator, payload: []const u8) error{ OutOfMemory, InvalidBody }!T {
         return std.json.parseFromSliceLeaky(T, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -3309,6 +3346,7 @@ pub const Call = struct {
     /// Whether it came by a port that is not the owner's, where the node's own key is a key
     /// like any other nobody made, and what is about the whole node is not answered.
     outside: bool = false,
+    peer: ?whence.Ip = null,
     /// More about what went wrong than the kind of failure says.
     detail: ?[]const u8 = null,
     /// What a scoped key adds to the request.
@@ -3669,6 +3707,7 @@ pub const Call = struct {
             return error.Unauthorized;
         };
         if (key.expires != 0 and Io.Timestamp.now(self.node.io, .real).toSeconds() >= key.expires) return error.Unauthorized;
+        try self.within(key);
         if (!key.hasAny(self.wants)) return error.Forbidden;
         if (key_out) |slot| slot.* = key;
         return .{
@@ -3676,7 +3715,35 @@ pub const Call = struct {
             .role = key.role,
             .namespace = if (dupe_slices) try self.arena.dupe(u8, key.namespace) else key.namespace,
             .collections = if (dupe_slices) try self.arena.dupe(u8, key.collections) else key.collections,
+            .limits = if (dupe_slices) try key.limits.dupe(self.arena) else key.limits,
         };
+    }
+
+    /// Refuses the request when it does not come from where its key may be used.
+    pub fn within(self: *Call, key: *const Key) !void {
+        if (key.limits.ips.len > 0) {
+            const from = self.clientIp() orelse {
+                self.detail = "This key is for certain addresses, and it is not known which one this request is from.";
+                return error.Forbidden;
+            };
+            if (!whence.inRanges(key.limits.ips, from)) {
+                self.detail = try std.fmt.allocPrint(self.arena, "This key may not be used from {f}.", .{from});
+                return error.Forbidden;
+            }
+        }
+        if (key.limits.origins.len > 0) {
+            // Without one it is no page that asks, and the key is for pages.
+            if (!whence.inOrigins(key.limits.origins, self.req.header("Origin") orelse "")) {
+                self.detail = "This key may not be used from this origin.";
+                return error.Forbidden;
+            }
+        }
+    }
+
+    /// The address the request is from, as far as the operator's own proxies say.
+    fn clientIp(self: *Call) ?whence.Ip {
+        const peer = self.peer orelse Came.peerOf(self.ctx) orelse return null;
+        return whence.client(peer, self.node.options.trusted_proxies, self.req.headers);
     }
 
     /// A scoped key: its key's namespace, collections and rate, for searches only, with what
@@ -3695,6 +3762,7 @@ pub const Call = struct {
         var mac: [32]u8 = undefined;
         HmacSha256.create(&mac, encoded, &key.hash);
         if (!std.crypto.timing_safe.eql([32]u8, mac, given)) return error.Unauthorized;
+        try self.within(key);
         const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.Unauthorized;
         const json = try self.arena.alloc(u8, size);
         base64.Decoder.decode(json, encoded) catch return error.Unauthorized;
@@ -4085,6 +4153,15 @@ pub const Call = struct {
             else
                 "";
             const ct = self.req.header("Content-Type") orelse "application/json";
+            // Where it came from goes along, for a key that is limited to that.
+            var more: std.ArrayList(u8) = .empty;
+            try more.appendSlice(self.arena, "X-Raft-Forwarded: 1\r\n");
+            if (self.clientIp()) |from| try more.print(self.arena, "X-Forwarded-For: {f}\r\n", .{from});
+            if (self.req.header("Origin")) |origin| {
+                for (origin) |byte| {
+                    if (byte < 0x20) break;
+                } else try more.print(self.arena, "Origin: {s}\r\n", .{origin});
+            }
             const resp = Node.httpExchangeOpts(
                 self.arena,
                 addr,
@@ -4096,7 +4173,7 @@ pub const Call = struct {
                 self.req.body,
                 // Longer than the leader waits, so that it is the one to say what came of it.
                 @intCast(@min(node.options.write_wait_ms + 2000 + self.req.body.len / 4000, 600_000)),
-                true,
+                more.items,
             ) catch |err| return switch (err) {
                 error.ConnectionRefused, error.ConnectionTimedOut => error.NoLeader,
                 error.OutOfMemory => error.OutOfMemory,
@@ -5559,6 +5636,8 @@ pub const Call = struct {
         collections: []const u8 = "*",
         searches_per_second: u32 = 0,
         description: []const u8 = "",
+        allowed_origins: []const []const u8 = &.{},
+        allowed_ips: []const []const u8 = &.{},
     };
 
     fn describeKey(self: *Call, key: *const Key) !void {
@@ -5571,7 +5650,26 @@ pub const Call = struct {
         try string(res, key.collections);
         try print(res, ",\"searches_per_second\":{d},\"description\":", .{key.searches_per_second});
         try string(res, key.description);
+        try writeLimits(res, key.limits);
     }
+
+    /// The members that say where a key may be used from, when it is not from anywhere.
+    pub fn writeLimits(res: *http.Response, limits: whence.Limits) !void {
+        for ([_][]const u8{ "allowed_origins", "allowed_ips" }, [_][]const u8{ limits.origins, limits.ips }) |name, list| {
+            if (list.len == 0) continue;
+            try print(res, ",\"{s}\":[", .{name});
+            var first = true;
+            var parts = std.mem.tokenizeScalar(u8, list, ',');
+            while (parts.next()) |part| {
+                if (!first) try text(res, ",");
+                first = false;
+                try string(res, part);
+            }
+            try text(res, "]");
+        }
+    }
+
+    pub const bad_limits = "`allowed_origins` are origins like https://app.example.com or https://*.example.com, and `allowed_ips` addresses or ranges like 203.0.113.0/24, at most 100 of each.";
 
     fn keys(self: *Call, rest: []const []const u8) !void {
         const node = self.node;
@@ -5596,6 +5694,10 @@ pub const Call = struct {
             const new = try self.body(NewKey);
             const role = std.meta.stringToEnum(Role, new.role) orelse return error.InvalidBody;
             if (new.collections.len == 0) return error.InvalidBody;
+            const limits = try whence.Limits.of(self.arena, new.allowed_origins, new.allowed_ips) orelse {
+                self.detail = bad_limits;
+                return error.InvalidBody;
+            };
             // The key is random and given once: what is kept is its hash.
             var random: [24]u8 = undefined;
             try node.io.randomSecure(&random);
@@ -5618,6 +5720,8 @@ pub const Call = struct {
                     .collections = new.collections,
                     .searches_per_second = new.searches_per_second,
                     .description = new.description,
+                    .allowed_origins = limits.origins,
+                    .allowed_ips = limits.ips,
                 }, .{});
                 switch (try self.replicate(.put_key, "", "", payload)) {
                     .forwarded => return,
@@ -5638,10 +5742,9 @@ pub const Call = struct {
             try self.rootOnly();
             if (!node.namespaces.contains(new.namespace)) return error.NotFound;
             const key = try node.addKey(&id, hash, new.namespace, role, new.collections, new.searches_per_second, new.description);
-            node.save() catch |err| {
-                node.removeKey(hash);
-                return err;
-            };
+            errdefer node.removeKey(hash);
+            try key.limit(limits);
+            try node.save();
             res.status = 201;
             try self.describeKey(key);
             try text(res, ",\"key\":");
@@ -5895,6 +5998,8 @@ pub const Tester = struct {
     node: *Node,
     /// Whether to ask by the port that is not the owner's.
     outside: bool = false,
+    /// The address to ask from.
+    from: ?[]const u8 = null,
     arena: http.Arena,
     status: u16 = 0,
     body: []const u8 = "",
@@ -5939,7 +6044,7 @@ pub const Tester = struct {
         };
         var res: http.Response = .{ .gpa = a };
         var ctx: http.Ctx = .{ .worker_id = 0, .arena = &self.arena, .deadline = .none };
-        self.node.take(&ctx, &req, &res, self.outside);
+        self.node.take(&ctx, &req, &res, .{ .outside = self.outside, .peer = if (self.from) |ip| whence.Ip.parse(ip).? else null });
         self.status = res.status;
         self.body = res.body.items;
         self.cached = false;
@@ -8267,6 +8372,91 @@ test "vector and hybrid searches by HTTP: facets, groups, limits and what is mis
     try testing.expect(b.t.has("`fitler`"));
 }
 
+test "a key is used from where it is for and from nowhere else, by every API and with what is made of it" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    b.node.options.trusted_proxies = "127.0.0.1";
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const memberOf = struct {
+        fn memberOf(arena: Allocator, body: []const u8, name: []const u8) ![]const u8 {
+            const made = try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.dupe(u8, body), .{});
+            return made.object.get(name).?.string;
+        }
+    }.memberOf;
+    try b.ask(201, .PUT, "/v1/collections/c", "{\"fields\":[\"t\"]}");
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"t\":\"word\"}");
+    for ([_][]const u8{ "{\"allowed_ips\":[\"here\"]}", "{\"allowed_ips\":[\"10.0.0.0/33\"]}", "{\"allowed_origins\":[\"*\"]}", "{\"allowed_origins\":[\"app.example.com\"]}" }) |bad| {
+        try b.ask(400, .POST, "/v1/keys", bad);
+        try testing.expect(b.t.has("allowed_origins"));
+    }
+    const search_url = "/v1/collections/c/search?q=word";
+
+    // By address, for the node's own API.
+    try b.ask(201, .POST, "/v1/keys", "{\"role\":\"write\",\"allowed_ips\":[\"203.0.113.0/24\",\"2001:db8::/32\"]}");
+    try testing.expect(b.t.has("\"allowed_ips\":[\"203.0.113.0/24\",\"2001:db8::/32\"]"));
+    const by_ip = try memberOf(a, b.t.body, "key");
+    const Ask = struct { u16, ?[]const u8, []const u8 };
+    const asks = [_]Ask{
+        .{ 200, "203.0.113.9", "" },             .{ 403, "198.51.100.1", "" },
+        .{ 403, "198.51.100.1", "203.0.113.9" }, .{ 200, "127.0.0.1", "203.0.113.9" },
+        .{ 200, "127.0.0.1", "2001:db8::7" },    .{ 403, "127.0.0.1", "203.0.113.9, 198.51.100.1" },
+        .{ 403, "127.0.0.1", "" },               .{ 403, null, "203.0.113.9" },
+        .{ 403, "127.0.0.1", "unknown" },
+    };
+    for (0..2) |round| for (asks) |ask| {
+        const token = if (round == 0) by_ip else try scopedKey(a, by_ip, "{\"filter\":\"\"}");
+        const headers = [_]http.Header{ .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{token}) }, .{ .name = "X-Forwarded-For", .value = ask[2] } };
+        b.t.from = ask[1];
+        try expectStatus(ask[0], try b.t.callWith(.GET, search_url, headers[0..if (ask[2].len > 0) 2 else 1], ""), &b.t);
+        if (round == 0) try expectStatus(ask[0], try b.t.callWith(.POST, "/v1/collections/c/documents", headers[0..if (ask[2].len > 0) 2 else 1], "{\"id\":\"1\",\"t\":\"word\"}"), &b.t);
+    };
+    b.t.from = "198.51.100.1";
+    try expectStatus(403, try b.t.call(.GET, search_url, by_ip, ""), &b.t);
+    try testing.expect(b.t.has("This key may not be used from 198.51.100.1."));
+
+    // By origin, for the Typesense API and what is signed with its key.
+    b.t.from = null;
+    try b.ask(201, .POST, "/keys", "{\"actions\":[\"documents:search\"],\"collections\":[\"*\"],\"allowed_origins\":[\"https://*.example.com\"]}");
+    try testing.expect(b.t.has("\"allowed_origins\":[\"https://*.example.com\"]"));
+    const by_origin = try memberOf(a, b.t.body, "value");
+    const signed = try typesense.scopedKey(a, by_origin, "{\"filter_by\":\"id:=1\"}");
+    for ([_][]const u8{ by_origin, signed }) |token| for ([_]struct { u16, ?[]const u8 }{
+        .{ 200, "https://app.example.com" }, .{ 403, "https://example.org" }, .{ 403, "null" }, .{ 403, null },
+    }) |ask| {
+        const headers = [_]http.Header{ .{ .name = "X-TYPESENSE-API-KEY", .value = token }, .{ .name = "Origin", .value = ask[1] orelse "" } };
+        try expectStatus(ask[0], try b.t.callWith(.GET, "/collections/c/documents/search?q=word&query_by=t", headers[0..if (ask[1] != null) 2 else 1], ""), &b.t);
+    };
+
+    // A key that is limited makes only such as are too, and sees and drops no other.
+    try b.ask(201, .POST, "/keys", "{\"actions\":[\"*\"],\"collections\":[\"*\"],\"allowed_ips\":[\"203.0.113.0/24\"]}");
+    const boss = try memberOf(a, b.t.body, "value");
+    b.t.from = "203.0.113.5";
+    try expectStatus(403, try b.t.call(.POST, "/keys", boss, "{\"actions\":[\"*\"],\"collections\":[\"*\"],\"allowed_ips\":[\"0.0.0.0/0\"]}"), &b.t);
+    try expectStatus(201, try b.t.call(.POST, "/keys", boss, "{\"actions\":[\"*\"],\"collections\":[\"*\"]}"), &b.t);
+    try testing.expect(b.t.has("\"allowed_ips\":[\"203.0.113.0/24\"]"));
+    const made = [_]http.Header{ .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{boss}) }, .{ .name = "X-Meilisearch-Client", .value = "t" } };
+    try expectStatus(201, try b.t.callWith(.POST, "/keys", &made, "{\"actions\":[\"search\"],\"indexes\":[\"*\"],\"expiresAt\":null}"), &b.t);
+    const of_boss = try memberOf(a, b.t.body, "key");
+    const uid = try memberOf(a, b.t.body, "uid");
+    const tenant = try meilisearch.makeTenantToken(a, of_boss, try std.fmt.allocPrint(a, "{{\"apiKeyUid\":\"{s}\",\"searchRules\":[\"*\"]}}", .{uid}));
+    try expectStatus(200, try b.t.call(.GET, "/keys", boss, ""), &b.t);
+    try testing.expectEqual(2, std.mem.count(u8, b.t.body, "\"value_prefix\""));
+
+    // It is still so when the node is opened again.
+    b.node.close();
+    b.node = try Node.open(testing.allocator, testing.io, b.tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    b.t.node = b.node;
+    for ([_][]const u8{ of_boss, tenant }) |token| {
+        b.t.from = "203.0.113.5";
+        try expectStatus(200, try b.t.call(.GET, "/indexes/c/search?q=word", token, ""), &b.t);
+        b.t.from = "203.0.114.5";
+        try expectStatus(403, try b.t.call(.GET, "/indexes/c/search?q=word", token, ""), &b.t);
+    }
+}
+
 test "beside an admin port, the other one answers nothing that is the owner's" {
     var b: Bench = undefined;
     try b.init();
@@ -8328,8 +8518,34 @@ test "a port that is not the owner's says so for reads and for writes, over a so
         .{ inner.port, 201, "PUT", "/v1/namespaces/t" },
         .{ inner.port, 200, "GET", "/v1/namespaces" },
     }) |one| {
-        const res = try Node.httpExchangeOpts(a, .{ .ip = .{ 127, 0, 0, 1 }, .port = one[0] }, one[2], one[3], "Bearer root-key", null, "application/json", "", 5000, false);
+        const res = try Node.httpExchangeOpts(a, .{ .ip = .{ 127, 0, 0, 1 }, .port = one[0] }, one[2], one[3], "Bearer root-key", null, "application/json", "", 5000, "");
         try testing.expectEqual(one[1], res.status);
+    }
+}
+
+test "over a socket a key is asked who opened the connection, for a search and for a write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var t = Tester.init(node);
+    defer t.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try expectStatus(201, try t.call(.PUT, "/v1/collections/c", "root-key", "{\"fields\":[\"t\"]}"), &t);
+    var server = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.handler());
+    try server.start();
+    defer server.stop();
+    for ([_]struct { []const u8, u16 }{ .{ "127.0.0.1", 200 }, .{ "127.0.0.2", 403 } }) |one| {
+        try expectStatus(201, try t.call(.POST, "/v1/keys", "root-key", try std.fmt.allocPrint(a, "{{\"role\":\"write\",\"allowed_ips\":[\"{s}\"]}}", .{one[0]})), &t);
+        const made = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, t.body), .{});
+        const bearer = try std.fmt.allocPrint(a, "Bearer {s}", .{made.object.get("key").?.string});
+        // What the client says of itself is not believed.
+        const more = "X-Forwarded-For: 127.0.0.2\r\n";
+        const to: http.Address = .{ .ip = .{ 127, 0, 0, 1 }, .port = server.port };
+        try testing.expectEqual(one[1], (try Node.httpExchangeOpts(a, to, "GET", "/v1/collections/c/search?q=a", bearer, null, "application/json", "", 5000, more)).status);
+        try testing.expectEqual(one[1], (try Node.httpExchangeOpts(a, to, "POST", "/v1/collections/c/documents", bearer, null, "application/json", "{\"id\":\"1\",\"t\":\"a\"}", 5000, more)).status);
     }
 }
 

@@ -5993,7 +5993,8 @@ fn describeKey(call: *Call, key: *const server.Key) !void {
 /// Whether whoever asks may see and change a key: these are given with their secrets, so
 /// only one that reaches no further than the asking key does.
 fn manages(access: server.Access, key: *const server.Key) bool {
-    return key.is_meili and eql(u8, key.namespace, access.namespace) and server.covers(access.collections, key.collections);
+    return key.is_meili and eql(u8, key.namespace, access.namespace) and server.covers(access.collections, key.collections) and
+        access.limits.covers(key.limits);
 }
 
 fn keysRoute(call: *Call, rest: []const []const u8) !void {
@@ -6094,6 +6095,7 @@ fn keysRoute(call: *Call, rest: []const []const u8) !void {
         errdefer node.removeKey(hash);
         try key.also(expires, secret, try std.json.Stringify.valueAlloc(call.arena, actions, .{}));
         try key.alsoMeili(name, now_s, now_s);
+        try key.limit(access.limits);
         try node.save();
         call.res.status = 201;
         return describeKey(call, key);
@@ -6219,6 +6221,7 @@ pub fn tenantToken(call: *Call, given: []const u8, key_out: ?*?*server.Key) !ser
         if (now_s >= exp) return error.Unauthorized;
     }
 
+    try call.within(key);
     // Tenant tokens can only search.
     if (!std.mem.endsWith(u8, call.req.path, "/search") and
         !std.mem.endsWith(u8, call.req.path, "/multi-search") and
