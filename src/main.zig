@@ -49,8 +49,12 @@ const usage =
     \\  zig-search put <collection> <documents.jsonl> [--batch <n>] [--flush <n>] [--no-sync]
     \\  zig-search serve <directory> [--port 8108] [--host 127.0.0.1] [--threads <n>] [--cache-mb 64]
     \\      [--timeout-ms 1000] [--cors-origins <origins>] [--slow-query-ms <ms>] [--no-sync] [--check]
+    \\      [--admin-port <port>] [--admin-host 127.0.0.1]
+    \\      with an admin port, the other one no longer takes the admin key, nor answers what is about
+    \\      the node or its keys: it can be given to a proxy
     \\      env: ZIG_SEARCH_ADMIN_KEY (required), ZIG_SEARCH_PORT, ZIG_SEARCH_HOST, ZIG_SEARCH_THREADS,
-    \\           ZIG_SEARCH_CACHE_MB, ZIG_SEARCH_TIMEOUT_MS, ZIG_SEARCH_CORS_ORIGINS, ZIG_SEARCH_SLOW_QUERY_MS
+    \\           ZIG_SEARCH_CACHE_MB, ZIG_SEARCH_TIMEOUT_MS, ZIG_SEARCH_CORS_ORIGINS, ZIG_SEARCH_SLOW_QUERY_MS,
+    \\           ZIG_SEARCH_ADMIN_PORT, ZIG_SEARCH_ADMIN_HOST
     \\  zig-search scope [--filter <filter>] [--collections <names>] [--expires-in <seconds>]
     \\      a scoped key of the search key in ZIG_SEARCH_KEY, made without asking the node
     \\  zig-search delete <collection> [--no-sync] [--] <id>...
@@ -451,6 +455,8 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     var data: ?[]const u8 = null;
     var port: u16 = 8108;
     var ip: [4]u8 = .{ 127, 0, 0, 1 };
+    var admin_port: ?u16 = null;
+    var admin_ip: [4]u8 = .{ 127, 0, 0, 1 };
     var threads: usize = 0;
     var options = server.Options{ .admin_key = init.environ_map.get("ZIG_SEARCH_ADMIN_KEY") orelse "" };
 
@@ -460,6 +466,12 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
     }
     if (init.environ_map.get("ZIG_SEARCH_HOST")) |v| {
         ip = parseHost(v) orelse return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_ADMIN_PORT")) |v| {
+        admin_port = std.fmt.parseInt(u16, v, 10) catch return usageExit(out);
+    }
+    if (init.environ_map.get("ZIG_SEARCH_ADMIN_HOST")) |v| {
+        admin_ip = parseHost(v) orelse return usageExit(out);
     }
     if (init.environ_map.get("ZIG_SEARCH_THREADS")) |v| {
         threads = std.fmt.parseInt(usize, v, 10) catch return usageExit(out);
@@ -511,6 +523,10 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
             port = std.fmt.parseInt(u16, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--host")) {
             ip = parseHost(value) orelse return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--admin-port")) {
+            admin_port = std.fmt.parseInt(u16, value, 10) catch return usageExit(out);
+        } else if (std.mem.eql(u8, arg, "--admin-host")) {
+            admin_ip = parseHost(value) orelse return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--threads")) {
             threads = std.fmt.parseInt(usize, value, 10) catch return usageExit(out);
         } else if (std.mem.eql(u8, arg, "--cache-mb")) {
@@ -540,6 +556,11 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         std.debug.print("zig-search: --raft-peers needs --raft-node-id, which of them this node is\n", .{});
         return usageExit(out);
     }
+    // Two may listen on one port, and the system would then deal the requests out between them.
+    if (admin_port) |its| if (its == port and its != 0) {
+        std.debug.print("zig-search: --admin-port is to be another port than --port\n", .{});
+        return usageExit(out);
+    };
     const path = data orelse return usageExit(out);
     const node = server.Node.open(init.gpa, init.io, std.Io.Dir.cwd(), path, options) catch |err| {
         const why = switch (err) {
@@ -553,15 +574,22 @@ fn serve(init: std.process.Init, out: *std.Io.Writer, rest: []const []const u8) 
         std.process.exit(1);
     };
     defer node.close();
-    var listening = http.Server.init(init.gpa, .{
+    const config = http.server.Config{
         .address = .{ .ip = ip, .port = port },
         .threads = threads,
         .max_body_bytes = search.raft.max_entry_bytes + 64 * 1024,
         .request_timeout_ms = 30_000,
-    }, node.handler());
+    };
+    var admin_config = config;
+    admin_config.address = .{ .ip = admin_ip, .port = admin_port orelse 0 };
+    var admin = http.Server.init(init.gpa, admin_config, node.handler());
+    if (admin_port != null) try admin.start();
+    defer if (admin_port != null) admin.stop();
+    var listening = http.Server.init(init.gpa, config, if (admin_port != null) node.outsideHandler() else node.handler());
     try listening.start();
     defer listening.stop();
     http.io.installTerminationHandler();
+    if (admin_port != null) try out.print("zig-search admin on {d}.{d}.{d}.{d}:{d}\n", .{ admin_ip[0], admin_ip[1], admin_ip[2], admin_ip[3], admin.port });
     try out.print("zig-search {f} on {d}.{d}.{d}.{d}:{d}\n", .{ search.version, ip[0], ip[1], ip[2], ip[3], listening.port });
     try out.flush();
     while (!http.io.termination_requested.load(.acquire)) http.io.sleepMs(50);

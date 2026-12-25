@@ -909,6 +909,7 @@ pub fn scopedKey(arena: Allocator, key: []const u8, scope: []const u8) ![]u8 {
 const Job = struct {
     later: *http.server.Later,
     req: http.Request,
+    outside: bool = false,
     /// Non-zero hash of the target collection so at most one writer thread works on a
     /// collection at a time, preventing queued writes on one collection from starving others.
     lane: u64 = 0,
@@ -1691,6 +1692,13 @@ pub const Node = struct {
         return .{ .context = self, .handle = handle };
     }
 
+    /// For a port that others than the node's owner reach, when the owner has one of their
+    /// own: what is for the owner alone is not to be had here, whoever asks. See
+    /// `Call.outside`.
+    pub fn outsideHandler(self: *Node) http.Handler {
+        return .{ .context = self, .handle = handleOutside };
+    }
+
     /// Whether a request changes something, and so may wait for a drive or for its turn.
     fn changes(req: *const http.Request) bool {
         // Taking in all that another node has may take a while; the rest must not wait its turn.
@@ -1707,21 +1715,31 @@ pub const Node = struct {
 
     fn handle(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
         const self: *Node = @ptrCast(@alignCast(context));
+        self.take(ctx, req, res, false);
+    }
+
+    fn handleOutside(context: *anyopaque, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
+        const self: *Node = @ptrCast(@alignCast(context));
+        self.take(ctx, req, res, true);
+    }
+
+    fn take(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, outside: bool) void {
         self.metrics.recordRequest(ctx.worker_id);
         if (self.writers.threads.len > 0 and changes(req)) {
-            if (ctx.later()) |later| return self.handOver(later, req);
+            if (ctx.later()) |later| return self.handOver(later, req, outside);
         }
-        self.answer(ctx, req, res);
+        self.answer(ctx, req, res, outside);
     }
 
     /// Leaves a request for the writers. Its body stays where the worker has it; the rest is
     /// copied, since that is gone when this returns.
-    fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request) void {
+    fn handOver(self: *Node, later: *http.server.Later, req: *const http.Request, outside: bool) void {
         later.res.allow_origin = null;
         const job = copy(later, req) catch {
             later.res.status = 500;
             return later.finish();
         };
+        job.outside = outside;
         if (!self.writers.give(job, self.options.max_write_queue)) {
             later.res.status = 503;
             later.res.content_type = "application/json;charset=utf-8";
@@ -1768,7 +1786,7 @@ pub const Node = struct {
             defer self.writers.done(slot);
             const later = job.later;
             var ctx: http.Ctx = .{ .worker_id = 0, .arena = &later.arena, .deadline = .none };
-            self.answer(&ctx, &job.req, &later.res);
+            self.answer(&ctx, &job.req, &later.res, job.outside);
             later.finish();
         }
     }
@@ -1818,7 +1836,7 @@ pub const Node = struct {
             std.mem.endsWith(u8, path, "/multi-search");
     }
 
-    fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response) void {
+    fn answer(self: *Node, ctx: *http.Ctx, req: *const http.Request, res: *http.Response, outside: bool) void {
         const start_ns: u64 = if (self.options.slow_query_ms > 0 and isSearchPath(req.path)) http.io.monotonicNs() else 0;
         const req_id = self.requestIdOf(res.gpa, req);
         const allow_origin = corsAllowOrigin(self.options.cors_origins, req);
@@ -1842,7 +1860,7 @@ pub const Node = struct {
             return;
         }
 
-        var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa };
+        var call = Call{ .node = self, .ctx = ctx, .req = req, .res = res, .arena = res.gpa, .outside = outside };
         defer call.letGo();
         call.route() catch |err| {
             const failure = failureOf(err);
@@ -3288,6 +3306,9 @@ pub const Call = struct {
     req: *const http.Request,
     res: *http.Response,
     arena: Allocator,
+    /// Whether it came by a port that is not the owner's, where the node's own key is a key
+    /// like any other nobody made, and what is about the whole node is not answered.
+    outside: bool = false,
     /// More about what went wrong than the kind of failure says.
     detail: ?[]const u8 = null,
     /// What a scoped key adds to the request.
@@ -3372,6 +3393,10 @@ pub const Call = struct {
             count += 1;
         }
         const path = parts[0..count];
+        if (self.outside and ownersOnly(path)) {
+            self.detail = "This is answered on the node's admin port only.";
+            return error.Forbidden;
+        }
         self.wants = try wantsOf(self.arena, req, path);
         if (path.len >= 2 and std.mem.eql(u8, path[0], "v1")) {
             // Fast path for native `/v1/...` routes: skips Meilisearch & Typesense prefix scans.
@@ -3478,6 +3503,20 @@ pub const Call = struct {
             else => error.MethodNotAllowed,
         };
         return error.NotFound;
+    }
+
+    /// Whether a path is about the node or its keys and not about a tenant's collections. It
+    /// is asked of the path as it was taken apart, so no way of writing one goes round it.
+    fn ownersOnly(path: []const []const u8) bool {
+        if (path.len == 0) return false;
+        const native = std.mem.eql(u8, path[0], "v1");
+        if (native and path.len == 1) return false;
+        const names: []const []const u8 = if (native)
+            &.{ "namespaces", "keys", "raft" }
+        else
+            &.{ "keys", "operations", "dumps", "snapshots", "metrics", "metrics.json", "debug" };
+        for (names) |name| if (std.mem.eql(u8, path[@intFromBool(native)], name)) return true;
+        return false;
     }
 
     /// Refuses a write that only this node would know of, when there are others.
@@ -3619,7 +3658,7 @@ pub const Call = struct {
 
     fn accessLockedHashed(self: *Call, given: []const u8, hash: [32]u8, ns_header: ?[]const u8, key_out: ?*?*Key, dupe_slices: bool) !Access {
         if (self.granted) |access| return access;
-        if (std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
+        if (!self.outside and std.crypto.timing_safe.eql([32]u8, hash, self.node.admin_hash)) {
             const namespace = ns_header orelse default_namespace;
             return .{ .root = true, .role = .admin, .namespace = if (dupe_slices and namespace.ptr != default_namespace.ptr) try self.arena.dupe(u8, namespace) else namespace, .collections = "*" };
         }
@@ -5854,6 +5893,8 @@ const testing = std.testing;
 /// A request made of the node straight, with no socket: what the server would hand it.
 pub const Tester = struct {
     node: *Node,
+    /// Whether to ask by the port that is not the owner's.
+    outside: bool = false,
     arena: http.Arena,
     status: u16 = 0,
     body: []const u8 = "",
@@ -5898,7 +5939,7 @@ pub const Tester = struct {
         };
         var res: http.Response = .{ .gpa = a };
         var ctx: http.Ctx = .{ .worker_id = 0, .arena = &self.arena, .deadline = .none };
-        Node.handle(self.node, &ctx, &req, &res);
+        self.node.take(&ctx, &req, &res, self.outside);
         self.status = res.status;
         self.body = res.body.items;
         self.cached = false;
@@ -8224,6 +8265,72 @@ test "vector and hybrid searches by HTTP: facets, groups, limits and what is mis
     }) |body| try b.ask(400, .POST, url, body);
     try b.ask(400, .GET, url ++ "?q=red&fitler=n%20%3E%201", "");
     try testing.expect(b.t.has("`fitler`"));
+}
+
+test "beside an admin port, the other one answers nothing that is the owner's" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/c", "{\"fields\":[\"t\"]}");
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"1\",\"t\":\"word\"}");
+    try b.ask(201, .POST, "/v1/keys", "{\"namespace\":\"default\",\"role\":\"admin\"}");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const made = try std.json.parseFromSliceLeaky(std.json.Value, a, b.t.body, .{});
+    const tenant = try a.dupe(u8, made.object.get("key").?.string);
+
+    const owners = [_][]const u8{
+        "/v1/namespaces", "/v1/namespaces/default", "/v1/keys",     "/v1/raft/status", "/keys",    "/operations/snapshot",
+        "/dumps",         "/snapshots",             "/metrics",     "/metrics.json",   "/debug",   "//v1/keys",
+        "/v1//keys",      "/v1/%6beys",             "/%76%31/keys", "/v1/keys/",       "/%6Beys/", "/metric%73?a=b",
+    };
+    b.t.outside = true;
+    for (owners) |path| for ([_]http.Method{ .GET, .POST, .DELETE }) |method| for ([_][]const u8{ "root-key", tenant, "" }) |key| {
+        try expectStatus(403, try b.t.call(method, path, key, ""), &b.t);
+    };
+    // The node's own key opens nothing there, in a header, in the address or in one search of many.
+    try expectStatus(401, try b.t.call(.GET, "/v1/collections/c/search?q=word", "root-key", ""), &b.t);
+    try expectStatus(401, try b.t.call(.POST, "/v1/collections/c/snapshot", "root-key", "{\"path\":\"s\"}"), &b.t);
+    try expectStatus(401, try b.t.call(.POST, "/v1/cache/clear", "root-key", ""), &b.t);
+    try expectStatus(401, try b.t.call(.GET, "/collections?x-typesense-api-key=root-key", "", ""), &b.t);
+    try expectStatus(401, try b.t.call(.GET, "/indexes", "root-key", ""), &b.t);
+    // A tenant's key does what it did.
+    try expectStatus(200, try b.t.call(.GET, "/v1/collections/c/search?q=word", tenant, ""), &b.t);
+    try testing.expect(b.t.has("\"id\":\"1\""));
+    try expectStatus(200, try b.t.call(.GET, "/collections", tenant, ""), &b.t);
+    try expectStatus(200, try b.t.call(.GET, "/health", "", ""), &b.t);
+
+    b.t.outside = false;
+    try b.ask(200, .GET, "/v1/namespaces", "");
+    try b.ask(200, .GET, "/metrics", "");
+}
+
+test "a port that is not the owner's says so for reads and for writes, over a socket" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const node = try Node.open(testing.allocator, testing.io, tmp.dir, "node", .{ .admin_key = "root-key", .sync = false });
+    defer node.close();
+    var outer = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.outsideHandler());
+    try outer.start();
+    defer outer.stop();
+    var inner = http.Server.init(testing.allocator, .{ .threads = 1, .address = .loopback_any_port }, node.handler());
+    try inner.start();
+    defer inner.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // A write is answered by another thread than the one that read it.
+    for ([_]struct { u16, u16, []const u8, []const u8 }{
+        .{ outer.port, 403, "GET", "/v1/namespaces" },
+        .{ outer.port, 403, "PUT", "/v1/namespaces/t" },
+        .{ outer.port, 401, "PUT", "/v1/collections/c" },
+        .{ inner.port, 201, "PUT", "/v1/namespaces/t" },
+        .{ inner.port, 200, "GET", "/v1/namespaces" },
+    }) |one| {
+        const res = try Node.httpExchangeOpts(a, .{ .ip = .{ 127, 0, 0, 1 }, .port = one[0] }, one[2], one[3], "Bearer root-key", null, "application/json", "", 5000, false);
+        try testing.expectEqual(one[1], res.status);
+    }
 }
 
 test "a document that no address could name is refused by every API, and so is a field named twice" {
