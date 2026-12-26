@@ -307,6 +307,50 @@ pub fn placed(arena: Allocator, sorts: []const SortBy) (Error || Allocator.Error
     return sorts;
 }
 
+/// An order among documents that match equally well, for the search to break ties by.
+const Rest = struct {
+    sort: []const SortBy,
+    columns: []const ?*const columns.Column,
+    rules: [5]segment.Rule,
+    newest_first: bool = false,
+
+    fn compare(context: *const anyopaque, a: u32, b: u32) std.math.Order {
+        const self: *const @This() = @ptrCast(@alignCast(context));
+        const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+        for (self.sort, self.columns) |by, column| {
+            const x = sortKey(by, column, a, unscored, self.rules);
+            const y = sortKey(by, column, b, unscored, self.rules);
+            if (x != y) return std.math.order(x, y);
+        }
+        return .eq;
+    }
+    fn before(context: *const anyopaque, a: u32, b: u32) bool {
+        const self: *const @This() = @ptrCast(@alignCast(context));
+        return switch (compare(context, a, b)) {
+            .lt => true,
+            .gt => false,
+            .eq => if (self.newest_first) a > b else a < b,
+        };
+    }
+    fn keyOne(context: *const anyopaque, doc: u32) u128 {
+        const self: *const @This() = @ptrCast(@alignCast(context));
+        const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
+        return sortKey(self.sort[0], self.columns[0], doc, unscored, self.rules);
+    }
+
+    fn tie(self: *const Rest) segment.Tie {
+        const one = self.sort.len == 1;
+        return .{
+            .context = self,
+            .before = before,
+            .order = compare,
+            .key = if (one) keyOne else null,
+            .column = if (one and self.sort[0] == .column) self.columns[0] else null,
+            .descending = if (one and self.sort[0] == .column) self.sort[0].column.descending else false,
+        };
+    }
+};
+
 pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_options: Options) !Result {
     var text = raw_text;
     var options = raw_options;
@@ -362,6 +406,13 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     // order, finds the best page by all of it, and the others are not read for it.
     var then_other = options.sort.len > 1 and options.sort[0] == .relevance and !has_group and options.alternatives.len == 0;
     for (options.sort[@min(1, options.sort.len)..]) |by| then_other = then_other and by != .relevance and by != .relevance_by;
+    // By some of how well they match, then by something else, then by the rest of it.
+    const sorts = options.sort;
+    const in_groups = sorts.len > 2 and sorts[0] == .relevance_by and sorts[sorts.len - 1] == .relevance and !has_group and options.alternatives.len == 0 and !options.search.bm25 and
+        for (sorts[1 .. sorts.len - 1]) |by| {
+            if (by == .relevance or by == .relevance_by) break false;
+        } else true;
+    then_other = then_other or in_groups;
     // With no words every document matches equally and they are read in the order asked for.
     if (then_other) {
         var asked = analysis.Tokenizer.init(text, index.config);
@@ -420,39 +471,13 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     var known: ?usize = null;
     var search = options.search;
     search.allow = allow;
-    const Rest = struct {
-        sort: []const SortBy,
-        columns: []const ?*const columns.Column,
-        rules: [5]segment.Rule,
-        newest_first: bool = false,
-
-        fn before(context: *const anyopaque, a: u32, b: u32) bool {
-            const self: *const @This() = @ptrCast(@alignCast(context));
-            const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
-            for (self.sort, self.columns) |by, column| {
-                const x = sortKey(by, column, a, unscored, self.rules);
-                const y = sortKey(by, column, b, unscored, self.rules);
-                if (x != y) return x < y;
-            }
-            return if (self.newest_first) a > b else a < b;
-        }
-        fn keyOne(context: *const anyopaque, doc: u32) u128 {
-            const self: *const @This() = @ptrCast(@alignCast(context));
-            const unscored = Score{ .typos = 0, .proximity = 0, .attribute = 0, .inexact = 0 };
-            return sortKey(self.sort[0], self.columns[0], doc, unscored, self.rules);
-        }
-    };
     var rest: Rest = undefined;
     search.newest_first = options.newest_first;
     if (then_other) {
-        rest = .{ .sort = options.sort[1..], .columns = sort_columns[1..], .rules = options.search.rules, .newest_first = options.newest_first };
-        search.tie = .{
-            .context = &rest,
-            .before = Rest.before,
-            .key = if (rest.sort.len == 1) Rest.keyOne else null,
-            .column = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.columns[0] else null,
-            .descending = if (rest.sort.len == 1 and rest.sort[0] == .column) rest.sort[0].column.descending else false,
-        };
+        const end = sorts.len - @intFromBool(in_groups);
+        if (in_groups) search.first_rules = @intCast(sorts[0].relevance_by);
+        rest = .{ .sort = sorts[1..end], .columns = sort_columns[1..end], .rules = options.search.rules, .newest_first = options.newest_first };
+        search.tie = rest.tie();
     }
     const order_only = !by_relevance and options.facets.len == 0 and !has_group and !options.count and page_end > 0 and options.alternatives.len == 0;
     var read: ?InOrder = null;
@@ -2076,6 +2101,117 @@ test "of documents that match equally, the page is the first by the rest of the 
             const next = try run(arena.allocator(), &index, text, .{ .sort = &by_rank, .offset = 3, .limit = 2, .count = count, .search = .{ .prefix = false, .typos = 0 } });
             try std.testing.expectEqualSlices(u32, &.{ 36, 35 }, next.docs);
         }
+    }
+}
+
+test "a page by some rules, a column and the other rules is that of every match in order" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    const vocabulary = [_][]const u8{ "rue", "rued", "ruelle", "ru", "main", "road" };
+    for (0..12) |round| {
+        var builder = try segment.Builder.init(allocator, &.{ "name", "town" }, .{});
+        defer builder.deinit();
+        try builder.setColumns(&.{ .{ .name = "rank", .kind = .int }, .{ .name = "size", .kind = .float }, .{ .name = "land", .kind = .keyword } });
+        const count = 20 + round * 60;
+        for (0..count) |i| {
+            var id: [8]u8 = undefined;
+            var texts: [2][24]u8 = undefined;
+            var values: [2][]const u8 = undefined;
+            for (&texts, &values) |*text, *value| {
+                const parts = 1 + random.uintLessThan(usize, 3);
+                var len: usize = 0;
+                for (0..parts) |_| {
+                    const word = vocabulary[random.uintLessThan(usize, vocabulary.len)];
+                    @memcpy(text[len..][0..word.len], word);
+                    text[len + word.len] = ' ';
+                    len += word.len + 1;
+                }
+                value.* = text[0 .. len - 1];
+            }
+            const none = round % 3 == 1 and random.uintLessThan(u8, 5) == 0;
+            _ = try builder.addWith(try std.fmt.bufPrint(&id, "{d}", .{i}), &values, &.{
+                if (none) .none else .{ .int = random.uintLessThan(u8, 9) },
+                .{ .float = @floatFromInt(random.uintLessThan(u8, 4)) },
+                .{ .keyword = if (random.boolean()) "fr" else "be" },
+            });
+        }
+        const bytes = try builder.finish();
+        defer allocator.free(bytes);
+        var index = try Segment.init(allocator, bytes);
+        defer index.deinit(allocator);
+        const gone = try allocator.alloc(u64, count / 64 + 1);
+        defer allocator.free(gone);
+        var gone_count: u32 = 0;
+        @memset(gone, 0);
+        for (0..count) |i| if (random.uintLessThan(u8, 6) == 0) {
+            gone[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            gone_count += 1;
+        };
+        const rank = SortBy{ .column = .{ .name = "rank", .descending = round % 2 == 0 } };
+        const size = SortBy{ .column = .{ .name = "size", .descending = round % 2 == 1 } };
+        for (0..6) |rules| for ([_][]const SortBy{ &.{rank}, &.{size}, &.{ size, rank } }) |by| {
+            for ([_][]const u8{ "rue", "ru", "r", "main", "ruel", "zzz", "rue main", "main ru", "rue main r", "mian", "raod mian", "ruemain", "rue zzz" }) |text| for ([_][]const u8{ "", "land = fr", "rank > 3" }) |filter_text| for (0..4) |how| {
+                var arena_state = std.heap.ArenaAllocator.init(allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                const sorts = try arena.alloc(SortBy, by.len + 2);
+                sorts[0] = .{ .relevance_by = @intCast(rules) };
+                @memcpy(sorts[1..][0..by.len], by);
+                sorts[by.len + 1] = .relevance;
+                var options = Options{ .sort = sorts, .count = how & 1 == 0, .newest_first = how & 2 != 0, .filter = try filter_mod.parse(arena, filter_text, null) };
+                if (round % 4 == 3) options.deleted = .{ .bits = gone, .count = gone_count };
+                // Every match by how well it matches, put in the order asked for by hand.
+                options.limit = 5000;
+                options.count = true;
+                options.sort = &.{};
+                const all = try run(arena, &index, text, options);
+                options.sort = sorts;
+                const places = try arena.alloc(usize, all.docs.len);
+                for (places, 0..) |*place, i| place.* = i;
+                const ByHand = struct {
+                    all: Result,
+                    sorts: []const SortBy,
+                    index: *const Segment,
+                    rules: [5]segment.Rule,
+                    newest_first: bool,
+
+                    fn before(self: @This(), a: usize, b: usize) bool {
+                        for (self.sorts) |sort| {
+                            const column = if (sort == .column) self.index.column(sort.column.name) else null;
+                            const x = sortKey(sort, column, self.all.docs[a], self.all.scores[a], self.rules);
+                            const y = sortKey(sort, column, self.all.docs[b], self.all.scores[b], self.rules);
+                            if (x != y) return x < y;
+                        }
+                        return (self.all.docs[a] < self.all.docs[b]) != self.newest_first;
+                    }
+                };
+                std.sort.pdq(usize, places, ByHand{ .all = all, .sorts = sorts, .index = &index, .rules = options.search.rules, .newest_first = options.newest_first }, ByHand.before);
+                options.count = how & 1 == 0;
+                for ([_][2]usize{ .{ 0, 1 }, .{ 0, 10 }, .{ 7, 5 }, .{ 0, 300 } }) |page| {
+                    options.offset = page[0];
+                    options.limit = page[1];
+                    const got = try run(arena, &index, text, options);
+                    const from = @min(page[0], all.docs.len);
+                    const to = @min(page[0] + page[1], all.docs.len);
+                    try std.testing.expectEqual(to - from, got.docs.len);
+                    for (places[from..to], got.docs, got.scores) |place, doc, score| {
+                        try std.testing.expectEqual(all.docs[place], doc);
+                        try std.testing.expectEqual(all.scores[place], score);
+                    }
+                    if (options.count) try std.testing.expectEqual(all.found, got.found);
+                    if (options.count) {
+                        options.count_up_to = 5;
+                        const some = try run(arena, &index, text, options);
+                        options.count_up_to = std.math.maxInt(usize);
+                        try std.testing.expectEqualSlices(u32, got.docs, some.docs);
+                        try std.testing.expectEqual(@min(all.found, 5), @min(some.found, 5));
+                        try std.testing.expect(some.found <= all.found);
+                        if (some.found_exact) try std.testing.expectEqual(all.found, some.found);
+                    }
+                }
+            };
+        };
     }
 }
 

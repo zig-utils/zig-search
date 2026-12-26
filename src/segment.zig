@@ -1324,6 +1324,9 @@ pub const SearchOptions = struct {
     /// Which of two documents that match equally well comes first. Without it, the one
     /// that was added first (or last when `newest_first` is true).
     tie: ?Tie = null,
+    /// With `tie`, and `Tie.order` in it: how many of `rules` come before it. The others come
+    /// after it, among documents it says are equal. Not with `bm25`.
+    first_rules: ?u8 = null,
     /// When true and `tie == null`, break equal-score ties by newest (highest) doc ID first.
     newest_first: bool = false,
     /// Optional known count of matching documents as typed (populated by `query.run` after
@@ -1459,6 +1462,8 @@ pub const Tie = struct {
     /// Optional direct single-column sort descriptor for zero-indirection top-K tie-breaking.
     column: ?*const columns.Column = null,
     descending: bool = false,
+    /// With `SearchOptions.first_rules`: as `before`, but two documents may be equal.
+    order: ?*const fn (context: *const anyopaque, a: u32, b: u32) std.math.Order = null,
 
     fn first(tie: ?Tie, a: u32, b: u32) bool {
         return if (tie) |it| it.before(it.context, a, b) else a < b;
@@ -1994,6 +1999,11 @@ pub const Score = struct {
 
     /// As `keyBy`, by only the first `count` of the rules, and by what was left out before.
     pub fn keyByFirst(self: Score, rules: [5]Rule, count: usize) u64 {
+        return self.keyBy(rules) & maskOfFirst(rules, count);
+    }
+
+    /// The part of a key that is the first `count` of the rules, and what was left out.
+    fn maskOfFirst(rules: [5]Rule, count: usize) u64 {
         var rest: u6 = 16;
         for (rules[@min(count, rules.len)..]) |rule| rest += switch (rule) {
             .typos, .position => 7,
@@ -2001,7 +2011,7 @@ pub const Score = struct {
             .exactness => 6,
             .attribute => 12,
         };
-        return self.keyBy(rules) >> rest;
+        return ~((@as(u64, 1) << rest) - 1);
     }
 };
 
@@ -3564,7 +3574,7 @@ pub const Segment = struct {
                     complete = complete and result.exhaustive;
                 }
                 if (found.items.len == 0) return none;
-                return bestOf(arena, found.items, options.limit, complete, options.tie, options.newest_first);
+                return bestOf(arena, found.items, options.limit, complete, .of(options));
             },
         };
         const whole = try searchWords(arena, self.doc_count, searched, all, options, memo, .not_tried);
@@ -3594,7 +3604,7 @@ pub const Segment = struct {
             }
             complete = complete and result.exhaustive;
         };
-        if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete, options.tie, options.newest_first);
+        if (found.items.len > 0) return bestOf(arena, found.items, options.limit, complete, .of(options));
 
         // When BM25 is enabled, drop highest-DF (most common) or unmatched (0-DF) words first
         // so rare informative tokens are preserved over common stop-words.
@@ -3739,9 +3749,35 @@ pub const Segment = struct {
 const HitOrder = struct {
     tie: ?Tie = null,
     newest_first: bool = false,
+    /// The part of a score's key that is asked before `tie`.
+    mask: u64 = std.math.maxInt(u64),
+
+    fn of(options: anytype) HitOrder {
+        return .{
+            .tie = options.tie,
+            .newest_first = options.newest_first,
+            .mask = if (options.first_rules) |count| Score.maskOfFirst(options.rules, count) else std.math.maxInt(u64),
+        };
+    }
 
     inline fn docBefore(self: HitOrder, a: u32, b: u32) bool {
         if (self.tie != null) return a != b and Tie.first(self.tie, a, b);
+        return if (self.newest_first) a > b else a < b;
+    }
+
+    /// Whether the document `a`, whose score has the key `a_key`, comes before `b`.
+    inline fn before(self: HitOrder, a_key: u64, a: u32, b_key: u64, b: u32) bool {
+        if (self.mask == std.math.maxInt(u64)) {
+            if (a_key != b_key) return a_key < b_key;
+            return self.docBefore(a, b);
+        }
+        if ((a_key ^ b_key) & self.mask != 0) return a_key < b_key;
+        if (a != b) switch (self.tie.?.order.?(self.tie.?.context, a, b)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        };
+        if (a_key != b_key) return a_key < b_key;
         return if (self.newest_first) a > b else a < b;
     }
 };
@@ -3787,8 +3823,8 @@ fn sortRuns(arena: Allocator, found: []Found, order: HitOrder) !void {
 }
 
 /// The best `limit` of `found`, where a document found more than one way keeps its best score.
-fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, tie: ?Tie, newest_first: bool) !SearchResult {
-    try sortRuns(arena, found, .{ .tie = tie, .newest_first = newest_first });
+fn bestOf(arena: Allocator, found: []Found, limit: usize, complete: bool, order: HitOrder) !SearchResult {
+    try sortRuns(arena, found, order);
     var last: u32 = 0;
     for (found) |hit| last = @max(last, hit.doc);
     // A bit for each document when that is less than a table of the ones found.
@@ -3834,7 +3870,7 @@ fn searchWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Fi
             return searchWords(arena, doc_count, fields, words, forced, memo, .too_few);
         },
         .as_typed => {
-            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
+            var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .first_rules = options.first_rules, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .has_phrases = wordsHavePhrases(words), .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
             const typed = try searcher.run(.without_typos);
             const cut = if (options.stop) |stop| stop.hit else false;
             return .{ .docs = typed.docs, .scores = typed.scores, .exhaustive = !cut and typed.finished and typed.matched <= options.limit };
@@ -3851,7 +3887,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     const allow_split_join = options.split_join and !has_phrases;
     const more_ways = any_typos or allow_split_join;
 
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .has_phrases = has_phrases, .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .first_rules = options.first_rules, .newest_first = options.newest_first, .known_matches = options.known_matches, .max_score_key = options.max_score_key, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .has_phrases = has_phrases, .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
     var typed: ?Searcher.Pass = null;
     // Looking with typos finds what matches as typed as well.
     if (as_typed == .not_tried or !any_typos) {
@@ -3865,6 +3901,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
             counting.limit = options.typos_below;
             counting.max_score_key = std.math.maxInt(u64);
             counting.tie = null;
+            counting.first_rules = null;
             enough = (try counting.run(.without_typos)).matched >= options.typos_below;
             cut = if (options.stop) |stop| stop.hit else false;
         }
@@ -3882,7 +3919,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
     var complete = true;
     const main = if (any_typos) try searcher.run(.all) else typed.?;
     complete = try appendPass(arena, &found, main, 0, options) and complete;
-    if (options.stop) |stop| if (stop.hit) return bestOf(arena, found.items, options.limit, false, options.tie, options.newest_first);
+    if (options.stop) |stop| if (stop.hit) return bestOf(arena, found.items, options.limit, false, .of(options));
 
     if (allow_split_join) {
         const n = words.len;
@@ -3921,7 +3958,7 @@ fn searchWords(arena: Allocator, doc_count: u32, fields: []const *const Segment.
         };
     }
 
-    return bestOf(arena, found.items, options.limit, complete, options.tie, options.newest_first);
+    return bestOf(arena, found.items, options.limit, complete, .of(options));
 }
 
 /// Whether `word` asks again for what `earlier` already asked for: the same word, or the start
@@ -3936,8 +3973,7 @@ const Found = struct {
     score: Score,
 
     fn before(order: HitOrder, a: Found, b: Found) bool {
-        if (a.key != b.key) return a.key < b.key;
-        return order.docBefore(a.doc, b.doc);
+        return order.before(a.key, a.doc, b.key, b.doc);
     }
 };
 
@@ -3956,7 +3992,7 @@ fn appendPass(arena: Allocator, found: *std.ArrayList(Found), pass: Searcher.Pas
 /// Searches the query written another way, with every word as typed, and charges one typo.
 fn otherWay(arena: Allocator, doc_count: u32, fields: []const *const Segment.Field, words: []Word, options: SearchOptions, found: *std.ArrayList(Found), memo: *Memo) !bool {
     for (words) |*word| word.typos = 0;
-    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
+    var searcher = Searcher{ .arena = arena, .doc_count = doc_count, .fields = fields, .words = words, .limit = options.limit, .rules = options.rules, .allow = options.allow, .tuning = options.tuning, .memo = memo, .stop = options.stop, .synonyms = options.synonyms, .tie = options.tie, .first_rules = options.first_rules, .newest_first = options.newest_first, .known_matches = options.known_matches, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix, .bm25 = options.bm25, .field_weights = options.field_weights, .corpus_docs = options.corpus_docs, .corpus_dfs = options.corpus_dfs };
     return appendPass(arena, found, try searcher.run(.without_typos), 1, options);
 }
 
@@ -4145,6 +4181,7 @@ const Searcher = struct {
     /// Words that count as another word.
     synonyms: ?Synonyms = null,
     tie: ?Tie = null,
+    first_rules: ?u8 = null,
     newest_first: bool = false,
     known_matches: usize = 0,
     max_score_key: u64 = std.math.maxInt(u64),
@@ -4325,7 +4362,7 @@ const Searcher = struct {
         // with fewer typos always come first, or when no list has typos, and when neither
         // quoted phrases nor BM25 tie-breaking need per-document position/TF scoring.
         if (!self.has_phrases and !self.bm25 and (self.rules[0] == .typos or which == .without_typos)) {
-            if (self.words.len == 1) return self.oneWord(which);
+            if (self.words.len == 1) return if (self.first_rules) |count| self.oneWordInGroups(which, count) else self.oneWord(which);
             // The two-word way stops by the order documents were added in.
             if (self.words.len == 2 and self.tie == null) {
                 if (try self.twoWords(which)) |pass| return pass;
@@ -4755,12 +4792,7 @@ const Searcher = struct {
         }
 
         var pass = Pass{ .matched = hits.items.len + @intFromBool(cut), .finished = !cut };
-        pass.docs = try self.arena.alloc(u32, hits.items.len);
-        pass.scores = try self.arena.alloc(Score, hits.items.len);
-        for (hits.items, pass.docs, pass.scores) |hit, *doc, *score| {
-            doc.* = hit.doc;
-            score.* = hit.score;
-        }
+        try self.give(&pass, hits.items);
         return pass;
     }
 
@@ -4851,6 +4883,185 @@ const Searcher = struct {
         return .{ .docs = docs.items, .scores = scores.items, .matched = docs.items.len + @intFromBool(!finished), .finished = finished };
     }
 
+    /// One word, for an order that asks by only the first of the rules before `tie`.
+    ///
+    /// Lists that those rules tell not apart are one group. The best of each of its lists by
+    /// `tie` are taken: a document left out has `limit` others before it that sort no later and
+    /// are in as good a list, so it is not among the best of the group either.
+    fn oneWordInGroups(self: *Searcher, which: Which, first_rules: u8) !Pass {
+        const found = try self.sources(self.words[0], which);
+        std.sort.pdq(Source, found, self.rules, Source.better);
+        const order = HitOrder.of(self.*);
+        var hits: std.ArrayList(Hit) = .empty;
+        // Those of the groups before, which are not looked at again.
+        var taken: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var finished = true;
+        var first: usize = 0;
+        while (first < found.len) {
+            if (hits.items.len >= self.limit) {
+                finished = false;
+                break;
+            }
+            const group = found[first].alone().keyByFirst(self.rules, first_rules);
+            const from = hits.items.len;
+            while (first < found.len and found[first].alone().keyByFirst(self.rules, first_rules) == group) {
+                var end = first + 1;
+                while (end < found.len and found[end].class(self.rules) == found[first].class(self.rules)) end += 1;
+                var docs: std.ArrayList(u32) = .empty;
+                var scores: std.ArrayList(Score) = .empty;
+                if (!try self.takeByClass(found[first..end], &docs, &scores, &taken)) finished = false;
+                try hits.ensureUnusedCapacity(self.arena, docs.items.len);
+                for (docs.items, scores.items) |doc, score| hits.appendAssumeCapacity(.{ .key = score.keyBy(self.rules), .doc = doc, .score = score });
+                if (self.stop) |stop| if (stop.hit) break;
+                first = end;
+            }
+            // The lists of a group come best first, so a document's first place is its best.
+            var kept = from;
+            for (hits.items[from..]) |hit| {
+                if ((try taken.getOrPut(self.arena, hit.doc)).found_existing) continue;
+                hits.items[kept] = hit;
+                kept += 1;
+            }
+            hits.items.len = kept;
+            if (self.stop) |stop| if (stop.hit) break;
+        }
+        std.sort.pdq(Hit, hits.items, order, Hit.before);
+        if (hits.items.len > self.limit) {
+            hits.items.len = self.limit;
+            finished = false;
+        }
+        var pass = Pass{ .matched = hits.items.len + @intFromBool(!finished), .finished = finished };
+        try self.give(&pass, hits.items);
+        return pass;
+    }
+
+    fn give(self: *Searcher, pass: *Pass, hits: []const Hit) !void {
+        pass.docs = try self.arena.alloc(u32, hits.len);
+        pass.scores = try self.arena.alloc(Score, hits.len);
+        for (hits, pass.docs, pass.scores) |hit, *doc, *score| {
+            doc.* = hit.doc;
+            score.* = hit.score;
+        }
+    }
+
+    /// The first `room` documents of some lists by the one column `tie` sorts by, in order, less
+    /// those in `taken`, and whether there are more. Null when the lists have to be merged.
+    ///
+    /// The lists are read one after the other, a block at a time, and a document is asked for
+    /// its value first: nearly every one comes after the worst that is kept, and then whether
+    /// it passes the filter, or was seen on another list, is not worth knowing.
+    fn firstByColumn(self: *Searcher, found: []const Source, room: usize, taken: *const std.AutoHashMapUnmanaged(u32, void)) !?struct { docs: []const u32, more: bool } {
+        const tie = self.tie orelse return null;
+        const column = tie.column orelse return null;
+        if (room == 0 or room > 4096 or column.present.len > 0) return null;
+        // On two lists a document is looked for among the ones that are kept.
+        if (room > 256 and !(found.len == 1 or Segment.sourcesAreSingleEntry(found, self.words[0], self.synonyms, self.hasInfixAlways()))) return null;
+        if (self.allow) |allow| if (smallestGroup(allow.required)) |group| {
+            var docs: u64 = 0;
+            for (found) |source| docs += postings.Iterator.init(source.list).len();
+            // A filter that leaves few is quicker from its own lists.
+            if (group.docs < docs / 8) return null;
+        };
+        var top = Top{ .room = room, .newest_first = self.newest_first, .taken = if (taken.count() > 0) taken else null, .allow = self.allow, .overlap = found.len > 1 };
+        try top.kept.ensureTotalCapacity(self.arena, room);
+        var blocks: usize = 0;
+        lists: for (found) |source| {
+            var list = postings.Iterator.init(source.list);
+            while (list.nextBlock()) |block| : (blocks += 1) {
+                if (self.stop) |stop| if (blocks > 0 and blocks & 3 == 0 and stop.look()) break :lists;
+                switch (tie.descending) {
+                    inline else => |descending| switch (column.kind) {
+                        .int => switch (column.width) {
+                            inline 1, 2, 3, 4, 8 => |width| top.add(width, .int, descending, column.values, block),
+                            else => return null,
+                        },
+                        .float => top.add(8, .float, descending, column.values, block),
+                        else => return null,
+                    },
+                }
+            }
+        }
+        std.sort.pdq(Top.Entry, top.kept.items, top.newest_first, Top.Entry.before);
+        const docs = try self.arena.alloc(u32, top.kept.items.len);
+        for (docs, top.kept.items) |*slot, entry| slot.* = entry.doc;
+        return .{ .docs = docs, .more = top.more };
+    }
+
+    /// The first so many documents by a number, with the last of them on top of a heap.
+    const Top = struct {
+        kept: std.ArrayList(Entry) = .empty,
+        room: usize,
+        newest_first: bool,
+        taken: ?*const std.AutoHashMapUnmanaged(u32, void),
+        allow: ?Allow,
+        /// Whether a document may be given more than once.
+        overlap: bool,
+        /// Whether one was left out.
+        more: bool = false,
+
+        const Entry = struct {
+            key: u64,
+            doc: u32,
+
+            fn before(newest_first: bool, a: Entry, b: Entry) bool {
+                if (a.key != b.key) return a.key < b.key;
+                return if (newest_first) a.doc > b.doc else a.doc < b.doc;
+            }
+        };
+
+        fn counts(self: *const Top, doc: u32) bool {
+            if (self.taken) |taken| if (taken.contains(doc)) return false;
+            const allow = self.allow orelse return true;
+            if (allow.fast_filter) |filter| if (allow.deleted_count == 0) return filter.passes(doc);
+            return allow.passes(allow.context, doc);
+        }
+
+        inline fn add(self: *Top, comptime width: u8, comptime kind: columns.Kind, comptime descending: bool, values: []const u8, docs: []const u32) void {
+            const Int = @Int(.unsigned, @as(u16, width) * 8);
+            for (docs) |doc| {
+                const stored: u64 = std.mem.readInt(Int, values[@as(usize, doc) * width ..][0..width], .little);
+                const raw = if (kind == .float) columns.floatKey(@bitCast(stored)) else stored;
+                const key = if (descending) columns.invertSortKey(kind, raw) else raw;
+                const full = self.kept.items.len == self.room;
+                if (full and self.more and key > self.kept.items[0].key) continue;
+                self.offer(.{ .key = key, .doc = doc }, full);
+            }
+        }
+
+        noinline fn offer(self: *Top, entry: Entry, full: bool) void {
+            const kept = self.kept.items;
+            const enters = !full or Entry.before(self.newest_first, entry, kept[0]);
+            if (!enters and (self.more or entry.doc == kept[0].doc)) return;
+            if (!self.counts(entry.doc)) return;
+            if (!enters) {
+                self.more = true;
+                return;
+            }
+            if (self.overlap) for (kept) |other| if (other.doc == entry.doc) return;
+            if (!full) {
+                self.kept.appendAssumeCapacity(entry);
+                const heap = self.kept.items;
+                var at = heap.len - 1;
+                while (at > 0 and Entry.before(self.newest_first, heap[(at - 1) / 2], heap[at])) : (at = (at - 1) / 2) {
+                    std.mem.swap(Entry, &heap[(at - 1) / 2], &heap[at]);
+                }
+                return;
+            }
+            self.more = true;
+            kept[0] = entry;
+            var at: usize = 0;
+            while (true) {
+                var last = at;
+                for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+                    if (child < kept.len and Entry.before(self.newest_first, kept[last], kept[child])) last = child;
+                }
+                if (last == at) return;
+                std.mem.swap(Entry, &kept[at], &kept[last]);
+                at = last;
+            }
+        }
+    };
+
     /// Appends documents from `found`, best class first, until the limit. Returns false when
     /// it stopped at the limit with more documents left.
     fn takeByClass(
@@ -4873,154 +5084,17 @@ const Searcher = struct {
                 .inexact = @intFromBool(!found[first].exact),
             };
             if (self.limit < std.math.maxInt(usize) and self.tie == null and score.keyBy(self.rules) >= self.max_score_key) return false;
-            const first_class = first == 0;
+            const first_class = first == 0 and taken.count() == 0;
             const has_more_classes = end < found.len;
-            // Block-streaming dense int/float fast path when `tie.column` is set on the first class
-            // with disjoint single-entry posting lists (e.g. Meilisearch `sort: ["importance:desc"]`).
-            if (self.tie) |tie| {
-                if (tie.column) |col| {
-                    const room = self.limit - docs.items.len;
-                    const single_disjoint = first_class and room > 0 and room <= 4096 and
-                        col.present.len == 0 and (col.kind == .int or col.kind == .float) and
-                        (self.allow == null or (self.allow.?.required.len == 0 and self.allow.?.deleted_count == 0 and self.allow.?.fast_filter != null)) and
-                        (end - first == 1 or Segment.sourcesAreSingleEntry(found[first..end], self.words[0], self.synonyms, self.hasInfixAlways()));
-                    if (single_disjoint) {
-                        const Entry = struct {
-                            key: u64,
-                            doc: u32,
-                            inline fn better(a: @This(), b: @This(), newest_first: bool) bool {
-                                if (a.key != b.key) return a.key < b.key;
-                                return if (newest_first) a.doc > b.doc else a.doc < b.doc;
-                            }
-                        };
-                        var heap: std.ArrayList(Entry) = .empty;
-                        try heap.ensureTotalCapacity(self.arena, room);
-                        var more = false;
-                        const desc = tie.descending;
-                        const nf = self.newest_first;
-                        const ff = if (self.allow) |a| a.fast_filter else null;
-                        const vals = col.values;
-                        const pushBlock = struct {
-                            fn run(comptime w: u8, comptime is_float: bool, comptime is_desc: bool, newest_first: bool, v: []const u8, blk_docs: []const u32, fast_f: ?FastFilter, h: *std.ArrayList(Entry), cap: usize, had_more: *bool) void {
-                                var full = h.items.len == cap;
-                                var worst_key: u64 = if (full) h.items[0].key else std.math.maxInt(u64);
-                                for (blk_docs) |d| {
-                                    if (fast_f) |f| {
-                                        if (!f.passes(d)) continue;
-                                    }
-                                    const raw: u64 = if (is_float)
-                                        columns.floatKey(@bitCast(std.mem.readInt(u64, v[@as(usize, d) * 8 ..][0..8], .little)))
-                                    else switch (w) {
-                                        1 => v[d],
-                                        2 => std.mem.readInt(u16, v[@as(usize, d) * 2 ..][0..2], .little),
-                                        4 => std.mem.readInt(u32, v[@as(usize, d) * 4 ..][0..4], .little),
-                                        8 => std.mem.readInt(u64, v[@as(usize, d) * 8 ..][0..8], .little),
-                                        else => unreachable,
-                                    };
-                                    const k: u64 = if (is_desc) columns.invertSortKey(if (is_float) .float else .int, raw) else raw;
-                                    if (!full) {
-                                        h.appendAssumeCapacity(.{ .key = k, .doc = d });
-                                        var at = h.items.len - 1;
-                                        while (at > 0) {
-                                            const parent = (at - 1) / 2;
-                                            if (!Entry.better(h.items[parent], h.items[at], newest_first)) break;
-                                            std.mem.swap(Entry, &h.items[parent], &h.items[at]);
-                                            at = parent;
-                                        }
-                                        if (h.items.len == cap) {
-                                            full = true;
-                                            worst_key = h.items[0].key;
-                                        }
-                                    } else {
-                                        had_more.* = true;
-                                        if (k > worst_key) continue;
-                                        const item = Entry{ .key = k, .doc = d };
-                                        if (!Entry.better(item, h.items[0], newest_first)) continue;
-                                        h.items[0] = item;
-                                        var at: usize = 0;
-                                        while (true) {
-                                            var worst = at;
-                                            const l = 2 * at + 1;
-                                            const r = 2 * at + 2;
-                                            if (l < h.items.len and Entry.better(h.items[worst], h.items[l], newest_first)) worst = l;
-                                            if (r < h.items.len and Entry.better(h.items[worst], h.items[r], newest_first)) worst = r;
-                                            if (worst == at) break;
-                                            std.mem.swap(Entry, &h.items[at], &h.items[worst]);
-                                            at = worst;
-                                        }
-                                        worst_key = h.items[0].key;
-                                    }
-                                }
-                            }
-                        }.run;
-                        for (found[first..end]) |src| {
-                            var it = postings.Iterator.init(src.list);
-                            var blk_i: usize = 0;
-                            while (it.nextBlock()) |block| {
-                                if (self.stop) |s| {
-                                    if (blk_i > 0 and (blk_i & 3) == 0 and s.look()) break;
-                                }
-                                blk_i += 1;
-                                if (col.kind == .float) {
-                                    if (desc) pushBlock(8, true, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(8, true, false, nf, vals, block, ff, &heap, room, &more);
-                                } else switch (col.width) {
-                                    1 => if (desc) pushBlock(1, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(1, false, false, nf, vals, block, ff, &heap, room, &more),
-                                    2 => if (desc) pushBlock(2, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(2, false, false, nf, vals, block, ff, &heap, room, &more),
-                                    4 => if (desc) pushBlock(4, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(4, false, false, nf, vals, block, ff, &heap, room, &more),
-                                    8 => if (desc) pushBlock(8, false, true, nf, vals, block, ff, &heap, room, &more) else pushBlock(8, false, false, nf, vals, block, ff, &heap, room, &more),
-                                    else => {
-                                        for (block) |d| {
-                                            if (ff) |f| {
-                                                if (!f.passes(d)) continue;
-                                            }
-                                            const raw = col.sortKey(d);
-                                            const k = if (desc) columns.invertSortKey(col.kind, raw) else raw;
-                                            const item = Entry{ .key = k, .doc = d };
-                                            if (heap.items.len < room) {
-                                                heap.appendAssumeCapacity(item);
-                                                var at = heap.items.len - 1;
-                                                while (at > 0) {
-                                                    const parent = (at - 1) / 2;
-                                                    if (!Entry.better(heap.items[parent], heap.items[at], nf)) break;
-                                                    std.mem.swap(Entry, &heap.items[parent], &heap.items[at]);
-                                                    at = parent;
-                                                }
-                                            } else {
-                                                more = true;
-                                                if (!Entry.better(item, heap.items[0], nf)) continue;
-                                                heap.items[0] = item;
-                                                var at: usize = 0;
-                                                while (true) {
-                                                    var worst = at;
-                                                    const l = 2 * at + 1;
-                                                    const r = 2 * at + 2;
-                                                    if (l < heap.items.len and Entry.better(heap.items[worst], heap.items[l], nf)) worst = l;
-                                                    if (r < heap.items.len and Entry.better(heap.items[worst], heap.items[r], nf)) worst = r;
-                                                    if (worst == at) break;
-                                                    std.mem.swap(Entry, &heap.items[at], &heap.items[worst]);
-                                                    at = worst;
-                                                }
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                        }
-                        std.sort.pdq(Entry, heap.items, nf, struct {
-                            fn lt(newest_first: bool, a: Entry, b: Entry) bool {
-                                return Entry.better(a, b, newest_first);
-                            }
-                        }.lt);
-                        for (heap.items) |member| {
-                            if (has_more_classes) try taken.put(self.arena, member.doc, {});
-                            try docs.append(self.arena, member.doc);
-                            try scores.append(self.arena, score);
-                        }
-                        if (more) return false;
-                        first = end;
-                        continue;
-                    }
+            if (try self.firstByColumn(found[first..end], self.limit - docs.items.len, taken)) |best| {
+                for (best.docs) |doc| {
+                    if (has_more_classes) try taken.put(self.arena, doc, {});
+                    try docs.append(self.arena, doc);
+                    try scores.append(self.arena, score);
                 }
+                if (best.more) return false;
+                first = end;
+                continue;
             }
             // With lists from the filter, only documents on those too.
             const class = try Union.init(self.arena, found[first..end]);
@@ -5346,6 +5420,10 @@ const Searcher = struct {
         key: u64,
         doc: u32,
         score: Score,
+
+        fn before(order: HitOrder, a: Hit, b: Hit) bool {
+            return order.before(a.key, a.doc, b.key, b.doc);
+        }
     };
 
     /// Walks the documents that match every word, scores each, and keeps the best `limit`.
@@ -5434,7 +5512,12 @@ const Searcher = struct {
         // Only what leads a loop is stopped: the lists read beside it end with it.
         main.stop = self.stop;
         main.allow = self.allow;
-        if (self.memo) |memo| if (n > 1) try main.settleWith(memo, self.arena, self.doc_count, self.tuning.settle_after);
+        if (self.memo) |memo| if (n > 1) {
+            try main.settleWith(memo, self.arena, self.doc_count, self.tuning.settle_after);
+            // With an order of the caller's every document that matches is come by. When those
+            // may be many, bits give them quicker than a walk from the start.
+            if (self.tie != null and fewest > self.doc_count / 64 and self.tuning.settle_after < std.math.maxInt(u32)) main.settle() catch {};
+        };
         // How many earlier words of the query each word repeats.
         const repeats = try self.arena.alloc(u8, n);
         for (repeats, 0..) |*repeat, w| {
@@ -5453,20 +5536,24 @@ const Searcher = struct {
         // avoiding O(N^2) `hits.insert` shifts on large limits / faceted / grouped queries.
         const use_unbounded = self.limit == std.math.maxInt(usize);
         const use_heap = !use_unbounded and self.limit > 32;
-        const order = HitOrder{ .tie = self.tie, .newest_first = self.newest_first };
-        const hitBefore = struct {
-            fn lt(ord: HitOrder, a: Hit, b: Hit) bool {
-                if (a.key != b.key) return a.key < b.key;
-                return ord.docBefore(a.doc, b.doc);
-            }
-        }.lt;
+        const order = HitOrder.of(self.*);
+        const hitBefore = Hit.before;
+        // What `tie` sorts by, when that is one value: what is worse by it than the worst hit
+        // needs a better score than that one to be among the best.
+        const tie_key = if (self.tie) |tie| (if (self.has_phrases) null else tie.key) else null;
+        var worst_tie: u128 = std.math.maxInt(u128);
+        const best_key = floor.keyBy(self.rules);
 
         // Only a document with a smaller key than this is among the best.
         var worst: u64 = score_cap;
         var candidate = main.advance(0);
         while (candidate != postings.no_more) {
             // `main.advance` already enforced `self.allow`.
-            const score = if (self.has_phrases) try scorer.score(candidate) else try scorer.scoreBelow(candidate, worst);
+            var below = worst;
+            if (tie_key) |keyOf| if (hits.items.len == self.limit) {
+                if (keyOf(self.tie.?.context, candidate) > worst_tie) below = @min(below, hits.items[if (use_heap) 0 else hits.items.len - 1].key & order.mask);
+            };
+            const score = if (self.has_phrases) try scorer.score(candidate) else if (best_key >= below) null else try scorer.scoreBelow(candidate, below);
             if (self.has_phrases and !try scorer.matchesPhrases(self.words)) {
                 candidate = main.advance(candidate + 1);
                 continue;
@@ -5504,12 +5591,10 @@ const Searcher = struct {
                         }
                     }
                 } else {
-                    const beats_worst = hits.items.len < self.limit or key < hits.items[hits.items.len - 1].key or
-                        ((self.tie != null or self.newest_first) and key == hits.items[hits.items.len - 1].key and order.docBefore(candidate, hits.items[hits.items.len - 1].doc));
-                    if (beats_worst) {
+                    if (hits.items.len < self.limit or hitBefore(order, item, hits.items[hits.items.len - 1])) {
                         if (hits.items.len == self.limit) hits.items.len -= 1;
                         var at = hits.items.len;
-                        while (at > 0 and (hits.items[at - 1].key > key or ((self.tie != null or self.newest_first) and hits.items[at - 1].key == key and order.docBefore(candidate, hits.items[at - 1].doc)))) at -= 1;
+                        while (at > 0 and hitBefore(order, item, hits.items[at - 1])) at -= 1;
                         try hits.insert(self.arena, at, item);
                     }
                 }
@@ -5518,10 +5603,20 @@ const Searcher = struct {
             // With an order of the caller's (or newest_first) a later document that matches as well
             // as the worst may still come before it, so a stream is left only when it cannot even do that.
             const worst_hit_key = if (hits.items.len == self.limit)
-                (if (use_heap) hits.items[0].key else hits.items[hits.items.len - 1].key)
+                (if (use_heap) hits.items[0].key else hits.items[hits.items.len - 1].key) | ~order.mask
             else
                 std.math.maxInt(u64);
             worst = @min(score_cap, if (hits.items.len == self.limit) worst_hit_key +| @intFromBool(self.tie != null or self.newest_first) else std.math.maxInt(u64));
+            if (tie_key) |keyOf| if (hits.items.len == self.limit and key < score_cap) {
+                const last = hits.items[if (use_heap) 0 else hits.items.len - 1];
+                worst_tie = keyOf(self.tie.?.context, last.doc);
+                // When none can do better by the score, only one that `tie` does not put later
+                // is to be looked at.
+                if (best_key >= last.key & order.mask) {
+                    main.sorted = .{ .context = self.tie.?.context, .key = keyOf };
+                    main.last = worst_tie;
+                }
+            };
             if (worst > everything_floor) {
                 candidate = main.advance(candidate + 1);
                 continue;
@@ -5542,20 +5637,19 @@ const Searcher = struct {
             }
             if (next == postings.no_more) break;
             candidate = main.advance(next);
-            // A filter narrows `main` and not the streams, so it may land further on.
-            std.debug.assert(candidate == next or self.allow != null);
+            // A filter or an order narrows `main` and not the streams, so it may land further on.
+            std.debug.assert(candidate == next or self.allow != null or main.passed_over);
         }
 
+        if (main.passed_over) {
+            if (pass.finished) pass.matched += 1;
+            pass.finished = false;
+        }
         if (use_unbounded or use_heap) {
             std.sort.pdq(Hit, hits.items, order, hitBefore);
         }
 
-        pass.docs = try self.arena.alloc(u32, hits.items.len);
-        pass.scores = try self.arena.alloc(Score, hits.items.len);
-        for (hits.items, pass.docs, pass.scores) |hit, *doc, *score| {
-            doc.* = hit.doc;
-            score.* = hit.score;
-        }
+        try self.give(&pass, hits.items);
         return pass;
     }
 };
@@ -5592,6 +5686,20 @@ const Intersection = struct {
     patience: u64 = 0,
     /// The documents that are in every union, a bit each, once `settle` has made them.
     settled: ?[]const u64 = null,
+    /// Documents that sort after `last` by it are passed over, matching or not.
+    sorted: ?struct { context: *const anyopaque, key: *const fn (context: *const anyopaque, doc: u32) u128 } = null,
+    last: u128 = std.math.maxInt(u128),
+    /// Whether any was.
+    passed_over: bool = false,
+
+    /// Whether `doc` need not be looked at for what `last` says.
+    inline fn sortsLast(self: *Intersection, doc: u32) bool {
+        if (self.last == std.math.maxInt(u128)) return false;
+        const by = self.sorted.?;
+        if (by.key(by.context, doc) <= self.last) return false;
+        self.passed_over = true;
+        return true;
+    }
 
     /// Lets a long walk that finds little put the lists together as bits instead. Long lists
     /// that share few documents are the worst there is for a walk: every document of the
@@ -5642,6 +5750,7 @@ const Intersection = struct {
                 self.steps += 1;
                 if (self.steps > self.step_limit) return postings.no_more;
                 if (self.stop) |stop| if (stop.now()) return postings.no_more;
+                if (self.sortsLast(doc)) continue;
                 if (self.allow) |allow| if (!allow.passes(allow.context, doc)) continue;
                 for (self.unions) |*word_union| {
                     const reached = word_union.advance(doc);
@@ -5710,6 +5819,11 @@ const Intersection = struct {
             if (self.steps > self.step_limit) return postings.no_more;
             if (self.stop) |stop| {
                 if (stop.now()) return postings.no_more;
+            }
+            if (self.sortsLast(candidate)) {
+                candidate = lead.advance(candidate + 1);
+                self.steps += 1;
+                continue;
             }
             if (self.allow) |allow| {
                 const ok = if (allow.fast_filter != null and allow.deleted_count == 0)
