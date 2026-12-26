@@ -594,9 +594,10 @@ pub const Entry = struct {
     }
 
     /// Has a merge that is done taken up, on the thread for that: it writes to disk and waits
-    /// for it. Costs a single acquire atomic load (<1 ns) when no merge is pending.
+    /// for it. The same for tables of ids that writes left in memory. Costs two atomic loads
+    /// (<1 ns) when there is neither.
     pub inline fn maybeTakeUpMerge(self: *Entry) void {
-        if (!self.collection.hasReadyMerge()) return;
+        if (!self.collection.hasReadyMerge() and !self.collection.hasIdleIds()) return;
         self.takeUpMergeSoon();
     }
 
@@ -613,10 +614,12 @@ pub const Entry = struct {
         self.merge_asked.store(false, .release);
         if (!self.writer.tryLock()) return;
         defer self.writer.unlock(self.node.io);
-        if (!self.dropped.load(.acquire) and self.collection.hasReadyMerge()) {
+        if (self.dropped.load(.acquire)) return;
+        if (self.collection.hasReadyMerge()) {
             self.collection.log.commit(self.collection.options.sync) catch return;
             self.collection.takeUp(false) catch {};
         }
+        if (self.collection.hasIdleIds()) self.collection.restIds();
     }
 
     pub fn release(self: *Entry) void {
@@ -8526,6 +8529,30 @@ test "snapshots of two collections by one name, and files in parts" {
     try testing.expectEqual(whole.len, try std.fmt.parseInt(usize, b.t.header("X-Size").?, 10));
     try b.ask(200, .GET, "/v1/collections/a/files/MANIFEST?offset=100000", "");
     try testing.expectEqual(@as(usize, 0), b.t.body.len);
+}
+
+test "a search after many writes has the tables of ids let go of, and every id is found after" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.ask(201, .PUT, "/v1/collections/c", streets);
+    try b.ask(200, .POST, "/v1/collections/c/documents", "{\"id\":\"first\",\"name\":\"Main\"}");
+    const entry = b.node.namespaces.get("default").?.collections.get("c").?;
+    try entry.collection.flush();
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(testing.allocator);
+    for (0..5000) |i| try lines.print(testing.allocator, "{{\"id\":\"{d}\",\"name\":\"Road {d}\"}}\n", .{ i, i });
+    try b.ask(200, .POST, "/v1/collections/c/documents", lines.items);
+    try testing.expect(entry.collection.hasIdleIds());
+    try b.ask(200, .GET, "/v1/collections/c/search?q=main", "");
+    b.node.chores.settle();
+    try testing.expect(!entry.collection.hasIdleIds());
+    try entry.collection.flush();
+    entry.collection.restIds();
+    for ([_][]const u8{ "first", "0", "2500", "4999" }) |id| {
+        var buf: [64]u8 = undefined;
+        try b.ask(200, .GET, try std.fmt.bufPrint(&buf, "/v1/collections/c/documents/{s}", .{id}), "");
+    }
 }
 
 test "a dropped collection is closed, and a merge taken up, by neither the one who asks" {

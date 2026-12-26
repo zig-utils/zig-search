@@ -269,6 +269,10 @@ fn idsPut(table: []u8, slots: u64, tag: u64, doc: u32) void {
 /// How much of a mapped file is read before it is let go of, see `letGo`.
 const let_go_bytes = 8 * 1024 * 1024;
 
+/// How many ids are looked for before it is worth letting go of the tables for a search. While
+/// documents are written and searched for at once these are mapped again each time.
+const idle_ids_after = 4096;
+
 /// Takes a part of a file mapped for reading out of the memory of the process, after a pass
 /// over all of it that searches do not make. The system may keep the file at hand, and what is
 /// read again is mapped again. `from` must be at the start of a page.
@@ -386,6 +390,10 @@ const Disk = struct {
     /// Lets go of what has been read of it. A search that is reading it goes on as before.
     fn rest(self: *const Disk) void {
         letGo(&self.map, 0, self.map.memory.len);
+        self.restIds();
+    }
+
+    fn restIds(self: *const Disk) void {
         letGo(&self.ids_map, 0, self.ids_map.memory.len);
     }
 
@@ -687,6 +695,8 @@ pub const Collection = struct {
     /// Set atomically by the background merge worker once `writeMerged` finishes,
     /// allowing readers/searches to opportunistically adopt completed merges in ~1 ns.
     merge_ready: std.atomic.Value(bool) = .init(false),
+    /// How many ids were looked for in the segments since these last let go of their tables.
+    looked_up: std.atomic.Value(u32) = .init(0),
     /// Held shared by whoever reads what searches see, and alone by the one thread that
     /// writes while it changes any of it. See `find`.
     guard: Io.RwLock = .init,
@@ -1181,6 +1191,7 @@ pub const Collection = struct {
             const hash = idHash(id);
             if (col.disks.items.len > 0) {
                 _ = col.scratch.reset(.retain_capacity);
+                col.countLookup();
                 var at = col.disks.items.len;
                 while (at > 0) {
                     at -= 1;
@@ -1249,11 +1260,17 @@ pub const Collection = struct {
         return self.removeOneHashed(id, idHash(id));
     }
 
+    /// Only whoever writes counts, so nothing is lost between the two steps.
+    inline fn countLookup(self: *Collection) void {
+        self.looked_up.store(self.looked_up.load(.monotonic) +| 1, .monotonic);
+    }
+
     fn removeOneHashed(self: *Collection, id: []const u8, hash: u64) !bool {
         self.dirty = true;
         if (self.fresh.remove(id)) return true;
         if (self.disks.items.len == 0) return false;
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        self.countLookup();
         // At most one segment has it and not removed.
         var at = self.disks.items.len;
         while (at > 0) {
@@ -1705,6 +1722,17 @@ pub const Collection = struct {
         self.running = running;
     }
 
+    /// Whether writes have left tables of ids in memory, which searches do not read.
+    pub inline fn hasIdleIds(self: *const Collection) bool {
+        return self.looked_up.load(.monotonic) >= idle_ids_after;
+    }
+
+    /// Lets go of the tables of ids. For whoever writes, or holds what keeps writes away.
+    pub fn restIds(self: *Collection) void {
+        self.looked_up.store(0, .monotonic);
+        for (self.disks.items) |disk| disk.restIds();
+    }
+
     pub inline fn hasReadyMerge(self: *const Collection) bool {
         return self.merge_ready.load(.acquire);
     }
@@ -1756,6 +1784,7 @@ pub const Collection = struct {
         // Each document written is looked for in every segment, here and there in its table: in
         // time that is all of the tables, and none of what searches read.
         for (self.disks.items) |disk| disk.rest();
+        self.looked_up.store(0, .monotonic);
         // What the merge made is the collection's from here on, whatever comes of the next.
         if (!wait and self.options.auto_merge and self.options.power == null) try self.startMerge();
     }
