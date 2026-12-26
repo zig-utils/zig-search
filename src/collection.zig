@@ -32,6 +32,7 @@
 //!
 //! One thread at a time: a collection has no locks of its own.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const columns = @import("columns.zig");
@@ -265,6 +266,32 @@ fn idsPut(table: []u8, slots: u64, tag: u64, doc: u32) void {
     std.mem.writeInt(u64, table[ids_head + at * 8 ..][0..8], tag << 32 | (@as(u64, doc) + 1), .little);
 }
 
+/// How much of a mapped file is read before it is let go of, see `letGo`.
+const let_go_bytes = 8 * 1024 * 1024;
+
+/// Takes a part of a file mapped for reading out of the memory of the process, after a pass
+/// over all of it that searches do not make. The system may keep the file at hand, and what is
+/// read again is mapped again. `from` must be at the start of a page.
+fn letGo(map: *const Io.File.MemoryMap, from: usize, to: usize) void {
+    if (builtin.os.tag != .linux) return;
+    // Where the file could not be mapped this is a copy of it, which would be lost.
+    if (map.section == null or from >= to) return;
+    std.posix.madvise(@alignCast(map.memory[from..].ptr), to - from, std.posix.MADV.DONTNEED) catch {};
+}
+
+/// The hash of a mapped file, with no more than a part of it in memory at a time.
+fn hashMapped(seed: u64, map: *const Io.File.MemoryMap) u64 {
+    var hash = std.hash.Wyhash.init(seed);
+    var at: usize = 0;
+    while (at < map.memory.len) {
+        const to = @min(at + let_go_bytes, map.memory.len);
+        hash.update(map.memory[at..to]);
+        letGo(map, at, to);
+        at = to;
+    }
+    return hash.final();
+}
+
 /// A segment on disk, with the table that finds its documents by id.
 const Disk = struct {
     id: u64,
@@ -335,6 +362,9 @@ const Disk = struct {
                 bloom[@intCast(b1 >> 6)] |= @as(u64, 1) << @truncate(b1);
             }
         }
+        // Opening it looked over the whole table and the columns.
+        letGo(&ids_map, 0, ids.len);
+        letGo(&map, 0, map.memory.len);
         const self = try allocator.create(Disk);
         self.* = .{ .id = id, .file = file, .map = map, .segment = segment, .ids_file = ids_file, .ids_map = ids_map, .deleted = deleted, .seen = seen, .bloom = bloom, .bloom_mask = bloom_mask };
         return self;
@@ -342,8 +372,8 @@ const Disk = struct {
 
     /// Tells whether the files are what was written. It guards against accidents only.
     fn sumOf(self: *const Disk) u64 {
-        const of_segment = std.hash.Wyhash.hash(0x5e6_5ca1e, self.map.memory);
-        return @max(std.hash.Wyhash.hash(of_segment, self.ids_map.memory), 1);
+        const of_segment = hashMapped(0x5e6_5ca1e, &self.map);
+        return @max(hashMapped(of_segment, &self.ids_map), 1);
     }
 
     /// Opens files that were just written, which are what they are to stay.
@@ -351,6 +381,12 @@ const Disk = struct {
         const self = try open(allocator, io, dir, id);
         self.sum = self.sumOf();
         return self;
+    }
+
+    /// Lets go of what has been read of it. A search that is reading it goes on as before.
+    fn rest(self: *const Disk) void {
+        letGo(&self.map, 0, self.map.memory.len);
+        letGo(&self.ids_map, 0, self.ids_map.memory.len);
     }
 
     fn close(self: *Disk, allocator: Allocator, io: Io) void {
@@ -736,6 +772,8 @@ pub const Collection = struct {
 
         fn work(self: *Running) void {
             self.result = writeMerged(self.allocator, self.io, self.dir, null, self.sync, self.id, self.old, self.removed);
+            // It read all of them, and they stay until the next write takes up what it made.
+            for (self.old) |disk| disk.rest();
             if (self.result) |wrote| {
                 if (wrote) if (Disk.openNew(self.allocator, self.io, self.dir, self.id)) |disk| {
                     self.sum = disk.sum;
@@ -1715,6 +1753,9 @@ pub const Collection = struct {
             }
             try self.replace(start, running.old.len, made, running.removed);
         }
+        // Each document written is looked for in every segment, here and there in its table: in
+        // time that is all of the tables, and none of what searches read.
+        for (self.disks.items) |disk| disk.rest();
         // What the merge made is the collection's from here on, whatever comes of the next.
         if (!wait and self.options.auto_merge and self.options.power == null) try self.startMerge();
     }
@@ -4947,6 +4988,27 @@ test "vector pages are cut from one list, and hold to `only` and `without`" {
     try std.testing.expectEqual(@as(usize, 2), only.hits.len);
     const without = try collection.vectorFind(arena, "e", &vectors[3], .{ .without = &.{"3"} });
     for (without.hits) |hit| try std.testing.expect(!std.mem.eql(u8, "3", (try document.idOf(arena, collection.schema, hit.document)).?));
+}
+
+test "a file read in parts has the sum it had when read at once, and is all there after" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lengths = [_]usize{ 1, 47, 4096, let_go_bytes - 1, let_go_bytes, let_go_bytes + 1, 2 * let_go_bytes + 12_345 };
+    const bytes = try std.testing.allocator.alloc(u8, lengths[lengths.len - 1]);
+    defer std.testing.allocator.free(bytes);
+    var random = std.Random.DefaultPrng.init(7);
+    random.random().bytes(bytes);
+    for (lengths) |len| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = bytes[0..len] });
+        const file = try tmp.dir.openFile(io, "one", .{});
+        defer file.close(io);
+        var map = try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true }, .populate = false });
+        defer map.destroy(io);
+        const whole = std.hash.Wyhash.hash(3, bytes[0..len]);
+        for (0..2) |_| try std.testing.expectEqual(whole, hashMapped(3, &map));
+        try std.testing.expect(std.mem.eql(u8, bytes[0..len], map.memory));
+    }
 }
 
 test "a query finds the same in one segment and in several" {
