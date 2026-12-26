@@ -2,64 +2,68 @@
 
 A fast, disk-first full-text and vector search engine written in Zig — built as a drop-in alternative to **Typesense** and **Meilisearch**, or as an embedded library in **Zig**, **C**, and **Bun**.
 
-`zig-search` keeps its immutable segments memory-mapped on disk rather than pinning the entire index in RAM. That means indexes can grow larger than memory, cold starts take ~16 ms with zero index rebuilding, and a single **2.7 MB** native binary serves the native HTTP API, the Typesense API, and the Meilisearch API side by side.
+`zig-search` keeps its immutable segments memory-mapped on disk rather than pinning the entire index in RAM. That means indexes can grow larger than memory, cold starts take ~16 ms with zero index rebuilding, and a single native binary (**2.7 MB** on macOS, **3.9 MB** on Linux) serves the native HTTP API, the Typesense API, and the Meilisearch API side by side.
 
 > **Status: active development (`v0.1.1`).** Core full-text, typo tolerance, filters/facets/geo, live crash-safe collections, HNSW vector + hybrid RRF search, snapshots, C ABI/Bun FFI, and drop-in Typesense & Meilisearch HTTP APIs are all implemented and tested. See [Known limitations](#known-limitations) and [docs/DESIGN.md](docs/DESIGN.md) for architecture and remaining production hardening.
 
 ## Benchmarks: zig-search vs Typesense & Meilisearch
 
-Reproducible head-to-head HTTP benchmark run sequentially on the same machine (**Apple M3 Pro**, 11 cores, 18 GB RAM, macOS `arm64`), identical **100,000-document** street + geo corpus (~41,000 unique terms), identical schema (`name`, `city` searchable; `country`, `city`, `importance`, `location`/`_geo` filterable/facetable; `importance`, `location`/`_geo` sortable), **4 server threads**, **query caches disabled** (`--cache-mb 0` on `zig-search`, `--cache-num-entries 0` + `use_cache=false` on Typesense), and **durable storage enabled** (`F_FULLFSYNC` per batch on `zig-search`).
+Reproducible head-to-head HTTP benchmark, one engine after another on the same machine: an AWS `r7i.xlarge` (Intel Xeon Platinum 8488C, 4 vCPUs, 30.8 GB RAM, Linux x86-64) that did nothing else, on December 26, 2026, with zig-search at commit [`fc71c42`](https://github.com/zig-utils/zig-search/commit/fc71c42eee3faaee699ef6430d0459786a93c7a3). Identical **100,000-document** street + geo corpus (~41,000 unique terms), identical schema (`name`, `city` searchable; `country`, `city`, `importance`, `location`/`_geo` filterable/facetable; `importance`, `location`/`_geo` sortable), **4 server threads**, **query caches disabled** (`--cache-mb 0` on `zig-search`, `--cache-num-entries 0` + `use_cache=false` on Typesense), and **durable storage enabled** on `zig-search`. The benchmark ran three times, and every number is **the middle one of the three**.
 
-### Highlights (100,000 documents + geo, uncached HTTP)
+### Highlights (100,000 documents + geo, uncached HTTP, native API)
 
-- **17.0×–25.1× higher concurrent QPS than Typesense** and **3.3×–4.8× higher than Meilisearch** (**17,132 – 25,228 QPS** vs 1,007 and 5,209 QPS with 8 concurrent clients across 200 mixed full-text, filter, range, sort, facet, and geo queries)
-- **15×–18× lower median latency than Typesense** and **7.5×–9.0× lower than Meilisearch** on 200 distinct mixed queries (**0.10–0.12 ms** p50 / **0.53–0.85 ms** p95 vs 1.8 / 14.5 ms and 0.90 / 2.7 ms — with **0.60 ms p99** on the Typesense API vs 25.4 ms, **42× lower**)
-- **Wins 19 out of 19 targeted query categories** against both Typesense 30.2 and Meilisearch 1.60.0 — including **175×–200× faster** numeric range (`0.07–0.08 ms` vs `14.0 ms`), **104×–162× faster** common-word trailing-letter (`"rue d"`), **77×–138× faster** common word (`"rue"`), **110×–128× faster** negation filter, **99×–121× faster** one-letter prefix (`"r"`), **88×–117× faster** deep pagination (`offset=200`), **89×–101× faster** low-cardinality faceting, and **48×–53× faster** geo distance sort (`0.10–0.11 ms` vs `5.3 ms` Typesense / `2.1 ms` Meilisearch)
-- **5.1×–6.0× faster bulk indexing than Typesense** and **4.9×–5.7× faster than Meilisearch** (**154,097 docs/s** durable vs 25,839 and 27,218 docs/s)
-- **850× faster durable live single-doc upserts than Meilisearch** (**2.9–3.0 ms** p50 vs 2,545 ms)
-- **4.3×–5.4× less RAM than Typesense** and **5.7×–7.2× less RAM than Meilisearch** (**30.3–37.9 MB** RSS after queries vs 164.1 MB and 216.8 MB)
-- **196×–206× faster cold start than Typesense** and **15.6×–16.4× faster than Meilisearch** (**16.4–17.2 ms** vs 3,377 ms and 269 ms)
-- **46× smaller binary than Typesense** and **123× smaller than Meilisearch** (**2.7 MB** vs 123.9 MB and 332.6 MB)
+- **15× faster searches than Typesense** and **4.7× faster than Meilisearch**, by the time 95% of 200 different mixed queries finish within: **1.0 ms** vs 15.3 ms and 4.9 ms
+- **18× more searches a second than Typesense** and **9.2× more than Meilisearch** with 8 clients: **14,096** vs 787 and 1,537
+- **Fastest in all 19 kinds of search** by median time
+- **2.9× faster bulk indexing than Typesense** and **2.8× faster than Meilisearch**: **137,766 docs/s** vs 47,457 and 49,331
+- **6.1× less memory than Typesense** and **9.0× less than Meilisearch** after indexing: **23.7 MB** vs 144.7 MB and 213.1 MB
+- **Changing one document takes about as long as on Typesense** (4.4 ms vs 5.1 ms), and 91× less than on Meilisearch (402 ms), most of which goes to its geo index
+- **Smallest on disk**: **16.5 MB** vs 30.9 MB and 94.1 MB
+
+Times under a millisecond moved by up to a few tenths between the three runs, mostly with how long a processor that was idle takes to wake. Read the small differences between the three `zig-search` columns as noise. Expect other ratios on other hardware: on a laptop with faster cores, Typesense and Meilisearch imported about half as fast as here.
 
 ### Footprint, Startup, Indexing & Live Writes (100,000 documents + geo)
 
 | Metric | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
 |---|---:|---:|---:|---:|---:|
-| **Binary size** | **2.7 MB** | 2.7 MB | 2.7 MB | 123.9 MB | 332.6 MB |
-| **Cold start to `/health`** | 17.2 ms | **16.4 ms** | **16.4 ms** | 3,377.1 ms | 268.8 ms |
-| **Bulk index (100k docs)** | **0.65 s (154,097 docs/s)** | 0.75 s (132,535 docs/s) | 0.75 s (133,751 docs/s) | 3.87 s (25,839 docs/s) | 3.67 s (27,218 docs/s) |
-| **RAM (RSS after indexing)** | 40.9 MB | **27.6 MB** | 28.0 MB | 142.9 MB | 236.6 MB |
-| **RAM (RSS after queries)** | **30.3 MB** | 37.0 MB | 37.9 MB | 164.1 MB | 216.8 MB |
-| **Index size on disk** | 32.1 MB | 18.4 MB | **18.0 MB** | 30.9 MB | 92.7 MB |
-| **Live 1-doc upsert (`p50 / p95`)** | 3.0 / 18.1 ms | 3.0 / 8.1 ms | 2.9 / 4.5 ms | **0.30 / 1.2 ms** | 2,544.7 / 3,352.4 ms |
+| **Binary size** | **3.9 MB** | **3.9 MB** | **3.9 MB** | 422.5 MB | 340.9 MB |
+| **Cold start to `/health`** | 15.9 ms | **15.4 ms** | 15.7 ms | 3,129.9 ms | 49.7 ms |
+| **Bulk index (100k docs)** | **0.73 s (137,766 docs/s)** | 0.75 s (132,452 docs/s) | 0.76 s (132,036 docs/s) | 2.11 s (47,457 docs/s) | 2.03 s (49,331 docs/s) |
+| **RAM (RSS after indexing)** | **23.7 MB** | 27.1 MB | 28.1 MB | 144.7 MB | 213.1 MB |
+| **RAM (RSS after queries)** | **32.9 MB** | 36.1 MB | 36.4 MB | 144 MB | 393 MB |
+| **RAM (peak RSS)** | **46.3 MB** | 54.7 MB | 50.9 MB | 146 MB | 455.1 MB |
+| **Index size on disk** | **16.5 MB** | 17.2 MB | 16.8 MB | 30.9 MB | 94.1 MB |
+| **Live 1-doc upsert (`p50 / p95`)** | **4.4 / 5.8 ms** | **4.4 / 5.5 ms** | 4.6 / 6.0 ms | 5.1 / 6.3 ms | 401.6 / 411.5 ms |
 
 ### Uncached HTTP Search Latency & Throughput (19 Query Shapes + Mixed + Concurrent)
 
 | Query (`p50 / p95`, end-to-end HTTP) | zig-search 0.1.1 (Native) | zig-search 0.1.1 (Typesense API) | zig-search 0.1.1 (Meilisearch API) | Typesense 30.2 | Meilisearch 1.60.0 |
 |---|---:|---:|---:|---:|---:|
-| Exact phrase (`"hopeman close"`) | 0.13 / 0.19 ms | **0.10 / 0.15 ms** | 0.12 / 0.14 ms | 0.33 / 0.40 ms | 0.50 / 0.72 ms |
-| Prefix (`"hopeman"`) | 0.12 / 0.13 ms | **0.10 / 0.13 ms** | **0.10 / 0.11 ms** | 0.38 / 0.47 ms | 0.41 / 0.57 ms |
-| One-letter prefix (`"r"`) | 0.11 / 0.13 ms | 0.11 / 0.15 ms | **0.09 / 0.12 ms** | 10.9 / 12.0 ms | 1.2 / 1.5 ms |
-| Two-letter prefix (`"ru"`) | 0.10 / 0.12 ms | 0.10 / 0.14 ms | **0.08 / 0.09 ms** | 7.1 / 7.5 ms | 0.60 / 0.80 ms |
-| Rare word + trailing letter (`"hopeman c"`) | 0.08 / 0.10 ms | 0.08 / 0.09 ms | **0.07 / 0.08 ms** | 1.6 / 2.3 ms | 0.42 / 0.48 ms |
-| Common word + trailing letter (`"rue d"`) | 0.25 / 0.32 ms | **0.16 / 0.23 ms** | **0.16 / 0.20 ms** | 25.9 / 26.9 ms | 0.74 / 0.91 ms |
-| Common word (~12.5% of corpus: `"rue"`) | 0.09 / 0.10 ms | 0.06 / 0.07 ms | **0.05 / 0.07 ms** | 6.9 / 7.2 ms | 0.59 / 0.69 ms |
-| Two common words (`"rue street"`) | 0.33 / 0.40 ms | 0.26 / 0.34 ms | **0.25 / 0.30 ms** | 3.1 / 3.4 ms | 0.64 / 0.79 ms |
-| 1-typo multi-word (`"hopman clse"`) | 0.09 / 0.10 ms | **0.05 / 0.06 ms** | **0.05 / 0.07 ms** | 0.31 / 0.40 ms | 0.40 / 0.46 ms |
-| 2-typo long word (`"friedrychstrasze"`) | 0.10 / 0.14 ms | 0.06 / 0.09 ms | **0.05 / 0.07 ms** | 0.32 / 0.37 ms | 0.43 / 0.53 ms |
-| Equality filter (`"rue"`, `country = FR`) | 0.08 / 0.10 ms | **0.07 / 0.08 ms** | **0.07 / 0.07 ms** | 3.7 / 4.1 ms | 0.67 / 0.76 ms |
-| Numeric range (`"rue"`, `importance 500..800`) | 0.08 / 0.10 ms | **0.07 / 0.08 ms** | **0.07 / 0.08 ms** | 14.0 / 14.5 ms | 0.95 / 1.2 ms |
-| Negation filter (`"rue"`, `country != FR`) | 0.07 / 0.07 ms | 0.07 / 0.11 ms | **0.06 / 0.07 ms** | 7.7 / 8.0 ms | 0.70 / 0.83 ms |
-| Sorted (`"rue"`, `importance desc`) | **0.10 / 0.15 ms** | **0.10 / 0.10 ms** | 0.16 / 0.18 ms | 5.5 / 6.1 ms | 0.57 / 0.63 ms |
-| Facet low-card (`"rue"`, `country`: 5 vals) | 0.08 / 0.09 ms | 0.08 / 0.10 ms | **0.07 / 0.09 ms** | 7.1 / 7.5 ms | 0.67 / 0.72 ms |
-| Facet high-card (`"hopeman"`, `city`: ~36k vals) | **0.04 / 0.07 ms** | **0.04 / 0.06 ms** | 0.05 / 0.05 ms | 0.41 / 0.49 ms | 0.47 / 0.59 ms |
-| Geo radius (15 km around Paris) | 0.07 / 0.08 ms | 0.06 / 0.06 ms | **0.05 / 0.06 ms** | 0.35 / 0.39 ms | 1.8 / 2.1 ms |
-| Geo distance sort (nearest to Copenhagen) | 0.11 / 0.13 ms | **0.10 / 0.13 ms** | **0.10 / 0.16 ms** | 5.3 / 6.4 ms | 2.1 / 2.3 ms |
-| Deep pagination (`"rue"`, `offset=200`) | 0.08 / 0.09 ms | 0.07 / 0.07 ms | **0.06 / 0.06 ms** | 7.0 / 7.4 ms | 3.0 / 3.4 ms |
-| **Mixed (200 distinct queries, `p50 / p95 / p99`)** | **0.12 / 0.85 / 1.8 ms** | **0.11 / 0.53 / 0.60 ms** | **0.10 / 0.55 / 1.7 ms** | 1.8 / 14.5 / 25.4 ms | 0.90 / 2.7 / 2.9 ms |
-| **Concurrent (8 clients, 800 mixed queries)** | **17,132 QPS** (p95 1.3 ms) | **25,228 QPS** (p95 0.70 ms) | **23,918 QPS** (p95 0.82 ms) | 1,007 QPS (p95 19.0 ms) | 5,209 QPS (p95 3.3 ms) |
+| Exact phrase (`"hopeman close"`) | **0.04 / 0.08 ms** | 0.05 / 0.08 ms | 0.05 / 0.07 ms | 0.17 / 0.26 ms | 0.91 / 1.2 ms |
+| Prefix (`"hopeman"`) | **0.04 / 0.06 ms** | 0.05 / 0.06 ms | 0.05 / 0.06 ms | 0.45 / 1.0 ms | 1.3 / 1.7 ms |
+| One-letter prefix (`"r"`) | **0.04 / 0.06 ms** | 0.07 / 0.08 ms | 0.06 / 0.06 ms | 4.7 / 5.6 ms | 2.1 / 2.6 ms |
+| Two-letter prefix (`"ru"`) | **0.06 / 0.08 ms** | **0.06 / 0.08 ms** | **0.06 / 0.07 ms** | 3.4 / 3.7 ms | 1.2 / 1.6 ms |
+| Rare word + trailing letter (`"hopeman c"`) | 0.06 / 0.07 ms | **0.05 / 0.06 ms** | **0.05 / 0.07 ms** | 1.4 / 1.8 ms | 1.5 / 2.2 ms |
+| Common word + trailing letter (`"rue d"`) | 0.29 / 0.40 ms | 0.55 / 0.83 ms | **0.09 / 0.12 ms** | 10.2 / 10.5 ms | 1.9 / 2.4 ms |
+| Common word (~12.5% of corpus: `"rue"`) | 0.06 / 0.07 ms | 0.06 / 0.09 ms | **0.05 / 0.06 ms** | 3.6 / 4.1 ms | 2.0 / 2.4 ms |
+| Two common words (`"rue street"`) | 0.17 / 0.71 ms | 0.14 / 0.17 ms | **0.13 / 0.16 ms** | 2.4 / 2.8 ms | 1.9 / 2.7 ms |
+| 1-typo multi-word (`"hopman clse"`) | 0.06 / 0.07 ms | **0.04 / 0.05 ms** | **0.04 / 0.06 ms** | 0.89 / 1.1 ms | 1.7 / 2.2 ms |
+| 2-typo long word (`"friedrychstrasze"`) | 0.06 / 0.07 ms | **0.05 / 0.10 ms** | 0.06 / 0.09 ms | 0.51 / 1.00 ms | 1.6 / 2.1 ms |
+| Equality filter (`"rue"`, country = FR) | **0.08 / 0.09 ms** | **0.08 / 0.91 ms** | **0.08 / 0.08 ms** | 3.3 / 3.6 ms | 1.6 / 2.1 ms |
+| Numeric range (`"rue"`, importance 500..800) | 0.08 / 0.10 ms | **0.07 / 0.09 ms** | 0.08 / 0.10 ms | 14.9 / 15.4 ms | 2.0 / 2.3 ms |
+| Negation filter (`"rue"`, country != FR) | 0.08 / 0.09 ms | 0.09 / 0.10 ms | **0.07 / 0.09 ms** | 5.0 / 5.2 ms | 1.7 / 2.1 ms |
+| Sorted (`"rue"`, importance desc) | 0.10 / 0.11 ms | 0.11 / 0.63 ms | **0.09 / 0.11 ms** | 3.3 / 4.1 ms | 1.3 / 1.8 ms |
+| Facet low-card (`"rue"`, country: 5 vals) | **0.08 / 0.10 ms** | 0.10 / 0.12 ms | **0.08 / 0.10 ms** | 4.4 / 4.9 ms | 1.5 / 2.1 ms |
+| Facet high-card (`"hopeman"`, city: ~36k vals) | **0.04 / 0.06 ms** | 0.06 / 0.08 ms | 0.05 / 0.08 ms | 0.37 / 1.7 ms | 1.1 / 1.8 ms |
+| Geo radius (15 km around Paris) | **0.04 / 0.06 ms** | 0.06 / 0.07 ms | 0.06 / 0.07 ms | 1.0 / 1.5 ms | 3.9 / 4.2 ms |
+| Geo distance sort (nearest to Copenhagen) | **0.11 / 0.13 ms** | 0.44 / 0.86 ms | 0.31 / 1.00 ms | 8.1 / 11.1 ms | 4.0 / 4.4 ms |
+| Deep pagination (`"rue"`, offset=200) | 0.08 / 0.09 ms | 0.09 / 0.10 ms | **0.07 / 0.08 ms** | 3.9 / 4.1 ms | 3.8 / 4.2 ms |
+| **Mixed (200 distinct queries, `p50 / p95 / p99`)** | 0.22 / 1.0 / 1.2 ms | **0.15 / 0.62 / 0.86 ms** | 0.53 / 1.1 / 1.2 ms | 1.8 / 15.3 / 16.9 ms | 1.7 / 4.9 / 5.7 ms |
+| **Concurrent (8 clients, 800 mixed queries)** | 14,096 QPS (p95 1.2 ms) | 12,997 QPS (p95 1.3 ms) | **16,300 QPS (p95 1.1 ms)** | 787 QPS (p95 24.9 ms) | 1,537 QPS (p95 10.9 ms) |
 
 ### Vector/Hybrid HTTP, Embedded Bun FFI & Engine Micro-Benchmarks
+
+Recorded earlier on another machine: an Apple M3 Pro with 11 cores and 18 GB RAM.
 
 #### Vector & Hybrid Search over HTTP (10,000 docs × 128 dims, `ef=96`, uncached)
 
@@ -94,8 +98,7 @@ Reproducible head-to-head HTTP benchmark run sequentially on the same machine (*
 #### Methodology & Reproducibility
 
 - **Apples-to-apples setup:** Every engine is spawned sequentially into a fresh temporary data directory, given the same 4 threads, verified to have indexed all 100,000 documents, verified to return expected document IDs (`found = 1` on exact/typo, exact `found = 12,500` on `"rue"` for both `zig-search` and Typesense, `200/200` non-empty hits on the mixed workload, and immediate search visibility after live single-doc upserts), and torn down cleanly before the next engine starts.
-- **Fair settings:** `zig-search` runs with **durable `F_FULLFSYNC` enabled** (which is why single-doc live upsert p50 is ~3 ms, matching macOS drive-flush latency, vs Typesense's buffered Raft/RocksDB write) and **exact hit counts (`count: true`)**; Typesense runs with `--cache-num-entries 0` and `use_cache=false`; Meilisearch configures settings before import and auto-batches all 5,000-doc NDJSON uploads into a single LMDB indexing pass with `estimatedTotalHits` (capped at 1,000 by default).
-- **On-disk size:** When background segment merges are still completing right after rapid bulk ingest, temporary segment files may briefly double disk usage (~32 MB) before compacting to ~18 MB (`zig-search optimize` compacts to one segment on demand).
+- **Fair settings:** `zig-search` flushes every write to the drive before it answers and gives **exact hit counts (`count: true`)**, except through the Meilisearch API, which stops at 1,000 matches as Meilisearch does; Typesense runs with `--cache-num-entries 0` and `use_cache=false`; Meilisearch configures settings before import and auto-batches all 5,000-doc NDJSON uploads into a single LMDB indexing pass with `estimatedTotalHits` (capped at 1,000 by default).
 
 Run all benchmark suites yourself (see [bench/README.md](bench/README.md) for all flags):
 
