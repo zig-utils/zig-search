@@ -774,6 +774,15 @@ pub const Column = struct {
 
     /// The box around the points of a bucket of a `geo` column: its south-west corner, then
     /// its north-east one. It never crosses the date line.
+    /// The least and the greatest latitude in a bucket, then longitude, as points are kept.
+    pub fn bucketEdges(self: *const Column, bucket: u32) [4]i32 {
+        std.debug.assert(self.kind == .geo);
+        const at = self.bounds[@as(usize, bucket) * 16 ..][0..16];
+        var edges: [4]i32 = undefined;
+        for (&edges, 0..) |*edge, i| edge.* = std.mem.readInt(i32, at[i * 4 ..][0..4], .little);
+        return edges;
+    }
+
     pub fn bucketBox(self: *const Column, bucket: u32) [2][2]f64 {
         std.debug.assert(self.kind == .geo);
         const at = self.bounds[@as(usize, bucket) * 16 ..];

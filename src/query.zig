@@ -1145,6 +1145,46 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
     return result;
 }
 
+/// How far apart in latitude and in longitude two points may be, in the units points are kept
+/// in, when they are no farther from each other than some distance.
+const Window = struct {
+    /// Where the distance is from.
+    at: [2]i64,
+    lat: i64,
+    lng: i64,
+
+    /// Null when that rules out nothing. `key` is of the distance in metres.
+    fn within(key: u64, from: [2]f64, lat_rad: f64, cos_lat: f64) ?Window {
+        if (key == std.math.maxInt(u64)) return null;
+        const metres: f64 = @bitCast(key & ~(@as(u64, 1) << 63));
+        const angle = metres / columns.earth_radius;
+        if (!(angle >= 0 and angle < std.math.pi / 2.0)) return null;
+        const half = @sin(angle * 0.5);
+        const a = half * half;
+        const denom = cos_lat * @cos(@min(std.math.pi / 2.0, @abs(lat_rad) + angle));
+        return .{
+            .at = .{ @intFromFloat(@round(from[0] * columns.geo_scale)), @intFromFloat(@round(from[1] * columns.geo_scale)) },
+            .lat = units(angle),
+            .lng = if (denom > 1e-6 and a < denom) units(2.0 * std.math.asin(@sqrt(a / denom))) else 3_600_000_000,
+        };
+    }
+
+    fn units(angle: f64) i64 {
+        return @as(i64, @intFromFloat(@ceil(angle * std.math.deg_per_rad * columns.geo_scale))) + 4;
+    }
+
+    /// Whether every point of a box is farther. `edges` are its least and greatest latitude,
+    /// then longitude.
+    fn misses(self: Window, edges: [4]i32) bool {
+        if (edges[0] - self.at[0] > self.lat or self.at[0] - edges[1] > self.lat) return true;
+        if (self.at[1] >= edges[2] and self.at[1] <= edges[3]) return false;
+        const around = 3_600_000_000;
+        const east = @mod(edges[2] - self.at[1], around);
+        const west = @mod(self.at[1] - edges[3], around);
+        return @min(east, west) > self.lng;
+    }
+};
+
 const InOrder = struct {
     docs: []const u32,
     /// Whether these are all the documents that match.
@@ -1193,6 +1233,11 @@ fn readInOrder(
     const cos_lat1: f64 = if (by == .distance) @cos(lat1_rad) else 0;
     const lng1_deg: f64 = if (by == .distance) by.distance.from[1] else 0;
 
+    // What an earlier segment has leaves out every bucket that is farther than its last, by the
+    // corners of the bucket's box alone.
+    const near: ?Window = if (by == .distance and typed == null and single_sort and cutoff_key != null) Window.within(cutoff_key.?.*, by.distance.from, lat1_rad, cos_lat1) else null;
+    var left_out = false;
+
     // Each bucket with the least any of its documents can be in this order.
     const Bucket = struct {
         least: u64,
@@ -1202,10 +1247,14 @@ fn readInOrder(
             return if (a.least != b.least) a.least < b.least else a.at < b.at;
         }
     };
-    const buckets = try arena.alloc(Bucket, from.buckets);
-    for (buckets, 0..) |*slot, at| {
+    var kept: std.ArrayList(Bucket) = try .initCapacity(arena, from.buckets);
+    for (0..from.buckets) |at| {
         const bucket: u32 = @intCast(at);
-        slot.* = .{ .at = bucket, .least = switch (by) {
+        if (near) |window| if (window.misses(from.bucketEdges(bucket))) {
+            left_out = true;
+            continue;
+        };
+        kept.appendAssumeCapacity(.{ .at = bucket, .least = switch (by) {
             .relevance, .relevance_by, .cases, .random => unreachable,
             .column => |it| least: {
                 const ends: [2]u64 = if (from.kind == .int) ends: {
@@ -1222,8 +1271,9 @@ fn readInOrder(
                 const m_low = 2.0 * columns.earth_radius * std.math.asin(@min(1.0, @sqrt(a_low)));
                 break :blk columns.floatKey(m_low);
             },
-        } };
+        } });
     }
+    const buckets = kept.items;
     std.sort.pdq(Bucket, buckets, {}, Bucket.before);
 
     // Direct top-K path for single-column/distance sort with no text words:
@@ -1240,7 +1290,7 @@ fn readInOrder(
         var heap: std.ArrayList(Entry) = .empty;
         try heap.ensureTotalCapacity(arena, @min(wanted, index.doc_count));
         var stopped = false;
-        var truncated = false;
+        var truncated = left_out;
         var looked_at: usize = 0;
         const ext_cutoff: u64 = if (cutoff_key) |ck| (if (by == .distance or from.kind == .float) ck.* else std.math.maxInt(u64)) else std.math.maxInt(u64);
 
@@ -1253,30 +1303,12 @@ fn readInOrder(
             var max_dlng_i64: i64 = 3_600_000_000;
             var cur_bound_key: u64 = ext_cutoff;
 
-            const updateBbox = struct {
-                fn compute(bound_key: u64, lat1_r: f64, cos1: f64, dlat_out: *i64, dlng_out: *i64) bool {
-                    if (bound_key == std.math.maxInt(u64)) return false;
-                    const best_m: f64 = @bitCast(bound_key & ~(@as(u64, 1) << 63));
-                    const max_dlat_rad = best_m / columns.earth_radius;
-                    if (!(max_dlat_rad >= 0 and max_dlat_rad < std.math.pi / 2.0)) return false;
-                    const max_dlat_deg = max_dlat_rad * std.math.deg_per_rad;
-                    dlat_out.* = @as(i64, @intFromFloat(@ceil(max_dlat_deg * columns.geo_scale))) + 4;
-                    const s = @sin(max_dlat_rad * 0.5);
-                    const best_a = s * s;
-                    const max_abs_lat = @min(std.math.pi / 2.0, @abs(lat1_r) + max_dlat_rad);
-                    const denom = cos1 * @cos(max_abs_lat);
-                    if (denom > 1e-6 and best_a < denom) {
-                        const max_dlng_rad = 2.0 * std.math.asin(@sqrt(best_a / denom));
-                        const max_dlng_deg = max_dlng_rad * std.math.deg_per_rad;
-                        dlng_out.* = @as(i64, @intFromFloat(@ceil(max_dlng_deg * columns.geo_scale))) + 4;
-                    } else {
-                        dlng_out.* = 3_600_000_000;
-                    }
-                    return true;
-                }
-            }.compute;
             if (cur_bound_key != std.math.maxInt(u64)) {
-                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                if (Window.within(cur_bound_key, by.distance.from, lat1_rad, cos_lat1)) |window| {
+                    has_bbox = true;
+                    max_dlat_i64 = window.lat;
+                    max_dlng_i64 = window.lng;
+                }
             }
 
             var block_num: usize = 0;
@@ -1332,7 +1364,11 @@ fn readInOrder(
                             }
                             if (heap.items.len == wanted and heap.items[0].key < cur_bound_key) {
                                 cur_bound_key = heap.items[0].key;
-                                has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                                if (Window.within(cur_bound_key, by.distance.from, lat1_rad, cos_lat1)) |window| {
+                                    has_bbox = true;
+                                    max_dlat_i64 = window.lat;
+                                    max_dlng_i64 = window.lng;
+                                }
                             }
                         } else {
                             truncated = true;
@@ -1351,7 +1387,11 @@ fn readInOrder(
                                 }
                                 if (heap.items[0].key < cur_bound_key) {
                                     cur_bound_key = heap.items[0].key;
-                                    has_bbox = updateBbox(cur_bound_key, lat1_rad, cos_lat1, &max_dlat_i64, &max_dlng_i64);
+                                    if (Window.within(cur_bound_key, by.distance.from, lat1_rad, cos_lat1)) |window| {
+                                        has_bbox = true;
+                                        max_dlat_i64 = window.lat;
+                                        max_dlng_i64 = window.lng;
+                                    }
                                 }
                             }
                         }
@@ -2032,6 +2072,65 @@ test "of documents that match equally, the page is the first by the rest of the 
             const next = try run(arena.allocator(), &index, text, .{ .sort = &by_rank, .offset = 3, .limit = 2, .count = count, .search = .{ .prefix = false, .typos = 0 } });
             try std.testing.expectEqualSlices(u32, &.{ 36, 35 }, next.docs);
         }
+    }
+}
+
+test "the nearest documents are the same when another segment has said how far to look" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(29);
+    const random = prng.random();
+    var builder = try segment.Builder.init(allocator, &.{"name"}, .{});
+    defer builder.deinit();
+    try builder.setColumns(&.{.{ .name = "at", .kind = .geo }});
+    builder.bucket_docs = 16;
+    var points: [5000][2]f64 = undefined;
+    for (&points) |*point| {
+        point.* = switch (random.uintLessThan(u8, 8)) {
+            0 => .{ random.float(f64) * 180 - 90, random.float(f64) * 360 - 180 },
+            1 => .{ random.float(f64) * 4 - 2, if (random.boolean()) 179 + random.float(f64) else -180 + random.float(f64) },
+            2 => .{ 89 + random.float(f64), random.float(f64) * 360 - 180 },
+            else => .{ 55 + random.floatNorm(f64), 12 + random.floatNorm(f64) },
+        };
+        _ = try builder.addWith("{}", &.{"road"}, &.{.{ .geo = point.* }});
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    const column = index.column("at").?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const centres = [_][2]f64{ .{ 55, 12 }, .{ 0, 180 }, .{ 0, -179.5 }, .{ 90, 0 }, .{ 88, 40 }, .{ -30, -60 }, .{ 0, 0 } };
+    for (0..420) |round| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const from = centres[round % centres.len];
+        const lat = from[0] * std.math.rad_per_deg;
+        const keys = try arena.alloc(u64, points.len);
+        for (keys, 0..) |*key, doc| key.* = columns.floatKey(columns.metresFrom(lat, @cos(lat), from[1], column.geo(@intCast(doc)).?));
+        // What another segment has: any distance there is here, one more or less, or any at all.
+        const chosen = keys[random.uintLessThan(usize, keys.len)];
+        const cutoff = switch (round % 4) {
+            0 => chosen,
+            1 => chosen + 1,
+            2 => chosen - 1,
+            else => columns.floatKey(random.float(f64) * 21_000_000),
+        };
+        var want: std.ArrayList(u32) = .empty;
+        for (keys, 0..) |key, doc| if (key <= cutoff) try want.append(arena, @intCast(doc));
+        std.sort.pdq(u32, want.items, keys, struct {
+            fn before(of: []u64, a: u32, b: u32) bool {
+                return if (of[a] != of[b]) of[a] < of[b] else a < b;
+            }
+        }.before);
+        const limit = 1 + random.uintLessThan(usize, 30);
+        var shared = cutoff;
+        const got = try run(arena, &index, "", .{ .sort = &.{.{ .distance = .{ .column = "at", .from = from } }}, .limit = limit, .count = true, .cutoff_key = &shared });
+        const near = want.items[0..@min(limit, want.items.len)];
+        try std.testing.expectEqualSlices(u32, near, got.docs[0..@min(near.len, got.docs.len)]);
+        // Past those only what is farther than the other segment's, if anything.
+        for (got.docs[near.len..]) |doc| try std.testing.expect(keys[doc] > cutoff);
+        try std.testing.expectEqual(points.len, got.found);
     }
 }
 
