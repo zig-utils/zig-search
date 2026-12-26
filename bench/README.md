@@ -63,6 +63,7 @@ Each street maps to the benchmark schema as `name` = `d_street`, `city` = `d_loc
 
 - **Isolated sequential execution:** Each engine runs alone in its own detached process group with a fresh temporary data directory, and is terminated (`SIGKILL` to the process group) and cleaned up before the next engine starts.
 - **No query caching:** `zig-search` runs with `--cache-mb 0`, Typesense runs with `--cache-num-entries 0` and `use_cache=false`, and Meilisearch has no HTTP result cache.
+- **Uncompressed replies:** Every engine is asked for `Accept-Encoding: identity`. On Linux, a compressed reply over a kept connection can wait 40 ms for the client's delayed ACK, which has nothing to do with the search.
 - **End-to-end indexing completion:** Every engine is timed until all documents are searchable, and the harness asserts `indexedDocs === docs` via each engine's stats API before running queries.
 - **Query & live-write verification:** Targeted exact/prefix/typo queries verify expected document IDs, the 200-query mixed workload verifies real document hits, and live upserts verify immediate search visibility.
 

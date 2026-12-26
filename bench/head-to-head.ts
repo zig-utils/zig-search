@@ -30,6 +30,15 @@ import { createServer } from 'node:net'
 import { cpus, hostname, platform, tmpdir, totalmem } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
+/**
+ * Every engine is asked for uncompressed replies. On Linux a compressed reply
+ * over a kept connection can wait 40 ms for the client's delayed ACK, which
+ * would count against the engine that compresses (Meilisearch does).
+ */
+function fetch(url: string, init: { method?: string, headers?: Record<string, string>, body?: string | Uint8Array } = {}): Promise<Response> {
+  return globalThis.fetch(url, { ...init, headers: { ...init.headers, 'Accept-Encoding': 'identity' } } as RequestInit)
+}
+
 interface Args {
   docs: number
   iters: number
