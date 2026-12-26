@@ -1241,7 +1241,10 @@ async function benchTypesense(args: Args, ndjson: Corpus, mixedQueries: QuerySpe
 
 // ---- Engine 3: Meilisearch ----
 
-async function waitForMeiliTask(url: string, headers: Record<string, string>, taskUid: number, timeoutMs = 300_000) {
+/** Millions of real documents take Meilisearch hours, where the synthetic set takes seconds. */
+const meiliTaskTimeoutMs = () => datasetMode ? 12 * 3_600_000 : 300_000
+
+async function waitForMeiliTask(url: string, headers: Record<string, string>, taskUid: number, timeoutMs = meiliTaskTimeoutMs()) {
   const deadline = performance.now() + timeoutMs
   let delayMs = 1
   while (performance.now() < deadline) {
