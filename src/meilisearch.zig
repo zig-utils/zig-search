@@ -5094,6 +5094,8 @@ fn executeSearchEntry(call: *Call, entry: *Entry, uid: []const u8, req: SearchRe
         .offset = depth.offset,
         .limit = depth.limit,
         .count = true,
+        // The answer tells of no more. Queries that are merged add up what each found.
+        .count_up_to = if (override_limit == null and req.least_score == null) dec.pagination.maxTotalHits else std.math.maxInt(usize),
     };
 
     const cutoff_ms: u64 = if (dec.search_cutoff_ms > 0)

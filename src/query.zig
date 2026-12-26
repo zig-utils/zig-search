@@ -166,6 +166,9 @@ pub const Options = struct {
     limit: usize = 10,
     /// Count every match even when the page could be had for less.
     count: bool = false,
+    /// With `count`, a caller that tells of no more than this many matches says so here: past
+    /// it they may be left uncounted, and `found_exact` is then false.
+    count_up_to: usize = std.math.maxInt(usize),
     /// At most how many posting lists a filter reads for one of its tests: more values or
     /// buckets than this, and that test is asked document by document.
     filter_lists: usize = filter_mod.Filter.most_lists,
@@ -554,7 +557,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
             // Count-only fast path: zero doc-ID array allocation, O(1) on single unfiltered word,
             // L1 windowed bitset for multi-list/multi-word/filtered queries, and shared Memo.
             var memo = segment.Memo{};
-            const total = try index.countMatching(arena, text, search, &memo);
+            const total = try index.countMatchingUpTo(arena, text, search, &memo, options.count_up_to);
             const cut = if (search.stop) |stop| stop.hit else false;
             if (total) |matched_count| {
                 search.limit = page_end;
@@ -572,6 +575,7 @@ pub fn run(arena: Allocator, index: *const Segment, raw_text: []const u8, raw_op
                     docs = result.docs;
                     scores = result.scores;
                     known = matched_count;
+                    exact = matched_count < options.count_up_to;
                 }
             } else if (search.stage != null and search.stage.?.part == .all and search.stage.?.ways[0] == .as_typed and
                 !try index.onlySearched(arena, text, search))
@@ -2073,6 +2077,51 @@ test "of documents that match equally, the page is the first by the rest of the 
             try std.testing.expectEqualSlices(u32, &.{ 36, 35 }, next.docs);
         }
     }
+}
+
+test "a count is that of every match, whatever is read for it" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var builder = try segment.Builder.init(allocator, &.{ "name", "town" }, .{});
+    defer builder.deinit();
+    const count = 70_000;
+    var name_buf: [32]u8 = undefined;
+    for (0..count) |_| {
+        // Nearly every document has the word, a few have only a longer one or have it in the town.
+        const kind = random.uintLessThan(u16, 1000);
+        const name = if (kind < 700) try std.fmt.bufPrint(&name_buf, "{s}rue{s}", .{ if (random.boolean()) "old " else "", if (random.boolean()) " main" else "" }) else if (kind < 704) "ruelle" else "road";
+        _ = try builder.add("{}", &.{ name, if (random.uintLessThan(u16, 300) == 0) "rue" else "york" });
+    }
+    const bytes = try builder.finish();
+    defer allocator.free(bytes);
+    var index = try Segment.init(allocator, bytes);
+    defer index.deinit(allocator);
+    const gone = try allocator.alloc(u64, count / 64 + 3);
+    defer allocator.free(gone);
+    for ([_]u32{ 0, 1, 40, 9000 }) |removed| for ([_]u32{ 0, 64, 77 }) |offset| {
+        @memset(gone, 0);
+        for (0..removed) |_| {
+            const at = random.uintLessThan(u32, count) + offset;
+            gone[at / 64] |= @as(u64, 1) << @intCast(at % 64);
+        }
+        var gone_count: u32 = 0;
+        for (gone) |word| gone_count += @popCount(word);
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const deleted = Deleted{ .bits = gone, .count = gone_count, .offset = offset };
+        for ([_][]const u8{ "rue", "ru", "ruelle", "york", "main" }) |text| {
+            const every = try run(arena, &index, text, .{ .deleted = deleted, .limit = count });
+            const got = try run(arena, &index, text, .{ .deleted = deleted, .limit = 3, .count = true });
+            try std.testing.expectEqual(every.docs.len, got.found);
+            try std.testing.expect(got.found_exact);
+            const some = try run(arena, &index, text, .{ .deleted = deleted, .limit = 3, .count = true, .count_up_to = 1000 });
+            try std.testing.expectEqual(@min(every.docs.len, 1000), @min(some.found, 1000));
+            try std.testing.expect(some.found <= every.docs.len);
+            try std.testing.expectEqualSlices(u32, got.docs, some.docs);
+        }
+    };
 }
 
 test "the nearest documents are the same when another segment has said how far to look" {

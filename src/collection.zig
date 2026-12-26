@@ -2964,7 +2964,7 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     // score key is `K`, later segments cannot contribute any doc with `score.keyBy(rules) >= K`.
     const by_relevance = options.sort.len == 0 or (options.sort.len == 1 and options.sort[0] == .relevance);
     const full_words_stage = if (stage) |st| st.part == .all else true;
-    const track_score_cutoff = full_words_stage and by_relevance and options.facets.len == 0 and !options.count and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
+    const track_score_cutoff = full_words_stage and by_relevance and options.facets.len == 0 and (!options.count or options.count_up_to < std.math.maxInt(usize)) and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0 and page_end <= 4096 and views.len > 1;
     var score_heap_stack: [64]u64 = undefined;
     var score_heap: []u64 = if (track_score_cutoff)
         (if (page_end <= score_heap_stack.len) score_heap_stack[0..page_end] else try arena.alloc(u64, page_end))
@@ -2973,16 +2973,26 @@ fn runAll(arena: Allocator, views: []const View, text: []const u8, options: quer
     var score_heap_len: usize = 0;
     const rules = options.search.rules;
 
+    // Once as many are counted as the caller tells of, the segments that are left are only
+    // searched for the page.
+    const may_stop_counting = options.count and options.facets.len == 0 and !query.hasGroup(options) and options.alternatives.len == 0 and page_end > 0;
+    var counted: usize = 0;
+
     const results = try arena.alloc(query.Result, views.len);
     for (0..views.len) |step| {
         const vi = if (options.newest_first) views.len - 1 - step else step;
         const view = views[vi];
         const slot = &results[vi];
         each.deleted = view.deleted;
-        if (track_score_cutoff and score_heap_len == page_end) {
+        if (may_stop_counting) {
+            each.count_up_to = options.count_up_to -| counted;
+            each.count = each.count_up_to > 0;
+        }
+        if (track_score_cutoff and !each.count and score_heap_len == page_end) {
             each.search.max_score_key = score_heap[0];
         }
         slot.* = try query.run(arena, view.segment, text, each);
+        counted +|= slot.found;
         if (track_score_cutoff) {
             for (slot.scores) |sc| {
                 const k = sc.keyBy(rules);
@@ -5005,6 +5015,53 @@ test "a query finds the same in one segment and in several" {
         var trouble: usize = 0;
         try std.testing.expectError(error.InvalidFilter, filter_mod.parse(arena, "geo_radius(at, 95, 0, 10)", &trouble));
     }
+}
+
+test "a page and a count that may stop are the same in one segment and in several" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(31);
+    const random = prng.random();
+    const schema = Schema{ .id = "id", .fields = &.{ "name", "town" }, .columns = &.{ .{ .name = "n", .kind = .int }, .{ .name = "at", .kind = .geo } } };
+    var several = try Collection.create(std.testing.allocator, io, tmp.dir, "several", schema, .{ .sync = false, .auto_merge = false });
+    defer several.close();
+    var one = try Collection.create(std.testing.allocator, io, tmp.dir, "one", schema, .{ .sync = false, .auto_merge = false });
+    defer one.close();
+    const words = [_][]const u8{ "rue", "ruelle", "main", "road", "street" };
+    for (0..420) |i| {
+        // Some are put again later, and are gone where they were.
+        const id = if (i % 7 == 6) random.uintLessThan(usize, i) else i;
+        const line = try std.fmt.allocPrint(arena, "{{\"id\":\"{d}\",\"name\":\"{s} {s}\",\"town\":\"{s}\",\"n\":{d},\"at\":[{d},{d}]}}", .{ id, words[random.uintLessThan(usize, 5)], words[random.uintLessThan(usize, 5)], words[random.uintLessThan(usize, 5)], random.uintLessThan(u8, 20), random.uintLessThan(u8, 80), random.uintLessThan(u8, 170) });
+        try several.put(line);
+        try one.put(line);
+        if (i % 70 == 69) try several.flush();
+    }
+    for ([_]*Collection{ &several, &one }) |collection| {
+        try collection.commit();
+        if (collection == &one) try collection.optimize();
+        try collection.refresh();
+    }
+    const by_n = query.SortBy{ .column = .{ .name = "n", .descending = true } };
+    const near = query.SortBy{ .distance = .{ .column = "at", .from = .{ 40, 80 } } };
+    const orders = [_][]const query.SortBy{ &.{}, &.{ .{ .relevance_by = 3 }, by_n, .relevance }, &.{ .{ .relevance_by = 1 }, near, by_n, .relevance }, &.{ .relevance, by_n }, &.{by_n}, &.{near} };
+    for (orders) |sort| for ([_][]const u8{ "rue", "ru", "rue main", "stret", "road mian", "" }) |text| for ([_]usize{ 0, 4 }) |offset| {
+        const options = query.Options{ .sort = sort, .offset = offset, .limit = 9, .count = true };
+        const want = try one.find(arena, text, options);
+        for ([_]usize{ std.math.maxInt(usize), 200, 25, 1 }) |most| {
+            var with = options;
+            with.count_up_to = most;
+            const got = try several.find(arena, text, with);
+            errdefer std.debug.print("'{s}' by {d} sorts from {d} up to {d}\n", .{ text, sort.len, offset, most });
+            try std.testing.expectEqual(@min(want.found, most), @min(got.found, most));
+            try std.testing.expect(got.found <= want.found);
+            try std.testing.expectEqual(want.hits.len, got.hits.len);
+            for (want.hits, got.hits) |x, y| try std.testing.expectEqualStrings((try document.idOf(arena, schema, x.document)).?, (try document.idOf(arena, schema, y.document)).?);
+        }
+    };
 }
 
 test "the second page is of the same list as the first, whatever the typo threshold" {

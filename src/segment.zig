@@ -2706,6 +2706,7 @@ pub const Segment = struct {
         // filter required group, stream decoded 128-doc blocks straight to `visitor` with zero
         // bitset allocation/scatter and zero `Union`/`Intersection` min-heap overhead!
         const unordered_visitor = @hasDecl(@TypeOf(visitor.*), "unordered");
+        const can_be_enough = @hasDecl(@TypeOf(visitor.*), "enough");
         const single_entry_disjoint = found.len == 1 and sourcesAreSingleEntry(found[0], ready.words[0], options.synonyms, hasInfix(options, .always));
         const single_disjoint = found.len == 1 and
             (found[0].len == 1 or (unordered_visitor and single_entry_disjoint));
@@ -2729,6 +2730,7 @@ pub const Segment = struct {
                     } else {
                         count += try visitor.onBlock(block);
                     }
+                    if (can_be_enough and visitor.enough(count)) return count;
                 }
             }
         } else if (self.doc_count > 0 and
@@ -2805,6 +2807,7 @@ pub const Segment = struct {
             var bits1: [1024]u64 = undefined;
             var base: u32 = 0;
             outer: while (base < self.doc_count) {
+                if (can_be_enough and visitor.enough(count)) return count;
                 // Skip empty 65,536-doc windows by jumping straight to the earliest remaining doc in `word_iters[0]`.
                 var min_doc: u32 = postings.no_more;
                 for (word_iters[0]) |*it| {
@@ -3154,8 +3157,14 @@ pub const Segment = struct {
     /// Returns null in the same cases as `matching` (fewer matches than `typos_below`, or
     /// non-plain stage, or empty required group).
     pub fn countMatching(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: ?*Memo) !?usize {
+        return self.countMatchingUpTo(arena, query, options, memo, std.math.maxInt(usize));
+    }
+
+    /// The same, but it may stop once `most` are counted: a count that is not below `most` says
+    /// only that there are at least that many. `most` is at least `options.typos_below`.
+    pub fn countMatchingUpTo(self: *const Segment, arena: Allocator, query: []const u8, options: SearchOptions, memo: ?*Memo, most: usize) !?usize {
         // O(1) fast path for single unfiltered word with pairwise-disjoint posting lists.
-        if (options.allow == null and options.synonyms == null) {
+        if (options.allow == null or options.allow.?.only_deleted) {
             const ready = (try self.prepare(arena, query, options)) orelse return null;
             if (ready.has_phrases or ready.excluded.len > 0) return null;
             if (ready.words.len == 1) {
@@ -3164,12 +3173,10 @@ pub const Segment = struct {
                     if (stage.part != .all or stage.ways[0] != .as_typed) return null;
                     more_ways = false;
                 }
-                var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix };
+                var searcher = Searcher{ .arena = arena, .fields = ready.fields, .words = ready.words, .limit = std.math.maxInt(usize), .rules = options.rules, .allow = null, .tuning = options.tuning, .memo = memo, .synonyms = options.synonyms, .infix = options.infix, .infix_modes = options.infix_modes, .field_typos = options.field_typos, .field_prefix = options.field_prefix };
                 const found0 = try searcher.sources(ready.words[0], .without_typos);
                 if (found0.len == 0) return null;
-                if (sourcesAreSingleEntry(found0, ready.words[0], null, hasInfix(options, .always))) {
-                    var total: usize = 0;
-                    for (found0) |src| total += postings.Iterator.init(src.list).len();
+                if (try self.countMostlyOne(arena, found0, options.allow, @max(most, options.typos_below), options.stop)) |total| {
                     if (total == 0) return null;
                     if (more_ways and total < options.typos_below) return null;
                     return total;
@@ -3178,6 +3185,10 @@ pub const Segment = struct {
         }
         const CountVisitor = struct {
             pub const unordered = true;
+            most: usize,
+            pub inline fn enough(v: *const @This(), count: usize) bool {
+                return count >= v.most;
+            }
             pub inline fn onBlock(_: *@This(), block: []const u32) !usize {
                 return block.len;
             }
@@ -3188,8 +3199,92 @@ pub const Segment = struct {
             }
             pub inline fn onDoc(_: *@This(), _: u32) !void {}
         };
-        var counter = CountVisitor{};
+        var counter = CountVisitor{ .most = @max(most, options.typos_below) };
         return self.visitMatching(arena, query, options, memo, &counter);
+    }
+
+    /// How many documents are on any of `found`, when nearly all are on the lists of one entry.
+    /// Those share no document and say how long they are, so they are read only next to the
+    /// documents of the other lists, and next to those that are deleted. It may stop at `most`.
+    /// Null when that would read about as much as counting them all does.
+    fn countMostlyOne(self: *const Segment, arena: Allocator, found: []const Source, deleted: ?Allow, most: usize, stop: ?*Stop) !?usize {
+        var all: u64 = 0;
+        var entry: u32 = 0;
+        var in_entry: u64 = 0;
+        var first: usize = 0;
+        while (first < found.len) {
+            var docs: u64 = 0;
+            var end = first;
+            while (end < found.len and found[end].entry == found[first].entry) : (end += 1) docs += postings.Iterator.init(found[end].list).len();
+            if (docs > in_entry) {
+                in_entry = docs;
+                entry = found[first].entry;
+            }
+            all += docs;
+            first = end;
+        }
+        const gone: u64 = if (deleted) |it| it.deleted_count else 0;
+        if (all == in_entry and gone == 0) return @intCast(all);
+        if (in_entry -| gone >= most) return @intCast(in_entry - gone);
+        if ((all - in_entry + gone) * 64 > in_entry) return null;
+
+        const main = try arena.alloc(postings.Iterator, found.len);
+        const others = try arena.alloc(postings.Iterator, found.len);
+        var mains: usize = 0;
+        var other_count: usize = 0;
+        for (found) |source| {
+            const into = if (source.entry == entry) &main[mains] else &others[other_count];
+            into.* = postings.Iterator.init(source.list);
+            if (source.entry == entry) mains += 1 else other_count += 1;
+        }
+        var total = in_entry;
+        var near: [1024]u64 = undefined;
+        var also: [1024]u64 = undefined;
+        var there: [1024]u64 = undefined;
+        var base: u32 = 0;
+        while (base < self.doc_count) : (base +|= 65536) {
+            if (stop) |it| if (base > 0 and it.look()) return null;
+            const end: u32 = @min(self.doc_count, base + 65536);
+            const len: usize = (@as(usize, end - base) + 63) / 64;
+            @memset(also[0..len], 0);
+            for (others[0..other_count]) |*list| list.orWindow(base, end, &also);
+            @memset(near[0..len], std.math.maxInt(u64));
+            if (deleted) |it| if (it.deleted_count > 0) maskDeletedWindow(near[0..len], base, it.deleted_bits, it.deleted_offset);
+            // `near` is now what is left: turned about it is what is deleted, with the others.
+            var any: u64 = 0;
+            for (near[0..len], also[0..len]) |*word, other| {
+                const left = word.*;
+                word.* = ~left | other;
+                any |= word.*;
+            }
+            if (end - base < len * 64) near[len - 1] &= @as(u64, std.math.maxInt(u64)) >> @intCast(len * 64 - (end - base));
+            if (any == 0) continue;
+            // They are few to a block: looked for one by one, for that is less than putting
+            // all of a block down as bits.
+            for (near[0..len], also[0..len], there[0..len], 0..) |wanted, *other, *on_main, at| {
+                var left = wanted;
+                on_main.* = 0;
+                while (left != 0) : (left &= left - 1) {
+                    const doc = base + @as(u32, @intCast(at * 64 + @ctz(left)));
+                    for (main[0..mains]) |*list| if (list.advance(doc) == doc) {
+                        on_main.* |= left & (~left + 1);
+                        break;
+                    };
+                }
+                other.* &= ~on_main.*;
+            }
+            if (deleted) |it| if (it.deleted_count > 0) {
+                maskDeletedWindow(also[0..len], base, it.deleted_bits, it.deleted_offset);
+                // Those of the entry that are deleted, less than all that `there` has.
+                var before: usize = 0;
+                for (there[0..len]) |word| before += @popCount(word);
+                maskDeletedWindow(there[0..len], base, it.deleted_bits, it.deleted_offset);
+                for (there[0..len]) |word| before -= @popCount(word);
+                total -= before;
+            };
+            for (also[0..len]) |word| total += @popCount(word);
+        }
+        return @intCast(total);
     }
 
     /// Estimates per-word document frequencies in this segment for each prepared query word
@@ -4017,6 +4112,8 @@ const Source = struct {
     exact: bool,
     /// How the term sits in its value in this list's documents: 0 whole, 1 at an end, 2 inside.
     edges: u8 = 0,
+    /// The same for the lists of one entry, which share no document.
+    entry: u32 = 0,
 
     /// What a document scores for a word it has only through this list.
     fn alone(self: Source) Score {
@@ -4205,11 +4302,13 @@ const Searcher = struct {
 
     /// Appends one source for each posting list of the entry at `offset`.
     fn addEntry(self: *Searcher, found: *std.ArrayList(Source), candidate: *const Segment.Field, offset: u64, like: Source) !void {
+        const entry: u32 = @intCast(found.items.len);
         for (entryLists(candidate.postings, offset), 0..) |maybe_list, edges| {
             const list = maybe_list orelse continue;
             var source = like;
             source.list = list;
             source.edges = @intCast(edges);
+            source.entry = entry;
             try found.append(self.arena, source);
         }
     }
