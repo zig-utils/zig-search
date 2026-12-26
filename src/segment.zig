@@ -1487,6 +1487,53 @@ pub const FastFilter = union(enum) {
         };
     }
 
+    /// Those of `docs` that pass, in `out`. Each is written and only counted when it passes:
+    /// with no branch to guess, a filter that half pass costs no more than one that all do.
+    pub fn keep(self: FastFilter, docs: []const u32, out: []u32) []const u32 {
+        return switch (self) {
+            .kw_eq => |it| switch (it.col.width) {
+                1 => keepAt(u8, it.col, docs, out, .equal, it.code, 0),
+                2 => keepAt(u16, it.col, docs, out, .equal, it.code, 0),
+                else => unreachable,
+            },
+            .kw_ne => |it| switch (it.col.width) {
+                1 => keepAt(u8, it.col, docs, out, .other, it.code, 0),
+                2 => keepAt(u16, it.col, docs, out, .other, it.code, 0),
+                else => unreachable,
+            },
+            inline .int_range, .int_ne => |it, tag| {
+                const how: Keep = if (tag == .int_range) .within else .other;
+                const from = if (tag == .int_range) it.low_off else it.off;
+                const span = if (tag == .int_range) it.span else 0;
+                return switch (it.col.width) {
+                    1 => keepAt(u8, it.col, docs, out, how, from, span),
+                    2 => keepAt(u16, it.col, docs, out, how, from, span),
+                    4 => keepAt(u32, it.col, docs, out, how, from, span),
+                    8 => keepAt(u64, it.col, docs, out, how, from, span),
+                    else => unreachable,
+                };
+            },
+        };
+    }
+
+    const Keep = enum { equal, other, within };
+
+    inline fn keepAt(comptime T: type, col: *const columns.Column, docs: []const u32, out: []u32, comptime how: Keep, from: u64, span: u64) []const u32 {
+        const values = col.values;
+        const kept = out[0..docs.len];
+        var n: usize = 0;
+        for (docs) |doc| {
+            const value: u64 = std.mem.readInt(T, values[@as(usize, doc) * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+            kept[n] = doc;
+            n += @intFromBool(switch (how) {
+                .equal => value == from,
+                .other => value != from,
+                .within => value -% from <= span,
+            });
+        }
+        return kept[0..n];
+    }
+
     pub inline fn passes(self: FastFilter, doc: u32) bool {
         return switch (self) {
             .kw_eq => |it| switch (it.col.width) {
@@ -2668,6 +2715,7 @@ pub const Segment = struct {
         if (single_disjoint and no_narrower_req and (options.allow == null or (options.allow.?.deleted_count == 0 and (options.allow.?.fast_filter != null)))) {
             const ff: ?FastFilter = if (options.allow) |allow| allow.fast_filter else null;
             var block_num: usize = 0;
+            var kept_buf: [postings.block_len]u32 = undefined;
             outer_direct: for (found[0]) |src| {
                 var it = postings.Iterator.init(src.list);
                 while (it.nextBlock()) |block| {
@@ -2676,89 +2724,8 @@ pub const Segment = struct {
                     }
                     block_num += 1;
                     if (ff) |fast| {
-                        switch (fast) {
-                            .kw_eq => |kw| {
-                                const vals = kw.col.values;
-                                if (kw.col.width == 1) {
-                                    const target: u8 = @intCast(kw.code);
-                                    for (block) |d| {
-                                        if (vals[d] == target) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    }
-                                } else {
-                                    const target: u16 = @intCast(kw.code);
-                                    for (block) |d| {
-                                        if (std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little) == target) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    }
-                                }
-                            },
-                            .kw_ne => |kw| {
-                                const vals = kw.col.values;
-                                if (kw.col.width == 1) {
-                                    const target: u8 = @intCast(kw.code);
-                                    for (block) |d| {
-                                        if (vals[d] != target) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    }
-                                } else {
-                                    const target: u16 = @intCast(kw.code);
-                                    for (block) |d| {
-                                        if (std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little) != target) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    }
-                                }
-                            },
-                            .int_range => |ir| {
-                                const vals = ir.col.values;
-                                const low_off = ir.low_off;
-                                const span = ir.span;
-                                switch (ir.col.width) {
-                                    1 => for (block) |d| {
-                                        if ((@as(u64, vals[d]) -% low_off) <= span) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    },
-                                    2 => for (block) |d| {
-                                        const raw: u64 = std.mem.readInt(u16, vals[@as(usize, d) * 2 ..][0..2], .little);
-                                        if ((raw -% low_off) <= span) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    },
-                                    4 => for (block) |d| {
-                                        const raw: u64 = std.mem.readInt(u32, vals[@as(usize, d) * 4 ..][0..4], .little);
-                                        if ((raw -% low_off) <= span) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    },
-                                    8 => for (block) |d| {
-                                        const raw: u64 = std.mem.readInt(u64, vals[@as(usize, d) * 8 ..][0..8], .little);
-                                        if ((raw -% low_off) <= span) {
-                                            try visitor.onDoc(d);
-                                            count += 1;
-                                        }
-                                    },
-                                    else => unreachable,
-                                }
-                            },
-                            .int_ne => for (block) |d| {
-                                if (fast.passes(d)) {
-                                    try visitor.onDoc(d);
-                                    count += 1;
-                                }
-                            },
-                        }
+                        const kept = fast.keep(block, &kept_buf);
+                        if (kept.len > 0) count += try visitor.onBlock(kept);
                     } else {
                         count += try visitor.onBlock(block);
                     }
@@ -2961,6 +2928,9 @@ pub const Segment = struct {
                         count += try visitor.onBitsetWindow(base, bits0[0..win_words]);
                     }
                 } else if (options.allow.?.fast_filter) |fast| {
+                    var asked: [postings.block_len]u32 = undefined;
+                    var kept_buf: [postings.block_len]u32 = undefined;
+                    var n: usize = 0;
                     for (bits0[0..win_words], 0..) |word_val, wi| {
                         if (options.stop) |stop| {
                             if (wi > 0 and (wi & 7) == 0 and stop.look()) break :outer;
@@ -2968,11 +2938,14 @@ pub const Segment = struct {
                         var w = word_val;
                         const wbase = base + @as(u32, @intCast(wi * 64));
                         while (w != 0) : (w &= w - 1) {
-                            const doc = wbase + @ctz(w);
-                            if (fast.passes(doc)) {
-                                try visitor.onDoc(doc);
-                                count += 1;
-                            }
+                            asked[n] = wbase + @ctz(w);
+                            n += 1;
+                        }
+                        // Room for another word's worth, or ask about these now.
+                        if (n > asked.len - 64 or wi + 1 == win_words) {
+                            const kept = fast.keep(asked[0..n], &kept_buf);
+                            if (kept.len > 0) count += try visitor.onBlock(kept);
+                            n = 0;
                         }
                     }
                 } else {
